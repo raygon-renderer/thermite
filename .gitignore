@@ -1,3 +1,18 @@
-/target
+target/
+/build
 Cargo.lock
 .vscode/
+docs/
+.env
+archived/
+reference/
+todo/
+__pycache__/
+renders/
+resources/
+notes/
+probes/
+.cache/
+# Podman on Windows passes Go's os.DevNull ("NUL") to ssh -o UserKnownHostsFile=,
+# which OpenSSH resolves as a relative path and creates as a real file.
+NUL
