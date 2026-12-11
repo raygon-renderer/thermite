@@ -26,7 +26,12 @@ neon_mask_core!(
 neon_register!(
     U32x4Neon, elem: u32, lanes: 4, suffix: u32, vec: uint32x4,
     signed: super::I32x4Neon, unsigned: super::U32x4Neon,
-    compress: table, bytes: (vreinterpretq_u8_u32, vreinterpretq_u32_u8)
+    compress: table, bytes: (vreinterpretq_u8_u32, vreinterpretq_u32_u8),
+    extras: {
+        impl_interleave_by_via_wider!(
+            8 => super::U64x2Neon: vreinterpretq_u64_u32, vreinterpretq_u32_u64;
+        );
+    }
 );
 
 neon_partial_ord!(U32x4Neon, suffix: u32, from_u: identity);

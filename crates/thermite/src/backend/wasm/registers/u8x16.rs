@@ -40,14 +40,7 @@ impl CoreRegister for U8x16Wasm {
         if const { Z::N >= 16 } {
             value
         } else {
-            let mut arr = [0u8; 16];
-            unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 16 - Z::N };
-            while i < 16 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::v128_load(arr.as_ptr() as *const _) }
+            arch::v128_and(value, arch::wasm_zeroupper_mask_bytes::<Z, 1>())
         }
     }
 
@@ -142,6 +135,13 @@ impl ExtendRegister<u8> for U8x16Wasm {
 #[rustfmt::skip] #[thermite_macros::inline_always]
 impl Register for U8x16Wasm {
     type Element = u8;
+
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8Wasm: identity, identity;
+        4 => super::U32x4Wasm: identity, identity;
+        8 => super::U64x2Wasm: identity, identity;
+    );
     type Signed = super::I8x16Wasm;
     type Unsigned = super::U8x16Wasm;
 
@@ -153,8 +153,8 @@ impl Register for U8x16Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        arch::i8x16_shr(value, 7)
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(arch::i8x16_shr(sel, 7), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -169,11 +169,11 @@ impl Register for U8x16Wasm {
         arch::u8x16_splat(value)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -194,6 +194,8 @@ impl Register for U8x16Wasm {
     }
 
     compress_via_wide!();
+
+    impl_lookup_wasm!(wasm_ctrl_x16);
 }
 
 #[rustfmt::skip] #[thermite_macros::inline_always]
@@ -277,10 +279,10 @@ impl NumericRegister for U8x16Wasm {
         Self::zip(lhs, rhs, u8::wrapping_mul)
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        arch::wasm_div_u8x16(lhs, rhs)
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         arch::u8x16_min(lhs, rhs)
@@ -324,10 +326,10 @@ impl IntegerRegister for U8x16Wasm {
         Self::count_ones(Self::not(value))
     }
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::map(value, |x| x.leading_zeros() as u8)
+        arch::wasm_lzcnt_u8x16(value)
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::map(value, |x| x.trailing_zeros() as u8)
+        arch::wasm_tzcnt_u8x16(value)
     }
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
         Self::map(value, |x| x.leading_ones() as u8)
@@ -338,9 +340,15 @@ impl IntegerRegister for U8x16Wasm {
 }
 
 #[thermite_macros::inline_always]
-impl UnsignedIntegerRegister for U8x16Wasm {}
+impl UnsignedIntegerRegister for U8x16Wasm {
+    wasm_carry_ops!();
 
-// Saturating narrow u16x16 -> u8x16: clamp each half (`u16x8.min`) then two-source `u8x16.narrow_i16x8_u`.
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        arch::wasm_ilog2p1_u8x16(value)
+    }
+}
+
+// Saturating narrow u16x16 -> u8x16: clamp each half (`u16x8.min`), then the truncating byte narrow.
 #[thermite_macros::inline_always]
 impl CastRegister<ArrayRegister<super::U16x8Wasm, 2>> for U8x16Wasm {
     fn saturating_cast_from(value: Storage<ArrayRegister<super::U16x8Wasm, 2>>) -> Storage<Self> {
@@ -360,18 +368,18 @@ impl CastRegister<ArrayRegister<super::U16x8Wasm, 2>> for U8x16Wasm {
     }
 }
 
-// Saturating narrow u32x16 -> u8x16: clamp + `u16x8.narrow_i32x4_u` to u16, then clamp + `u8x16.narrow_i16x8_u`.
+// Saturating narrow u32x16 -> u8x16: one clamp to `[0, 0xFF]`, then a byte-gather shuffle.
 #[thermite_macros::inline_always]
 impl CastRegister<ArrayRegister<super::U32x4Wasm, 4>> for U8x16Wasm {
     // Clamp straight into `[0, 0xFF]` in the 32-bit domain, then gather the low
-    // byte of each lane. `cast_from` is not reusable here - its
-    // `narrow_4xi32x4_to_bytes` is a scalar store-and-rebuild - so the byte
+    // byte of each lane. `cast_from` is not reusable here (its
+    // `narrow_4xi32x4_to_bytes` is a scalar store-and-rebuild), so the byte
     // gather is spelled out. Two 8-byte halves, then a splice.
     //
-    // The previous form stepped down through `u16x8.narrow_i32x4_u` and
-    // `u8x16.narrow_i16x8_u`; see `half16.rs`'s `u32x4 -> u16x4` for why those
-    // are avoided. Clamping once at the destination range rather than twice also
-    // makes this two instructions shorter.
+    // This avoids stepping down through `u16x8.narrow_i32x4_u` and
+    // `u8x16.narrow_i16x8_u`, see `half16.rs`'s `u32x4 -> u16x4` for why. Clamping
+    // once at the destination range rather than twice is also two instructions
+    // shorter.
     #[rustfmt::skip]
     fn saturating_cast_from(value: Storage<ArrayRegister<super::U32x4Wasm, 4>>) -> Storage<Self> {
         let max = arch::u32x4_splat(0xFF);

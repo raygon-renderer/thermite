@@ -168,9 +168,9 @@ impl Register for I64x2Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // Arithmetic shift right by 63 propagates sign bit to all bits
-        arch::i64x2_shr(value, 63)
+        Self::blendv(arch::i64x2_shr(sel, 63), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -185,11 +185,11 @@ impl Register for I64x2Wasm {
         arch::i64x2(value, 0)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -225,7 +225,7 @@ impl Register for I64x2Wasm {
     fn permutev_const<I: SwizzleIndices<Self::Lanes>>(value: Storage<Self>) -> Storage<Self> {
         // Mask the indices to the 2 in-register lanes so an out-of-range index wraps instead of
         // falling through to `unreachable!()` (which is UB in release).
-        match (I::INDICES[0] & 1, I::INDICES[1] & 1) {
+        crate::const_match! { (I::INDICES.as_slice()[0] & 1, I::INDICES.as_slice()[1] & 1);
             (0, 0) => arch::i64x2_shuffle::<0, 0>(value, value),
             (0, 1) => arch::i64x2_shuffle::<0, 1>(value, value),
             (1, 0) => arch::i64x2_shuffle::<1, 0>(value, value),
@@ -237,7 +237,7 @@ impl Register for I64x2Wasm {
     #[rustfmt::skip]
     fn swizzle_const<I: SwizzleIndices<Self::Lanes>>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
         // Mask to the 4 source lanes (2 from `a`, 2 from `b`) so out-of-range indices wrap.
-        match (I::INDICES[0] & 3, I::INDICES[1] & 3) {
+        crate::const_match! { (I::INDICES.as_slice()[0] & 3, I::INDICES.as_slice()[1] & 3);
             (0, 0) => arch::i64x2_shuffle::<0, 0>(a, b),
             (0, 1) => arch::i64x2_shuffle::<0, 1>(a, b),
             (0, 2) => arch::i64x2_shuffle::<0, 2>(a, b),
@@ -259,6 +259,8 @@ impl Register for I64x2Wasm {
     }
 
     compress_via_table!();
+
+    impl_lookup_wasm!(wasm_ctrl_x2);
 }
 
 #[thermite_macros::inline_always]
@@ -339,11 +341,11 @@ impl NumericRegister for I64x2Wasm {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -380,6 +382,10 @@ impl SignedRegister for I64x2Wasm {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I64x2Wasm {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::wasm_mul_low_halves_i64(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         let a0 = arch::i64x2_extract_lane::<0>(lhs);
         let a1 = arch::i64x2_extract_lane::<1>(lhs);
@@ -432,11 +438,11 @@ impl IntegerRegister for I64x2Wasm {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::zip(value, value, |a, _| a.leading_zeros() as i64)
+        arch::wasm_lzcnt_u64x2(value)
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::zip(value, value, |a, _| a.trailing_zeros() as i64)
+        arch::wasm_tzcnt_u64x2(value)
     }
 }
 

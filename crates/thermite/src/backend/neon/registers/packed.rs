@@ -11,7 +11,7 @@ use crate::register::array::ArrayRegister;
 use super::half16::U16x4Neon;
 use super::{F32x4Neon, U16x8Neon};
 
-/// f32 partner per `u16` width - the backend's `Simd::f32xK`.
+/// f32 partner per `u16` width: the backend's `Simd::f32xK`.
 type F32x4 = F32x4Neon;
 type F32x8 = ArrayRegister<F32x4Neon, 2>;
 type F32x16 = ArrayRegister<F32x4Neon, 4>;
@@ -26,6 +26,8 @@ macro_rules! impl_packed_f16 {
     };
 }
 
+impl_packed_f16!(super::half16::U16x2Neon, super::half::F32x2Neon);
 impl_packed_f16!(U16x4Neon, F32x4);
 impl_packed_f16!(U16x8Neon, F32x8);
 impl_packed_f16!(ArrayRegister<U16x8Neon, 2>, F32x16);
+impl_packed_f16!(ArrayRegister<U16x8Neon, 4>, ArrayRegister<F32x4Neon, 8>);

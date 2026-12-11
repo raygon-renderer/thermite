@@ -1,21 +1,21 @@
 //! Trait-impl stamping macros for the NEON register files.
 //!
-//! NEON intrinsic names are perfectly regular (`vaddq_f32` / `vaddq_s16` /
+//! NEON intrinsic names are regular (`vaddq_f32` / `vaddq_s16` /
 //! ...), so the bulk of every register's trait surface is generated here from
 //! a type-suffix parameter, calling through the `polyfills` normalization
 //! layer (`neon_and_f32`, `neon_movemask_u32`, ...) where NEON needs plumbing
 //! or lacks an instruction. Register files invoke these macros and then write
-//! only their genuinely type-specific impls (casts, LinAlg, 64-bit gaps).
+//! only their type-specific impls (casts, LinAlg, 64-bit gaps).
 
 /// `extract`/`insert` lane accessors: NEON `vgetq_lane`/`vsetq_lane` take an
 /// `i32` const generic, while the trait's `I` is a `usize` const generic, so a
-/// `match` (collapsed at monomorphization) bridges them.
+/// `const_match!` (only the taken arm is instantiated) bridges them.
 macro_rules! neon_lane_accessors {
     ($get:ident, $set:ident; 2) => {
         #[inline(always)]
         fn extract<const I: usize>(value: Storage<Self>) -> Self::Element {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$get::<0>(value),
                     _ => arch::$get::<1>(value),
                 }
@@ -25,7 +25,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn insert<const I: usize>(value: Storage<Self>, element: Self::Element) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$set::<0>(element, value),
                     _ => arch::$set::<1>(element, value),
                 }
@@ -36,7 +36,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn extract<const I: usize>(value: Storage<Self>) -> Self::Element {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$get::<0>(value),
                     1 => arch::$get::<1>(value),
                     2 => arch::$get::<2>(value),
@@ -48,7 +48,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn insert<const I: usize>(value: Storage<Self>, element: Self::Element) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$set::<0>(element, value),
                     1 => arch::$set::<1>(element, value),
                     2 => arch::$set::<2>(element, value),
@@ -61,7 +61,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn extract<const I: usize>(value: Storage<Self>) -> Self::Element {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$get::<0>(value),
                     1 => arch::$get::<1>(value),
                     2 => arch::$get::<2>(value),
@@ -77,7 +77,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn insert<const I: usize>(value: Storage<Self>, element: Self::Element) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$set::<0>(element, value),
                     1 => arch::$set::<1>(element, value),
                     2 => arch::$set::<2>(element, value),
@@ -94,7 +94,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn extract<const I: usize>(value: Storage<Self>) -> Self::Element {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$get::<0>(value),
                     1 => arch::$get::<1>(value),
                     2 => arch::$get::<2>(value),
@@ -118,7 +118,7 @@ macro_rules! neon_lane_accessors {
         #[inline(always)]
         fn insert<const I: usize>(value: Storage<Self>, element: Self::Element) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$set::<0>(element, value),
                     1 => arch::$set::<1>(element, value),
                     2 => arch::$set::<2>(element, value),
@@ -175,7 +175,7 @@ macro_rules! neon_mul_reduce {
 }
 
 /// CoreRegister + BitwiseRegister + InterleaveRegister + MaskRegister +
-/// self-identity mask/bit casts - the mask-capable core shared by every
+/// self-identity mask/bit casts: the mask-capable core shared by every
 /// native NEON register (`Mask = Self`, full-width lane masks).
 macro_rules! neon_mask_core {
     (
@@ -183,7 +183,7 @@ macro_rules! neon_mask_core {
         truthy: $truthy:expr, from_u: $from_u:ident
     ) => {
         paste::paste! {
-            impl crate::simd::HasIsa for $reg {
+            unsafe impl crate::simd::HasIsa for $reg {
                 type Native = crate::backend::neon::Neon;
             }
 
@@ -291,7 +291,7 @@ macro_rules! neon_mask_core {
                     unsafe { arch::$from_u(arch::[<neon_frombitmask_x $n>](bitmask)) }
                 }
 
-                // Negated horizontal sum of the mask lanes - no bitmask, no popcount.
+                // Negated horizontal sum of the mask lanes, with no bitmask or popcount.
                 fn count_set<const N: usize>(values: [Storage<Self>; N]) -> usize {
                     arch::[<neon_count_mask_ $s>](values)
                 }
@@ -342,8 +342,8 @@ macro_rules! neon_register {
                     value
                 }
 
-                fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-                    arch::[<neon_msb_mask_ $s>](value)
+                fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+                    Self::blendv(arch::[<neon_msb_mask_ $s>](sel), on_clear, on_set)
                 }
 
                 fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -412,7 +412,7 @@ macro_rules! neon_register {
                 // keeps every in-range byte under 256), and an out-of-range
                 // index lands past the table, which `TBL` zeroes (a legal
                 // unspecified value). TBL tables cap at 4 registers, so M > 4
-                // keeps the scalar path, as it did before.
+                // keeps the scalar path.
                 fn array_permutev<const M: usize>(
                     value: [Storage<Self>; M],
                     idxs: [Storage<Self::Unsigned>; M],
@@ -715,7 +715,7 @@ macro_rules! neon_register {
 
                         // Byte table for output register `i`: lane `l` is flat
                         // position `g = i * LANES + l`, which is element `g / 3` of
-                        // stream `g % 3` - source flat index `(g % 3) * LANES + g / 3`.
+                        // stream `g % 3`, at source flat index `(g % 3) * LANES + g / 3`.
                         const fn table<const I: usize>() -> arch::uint8x16_t {
                             let mut bytes = [0u8; 16];
                             let mut l = 0;
@@ -759,10 +759,10 @@ macro_rules! neon_register {
 
                 // Structural (de-interleaving) load/store: `LD2`/`LD3`/`LD4` read
                 // N interleaved streams and hand back N de-interleaved registers
-                // in ONE instruction - the AoS -> SoA transpose happens in the
-                // load unit. `ST2`/`ST3`/`ST4` do the inverse. This is the NEON
-                // feature x86 has no answer to (there, the default's load + TBL
-                // permute is the best available).
+                // in ONE instruction, with the AoS -> SoA transpose done in the
+                // load unit. `ST2`/`ST3`/`ST4` do the inverse. x86 has no
+                // equivalent (there, the default's load + TBL permute is the best
+                // available).
                 //
                 // No alignment requirement on AArch64: unlike ARMv7's `:64`/`:128`
                 // qualifiers, A64 structural loads take a plain address (a fault
@@ -775,25 +775,25 @@ macro_rules! neon_register {
                     {
                         let o = out.as_mut_slice();
                         unsafe {
-                            match N {
+                            crate::const_match! { N;
                                 2 => {
                                     let v = arch::[<vld2q_ $s>](ptr);
                                     o[0] = v.0;
                                     o[1] = v.1;
-                                }
+                                },
                                 3 => {
                                     let v = arch::[<vld3q_ $s>](ptr);
                                     o[0] = v.0;
                                     o[1] = v.1;
                                     o[2] = v.2;
-                                }
+                                },
                                 4 => {
                                     let v = arch::[<vld4q_ $s>](ptr);
                                     o[0] = v.0;
                                     o[1] = v.1;
                                     o[2] = v.2;
                                     o[3] = v.3;
-                                }
+                                },
                                 _ => {
                                     // N == 1, or beyond what LD4 covers: load
                                     // contiguously and use the portable
@@ -813,7 +813,7 @@ macro_rules! neon_register {
                 unsafe fn store_interleaved<const N: usize>(ptr: *mut Self::Element, values: [Storage<Self>; N]) {
                     let v = values.as_slice();
                     unsafe {
-                        match N {
+                        crate::const_match! { N;
                             2 => arch::[<vst2q_ $s>](ptr, arch::[<$vt x2_t>](v[0], v[1])),
                             3 => arch::[<vst3q_ $s>](ptr, arch::[<$vt x3_t>](v[0], v[1], v[2])),
                             4 => arch::[<vst4q_ $s>](ptr, arch::[<$vt x4_t>](v[0], v[1], v[2], v[3])),
@@ -1006,12 +1006,13 @@ macro_rules! neon_int_numeric {
                     unsafe { arch::[<vmulq_ $s>](lhs, rhs) }
                 }
 
+                // 8/16-bit: f32 reciprocal polyfills. 32-bit: per-lane `sdiv`/`udiv`.
                 fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-                    Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+                    arch::[<neon_div_ $s>](lhs, rhs)
                 }
 
                 fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-                    Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+                    crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
                 }
 
                 fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -1119,6 +1120,10 @@ macro_rules! neon_int_register {
 
                 fn mullo(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
                     unsafe { arch::[<vmulq_ $s>](lhs, rhs) }
+                }
+
+                fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+                    unsafe { arch::[<neon_mul_low_halves_ $s>](lhs, rhs) }
                 }
 
                 fn saturating_add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -1271,6 +1276,11 @@ macro_rules! neon_float_register {
                 const NEG_ONE: Storage<Self> = reg::<Self, $n>([-1.0; $n]);
                 const MIN_POSITIVE: Storage<Self> = reg::<Self, $n>([<$e>::MIN_POSITIVE; $n]);
 
+                // The sign bit, smeared to a full-lane mask (`sshr #bits-1`).
+                fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+                    arch::[<neon_msb_mask_ $s>](value)
+                }
+
                 fn neg(value: Storage<Self>) -> Storage<Self> {
                     unsafe { arch::[<vnegq_ $s>](value) }
                 }
@@ -1316,9 +1326,10 @@ macro_rules! neon_float_register {
                     unsafe { arch::[<vfmaq_ $s>](acc, lhs, rhs) }
                 }
 
+                // There is no vector `a * b - acc` form. Negate the accumulator, not the
+                // result: `-(acc - a * b)` turns an exact cancellation's +0 into -0.
                 fn mul_sub(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
-                    // lhs * rhs - acc = -(acc - lhs * rhs)
-                    unsafe { arch::[<vnegq_ $s>](arch::[<vfmsq_ $s>](acc, lhs, rhs)) }
+                    unsafe { arch::[<vfmaq_ $s>](arch::[<vnegq_ $s>](acc), lhs, rhs) }
                 }
 
                 fn nmul_add(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
@@ -1326,8 +1337,7 @@ macro_rules! neon_float_register {
                 }
 
                 fn nmul_sub(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
-                    // -(lhs * rhs) - acc = -(acc + lhs * rhs)
-                    unsafe { arch::[<vnegq_ $s>](arch::[<vfmaq_ $s>](acc, lhs, rhs)) }
+                    unsafe { arch::[<vfmsq_ $s>](arch::[<vnegq_ $s>](acc), lhs, rhs) }
                 }
 
                 // With true FMA the estimating forms are the fused forms.
@@ -1390,8 +1400,8 @@ macro_rules! neon_float_register {
 }
 
 /// SignedRegister + SignedIntegerRegister for the signed integer registers
-/// (native `vnegq`/`vabsq` on all four widths - aarch64 includes the 64-bit
-/// forms - and `vcltzq`/`vcgezq` sign tests).
+/// (native `vnegq`/`vabsq` on all four widths, since aarch64 includes the 64-bit
+/// forms, and `vcltzq`/`vcgezq` sign tests).
 macro_rules! neon_signed_int {
     (
         $reg:ty, lanes: $n:tt, suffix: $s:ident, count: $ce:ty, from_u: $from_u:ident, to_c: $to_c:ident
@@ -1439,6 +1449,34 @@ macro_rules! neon_signed_int {
     };
 }
 
+/// `carrying_add` / `borrowing_sub` bodies via `vbslq`. Only each lane's top bit
+/// matters: where `a == b` the carry out is `a` and the borrow out is `d`. Where
+/// they differ the carry is `!s` and the borrow is `b`. 3 and 2 ops against the
+/// default's 4.
+macro_rules! neon_carry_ops {
+    ($s:ident) => {
+        paste::paste! {
+            fn carrying_add(a: Storage<Self>, b: Storage<Self>, c: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+                unsafe {
+                    let s = arch::[<vaddq_ $s>](arch::[<vaddq_ $s>](a, b), c);
+                    let x = arch::[<veorq_ $s>](a, b);
+                    // x ? s : a, then ^ x turns the s lanes into !s
+                    let top = arch::[<veorq_ $s>](arch::[<vbslq_ $s>](x, s, a), x);
+                    (s, crate::register::top_bit_to_lsb::<Self>(top))
+                }
+            }
+
+            fn borrowing_sub(a: Storage<Self>, b: Storage<Self>, c: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+                unsafe {
+                    let d = arch::[<vsubq_ $s>](arch::[<vsubq_ $s>](a, b), c);
+                    let top = arch::[<vbslq_ $s>](arch::[<veorq_ $s>](a, b), b, d);
+                    (d, crate::register::top_bit_to_lsb::<Self>(top))
+                }
+            }
+        }
+    };
+}
+
 /// UnsignedIntegerRegister for 8/16/32-bit lanes: native rounding/truncating
 /// halving adds (`vrhaddq`/`vhaddq`) and absolute difference (`vabdq`), each a
 /// single instruction where the defaults take three ops.
@@ -1459,8 +1497,8 @@ macro_rules! neon_unsigned_int {
                 }
 
                 // `!0 >> clz(v)`: 3 instructions (CLZ, NEG, USHL) vs the
-                // default's log2(W)-step shift-or cascade. `v == 0` falls out
-                // naturally: clz = W, and NEON logical shifts by >= W yield 0.
+                // default's log2(W)-step shift-or cascade. `v == 0` needs no
+                // special case: clz = W, and NEON logical shifts by >= W yield 0.
                 fn next_power_of_two_m1(value: Storage<Self>) -> Storage<Self> {
                     unsafe {
                         let clz = arch::[<neon_clz_ $s>](value);
@@ -1470,13 +1508,15 @@ macro_rules! neon_unsigned_int {
 
                 // Per-lane bit width: `W - clz(v)`, 2 instructions (the default
                 // composes popcount(next_power_of_two_m1(v)), ~7). `v == 0`
-                // falls out: clz = W, so W - W = 0.
+                // gives clz = W, so W - W = 0.
                 fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
                     unsafe {
                         let w = Self::splat((core::mem::size_of::<<Self as Register>::Element>() * 8) as _);
                         arch::[<vsubq_ $s>](w, arch::[<neon_clz_ $s>](value))
                     }
                 }
+
+                neon_carry_ops!($s);
 
                 $($($extras)*)?
             }
@@ -1555,11 +1595,11 @@ macro_rules! neon_int64_register {
                 }
 
                 fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-                    Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+                    arch::[<neon_div_ $s>](lhs, rhs)
                 }
 
                 fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-                    Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+                    crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
                 }
 
                 fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -1573,6 +1613,10 @@ macro_rules! neon_int64_register {
 
             #[thermite_macros::inline_always]
             impl IntegerRegister for $reg {
+                fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+                    unsafe { arch::[<neon_mul_low_halves_ $s>](lhs, rhs) }
+                }
+
                 fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
                     unsafe {
                         let a0 = arch::[<vgetq_lane_ $s>]::<0>(lhs);
@@ -1630,7 +1674,7 @@ macro_rules! neon_int64_register {
     };
 }
 
-/// `ExtendRegister<scalar>` - the bottom rung of the sub-native width ladder:
+/// `ExtendRegister<scalar>`, the bottom rung of the sub-native width ladder:
 /// a 1-lane scalar "register" extends into lane 0.
 macro_rules! neon_extend_scalar {
     ($reg:ty, elem: $e:ty) => {
@@ -1710,16 +1754,17 @@ macro_rules! neon_concat_scalar2 {
     };
 }
 
-/// `broadcast` (single instruction `DUP Vd.T, Vn.T[lane]` - the trait default
-/// round-trips through a GPR via `splat(extract(v))`) and `align` (single
-/// instruction `EXT` - the trait default lowers to two `TBL`s + `BSL`).
-/// Match arms collapse at monomorphization.
+/// `broadcast` (single instruction `DUP Vd.T, Vn.T[lane]`, where the trait
+/// default round-trips through a GPR via `splat(extract(v))`) and `align`
+/// (single instruction `EXT`, where the trait default lowers to two `TBL`s +
+/// `BSL`).
+/// `const_match!` instantiates only the taken arm.
 macro_rules! neon_broadcast_align {
     ($dup:ident, $ext:ident; 2) => {
         #[inline(always)]
         fn broadcast<const I: usize>(value: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$dup::<0>(value),
                     _ => arch::$dup::<1>(value),
                 }
@@ -1731,7 +1776,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match OFFSET {
+                crate::const_match! { OFFSET;
                     0 => a,
                     1 => arch::$ext::<1>(a, b),
                     2 => b,
@@ -1744,7 +1789,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn broadcast<const I: usize>(value: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$dup::<0>(value),
                     1 => arch::$dup::<1>(value),
                     2 => arch::$dup::<2>(value),
@@ -1758,7 +1803,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match OFFSET {
+                crate::const_match! { OFFSET;
                     0 => a,
                     1 => arch::$ext::<1>(a, b),
                     2 => arch::$ext::<2>(a, b),
@@ -1773,7 +1818,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn broadcast<const I: usize>(value: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$dup::<0>(value),
                     1 => arch::$dup::<1>(value),
                     2 => arch::$dup::<2>(value),
@@ -1791,7 +1836,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match OFFSET {
+                crate::const_match! { OFFSET;
                     0 => a,
                     1 => arch::$ext::<1>(a, b),
                     2 => arch::$ext::<2>(a, b),
@@ -1810,7 +1855,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn broadcast<const I: usize>(value: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match I {
+                crate::const_match! { I;
                     0 => arch::$dup::<0>(value),
                     1 => arch::$dup::<1>(value),
                     2 => arch::$dup::<2>(value),
@@ -1836,7 +1881,7 @@ macro_rules! neon_broadcast_align {
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
             unsafe {
-                match OFFSET {
+                crate::const_match! { OFFSET;
                     0 => a,
                     1 => arch::$ext::<1>(a, b),
                     2 => arch::$ext::<2>(a, b),
@@ -1864,19 +1909,19 @@ macro_rules! neon_broadcast_align {
 /// `rcp`/`rsqrt` + their capability flags.
 ///
 /// The trait's contract is that `HAS_APPROX_RCP == false` means `rcp()` is
-/// EXACT - generic code (`SpecializedCoreMath::reciprocal`) skips its
+/// EXACT. Generic code (`SpecializedCoreMath::reciprocal`) skips its
 /// Newton-refinement step when the flag is false, and applies exactly ONE step
 /// when it is true. That single step is calibrated for f32: an ~8-bit
 /// `FRECPE` estimate plus our baked step gives ~16 bits, and one more Newton
-/// doubling reaches ~32 - enough for f32's 24-bit mantissa, but 19 bits SHORT
-/// of f64's 53.
+/// doubling reaches ~32. That is enough for f32's 24-bit mantissa, but 19 bits
+/// SHORT of f64's 53.
 ///
-/// So only the f32 registers advertise the approximation (`approx: yes`); the
+/// So only the f32 registers advertise the approximation (`approx: yes`). The
 /// f64 ones (`approx: no`) leave `rcp`/`rsqrt` at their exact trait defaults
-/// (`1/x`, `1/sqrt(x)`), exactly as every x86 and wasm f64 register does -
-/// none of those ISAs even has a packed-f64 reciprocal estimate. NEON does
-/// (`FRECPE.2D`), and wiring it in naively silently cost 19 bits of f64
-/// precision that the differential suite's 1e-6 tolerance could not see.
+/// (`1/x`, `1/sqrt(x)`), as the SSE/AVX2 and wasm f64 registers do, since those
+/// ISAs have no packed-f64 reciprocal estimate. NEON does (`FRECPE.2D`), but
+/// using it for f64 would silently lose 19 bits of precision, which the
+/// differential suite's 1e-6 tolerance cannot detect.
 ///
 /// `strict_ieee754` disables the approximation entirely, matching x86.
 macro_rules! neon_approx_recip {

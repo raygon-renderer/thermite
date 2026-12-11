@@ -1,16 +1,16 @@
 //! Reduced (sub-native-width) 8-bit registers for the NEON backend. Mirrors `half16.rs` one
 //! element size down; widen casts go byte -> word -> dword via the `vmovl_*` ladder, and
 //! narrows use the `vmovn_*`/`vqmovn_*` narrowing ladder (NEON has native narrows at every
-//! element size, so the wasm backend's shuffle/store-rebuild dances collapse into real
-//! narrowing instructions here).
+//! element size, so where the wasm backend shuffles or stores and rebuilds, NEON uses a
+//! single narrowing instruction).
 
-use generic_array::typenum::{U8, U12};
+use generic_array::typenum::{U8, U12, U14};
 
 use super::arch;
 
 use crate::register::{
-    CastRegister, ConcatRegister, ExtendRegister, IndexableRegister, NumericRegister, Register, Storage,
-    array::ArrayRegister, reduced::ReducedRegister,
+    CastRegister, ConcatRegister, CoreRegister, ExtendRegister, IndexableRegister, Storage, array::ArrayRegister,
+    reduced::ReducedRegister,
 };
 
 // --- saturating narrows into 8-bit ---
@@ -38,7 +38,7 @@ impl CastRegister<super::half16::I16x4Neon> for I8x4Neon {
 }
 #[thermite_macros::inline_always]
 impl CastRegister<super::U16x8Neon> for U8x8Neon {
-    // Unsigned `u16 -> u8`: native `vqmovn_u16` reads a genuinely unsigned source, so the
+    // Unsigned `u16 -> u8`: native `vqmovn_u16` reads an unsigned source, so the
     // pre-clamp the wasm backend needs (its narrow reads a signed source) is dropped here.
     fn saturating_cast_from(value: Storage<super::U16x8Neon>) -> Storage<Self> {
         unsafe { ReducedRegister::new(arch::vcombine_u8(arch::vqmovn_u16(value), arch::vdup_n_u8(0))) }
@@ -271,22 +271,13 @@ impl CastRegister<ArrayRegister<super::U64x2Neon, 8>> for super::U8x16Neon {
     }
 }
 
-// The 2-lane scalar-array outputs keep the backend-agnostic clamp + truncating cast (the
-// output is a scalar array either way, so there is no vector narrow to exploit).
-macro_rules! sat_clamp_narrow8 {
-    ($from:ty, $fe:ty, $ie:ty) => {
-        #[inline(always)]
-        fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
-            let lo = <$from as Register>::splat(<$ie>::MIN as $fe);
-            let hi = <$from as Register>::splat(<$ie>::MAX as $fe);
-            let clamped = <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi);
-            <Self as CastRegister<$from>>::cast_from(clamped)
-        }
-    };
-}
 
 // `ReducedRegister<R, N>` removes `N` lanes (lane count = R::Lanes - N); over the native 16-lane
-// register the 4-lane form removes 12 and the 8-lane form removes 8.
+// register the 2-lane form removes 14, the 4-lane form 12 and the 8-lane form 8.
+/// 2-lane signed 8-bit register, backed by the low 2 lanes of a 128-bit `I8x16Neon`.
+pub type I8x2Neon = ReducedRegister<super::I8x16Neon, U14>;
+/// 2-lane unsigned 8-bit register, backed by the low 2 lanes of a 128-bit `U8x16Neon`.
+pub type U8x2Neon = ReducedRegister<super::U8x16Neon, U14>;
 /// 4-lane signed 8-bit register, backed by the low 4 lanes of a 128-bit `I8x16Neon`.
 pub type I8x4Neon = ReducedRegister<super::I8x16Neon, U12>;
 /// 4-lane unsigned 8-bit register, backed by the low 4 lanes of a 128-bit `U8x16Neon`.
@@ -295,60 +286,6 @@ pub type U8x4Neon = ReducedRegister<super::U8x16Neon, U12>;
 pub type I8x8Neon = ReducedRegister<super::I8x16Neon, U8>;
 /// 8-lane unsigned 8-bit register, backed by the low 8 lanes of a 128-bit `U8x16Neon`.
 pub type U8x8Neon = ReducedRegister<super::U8x16Neon, U8>;
-
-// ===========================================================================================
-// Scalar spill/rebuild helpers. NEON vector types transmute directly to/from element arrays
-// (lane order == memory order on aarch64); same mechanism as `polyfills/casts.rs`.
-// ===========================================================================================
-
-#[inline(always)]
-fn store_bytes(v: arch::int8x16_t) -> [i8; 16] {
-    unsafe { core::mem::transmute(v) }
-}
-#[inline(always)]
-fn store_bytes_u(v: arch::uint8x16_t) -> [u8; 16] {
-    unsafe { core::mem::transmute(v) }
-}
-#[inline(always)]
-fn from_bytes(arr: [i8; 16]) -> arch::int8x16_t {
-    unsafe { core::mem::transmute(arr) }
-}
-#[inline(always)]
-fn from_bytes_u(arr: [u8; 16]) -> arch::uint8x16_t {
-    unsafe { core::mem::transmute(arr) }
-}
-#[inline(always)]
-fn store_dwords(v: arch::int32x4_t) -> [i32; 4] {
-    unsafe { core::mem::transmute(v) }
-}
-#[inline(always)]
-fn store_dwords_u(v: arch::uint32x4_t) -> [u32; 4] {
-    unsafe { core::mem::transmute(v) }
-}
-#[inline(always)]
-fn from_dwords(arr: [i32; 4]) -> arch::int32x4_t {
-    unsafe { core::mem::transmute(arr) }
-}
-#[inline(always)]
-fn from_dwords_u(arr: [u32; 4]) -> arch::uint32x4_t {
-    unsafe { core::mem::transmute(arr) }
-}
-#[inline(always)]
-fn store_qwords(v: arch::int64x2_t) -> [i64; 2] {
-    unsafe { core::mem::transmute(v) }
-}
-#[inline(always)]
-fn store_qwords_u(v: arch::uint64x2_t) -> [u64; 2] {
-    unsafe { core::mem::transmute(v) }
-}
-#[inline(always)]
-fn from_qwords(arr: [i64; 2]) -> arch::int64x2_t {
-    unsafe { core::mem::transmute(arr) }
-}
-#[inline(always)]
-fn from_qwords_u(arr: [u64; 2]) -> arch::uint64x2_t {
-    unsafe { core::mem::transmute(arr) }
-}
 
 // ===========================================================================================
 // Widen/narrow ladder helpers (byte <-> word <-> dword <-> qword via `vmovl`/`vmovn`).
@@ -468,41 +405,68 @@ fn narrow_2xu64_to_u32x4(a: arch::uint64x2_t, b: arch::uint64x2_t) -> arch::uint
 }
 
 // ===========================================================================================
-// x4 <- x2 (scalar-array) concat / extend.
+// x2 <- scalar, and x4 <- x2. The x2 halves keep their 2 bytes in the low u16 lane. A u16-lane
+// zip merges two of them and `vextq::<2>` shifts the high pair down for `split`.
+// `ExtendRegister<i8> for I8x2Neon` comes from the extend-from-scalar blanket in
+// `register/reduced.rs`. The x2 <- bool rung is `impl_concat_bool_register2!` in `mod.rs`.
+// The reduced registers are their own Mask, so the x4 <- x2 data concat covers the mask bound.
 // ===========================================================================================
 
-macro_rules! impl_concat_x4_from_x2 {
-    ($red:ty, $elem:ty, $ctor:ident, $store:ident) => {
+macro_rules! impl_x2_ladder8 {
+    ($($e:ty: $x2:ty, $x4:ty, $full:ty, suffix: $s:ident, via_u16: ($to_u16:ident, $from_u16:ident)),* $(,)?) => {$(paste::paste! {
         #[thermite_macros::inline_always]
-        impl ConcatRegister<ArrayRegister<$elem, 2>> for $red {
-            fn concat(lo: Storage<ArrayRegister<$elem, 2>>, hi: Storage<ArrayRegister<$elem, 2>>) -> Storage<Self> {
-                ReducedRegister::new($ctor([
-                    lo.0[0], lo.0[1], hi.0[0], hi.0[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                ]))
+        impl ConcatRegister<$e> for $x2 {
+            fn concat(lo: Storage<$e>, hi: Storage<$e>) -> Storage<Self> {
+                unsafe {
+                    ReducedRegister::new(arch::[<vsetq_lane_ $s>]::<1>(
+                        hi,
+                        arch::[<vsetq_lane_ $s>]::<0>(lo, <$full as CoreRegister>::EMPTY),
+                    ))
+                }
             }
-            fn split(value: Storage<Self>) -> (Storage<ArrayRegister<$elem, 2>>, Storage<ArrayRegister<$elem, 2>>) {
-                let a = $store(value.0);
-                (ArrayRegister([a[0], a[1]]), ArrayRegister([a[2], a[3]]))
+
+            fn split(value: Storage<Self>) -> (Storage<$e>, Storage<$e>) {
+                unsafe { (arch::[<vgetq_lane_ $s>]::<0>(value.0), arch::[<vgetq_lane_ $s>]::<1>(value.0)) }
             }
         }
 
         #[thermite_macros::inline_always]
-        impl ExtendRegister<ArrayRegister<$elem, 2>> for $red {
-            fn extend(value: Storage<ArrayRegister<$elem, 2>>) -> Storage<Self> {
-                ReducedRegister::new($ctor([
-                    value.0[0], value.0[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                ]))
+        impl ConcatRegister<$x2> for $x4 {
+            fn concat(lo: Storage<$x2>, hi: Storage<$x2>) -> Storage<Self> {
+                unsafe { ReducedRegister::new(arch::$from_u16(arch::vzip1q_u16(arch::$to_u16(lo.0), arch::$to_u16(hi.0)))) }
             }
-            fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<$elem, 2>> {
-                let a = $store(value.0);
-                ArrayRegister([a[0], a[1]])
+
+            fn split(value: Storage<Self>) -> (Storage<$x2>, Storage<$x2>) {
+                unsafe {
+                    (
+                        ReducedRegister::new(value.0),
+                        ReducedRegister::new(arch::[<vextq_ $s>]::<2>(value.0, value.0)),
+                    )
+                }
             }
         }
-    };
+
+        #[thermite_macros::inline_always]
+        impl ExtendRegister<$x2> for $x4 {
+            fn extend(value: Storage<$x2>) -> Storage<Self> {
+                // lanes 2.. of the source are dead, so clear them
+                ReducedRegister::new(<$x2 as CoreRegister>::zeroupper(value).0)
+            }
+            fn extend_unspecified(value: Storage<$x2>) -> Storage<Self> {
+                ReducedRegister::new(value.0)
+            }
+
+            fn narrow(value: Storage<Self>) -> Storage<$x2> {
+                ReducedRegister::new(value.0)
+            }
+        }
+    })*};
 }
 
-impl_concat_x4_from_x2!(I8x4Neon, i8, from_bytes, store_bytes);
-impl_concat_x4_from_x2!(U8x4Neon, u8, from_bytes_u, store_bytes_u);
+impl_x2_ladder8! {
+    i8: I8x2Neon, I8x4Neon, super::I8x16Neon, suffix: s8, via_u16: (vreinterpretq_u16_s8, vreinterpretq_s8_u16),
+    u8: U8x2Neon, U8x4Neon, super::U8x16Neon, suffix: u8, via_u16: (vreinterpretq_u16_u8, vreinterpretq_u8_u16),
+}
 
 // ===========================================================================================
 // x8 <- x4 (both reduced over the same native register).
@@ -513,6 +477,9 @@ macro_rules! impl_concat_x8_from_x4 {
         #[thermite_macros::inline_always]
         impl ExtendRegister<$x4> for $x8 {
             fn extend(value: Storage<$x4>) -> Storage<Self> {
+                ReducedRegister::new(<$x4 as CoreRegister>::zeroupper(value).0)
+            }
+            fn extend_unspecified(value: Storage<$x4>) -> Storage<Self> {
                 ReducedRegister::new(value.0)
             }
             fn narrow(value: Storage<Self>) -> Storage<$x4> {
@@ -581,6 +548,40 @@ impl_concat_x16_from_x8!(super::U8x16Neon, U8x8Neon, vcombine_u8, vget_low_u8, v
 //   x16: I8x16Neon <-> ArrayRegister<I16x8Neon, 2>.
 // ===========================================================================================
 
+// --- x2 (both reduced): `vmovl` widen, `vmovn`/`vqmovn` narrow ---
+#[thermite_macros::inline_always]
+impl CastRegister<I8x2Neon> for super::half16::I16x2Neon {
+    fn cast_from(value: Storage<I8x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vmovl_s8(arch::vget_low_s8(value.0))) }
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<U8x2Neon> for super::half16::U16x2Neon {
+    fn cast_from(value: Storage<U8x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vmovl_u8(arch::vget_low_u8(value.0))) }
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<super::half16::I16x2Neon> for I8x2Neon {
+    fn saturating_cast_from(value: Storage<super::half16::I16x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vcombine_s8(arch::vqmovn_s16(value.0), arch::vdup_n_s8(0))) }
+    }
+
+    fn cast_from(value: Storage<super::half16::I16x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vcombine_s8(arch::vmovn_s16(value.0), arch::vdup_n_s8(0))) }
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<super::half16::U16x2Neon> for U8x2Neon {
+    fn saturating_cast_from(value: Storage<super::half16::U16x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vcombine_u8(arch::vqmovn_u16(value.0), arch::vdup_n_u8(0))) }
+    }
+
+    fn cast_from(value: Storage<super::half16::U16x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vcombine_u8(arch::vmovn_u16(value.0), arch::vdup_n_u8(0))) }
+    }
+}
+
 // --- x4 (both reduced) ---
 #[thermite_macros::inline_always]
 impl CastRegister<I8x4Neon> for super::half16::I16x4Neon {
@@ -617,7 +618,7 @@ impl CastRegister<U8x8Neon> for super::U16x8Neon {
 // ===========================================================================================
 // Widen casts to 32-bit (byte -> word -> dword via the `vmovl` ladder; narrows via `vmovn`).
 //   x4: I8x4Neon <-> I32x4Neon.  x8: I8x8Neon <-> ArrayRegister<I32x4Neon, 2>.
-//   x2: ArrayRegister<i8,2> <-> I32x2Neon.
+//   x2: I8x2Neon <-> I32x2Neon.
 // ===========================================================================================
 
 // --- x4 ---
@@ -670,36 +671,41 @@ impl CastRegister<super::U8x16Neon> for ArrayRegister<super::U32x4Neon, 4> {
     }
 }
 
-// --- x2 (ArrayRegister<i8,2> <-> I32x2Neon reduced) ---
+// --- x2 (I8x2Neon <-> I32x2Neon, both reduced) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::half::I32x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        ReducedRegister::new(from_dwords([value.0[0] as i32, value.0[1] as i32, 0, 0]))
+impl CastRegister<I8x2Neon> for super::half::I32x2Neon {
+    fn cast_from(value: Storage<I8x2Neon>) -> Storage<Self> {
+        ReducedRegister::new(widen_i8_to_i32(value.0))
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::half::U32x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        ReducedRegister::new(from_dwords_u([value.0[0] as u32, value.0[1] as u32, 0, 0]))
+impl CastRegister<U8x2Neon> for super::half::U32x2Neon {
+    fn cast_from(value: Storage<U8x2Neon>) -> Storage<Self> {
+        ReducedRegister::new(widen_u8_to_u32(value.0))
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<super::half::I32x2Neon> for ArrayRegister<i8, 2> {
+impl CastRegister<super::half::I32x2Neon> for I8x2Neon {
+    // Saturating: the 32 -> 16 and 16 -> 8 `vqmovn` narrows compose.
+    fn saturating_cast_from(value: Storage<super::half::I32x2Neon>) -> Storage<Self> {
+        let w = <super::half16::I16x2Neon as CastRegister<super::half::I32x2Neon>>::saturating_cast_from(value);
+        <Self as CastRegister<super::half16::I16x2Neon>>::saturating_cast_from(w)
+    }
+
     fn cast_from(value: Storage<super::half::I32x2Neon>) -> Storage<Self> {
-        let a = store_dwords(value.0);
-        ArrayRegister([a[0] as i8, a[1] as i8])
+        ReducedRegister::new(narrow_i32_to_low_bytes(value.0))
     }
-
-    sat_clamp_narrow8!(super::half::I32x2Neon, i32, i8);
 }
 #[thermite_macros::inline_always]
-impl CastRegister<super::half::U32x2Neon> for ArrayRegister<u8, 2> {
-    fn cast_from(value: Storage<super::half::U32x2Neon>) -> Storage<Self> {
-        let a = store_dwords_u(value.0);
-        ArrayRegister([a[0] as u8, a[1] as u8])
+impl CastRegister<super::half::U32x2Neon> for U8x2Neon {
+    fn saturating_cast_from(value: Storage<super::half::U32x2Neon>) -> Storage<Self> {
+        let w = <super::half16::U16x2Neon as CastRegister<super::half::U32x2Neon>>::saturating_cast_from(value);
+        <Self as CastRegister<super::half16::U16x2Neon>>::saturating_cast_from(w)
     }
 
-    sat_clamp_narrow8!(super::half::U32x2Neon, u32, u8);
+    fn cast_from(value: Storage<super::half::U32x2Neon>) -> Storage<Self> {
+        ReducedRegister::new(narrow_u32_to_low_bytes(value.0))
+    }
 }
 
 // ===========================================================================================
@@ -707,46 +713,55 @@ impl CastRegister<super::half::U32x2Neon> for ArrayRegister<u8, 2> {
 //
 //   widen 8 -> 64: the full `vmovl` ladder (8 -> 16 -> 32 -> 64); the wasm backend spills to
 //     scalars because it has no 64-bit extends, NEON does not need to.
-//   narrow 64 -> 8: `vmovn` ladder (64 -> 32 -> 16 -> 8, wrapping `as` semantics); the 2-lane
-//     scalar-array endpoints keep the scalar store/rebuild.
-//   x2:  ArrayRegister<i8,2> <-> I64x2Neon (native 2-lane).
+//   narrow 64 -> 8: `vmovn` ladder (64 -> 32 -> 16 -> 8, wrapping `as` semantics).
+//   x2:  I8x2Neon <-> I64x2Neon (native 2-lane).
 //   x4:  I8x4Neon <-> ArrayRegister<I64x2Neon, 2> (the backend i64x4).
 //   x8:  I8x8Neon <-> ArrayRegister<I64x2Neon, 4> (the backend i64x8).
 //   x16: I8x16Neon <-> ArrayRegister<I64x2Neon, 8> (the backend i64x16).
 // ===========================================================================================
 
-// --- x2 widen i8 -> i64 (ArrayRegister<i8,2> -> I64x2Neon native) ---
+// --- x2 widen i8 -> i64 (I8x2Neon -> I64x2Neon native, `vmovl` ladder) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::I64x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        from_qwords([value.0[0] as i64, value.0[1] as i64])
+impl CastRegister<I8x2Neon> for super::I64x2Neon {
+    fn cast_from(value: Storage<I8x2Neon>) -> Storage<Self> {
+        unsafe { arch::vmovl_s32(arch::vget_low_s32(widen_i8_to_i32(value.0))) }
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::U64x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        from_qwords_u([value.0[0] as u64, value.0[1] as u64])
+impl CastRegister<U8x2Neon> for super::U64x2Neon {
+    fn cast_from(value: Storage<U8x2Neon>) -> Storage<Self> {
+        unsafe { arch::vmovl_u32(arch::vget_low_u32(widen_u8_to_u32(value.0))) }
     }
 }
 
-// --- x2 narrow i64 -> i8 (I64x2Neon native -> ArrayRegister<i8,2>) ---
+// --- x2 narrow i64 -> i8 (I64x2Neon native -> I8x2Neon): `vqmovn` chain or `vmovn` ladder ---
 #[thermite_macros::inline_always]
-impl CastRegister<super::I64x2Neon> for ArrayRegister<i8, 2> {
+impl CastRegister<super::I64x2Neon> for I8x2Neon {
+    fn saturating_cast_from(value: Storage<super::I64x2Neon>) -> Storage<Self> {
+        unsafe {
+            let d32 = arch::vcombine_s32(arch::vqmovn_s64(value), arch::vdup_n_s32(0));
+            let d16 = arch::vcombine_s16(arch::vqmovn_s32(d32), arch::vdup_n_s16(0));
+            ReducedRegister::new(arch::vcombine_s8(arch::vqmovn_s16(d16), arch::vdup_n_s8(0)))
+        }
+    }
+
     fn cast_from(value: Storage<super::I64x2Neon>) -> Storage<Self> {
-        let a = store_qwords(value);
-        ArrayRegister([a[0] as i8, a[1] as i8])
+        unsafe { ReducedRegister::new(narrow_i32_to_low_bytes(arch::vcombine_s32(arch::vmovn_s64(value), arch::vdup_n_s32(0)))) }
     }
-
-    sat_clamp_narrow8!(super::I64x2Neon, i64, i8);
 }
 #[thermite_macros::inline_always]
-impl CastRegister<super::U64x2Neon> for ArrayRegister<u8, 2> {
-    fn cast_from(value: Storage<super::U64x2Neon>) -> Storage<Self> {
-        let a = store_qwords_u(value);
-        ArrayRegister([a[0] as u8, a[1] as u8])
+impl CastRegister<super::U64x2Neon> for U8x2Neon {
+    fn saturating_cast_from(value: Storage<super::U64x2Neon>) -> Storage<Self> {
+        unsafe {
+            let d32 = arch::vcombine_u32(arch::vqmovn_u64(value), arch::vdup_n_u32(0));
+            let d16 = arch::vcombine_u16(arch::vqmovn_u32(d32), arch::vdup_n_u16(0));
+            ReducedRegister::new(arch::vcombine_u8(arch::vqmovn_u16(d16), arch::vdup_n_u8(0)))
+        }
     }
 
-    sat_clamp_narrow8!(super::U64x2Neon, u64, u8);
+    fn cast_from(value: Storage<super::U64x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(narrow_u32_to_low_bytes(arch::vcombine_u32(arch::vmovn_u64(value), arch::vdup_n_u32(0)))) }
+    }
 }
 
 // --- x4 widen i8 -> i64 (low 4 bytes -> two 2x i64 lanes) ---
@@ -847,33 +862,31 @@ fn f64x4_to_i32x4(a: arch::float64x2_t, b: arch::float64x2_t) -> arch::int32x4_t
     unsafe { arch::vqmovn_high_s64(arch::vqmovn_s64(arch::vcvtq_s64_f64(a)), arch::vcvtq_s64_f64(b)) }
 }
 
-// --- x2 (ArrayRegister<i8,2> <-> ReducedRegister<F32x4Neon,2> = F32x2Neon) ---
+// --- x2 (I8x2Neon <-> F32x2Neon, both reduced) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::half::F32x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        let ints = from_dwords([value.0[0] as i32, value.0[1] as i32, 0, 0]);
-        unsafe { ReducedRegister::new(arch::vcvtq_f32_s32(ints)) }
+impl CastRegister<I8x2Neon> for super::half::F32x2Neon {
+    fn cast_from(value: Storage<I8x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vcvtq_f32_s32(widen_i8_to_i32(value.0))) }
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::half::F32x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        let ints = from_dwords([value.0[0] as i32, value.0[1] as i32, 0, 0]);
-        unsafe { ReducedRegister::new(arch::vcvtq_f32_s32(ints)) }
+impl CastRegister<U8x2Neon> for super::half::F32x2Neon {
+    fn cast_from(value: Storage<U8x2Neon>) -> Storage<Self> {
+        unsafe { ReducedRegister::new(arch::vcvtq_f32_u32(widen_u8_to_u32(value.0))) }
     }
 }
 
-// --- x2 (ArrayRegister<i8,2> <-> F64x2Neon native) ---
+// --- x2 (I8x2Neon <-> F64x2Neon native): widen to 64-bit, then the exact convert ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::F64x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        unsafe { arch::vcvtq_f64_s64(from_qwords([value.0[0] as i64, value.0[1] as i64])) }
+impl CastRegister<I8x2Neon> for super::F64x2Neon {
+    fn cast_from(value: Storage<I8x2Neon>) -> Storage<Self> {
+        unsafe { arch::vcvtq_f64_s64(<super::I64x2Neon as CastRegister<I8x2Neon>>::cast_from(value)) }
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::F64x2Neon {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        unsafe { arch::vcvtq_f64_s64(from_qwords([value.0[0] as i64, value.0[1] as i64])) }
+impl CastRegister<U8x2Neon> for super::F64x2Neon {
+    fn cast_from(value: Storage<U8x2Neon>) -> Storage<Self> {
+        unsafe { arch::vcvtq_f64_u64(<super::U64x2Neon as CastRegister<U8x2Neon>>::cast_from(value)) }
     }
 }
 
@@ -1015,86 +1028,6 @@ impl CastRegister<super::U8x16Neon> for ArrayRegister<super::F64x2Neon, 8> {
 }
 
 // ===========================================================================================
-// Mask-side concat (x4 <- bool2).
-// ===========================================================================================
-
-#[inline(always)]
-fn bool_to_i8_mask(b: bool) -> i8 {
-    if b { !0 } else { 0 }
-}
-
-#[inline(always)]
-fn bool_to_u8_mask(b: bool) -> u8 {
-    if b { !0 } else { 0 }
-}
-
-macro_rules! impl_mask_concat_x4_from_bool2 {
-    ($red:ty, $ctor:ident, $store:ident, $mask:ident) => {
-        #[thermite_macros::inline_always]
-        impl ConcatRegister<ArrayRegister<bool, 2>> for $red {
-            fn concat(lo: Storage<ArrayRegister<bool, 2>>, hi: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-                ReducedRegister::new($ctor([
-                    $mask(lo.0[0]),
-                    $mask(lo.0[1]),
-                    $mask(hi.0[0]),
-                    $mask(hi.0[1]),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]))
-            }
-            fn split(value: Storage<Self>) -> (Storage<ArrayRegister<bool, 2>>, Storage<ArrayRegister<bool, 2>>) {
-                let a = $store(value.0);
-                (
-                    ArrayRegister([a[0] != 0, a[1] != 0]),
-                    ArrayRegister([a[2] != 0, a[3] != 0]),
-                )
-            }
-        }
-
-        #[thermite_macros::inline_always]
-        impl ExtendRegister<ArrayRegister<bool, 2>> for $red {
-            fn extend(value: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-                ReducedRegister::new($ctor([
-                    $mask(value.0[0]),
-                    $mask(value.0[1]),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]))
-            }
-            fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<bool, 2>> {
-                let a = $store(value.0);
-                ArrayRegister([a[0] != 0, a[1] != 0])
-            }
-        }
-    };
-}
-
-impl_mask_concat_x4_from_bool2!(I8x4Neon, from_bytes, store_bytes, bool_to_i8_mask);
-impl_mask_concat_x4_from_bool2!(U8x4Neon, from_bytes_u, store_bytes_u, bool_to_u8_mask);
-
-// ===========================================================================================
 // Cross-type gather/scatter index markers (scalar fallback).
 // `Neon` does not implement `crate::simd::Simd` yet, so the index register types are spelled
 // concretely (mirroring the wasm backend's Simd choices: u64x4 = ArrayRegister<U64x2, 2>,
@@ -1103,7 +1036,11 @@ impl_mask_concat_x4_from_bool2!(U8x4Neon, from_bytes_u, store_bytes_u, bool_to_u
 // ===========================================================================================
 
 macro_rules! impl_indexable8 {
-    ($idx:ty => $($ty:ty),* $(,)?) => {$( impl IndexableRegister<$idx> for $ty {} )*};
+    // Each unsigned index type also brings its signed (offset) twin.
+    ($idx:ty => $($ty:ty),* $(,)?) => {$(
+        impl IndexableRegister<$idx> for $ty {}
+        impl IndexableRegister<<$idx as crate::register::Register>::Signed> for $ty {}
+    )*};
 }
 
 impl_indexable8!(super::U32x4Neon => I8x4Neon, U8x4Neon);

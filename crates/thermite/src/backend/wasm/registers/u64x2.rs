@@ -168,9 +168,9 @@ impl Register for U64x2Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // Arithmetic shift right by 63 propagates the sign/MSB to all bits
-        arch::i64x2_shr(value, 63)
+        Self::blendv(arch::i64x2_shr(sel, 63), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -185,11 +185,11 @@ impl Register for U64x2Wasm {
         arch::u64x2(value, 0)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -232,6 +232,8 @@ impl Register for U64x2Wasm {
     }
 
     compress_via_table!();
+
+    impl_lookup_wasm!(wasm_ctrl_x2);
 }
 
 #[thermite_macros::inline_always]
@@ -317,7 +319,7 @@ impl NumericRegister for U64x2Wasm {
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -331,6 +333,10 @@ impl NumericRegister for U64x2Wasm {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U64x2Wasm {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::wasm_mul_low_halves_u64(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         let a0 = arch::u64x2_extract_lane::<0>(lhs);
         let a1 = arch::u64x2_extract_lane::<1>(lhs);
@@ -378,37 +384,26 @@ impl IntegerRegister for U64x2Wasm {
     const HAS_HARDWARE_POPCNT: bool = false;
 
     fn count_ones(value: Storage<Self>) -> Storage<Self> {
-        // 1. Get 32-bit counts: [c0, c1, c2, c3]
-        let counts_32 = super::U32x4Wasm::count_ones(value);
-
-        // 2. We need [c0+c1, c2+c3].
-        // Since max bit count for 64-bits is 64, this fits comfortably in i32
-        // without overflow, so we stay in i32 domain for the add.
-
-        // Move odd lanes to even positions: [c1, c1, c3, c3]
-        let shifted = arch::i32x4_shuffle::<1, 1, 3, 3>(counts_32, counts_32);
-
-        // Add: [c0+c1, ..., c2+c3, ...]
-        let sums = arch::u32x4_add(counts_32, shifted);
-
-        // 3. Arrange for 64-bit extension: [SumLo, SumHi, SumLo, SumHi]
-        let arranged = arch::i32x4_shuffle::<0, 2, 0, 2>(sums, sums);
-
-        // Extend to u64 (Zero extend is fine as count is positive)
-        arch::u64x2_extend_low_u32x4(arranged)
+        arch::wasm_popcnt_u64x2(value)
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::zip(value, value, |a, _| a.leading_zeros() as u64)
+        arch::wasm_lzcnt_u64x2(value)
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::zip(value, value, |a, _| a.trailing_zeros() as u64)
+        arch::wasm_tzcnt_u64x2(value)
     }
 }
 
 #[thermite_macros::inline_always]
-impl UnsignedIntegerRegister for U64x2Wasm {}
+impl UnsignedIntegerRegister for U64x2Wasm {
+    wasm_carry_ops!();
+
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        arch::wasm_ilog2p1_u64x2(value)
+    }
+}
 
 #[thermite_macros::inline_always]
 impl ConcatRegister<u64> for U64x2Wasm {

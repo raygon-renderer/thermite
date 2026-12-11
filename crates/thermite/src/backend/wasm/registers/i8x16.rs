@@ -41,14 +41,7 @@ impl CoreRegister for I8x16Wasm {
         if const { Z::N >= 16 } {
             value
         } else {
-            let mut arr = [0i8; 16];
-            unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 16 - Z::N };
-            while i < 16 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::v128_load(arr.as_ptr() as *const _) }
+            arch::v128_and(value, arch::wasm_zeroupper_mask_bytes::<Z, 1>())
         }
     }
 
@@ -147,6 +140,13 @@ impl ExtendRegister<i8> for I8x16Wasm {
 #[rustfmt::skip] #[thermite_macros::inline_always]
 impl Register for I8x16Wasm {
     type Element = i8;
+
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8Wasm: identity, identity;
+        4 => super::U32x4Wasm: identity, identity;
+        8 => super::U64x2Wasm: identity, identity;
+    );
     type Signed = super::I8x16Wasm;
     type Unsigned = super::U8x16Wasm;
 
@@ -158,8 +158,8 @@ impl Register for I8x16Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        arch::i8x16_shr(value, 7) // arithmetic shift propagates the sign bit
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(arch::i8x16_shr(sel, 7), on_clear, on_set) // arithmetic shift propagates the sign bit
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -174,11 +174,11 @@ impl Register for I8x16Wasm {
         arch::i8x16_splat(value)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -203,6 +203,8 @@ impl Register for I8x16Wasm {
     }
 
     compress_via_wide!();
+
+    impl_lookup_wasm!(wasm_ctrl_x16);
 }
 
 #[rustfmt::skip] #[thermite_macros::inline_always]
@@ -286,10 +288,10 @@ impl NumericRegister for I8x16Wasm {
         Self::zip(lhs, rhs, i8::wrapping_mul)
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+        arch::wasm_div_i8x16(lhs, rhs)
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         arch::i8x16_min(lhs, rhs)
@@ -355,10 +357,10 @@ impl IntegerRegister for I8x16Wasm {
         Self::count_ones(Self::not(value))
     }
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::map(value, |x| x.leading_zeros() as i8)
+        arch::wasm_lzcnt_u8x16(value)
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::map(value, |x| x.trailing_zeros() as i8)
+        arch::wasm_tzcnt_u8x16(value)
     }
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
         Self::map(value, |x| x.leading_ones() as i8)

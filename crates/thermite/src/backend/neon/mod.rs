@@ -5,7 +5,7 @@
 //! storage type per element (`float32x4_t`, `uint32x4_t`, ...), so the
 //! `polyfills` layer provides a per-type "normalization" surface (`neon_and_f32`,
 //! `neon_movemask_u32`, ...) that hides the `vreinterpretq` plumbing, and the
-//! `macros` module stamps the highly regular trait impls per register.
+//! `macros` module stamps the regular trait impls per register.
 //!
 //! NEON/AdvSIMD is a mandatory part of AArch64, so there is no runtime feature
 //! detection: on aarch64 with the `neon` crate feature, this backend is always
@@ -23,6 +23,54 @@ pub mod arch {
     pub use core::arch::aarch64::*;
 
     pub const ISA: crate::isa::InstructionSet = crate::isa::InstructionSet::NEON;
+
+    /// FPCR.FZ: flush single and double precision denormals to zero, inputs and outputs.
+    const FZ: u64 = 1 << 24;
+    /// FPCR.FZ16: the same for half precision arithmetic. RES0 without FEAT_FP16.
+    const FZ16: u64 = 1 << 19;
+
+    /// The flush-to-zero bits this CPU has: `FZ`, plus `FZ16` when FEAT_FP16 is present
+    /// (known at compile time, or detected at run time with `std`).
+    #[inline(always)]
+    fn fz_bits() -> u64 {
+        #[cfg(target_feature = "fp16")]
+        let fp16 = true;
+        #[cfg(all(not(target_feature = "fp16"), feature = "std"))]
+        let fp16 = std::arch::is_aarch64_feature_detected!("fp16");
+        #[cfg(all(not(target_feature = "fp16"), not(feature = "std")))]
+        let fp16 = false;
+        if fp16 { FZ | FZ16 } else { FZ }
+    }
+
+    #[inline(always)]
+    fn read_fpcr() -> u64 {
+        let fpcr: u64;
+        // SAFETY: reading FPCR has no side effects.
+        unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nostack, preserves_flags)) };
+        fpcr
+    }
+
+    #[inline(always)]
+    unsafe fn write_fpcr(fpcr: u64) {
+        unsafe { core::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nostack, preserves_flags)) };
+    }
+
+    /// Sets FPCR.FZ (and FZ16 where it exists) for this thread and returns whether they were
+    /// all clear before.
+    #[inline(always)]
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn disable_denormals() -> bool {
+        let (fpcr, bits) = (read_fpcr(), fz_bits());
+        unsafe { write_fpcr(fpcr | bits) };
+        fpcr & bits == 0
+    }
+
+    /// Clears FPCR.FZ (and FZ16 where it exists) for this thread.
+    #[inline(always)]
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn enable_denormals() {
+        unsafe { write_fpcr(read_fpcr() & !fz_bits()) };
+    }
 }
 
 pub mod registers;

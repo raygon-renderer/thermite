@@ -26,7 +26,14 @@ neon_mask_core!(
 neon_register!(
     I16x8Neon, elem: i16, lanes: 8, suffix: s16, vec: int16x8,
     signed: super::I16x8Neon, unsigned: super::U16x8Neon,
-    compress: table, bytes: (vreinterpretq_u8_s16, vreinterpretq_s16_u8)
+    compress: table, bytes: (vreinterpretq_u8_s16, vreinterpretq_s16_u8),
+    extras: {
+        impl_interleave_by_via_wider!(
+            @square deinterleave;
+            4 => super::U32x4Neon: vreinterpretq_u32_s16, vreinterpretq_s16_u32;
+            8 => super::U64x2Neon: vreinterpretq_u64_s16, vreinterpretq_s16_u64;
+        );
+    }
 );
 
 neon_partial_ord!(I16x8Neon, suffix: s16, from_u: vreinterpretq_s16_u16);
@@ -67,10 +74,10 @@ neon_signed_int!(
 
         // Widening multiply + rounding-shift-narrow: 4 instructions
         // (SMULL/SMULL2/RSHRN/RSHRN2), no constants, and exactly PMULHRSW by
-        // construction - `(a*b + 0x4000) >> 15` computed in i32 then a
+        // construction: `(a*b + 0x4000) >> 15` computed in i32, then a
         // *truncating* narrow, so the `MIN * MIN` corner wraps to `MIN` with
         // no fixup. (`vqrdmulhq_s16` is 1 instruction but *saturates* that
-        // corner to `MAX` and needs a 3-op + 2-constant fixup; simde uses this
+        // corner to `MAX` and needs a 3-op + 2-constant fixup. simde uses this
         // widening route too.)
         fn mulhrs(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
             unsafe {

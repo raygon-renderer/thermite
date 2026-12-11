@@ -27,7 +27,14 @@ neon_mask_core!(
 neon_register!(
     F32x4Neon, elem: f32, lanes: 4, suffix: f32, vec: float32x4,
     signed: super::I32x4Neon, unsigned: super::U32x4Neon,
-    compress: table, bytes: (vreinterpretq_u8_f32, vreinterpretq_f32_u8)
+    compress: table, bytes: (vreinterpretq_u8_f32, vreinterpretq_f32_u8),
+    extras: {
+        // Pairs as `u64` lanes: `zip1/zip2.2d` even when an operand comes from a load,
+        // where the `v4f32` shuffle lowers to `mov` + `ins`.
+        impl_interleave_by_via_wider!(
+            8 => super::U64x2Neon: vreinterpretq_u64_f32, vreinterpretq_f32_u64;
+        );
+    }
 );
 
 neon_partial_ord!(F32x4Neon, suffix: f32, from_u: vreinterpretq_f32_u32);

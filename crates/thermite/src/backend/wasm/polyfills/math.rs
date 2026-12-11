@@ -1,6 +1,135 @@
 use super::*;
 
 // ---------------------------------------------------------------------------
+// 32-bit integer division through f64, two lanes per `f64x2.div`
+// ---------------------------------------------------------------------------
+
+/// Truncating `i32` division through f64, exact for every pair: a non-integer
+/// quotient is at least `1 / |b|` from an integer, and one f64 rounding moves it at
+/// most `2^-21 / |b|`. wasm's truncating convert saturates, so `MIN / -1` (`2^31`)
+/// gives `MAX`; subtracting the all-ones overflow mask wraps it to `MIN`. A zero
+/// divisor's infinity or NaN is masked to `x / 0 == 0`.
+#[inline(always)]
+pub fn wasm_div_i32x4(a: v128, b: v128) -> v128 {
+    let lo = i32x4_trunc_sat_f64x2_zero(f64x2_div(f64x2_convert_low_i32x4(a), f64x2_convert_low_i32x4(b)));
+    let hi = i32x4_trunc_sat_f64x2_zero(f64x2_div(
+        f64x2_convert_low_i32x4(i32x4_shuffle::<2, 3, 2, 3>(a, a)),
+        f64x2_convert_low_i32x4(i32x4_shuffle::<2, 3, 2, 3>(b, b)),
+    ));
+    let q = i64x2_shuffle::<0, 2>(lo, hi);
+    let ovf = v128_and(i32x4_eq(a, i32x4_splat(i32::MIN)), i32x4_eq(b, i32x4_splat(-1)));
+    v128_andnot(i32x4_sub(q, ovf), i32x4_eq(b, i32x4_splat(0)))
+}
+
+/// Truncating `u32` division through f64: wasm converts unsigned lanes directly,
+/// and the quotient never leaves `[0, 2^32)`. A zero divisor's saturated `MAX`
+/// (from `+inf`) or 0 (from NaN) is masked to `x / 0 == 0`.
+#[inline(always)]
+pub fn wasm_div_u32x4(a: v128, b: v128) -> v128 {
+    let lo = u32x4_trunc_sat_f64x2_zero(f64x2_div(f64x2_convert_low_u32x4(a), f64x2_convert_low_u32x4(b)));
+    let hi = u32x4_trunc_sat_f64x2_zero(f64x2_div(
+        f64x2_convert_low_u32x4(i32x4_shuffle::<2, 3, 2, 3>(a, a)),
+        f64x2_convert_low_u32x4(i32x4_shuffle::<2, 3, 2, 3>(b, b)),
+    ));
+    v128_andnot(i64x2_shuffle::<0, 2>(lo, hi), i32x4_eq(b, i32x4_splat(0)))
+}
+
+/// Truncating `u8` division through `f32x4.div`. wasm has no reciprocal estimate,
+/// but f32 division of 8-bit integers is exact (one rounding moves `a / b` far less
+/// than its `1 / b` gap to an integer). A zero divisor saturates to `MAX` through
+/// the narrows, so it is masked to `x / 0 == 0`.
+#[inline(always)]
+pub fn wasm_div_u8x16(a: v128, b: v128) -> v128 {
+    macro_rules! chunk {
+        ($a:expr, $b:expr) => {
+            i32x4_trunc_sat_f32x4(f32x4_div(f32x4_convert_i32x4($a), f32x4_convert_i32x4($b)))
+        };
+    }
+
+    let (alo, blo) = (u16x8_extend_low_u8x16(a), u16x8_extend_low_u8x16(b));
+    let q0 = i16x8_narrow_i32x4(
+        chunk!(u32x4_extend_low_u16x8(alo), u32x4_extend_low_u16x8(blo)),
+        chunk!(u32x4_extend_high_u16x8(alo), u32x4_extend_high_u16x8(blo)),
+    );
+    let (ahi, bhi) = (u16x8_extend_high_u8x16(a), u16x8_extend_high_u8x16(b));
+    let q1 = i16x8_narrow_i32x4(
+        chunk!(u32x4_extend_low_u16x8(ahi), u32x4_extend_low_u16x8(bhi)),
+        chunk!(u32x4_extend_high_u16x8(ahi), u32x4_extend_high_u16x8(bhi)),
+    );
+    v128_andnot(u8x16_narrow_i16x8(q0, q1), i8x16_eq(b, i8x16_splat(0)))
+}
+
+/// Truncating `i8` division through `f32x4.div`, exact for every pair (as
+/// [`wasm_div_u8x16`]), on sign-extended lanes. The quotient's low byte is the
+/// result: the `i16` narrow is exact on `[-128, 128]`, `& 0xFF` keeps the low byte
+/// and the unsigned narrow passes it through, so `MIN / -1` (`128`) keeps `0x80`,
+/// the wrapped `MIN`. A zero divisor saturates (`+-inf` to `MAX`/`MIN`), so it is
+/// masked to `x / 0 == 0`.
+#[inline(always)]
+pub fn wasm_div_i8x16(a: v128, b: v128) -> v128 {
+    macro_rules! chunk {
+        ($a:expr, $b:expr) => {
+            i32x4_trunc_sat_f32x4(f32x4_div(f32x4_convert_i32x4($a), f32x4_convert_i32x4($b)))
+        };
+    }
+
+    let lo8 = u16x8_splat(0xFF);
+    let (alo, blo) = (i16x8_extend_low_i8x16(a), i16x8_extend_low_i8x16(b));
+    let q0 = i16x8_narrow_i32x4(
+        chunk!(i32x4_extend_low_i16x8(alo), i32x4_extend_low_i16x8(blo)),
+        chunk!(i32x4_extend_high_i16x8(alo), i32x4_extend_high_i16x8(blo)),
+    );
+    let (ahi, bhi) = (i16x8_extend_high_i8x16(a), i16x8_extend_high_i8x16(b));
+    let q1 = i16x8_narrow_i32x4(
+        chunk!(i32x4_extend_low_i16x8(ahi), i32x4_extend_low_i16x8(bhi)),
+        chunk!(i32x4_extend_high_i16x8(ahi), i32x4_extend_high_i16x8(bhi)),
+    );
+    let q = u8x16_narrow_i16x8(v128_and(q0, lo8), v128_and(q1, lo8));
+    v128_andnot(q, i8x16_eq(b, i8x16_splat(0)))
+}
+
+/// Truncating `i16` division through `f32x4.div`, exact for every pair: a
+/// non-integer quotient is at least `1 / |b|` from an integer, and one f32
+/// rounding moves it at most `2^-8 / |b|`. Even lanes enter as `x << 16`, odd lanes
+/// as `x & 0xFFFF0000`: both are the value times `2^16`, and the scale cancels.
+///
+/// The low half of each dword quotient is the result, so `MIN / -1` (`32768`)
+/// keeps `0x8000`, the wrapped `MIN`. A zero divisor saturates (`+inf` to `MAX`),
+/// so it is masked to `x / 0 == 0`.
+#[inline(always)]
+pub fn wasm_div_i16x8(a: v128, b: v128) -> v128 {
+    let hi = u32x4_splat(0xFFFF_0000);
+    let even = i32x4_trunc_sat_f32x4(f32x4_div(
+        f32x4_convert_i32x4(i32x4_shl(a, 16)),
+        f32x4_convert_i32x4(i32x4_shl(b, 16)),
+    ));
+    let odd = i32x4_trunc_sat_f32x4(f32x4_div(
+        f32x4_convert_i32x4(v128_and(a, hi)),
+        f32x4_convert_i32x4(v128_and(b, hi)),
+    ));
+    let q = i16x8_shuffle::<0, 9, 2, 11, 4, 13, 6, 15>(even, i32x4_shl(odd, 16));
+    v128_andnot(q, i16x8_eq(b, i16x8_splat(0)))
+}
+
+/// Truncating `u16` division through `f32x4.div`, exact as [`wasm_div_i16x8`]
+/// (`2^-7 / b`). Even lanes enter as `x & 0xFFFF`, odd lanes as `x >> 16`. A zero
+/// divisor is masked to `x / 0 == 0`.
+#[inline(always)]
+pub fn wasm_div_u16x8(a: v128, b: v128) -> v128 {
+    let lo = u32x4_splat(0xFFFF);
+    let even = i32x4_trunc_sat_f32x4(f32x4_div(
+        f32x4_convert_i32x4(v128_and(a, lo)),
+        f32x4_convert_i32x4(v128_and(b, lo)),
+    ));
+    let odd = i32x4_trunc_sat_f32x4(f32x4_div(
+        f32x4_convert_i32x4(u32x4_shr(a, 16)),
+        f32x4_convert_i32x4(u32x4_shr(b, 16)),
+    ));
+    let q = i16x8_shuffle::<0, 9, 2, 11, 4, 13, 6, 15>(even, i32x4_shl(odd, 16));
+    v128_andnot(q, i16x8_eq(b, i16x8_splat(0)))
+}
+
+// ---------------------------------------------------------------------------
 // Runtime detection: are the relaxed madd instructions true fused FMAs?
 //
 // `f32x4/f64x2_relaxed_madd`/`_nmadd` are allowed to be either a fused
@@ -11,7 +140,7 @@ use super::*;
 //
 // When the engine fuses (any host whose CPU has hardware FMA, so the common
 // case), a fused relaxed madd is simply a hardware FMA: `mul_add` can be a single
-// instruction, bit-identical to the round-to-odd emulation it replaces. Both
+// instruction, bit-identical to the round-to-odd emulation. Both
 // branches produce the same bits, so this dispatch trades only speed, never
 // results or reproducibility.
 //
@@ -34,8 +163,30 @@ const RELAXED_F32_NMADD_FUSED: u8 = 16;
 /// atomic loads out of loops, while the plain load is loop-invariant-hoistable.
 static mut RELAXED_FMA: u8 = 0;
 
+/// Pre-`main` initializer for the relaxed-FMA detection: the linker collects
+/// `.init_array` entries into `__wasm_call_ctors`, which wasi-libc's
+/// `_start`/`_initialize` runs before user code. Running the canaries here
+/// (instead of lazily on first use) keeps the flag read path call-free, so the
+/// load is loop-invariant and hoistable out of hot loops.
+///
+/// It lives beside `RELAXED_FMA` on purpose. The linker only keeps a `#[used]`
+/// static if its object file is pulled in, and every flag read references
+/// `RELAXED_FMA`, so sharing its module keeps the two in one object. Placed in
+/// lib.rs, debug builds (many codegen units) dropped it and never detected FMA.
+///
+/// Embedders that never invoke `__wasm_call_ctors` leave the flags zeroed:
+/// `mul_add` then takes the (bit-identical, slower) emulation on every call.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static INIT_RELAXED_FMA: extern "C" fn() = {
+    extern "C" fn init() {
+        detect_relaxed_fma();
+    }
+    init
+};
+
 /// Runs the canaries and caches the flags. Invoked from the `.init_array`
-/// ctor in lib.rs (before `main`, via `__wasm_call_ctors`), not lazily from
+/// ctor above (before `main`, via `__wasm_call_ctors`), not lazily from
 /// the read path: a detect call on the read path would sit inside callers'
 /// loops and block LICM from hoisting the flag load (its store to
 /// `RELAXED_FMA` defeats the aliasing analysis, measured on a Horner loop).
@@ -77,11 +228,15 @@ pub(crate) fn detect_relaxed_fma() -> u8 {
         flags |= RELAXED_F64_NMADD_FUSED;
     }
 
-    // f32 analogue: a * b = 1 - 2^-24 exactly, the midpoint at 24 bits.
+    // f32: a * b = (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 exactly, the midpoint between
+    // 1 + 2^-11 and the next f32 up (ulp 2^-23). Fused: (a*b) - 1 = 2^-11 + 2^-24.
+    // Unfused: RN(a*b) = 1 + 2^-11 (ties-even), then 2^-11. (The f64 pair's analogue,
+    // 1 - 2^-24, is exactly representable in f32, so it cannot tell the two apart.)
     let a = black_box(f32x4_splat(1.0 + 2.0_f32.powi(-12)));
-    let b = black_box(f32x4_splat(1.0 - 2.0_f32.powi(-12)));
-    let fused_32 = f32x4_extract_lane::<0>(f32x4_relaxed_madd(a, b, f32x4_splat(-1.0))) == -(2.0_f32.powi(-24));
-    let nfused_32 = f32x4_extract_lane::<0>(f32x4_relaxed_nmadd(a, b, f32x4_splat(1.0))) == 2.0_f32.powi(-24);
+    let fused_32 =
+        f32x4_extract_lane::<0>(f32x4_relaxed_madd(a, a, f32x4_splat(-1.0))) == 2.0_f32.powi(-11) + 2.0_f32.powi(-24);
+    let nfused_32 = f32x4_extract_lane::<0>(f32x4_relaxed_nmadd(a, a, f32x4_splat(1.0)))
+        == -(2.0_f32.powi(-11) + 2.0_f32.powi(-24));
 
     let min_sub = black_box(f32x4_splat(f32::from_bits(1)));
     let tiny_a = black_box(f32x4_splat(2.0_f32.powi(-75)));
@@ -119,10 +274,25 @@ fn relaxed_fma_flags() -> u8 {
     unsafe { *(&raw const RELAXED_FMA) }
 }
 
-// The emulation arms are outlined with `#[inline(never)]` (simd128 is baseline
-// on this target, so no target_feature is lost and the rule-zero trap does not
-// apply here): inlined, they bloated a Horner loop to ~1000 wasm lines around
-// what should be a load + branch + relaxed_madd body, which hurts the JIT.
+/// Whether `f64x2_relaxed_nmadd` is a true fused FMA on this engine, for kernels that
+/// pick a whole algorithm by it rather than one operation.
+#[inline(always)]
+pub fn f64x2_nmadd_is_fused() -> bool {
+    relaxed_fma_flags() & RELAXED_F64_NMADD_FUSED != 0
+}
+
+/// Whether `f32x4_relaxed_nmadd` is a true fused FMA on this engine, see
+/// [`f64x2_nmadd_is_fused`].
+#[inline(always)]
+pub fn f32x4_nmadd_is_fused() -> bool {
+    relaxed_fma_flags() & RELAXED_F32_NMADD_FUSED != 0
+}
+
+// The emulation arms are outlined with `#[inline(never)]`. simd128 is baseline
+// on this target, so an outlined fn loses no target_feature, and the usual
+// `#[inline(always)]` rule does not apply. Inlined, they bloated a Horner loop
+// to ~1000 wasm lines around what should be a load + branch + relaxed_madd
+// body, which hurts the JIT.
 
 #[inline(never)]
 fn f64x2_fmadd_emulated(x: v128, m: v128, a: v128) -> v128 {
@@ -135,7 +305,7 @@ fn f32x4_fmadd_emulated(x: v128, m: v128, a: v128) -> v128 {
 }
 
 /// `x*m + a` with a true single rounding: the engine's relaxed madd when it is
-/// a genuine fused FMA (single instruction), else the round-to-odd emulation.
+/// a true fused FMA (single instruction), else the round-to-odd emulation.
 /// Both branches are bit-identical for every input, so which one runs only
 /// affects speed.
 #[inline(always)]

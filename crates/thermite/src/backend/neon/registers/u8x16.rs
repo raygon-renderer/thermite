@@ -28,13 +28,20 @@ neon_register!(
     signed: super::I8x16Neon, unsigned: super::U8x16Neon,
     compress: wide, bytes: (identity, identity),
     extras: {
+        impl_interleave_by_via_wider!(
+            @square deinterleave;
+            2 => super::U16x8Neon: vreinterpretq_u16_u8, vreinterpretq_u8_u16;
+            4 => super::U32x4Neon: vreinterpretq_u32_u8, vreinterpretq_u8_u32;
+            8 => super::U64x2Neon: vreinterpretq_u64_u8, vreinterpretq_u8_u64;
+        );
+
         // Whole-table TBL for byte tables of exactly 1/2/3/4 q-registers
         // (16/32/48/64 entries): one TBL(+table load) vs 16 scalar
-        // bounds-checked loads. ~3c flat on Cortex-A53 for all table sizes;
+        // bounds-checked loads. ~3c flat on Cortex-A53 for all table sizes,
         // slower (but still far ahead of scalar) on big cores, where A64
         // multi-register TBL is microcoded. Divergence note: for these exact
         // sizes an out-of-range index yields 0 (TBL semantics) where the
-        // scalar path would panic - `lookup` is `unsafe fn` whose contract
+        // scalar path would panic. `lookup` is an `unsafe fn` whose contract
         // already requires in-range indices.
         unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
             unsafe {

@@ -15,12 +15,16 @@ pub use super::arch::*;
 pub mod bits;
 pub mod casts;
 pub mod cmp;
+pub mod dot;
 pub mod math;
+pub mod widening;
 
 pub use bits::*;
 pub use casts::*;
 pub use cmp::*;
+pub use dot::*;
 pub use math::*;
+pub use widening::*;
 
 pub use crate::backend::generic::polyfills::*;
 
@@ -58,8 +62,8 @@ decl_const_ctors! {
 
 /// Build a `vqtbl1q_u8` byte-index table for a per-lane permutation of a
 /// 128-bit register with `elem_size`-byte lanes. Any source index `>= 16 /
-/// elem_size` produces out-of-range byte indices, which `tbl` zeroes - the
-/// same semantics as wasm's `i8x16.swizzle`.
+/// elem_size` produces out-of-range byte indices, which `tbl` zeroes. These
+/// are the same semantics as wasm's `i8x16.swizzle`.
 ///
 /// `const fn`, but also callable at runtime for `permutev`.
 #[inline(always)]
@@ -80,7 +84,7 @@ pub const fn neon_lane_table<const N: usize>(elem_size: usize, idxs: [u32; N]) -
     cu8x16(out)
 }
 
-/// `expand[j] = j / elem` - replicates each lane index across its `elem` byte
+/// `expand[j] = j / elem`, which replicates each lane index across its `elem` byte
 /// slots. Constant for a given register shape.
 const fn lane_expand_pattern(elem: usize) -> [u8; 16] {
     let mut o = [0u8; 16];
@@ -92,7 +96,7 @@ const fn lane_expand_pattern(elem: usize) -> [u8; 16] {
     o
 }
 
-/// `offsets[j] = j % elem` - the intra-lane byte offsets added after scaling.
+/// `offsets[j] = j % elem`: the intra-lane byte offsets added after scaling.
 const fn lane_offset_pattern(elem: usize) -> [u8; 16] {
     let mut o = [0u8; 16];
     let mut j = 0;
@@ -121,10 +125,10 @@ const fn lane_offset_pattern(elem: usize) -> [u8; 16] {
 //
 // No clamp is needed. An index one past the addressable range scales to byte
 // `AVAIL * elem` (16 for `tbl`, 32 for `tbl2`, `16 * M` for the multi-register
-// forms), which the consuming table lookup zeroes. A wildly out-of-range index
+// forms), which the consuming table lookup zeroes. An index further out of range
 // produces some other unspecified byte pattern, which the `permutev` contract
-// explicitly permits. Every result is a byte shuffle, so all of it is
-// memory-safe by construction.
+// explicitly permits. Every result is a byte shuffle, so every case is
+// memory-safe.
 // ---------------------------------------------------------------------------
 
 /// 16 byte lanes: the index register is the `tbl` control already.
@@ -177,7 +181,7 @@ unsafe fn neon_lane_expand<const N: usize>(clamped: uint8x16_t) -> uint8x16_t {
         }
 
         let expanded = vqtbl1q_u8(clamped, const { cu8x16(lane_expand_pattern(16 / N)) });
-        let scaled = match const { 16 / N } {
+        let scaled = crate::const_match! { 16 / N;
             2 => vshlq_n_u8::<1>(expanded),
             4 => vshlq_n_u8::<2>(expanded),
             _ => vshlq_n_u8::<3>(expanded),

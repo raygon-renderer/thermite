@@ -146,11 +146,11 @@ impl Register for F64x2Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // `blendv` is `u8x16_relaxed_laneselect` (per-byte high-bit select), so it needs a
         // fully-smeared per-lane mask, not just the sign bit. Arithmetic-shift smears the sign
         // across the whole 64-bit lane.
-        arch::i64x2_shr(value, 63)
+        Self::blendv(arch::i64x2_shr(sel, 63), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -165,11 +165,11 @@ impl Register for F64x2Wasm {
         arch::f64x2_splat(value)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -203,12 +203,12 @@ impl Register for F64x2Wasm {
     }
 
     /// Const-index permute: emits a single `i64x2.shuffle`. Only 4 possible
-    /// index combinations for 2 lanes, so this match collapses to one arm at
+    /// index combinations for 2 lanes, so `const_match!` instantiates one arm at
     /// monomorphization time without needing `generic_const_exprs`.
     fn permutev_const<I: SwizzleIndices<Self::Lanes>>(value: Storage<Self>) -> Storage<Self> {
         // Mask the indices to the 2 in-register lanes so an out-of-range index wraps instead of
         // falling through to `unreachable!()` (which is UB in release).
-        match (I::INDICES[0] & 1, I::INDICES[1] & 1) {
+        crate::const_match! { (I::INDICES.as_slice()[0] & 1, I::INDICES.as_slice()[1] & 1);
             (0, 0) => arch::i64x2_shuffle::<0, 0>(value, value),
             (0, 1) => arch::i64x2_shuffle::<0, 1>(value, value),
             (1, 0) => arch::i64x2_shuffle::<1, 0>(value, value),
@@ -222,7 +222,7 @@ impl Register for F64x2Wasm {
     #[rustfmt::skip]
     fn swizzle_const<I: SwizzleIndices<Self::Lanes>>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
         // Mask to the 4 source lanes (2 from `a`, 2 from `b`) so out-of-range indices wrap.
-        match (I::INDICES[0] & 3, I::INDICES[1] & 3) {
+        crate::const_match! { (I::INDICES.as_slice()[0] & 3, I::INDICES.as_slice()[1] & 3);
             (0, 0) => arch::i64x2_shuffle::<0, 0>(a, b),
             (0, 1) => arch::i64x2_shuffle::<0, 1>(a, b),
             (0, 2) => arch::i64x2_shuffle::<0, 2>(a, b),
@@ -244,6 +244,8 @@ impl Register for F64x2Wasm {
     }
 
     compress_via_table!();
+
+    impl_lookup_wasm!(wasm_ctrl_x2);
 }
 
 #[thermite_macros::inline_always]
@@ -366,6 +368,11 @@ impl SignedRegister for F64x2Wasm {
     const NEG_ONE: Storage<Self> = arch::f64x2(-1.0, -1.0);
     const MIN_POSITIVE: Storage<Self> = arch::f64x2(f64::MIN_POSITIVE, f64::MIN_POSITIVE);
 
+    // The sign bit, smeared to a full-lane mask (`i64x2.shr_s`).
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        arch::i64x2_shr(value, 63)
+    }
+
     fn neg(value: Storage<Self>) -> Storage<Self> {
         arch::f64x2_neg(value)
     }
@@ -407,7 +414,7 @@ impl FloatRegister for F64x2Wasm {
     const EXP_MASK: Storage<Self::Bits> = arch::u64x2(0x7FF0_0000_0000_0000, 0x7FF0_0000_0000_0000);
 
     // Correctly rounded (bit-identical to hardware FMA) on every engine: the
-    // relaxed madd instruction when a one-time canary proves it is a genuine
+    // relaxed madd instruction when a one-time canary proves it is a true
     // fused FMA (single instruction), else the BM 2008 round-to-odd emulation.
     // Both branches produce identical bits, see `f64x2_fmadd_auto`.
 
@@ -470,6 +477,19 @@ impl FloatRegister for F64x2Wasm {
     }
 
     const NATIVE_CAP: NativeCapability = NativeCapability::NONE;
+
+    // Whether the engine fuses is only known at run time, so pick the whole kernel once
+    // rather than taking the Dekker residual everywhere.
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        if arch::f64x2_nmadd_is_fused() {
+            arch::rem_quot_with::<Self, M, QBITS, QRANGE, true, false>(x, y)
+        } else {
+            arch::rem_quot_with::<Self, M, QBITS, QRANGE, false, false>(x, y)
+        }
+    }
 }
 
 #[thermite_macros::inline_always]

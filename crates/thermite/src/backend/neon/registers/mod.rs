@@ -44,7 +44,11 @@ impl_newregister!(
     F32x4Neon, I32x4Neon, U32x4Neon, F64x2Neon, I64x2Neon, U64x2Neon, I16x8Neon, U16x8Neon, I8x16Neon, U8x16Neon
 );
 
-impl HasIsa for Neon {
+impl_block_register_single!(
+    F32x4Neon, I32x4Neon, U32x4Neon, F64x2Neon, I64x2Neon, U64x2Neon, I16x8Neon, U16x8Neon, I8x16Neon, U8x16Neon
+);
+
+unsafe impl HasIsa for Neon {
     type Native = Self;
 
     const ISA: InstructionSet = arch::ISA;
@@ -116,7 +120,7 @@ impl_self_bitcasts!(
 
 // Numeric casts (`CastRegister`, Rust `as` semantics). NEON's `vcvt` float->int
 // conversions truncate toward zero *and* saturate on overflow, which is
-// exactly the `as` contract - no fixup dance needed (unlike x86). Same-width
+// exactly the `as` contract, so no fixup is needed (unlike x86). Same-width
 // int<->int casts are bit reinterprets.
 impl_type_casts! {
     // identity
@@ -154,17 +158,12 @@ impl_type_casts! {
     U64x2Neon as F64x2Neon => vcvtq_f64_u64,
 }
 
-// `u64x4 -> f32x4`, composed through f64 where both legs already exist.
-impl_cast_via! {
-    ArrayRegister<U64x2Neon, 2> as F32x4Neon => via ArrayRegister<F64x2Neon, 2>,
-}
-
 // Cross-width float -> int saturating casts, one row per Simd lane count
 // (`[f32, f64, i32, u32, i64, u64, i16, u16, i8, u8]`), composed from the
 // same-width saturating casts above and the integer-narrowing saturating matrix.
 impl_float_cast_matrix! {
     [F32x2Neon, F64x2Neon, I32x2Neon, U32x2Neon, I64x2Neon, U64x2Neon,
-        ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>],
+        half16::I16x2Neon, half16::U16x2Neon, half8::I8x2Neon, half8::U8x2Neon],
     [F32x4Neon, ArrayRegister<F64x2Neon, 2>, I32x4Neon, U32x4Neon, ArrayRegister<I64x2Neon, 2>,
         ArrayRegister<U64x2Neon, 2>, half16::I16x4Neon, half16::U16x4Neon, half8::I8x4Neon, half8::U8x4Neon],
 }
@@ -175,7 +174,7 @@ impl_float_cast_matrix! {
 // to exactly the instructions of its same-signedness twin.
 impl_sign_cast_matrix! {
     [F32x2Neon, F64x2Neon, I32x2Neon, U32x2Neon, I64x2Neon, U64x2Neon,
-        ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>],
+        half16::I16x2Neon, half16::U16x2Neon, half8::I8x2Neon, half8::U8x2Neon],
     [F32x4Neon, ArrayRegister<F64x2Neon, 2>, I32x4Neon, U32x4Neon, ArrayRegister<I64x2Neon, 2>,
         ArrayRegister<U64x2Neon, 2>, half16::I16x4Neon, half16::U16x4Neon, half8::I8x4Neon, half8::U8x4Neon],
 }
@@ -206,30 +205,28 @@ impl_cast_from_via! {
     ArrayRegister<U64x2Neon, 8> as ArrayRegister<I16x8Neon, 2> => via ArrayRegister<U16x8Neon, 2>,
 }
 
-// The 8 <-> 16 pairs; the x2 row already has them from the scalar impls.
+// The 8 <-> 16 pairs.
 impl_sign_cast_matrix_8_16! {
+    [half16::I16x2Neon, half16::U16x2Neon, half8::I8x2Neon, half8::U8x2Neon],
     [half16::I16x4Neon, half16::U16x4Neon, half8::I8x4Neon, half8::U8x4Neon],
     [I16x8Neon, U16x8Neon, half8::I8x8Neon, half8::U8x8Neon],
     [ArrayRegister<I16x8Neon, 2>, ArrayRegister<U16x8Neon, 2>, I8x16Neon, U8x16Neon],
 }
 
-// 64-bit int -> f32, composed through f64. The double rounding is harmless:
-// f64's 53 mantissa bits are past the 2p+2 threshold at which rounding to f64
-// and then to f32 provably matches rounding straight to f32.
-//
-// `cast_from` only - an int -> float conversion cannot leave the destination's
-// range, only lose precision, so a saturating body would be dead weight.
-impl_cast_from_via! {
+// 64-bit int -> f32, which NEON has no vector instruction for. Composed through
+// f64 with the input rounded to odd first, so it rounds once like `as`.
+impl_cast_int64_to_f32_via! {
     I64x2Neon as F32x2Neon => via F64x2Neon,
     U64x2Neon as F32x2Neon => via F64x2Neon,
     ArrayRegister<I64x2Neon, 2> as F32x4Neon => via ArrayRegister<F64x2Neon, 2>,
+    ArrayRegister<U64x2Neon, 2> as F32x4Neon => via ArrayRegister<F64x2Neon, 2>,
 }
 
 // 32-bit int -> f64. NEON converts 64-bit integers to double natively
 // (`vcvtq_f64_s64`/`vcvtq_f64_u64`, and unsigned as well as signed), so widening
-// first and converting is two instructions and there is nothing to hand-write -
-// the contrast with x86, which has no unsigned convert at any level and needs a
-// magic-constant polyfill for it.
+// first and converting is two instructions, with nothing to hand-write. x86
+// below AVX-512 has no unsigned convert and needs a magic-constant polyfill
+// for it.
 impl_cast_from_via! {
     I32x2Neon as F64x2Neon => via I64x2Neon,
     U32x2Neon as F64x2Neon => via U64x2Neon,
@@ -258,7 +255,7 @@ impl_cast_via! {
 }
 
 use crate::{
-    element::FindUSize,
+    element::FindPointerSize,
     register::{IndexableRegister, array::ArrayRegister},
     simd::{NativeIsa, NativeSimd, Simd, Simd3, Simd3A},
 };
@@ -278,6 +275,15 @@ impl NativeIsa for Neon {
 
     fn prefetch<const LOCALITY: u8, const WRITE: bool>(ptr: *const u8) {
         arch::prefetch::<LOCALITY, WRITE>(ptr);
+    }
+
+    unsafe fn disable_denormals() -> Result<bool, crate::simd::UnsupportedError> {
+        unsafe { Ok(arch::disable_denormals()) }
+    }
+
+    #[allow(clippy::unit_arg)]
+    unsafe fn enable_denormals() -> Result<(), crate::simd::UnsupportedError> {
+        unsafe { Ok(arch::enable_denormals()) }
     }
 }
 
@@ -302,7 +308,11 @@ impl NativeSimd for Neon {
 // Only the concrete index types: usizex* resolves via type alias to u64x* on
 // aarch64, so explicit usizex* impls would duplicate and conflict.
 macro_rules! impl_indexable {
-    ($idx:ty => $($ty:ty),* $(,)?) => {$( impl IndexableRegister<$idx> for $ty {} )*};
+    // Each unsigned index type also brings its signed (offset) twin.
+    ($idx:ty => $($ty:ty),* $(,)?) => {$(
+        impl IndexableRegister<$idx> for $ty {}
+        impl IndexableRegister<<$idx as crate::register::Register>::Signed> for $ty {}
+    )*};
 }
 
 // x2: 64-bit native types need u32x2 and u64x2 index support
@@ -318,8 +328,8 @@ impl_indexable!(<Neon as Simd>::u64x4 => F32x4Neon, I32x4Neon, U32x4Neon);
 impl_indexable!(U16x8Neon => I16x8Neon, U16x8Neon);
 impl_indexable!(<Neon as Simd>::u32x8 => I16x8Neon, U16x8Neon);
 impl_indexable!(<Neon as Simd>::u64x8 => I16x8Neon, U16x8Neon);
-impl_indexable!(<Neon as Simd>::u32x2 => ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>);
-impl_indexable!(<Neon as Simd>::u64x2 => ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>);
+impl_indexable!(<Neon as Simd>::u32x2 => half16::I16x2Neon, half16::U16x2Neon, half8::I8x2Neon, half8::U8x2Neon);
+impl_indexable!(<Neon as Simd>::u64x2 => half16::I16x2Neon, half16::U16x2Neon, half8::I8x2Neon, half8::U8x2Neon);
 impl_indexable!(<Neon as Simd>::u64x16 => ArrayRegister<I16x8Neon, 2>, ArrayRegister<U16x8Neon, 2>);
 
 // 8-bit: same-width self-indexing plus the 16-lane index trio.
@@ -327,11 +337,32 @@ impl_indexable!(U8x16Neon => I8x16Neon, U8x16Neon);
 impl_indexable!(<Neon as Simd>::u32x16 => I8x16Neon, U8x16Neon);
 impl_indexable!(<Neon as Simd>::u64x16 => I8x16Neon, U8x16Neon);
 
+// 32-lane slots: the index pairs and casts whose chunk counts are more than 2x apart.
+impl_indexable!(ArrayRegister<U32x4Neon, 8> => ArrayRegister<I8x16Neon, 2>, ArrayRegister<U8x16Neon, 2>);
+impl_indexable!(ArrayRegister<U64x2Neon, 16> => ArrayRegister<I8x16Neon, 2>, ArrayRegister<U8x16Neon, 2>);
+impl_indexable!(ArrayRegister<U64x2Neon, 16> => ArrayRegister<I16x8Neon, 4>, ArrayRegister<U16x8Neon, 4>);
+impl_cast_array_2_8!(I8x16Neon, U8x16Neon => [F32x4Neon, I32x4Neon, U32x4Neon]);
+impl_packed_fp8!(ArrayRegister<U8x16Neon, 2> => ArrayRegister<F32x4Neon, 8>);
+
+// Same-width reinterprets of the 256-bit family, two 128-bit halves each.
+impl_bit_casts_array_halves! {
+    U8x16Neon as U16x8Neon,
+    U8x16Neon as U32x4Neon,
+    U8x16Neon as U64x2Neon,
+    U16x8Neon as U32x4Neon,
+    U16x8Neon as U64x2Neon,
+    U32x4Neon as U64x2Neon,
+}
+
+#[thermite_macros::simd_grid_impl]
 impl Simd for Neon {
-    type usizex2 = <() as FindUSize<(), Self::u32x2, Self::u64x2>>::Output;
-    type usizex4 = <() as FindUSize<(), Self::u32x4, Self::u64x4>>::Output;
-    type usizex8 = <() as FindUSize<(), Self::u32x8, Self::u64x8>>::Output;
-    type usizex16 = <() as FindUSize<(), Self::u32x16, Self::u64x16>>::Output;
+    // aarch64 baseline already has `fmadd` and truthful scalar cfg, so the bare scalars suffice.
+    type f32x1 = f32;
+    type i32x1 = i32;
+    type u32x1 = u32;
+    type f64x1 = f64;
+    type i64x1 = i64;
+    type u64x1 = u64;
 
     type f32x2 = F32x2Neon;
     type i32x2 = I32x2Neon;
@@ -345,28 +376,8 @@ impl Simd for Neon {
     type i64x2 = I64x2Neon;
     type u64x2 = U64x2Neon;
 
-    type f32x8 = ArrayRegister<F32x4Neon, 2>;
-    type i32x8 = ArrayRegister<I32x4Neon, 2>;
-    type u32x8 = ArrayRegister<U32x4Neon, 2>;
-
-    type f64x4 = ArrayRegister<F64x2Neon, 2>;
-    type i64x4 = ArrayRegister<I64x2Neon, 2>;
-    type u64x4 = ArrayRegister<U64x2Neon, 2>;
-
-    type f32x16 = ArrayRegister<F32x4Neon, 4>;
-    type i32x16 = ArrayRegister<I32x4Neon, 4>;
-    type u32x16 = ArrayRegister<U32x4Neon, 4>;
-
-    type f64x8 = ArrayRegister<F64x2Neon, 4>;
-    type i64x8 = ArrayRegister<I64x2Neon, 4>;
-    type u64x8 = ArrayRegister<U64x2Neon, 4>;
-
-    type f64x16 = ArrayRegister<F64x2Neon, 8>;
-    type i64x16 = ArrayRegister<I64x2Neon, 8>;
-    type u64x16 = ArrayRegister<U64x2Neon, 8>;
-
-    type i16x2 = ArrayRegister<i16, 2>;
-    type u16x2 = ArrayRegister<u16, 2>;
+    type i16x2 = half16::I16x2Neon;
+    type u16x2 = half16::U16x2Neon;
 
     type i16x4 = half16::I16x4Neon;
     type u16x4 = half16::U16x4Neon;
@@ -374,14 +385,11 @@ impl Simd for Neon {
     type i16x8 = I16x8Neon;
     type u16x8 = U16x8Neon;
 
-    type i16x16 = ArrayRegister<I16x8Neon, 2>;
-    type u16x16 = ArrayRegister<U16x8Neon, 2>;
-
     type i8x16 = I8x16Neon;
     type u8x16 = U8x16Neon;
 
-    type i8x2 = ArrayRegister<i8, 2>;
-    type u8x2 = ArrayRegister<u8, 2>;
+    type i8x2 = half8::I8x2Neon;
+    type u8x2 = half8::U8x2Neon;
     type i8x4 = half8::I8x4Neon;
     type u8x4 = half8::U8x4Neon;
     type i8x8 = half8::I8x8Neon;
@@ -390,15 +398,15 @@ impl Simd for Neon {
 
 // fp8 pack/unpack (generic branchless defaults) on the u8 ladder -> matching f32 widths.
 impl_packed_fp8! {
-    ArrayRegister<u8, 2> => F32x2Neon,
+    half8::U8x2Neon => F32x2Neon,
     half8::U8x4Neon => F32x4Neon,
     half8::U8x8Neon => ArrayRegister<F32x4Neon, 2>,
     U8x16Neon => ArrayRegister<F32x4Neon, 4>,
 }
 
 // Same-width, different-lane-count reinterprets of the byte register, so it can be viewed
-// as wider accumulator lanes (the SAD family). Bit-casts only -- unlike the sibling
-// reinterprets above these relate different lane counts, so there is no meaningful
+// as wider accumulator lanes (the SAD family). Bit-casts only. Unlike the sibling
+// reinterprets above, these relate different lane counts, so there is no meaningful
 // `CastMaskRegister` counterpart.
 impl_bit_casts! {
     U8x16Neon as U16x8Neon => vreinterpretq_u16_u8,
@@ -415,10 +423,11 @@ impl_bit_casts! {
 // Sub-native byte ladder: lane-wise (see `impl_sad_scalar!`).
 impl_sad_scalar! {
     half8::U8x8Neon => (half16::U16x4Neon, U32x2Neon, u64),
-    half8::U8x4Neon => (ArrayRegister<u16, 2>, u32, u64),
+    half8::U8x4Neon => (half16::U16x2Neon, u32, u64),
+    half8::U8x2Neon => (u16, u32, u64),
 }
 
-// Wider-element SAD. `vabdq_u16`/`vabdq_u32` then widening pairwise adds - the register
+// Wider-element SAD. `vabdq_u16`/`vabdq_u32` then widening pairwise adds. The register
 // types line up exactly, so unlike the other backends NEON needs no reinterpret at all.
 const _: () = {
     use crate::register::{Sad32Register, Sad64Register, UnsignedIntegerRegister};
@@ -446,13 +455,62 @@ const _: () = {
 };
 
 // Sub-native rungs: lane-wise.
-impl_sad_u16!(@scalar half16::U16x4Neon => (U32x2Neon, u64));
+impl_sad_u16!(@scalar half16::U16x4Neon => (U32x2Neon, u64), half16::U16x2Neon => (u32, u64));
 impl_sad_u32!(@scalar U32x2Neon => u64);
+
+// Widening multiply: `vmull`/`vmull_high`, lane order native.
+impl_widening_mul! {
+    @native LoHi:
+    U8x16Neon => U16x8Neon: (neon_wmul_evenodd_u8, neon_wmul_lohi_u8),
+    I8x16Neon => I16x8Neon: (neon_wmul_evenodd_s8, neon_wmul_lohi_s8),
+    U16x8Neon => U32x4Neon: (neon_wmul_evenodd_u16, neon_wmul_lohi_u16),
+    I16x8Neon => I32x4Neon: (neon_wmul_evenodd_s16, neon_wmul_lohi_s16),
+    U32x4Neon => U64x2Neon: (neon_wmul_evenodd_u32, neon_wmul_lohi_u32),
+    I32x4Neon => I64x2Neon: (neon_wmul_evenodd_s32, neon_wmul_lohi_s32),
+}
+
+impl_widening_mul! {
+    @lanes
+    half8::U8x8Neon => half16::U16x4Neon,
+    half8::U8x4Neon => half16::U16x2Neon,
+    half8::I8x8Neon => half16::I16x4Neon,
+    half8::I8x4Neon => half16::I16x2Neon,
+    half8::U8x2Neon => u16,
+    half8::I8x2Neon => i16,
+    half16::U16x4Neon => U32x2Neon,
+    half16::I16x4Neon => I32x2Neon,
+    half16::U16x2Neon => u32,
+    half16::I16x2Neon => i32,
+    U32x2Neon => u64,
+    I32x2Neon => i64,
+}
+
+// Dot-accumulate. Sub-native rungs take the lane loop.
+impl_dot_add! {
+    @lanes
+    half8::U8x4Neon, half8::I8x4Neon => u32, i32;
+    half8::U8x8Neon, half8::I8x8Neon => U32x2Neon, I32x2Neon;
+    half16::U16x2Neon, half16::I16x2Neon => u32, i32;
+    half16::U16x4Neon, half16::I16x4Neon => U32x2Neon, I32x2Neon;
+    half16::U16x4Neon, half16::I16x4Neon => u64, i64;
+    U32x2Neon, I32x2Neon => u64, i64;
+}
+
+// `vmull` + pairwise adds (`sdot`/`udot`/`usdot` for bytes where enabled at compile time).
+// No saturating dot exists, so saturation takes the macro's fallbacks.
+impl_dot_add!(@native bytes U8x16Neon, I8x16Neon => U32x4Neon, I32x4Neon: (neon_dpb_u32, neon_dpbs_u32, neon_dpb_u32));
+impl_dot_add! {
+    @native words
+    U16x8Neon, I16x8Neon => U32x4Neon, I32x4Neon: (neon_dpw_u32, neon_dpws_u32);
+    U16x8Neon, I16x8Neon => U64x2Neon, I64x2Neon: (neon_dpw4_u64, neon_dpw4s_u64);
+    U32x4Neon, I32x4Neon => U64x2Neon, I64x2Neon: (neon_dpd_u64, neon_dpds_u64);
+}
 
 // NEON does every SAD grouping natively: `vabdq_u8` for the absolute difference (already
 // the `abs_diff` override), then a chain of widening pairwise adds. `vpaddlq_u8` sums
-// adjacent `u8` lanes into `u16`, `vpaddlq_u16` into `u32`, `vpaddlq_u32` into `u64` -
-// exactly the 2/4/8-byte groupings, and the register types line up with no reinterpret.
+// adjacent `u8` lanes into `u16`, `vpaddlq_u16` into `u32`, `vpaddlq_u32` into `u64`.
+// Those are exactly the 2/4/8-byte groupings, and the register types line up with no
+// reinterpret.
 // Same cascade the popcount polyfill uses. 2/3/4 instructions vs the SWAR default's ~7/11/15.
 const _: () = {
     use crate::register::{Sad16Register, Sad32Register, Sad64Register, UnsignedIntegerRegister};
@@ -479,17 +537,9 @@ const _: () = {
     }
 };
 
-impl Simd3 for Neon {
-    type usizex3 = <Self as Simd3A>::usizex3A;
-
-    type f32x3 = <Self as Simd3A>::f32x3A;
-    type i32x3 = <Self as Simd3A>::i32x3A;
-    type u32x3 = <Self as Simd3A>::u32x3A;
-
-    type f64x3 = <Self as Simd3A>::f64x3A;
-    type i64x3 = <Self as Simd3A>::i64x3A;
-    type u64x3 = <Self as Simd3A>::u64x3A;
-}
+// No true 3-lane registers: every slot is the padded `Simd3A` one.
+#[thermite_macros::simd_grid_impl]
+impl Simd3 for Neon {}
 
 impl_concat_bool_register2!(f32, F32x2Neon);
 impl_concat_bool_register2!(u32, U32x2Neon);
@@ -498,6 +548,11 @@ impl_concat_bool_register2!(i32, I32x2Neon);
 impl_concat_bool_register2!(f64, F64x2Neon);
 impl_concat_bool_register2!(u64, U64x2Neon);
 impl_concat_bool_register2!(i64, I64x2Neon);
+
+impl_concat_bool_register2!(i16, half16::I16x2Neon);
+impl_concat_bool_register2!(u16, half16::U16x2Neon);
+impl_concat_bool_register2!(i8, half8::I8x2Neon);
+impl_concat_bool_register2!(u8, half8::U8x2Neon);
 
 macro_rules! impl_extend_same {
     ($($ty:ty),* $(,)?) => {$( impl crate::register::ExtendRegister<$ty> for $ty {

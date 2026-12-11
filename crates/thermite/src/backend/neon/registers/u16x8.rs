@@ -26,7 +26,14 @@ neon_mask_core!(
 neon_register!(
     U16x8Neon, elem: u16, lanes: 8, suffix: u16, vec: uint16x8,
     signed: super::I16x8Neon, unsigned: super::U16x8Neon,
-    compress: table, bytes: (vreinterpretq_u8_u16, vreinterpretq_u16_u8)
+    compress: table, bytes: (vreinterpretq_u8_u16, vreinterpretq_u16_u8),
+    extras: {
+        impl_interleave_by_via_wider!(
+            @square deinterleave;
+            4 => super::U32x4Neon: vreinterpretq_u32_u16, vreinterpretq_u16_u32;
+            8 => super::U64x2Neon: vreinterpretq_u64_u16, vreinterpretq_u16_u64;
+        );
+    }
 );
 
 neon_partial_ord!(U16x8Neon, suffix: u16, from_u: identity);

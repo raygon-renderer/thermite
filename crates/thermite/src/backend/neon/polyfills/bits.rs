@@ -136,8 +136,8 @@ pub fn neon_movemask_u8(m: uint8x16_t) -> u64 {
 
 // ---------------------------------------------------------------------------
 // Mask population counts. A mask lane is all-ones or all-zeros, i.e. -1 or 0
-// read as signed, so the number of set lanes is just the NEGATED horizontal sum
-// - no bit-weighting and no popcount at all. NEON has a single-instruction
+// read as signed, so the number of set lanes is just the NEGATED horizontal sum,
+// with no bit-weighting and no popcount. NEON has a single-instruction
 // horizontal add (`addv`), so several masks reduce to `N - 1` vector adds plus
 // one `addv`, rather than the movemask-then-popcount pair per register the
 // generic path would do.
@@ -269,8 +269,8 @@ pub fn neon_clz_u64(v: uint64x2_t) -> uint64x2_t {
 
 // ---------------------------------------------------------------------------
 // Whole-lane bit reversal: `vrbitq` reverses bits within each byte; a byte
-// reversal within the lane completes it. This is the NEON specialization win
-// for `reverse_bits` (x86 needs a LUT cascade), and also powers
+// reversal within the lane completes it. This makes `reverse_bits` cheaper on
+// NEON than on x86 (which needs a LUT cascade), and also provides
 // `trailing_zeros = clz(bitrev(x))`.
 // ---------------------------------------------------------------------------
 
@@ -311,7 +311,9 @@ pub fn neon_ctz_u32(v: uint32x4_t) -> uint32x4_t {
 
 #[inline(always)]
 pub fn neon_ctz_u64(v: uint64x2_t) -> uint64x2_t {
-    neon_clz_u64(neon_bitrev_u64(v))
+    // `!x & (x - 1)` is `2^tz - 1` (all ones for 0), so its popcount is `tz`.
+    // Cheaper than reversing into the composed 64-bit clz.
+    unsafe { neon_popcnt_u64(vbicq_u64(vsubq_u64(v, vdupq_n_u64(1)), v)) }
 }
 
 // ===========================================================================
@@ -342,7 +344,7 @@ macro_rules! stamp_type_layer {
             unsafe { $from_u([<veorq_ $us>]($to_u(a), $to_u(b))) }
         }
 
-        /// `a & !b` - the trait's `bitandnot(lhs, rhs)` operand order, which is
+        /// `a & !b`, the trait's `bitandnot(lhs, rhs)` operand order, which is
         /// exactly NEON `vbic(a, b)`.
         #[inline(always)]
         pub fn [<neon_andnot_ $s>](a: $ty, b: $ty) -> $ty {
@@ -372,7 +374,7 @@ macro_rules! stamp_type_layer {
             unsafe { $from_b(vqtbl2q_u8(uint8x16x2_t($to_b(a), $to_b(b)), table)) }
         }
 
-        /// Smear each lane's sign/MSB across the lane (`msb_to_mask`).
+        /// Smear each lane's sign/MSB across the lane (the mask `blendv_msb` selects on).
         #[inline(always)]
         pub fn [<neon_msb_mask_ $s>](v: $ty) -> $ty {
             unsafe { $from_u([<neon_msb_smear_ $us>]($to_u(v))) }
@@ -400,7 +402,7 @@ macro_rules! stamp_type_layer {
             [<neon_tbl_ $s>](v, TABLE)
         }
 
-        /// All-ones in lanes `< n`, zero above - the `zeroupper_z` keep-mask.
+        /// All-ones in lanes `< n`, zero above: the `zeroupper_z` keep-mask.
         /// `const fn` so it folds in an inline-const at the call site.
         #[inline(always)]
         pub const fn [<neon_keep_mask_ $s>](n: usize) -> $ty {
@@ -488,7 +490,7 @@ pub fn neon_bshli_u8x16<const IMM8: i32>(v: uint8x16_t) -> uint8x16_t {
     unsafe {
         let z = vdupq_n_u8(0);
         // result = concat(zero, v)[16 - IMM8 ..], i.e. vextq(z, v, 16 - IMM8)
-        match IMM8 {
+        crate::const_match! { IMM8;
             0  => v,
             1  => vextq_u8::<15>(z, v),
             2  => vextq_u8::<14>(z, v),
@@ -517,7 +519,7 @@ pub fn neon_bshri_u8x16<const IMM8: i32>(v: uint8x16_t) -> uint8x16_t {
     unsafe {
         let z = vdupq_n_u8(0);
         // result = concat(v, zero)[IMM8 ..], i.e. vextq(v, z, IMM8)
-        match IMM8 {
+        crate::const_match! { IMM8;
             0  => v,
             1  => vextq_u8::<1>(v, z),
             2  => vextq_u8::<2>(v, z),
@@ -597,8 +599,8 @@ stamp_mask_view_layer! {
 }
 
 // ===========================================================================
-// 2D Morton (Z-order) encode/decode via `vqtbl1q_u8` as a nibble LUT - the NEON
-// port of the wasm SIMD128 path (backend/wasm/polyfills/bits.rs), itself the
+// 2D Morton (Z-order) encode/decode via `vqtbl1q_u8` as a nibble LUT. This is the
+// NEON port of the wasm SIMD128 path (backend/wasm/polyfills/bits.rs), itself the
 // analogue of the x86 `pshufb` method (see backend/x86_v2/polyfills/bits.rs for
 // the bit-algebra). `vqtbl1q_u8(table, indices)` matches wasm `i8x16.swizzle`:
 // the table is the first operand and any index byte >= 16 yields 0, so the
@@ -606,8 +608,8 @@ stamp_mask_view_layer! {
 // multiply, so the u64 2D path and all N != 2 stay on the generic cascade.
 //
 // NOTE the operand roles: the `neon_tbl_*` helpers take (value, table) where the
-// VALUE is looked up per lane; the Morton LUTs invert this - the LUT constant is
-// the table and the data supplies the indices - so we call `vqtbl1q_u8` directly
+// VALUE is looked up per lane. The Morton LUTs invert this (the LUT constant is
+// the table and the data supplies the indices), so we call `vqtbl1q_u8` directly
 // via the small `neon_morton_lut_*` helpers below rather than reusing `neon_tbl_*`.
 // ===========================================================================
 
@@ -671,7 +673,7 @@ pub fn neon_morton2_u32(x: uint32x4_t, y: uint32x4_t) -> uint32x4_t {
     unsafe { vorrq_u32(neon_morton2_spread_u32(x), vshlq_n_u32::<1>(neon_morton2_spread_u32(y))) }
 }
 
-/// Compress the even bits of each 16-bit lane back to a contiguous low 8 bits -
+/// Compress the even bits of each 16-bit lane back to a contiguous low 8 bits,
 /// the inverse of [`neon_morton2_spread_u16`].
 #[inline(always)]
 pub fn neon_morton2_compress_u16(v: uint16x8_t) -> uint16x8_t {
@@ -688,7 +690,7 @@ pub fn neon_morton2_compress_u16(v: uint16x8_t) -> uint16x8_t {
     }
 }
 
-/// Compress the even bits of each 32-bit lane back to a contiguous low 16 bits -
+/// Compress the even bits of each 32-bit lane back to a contiguous low 16 bits,
 /// the inverse of [`neon_morton2_spread_u32`].
 #[inline(always)]
 pub fn neon_morton2_compress_u32(v: uint32x4_t) -> uint32x4_t {
@@ -720,12 +722,12 @@ pub fn neon_morton2_compress_u32(v: uint32x4_t) -> uint32x4_t {
 // ---------------------------------------------------------------------------
 
 /// `N` is a const generic (not `chunks.len()`) so the arity selection folds at
-/// monomorphization into a single `TBL` - passing a slice leaves a runtime
+/// monomorphization into a single `TBL`. Passing a slice leaves a runtime
 /// branch over all four forms.
 #[inline(always)]
 pub fn neon_tbl_n_u8<const N: usize>(t: [uint8x16_t; 4], idx: uint8x16_t) -> uint8x16_t {
     unsafe {
-        match N {
+        crate::const_match! { N;
             1 => vqtbl1q_u8(t[0], idx),
             2 => vqtbl2q_u8(uint8x16x2_t(t[0], t[1]), idx),
             3 => vqtbl3q_u8(uint8x16x3_t(t[0], t[1], t[2]), idx),
@@ -747,15 +749,15 @@ pub fn neon_tbl_n_u8<const N: usize>(t: [uint8x16_t; 4], idx: uint8x16_t) -> uin
 //   rol(x, n) = ror(x, W - n)
 //             = vsriq_n::<W - n>(vshlq_n::<n>(x), x)   // SHL, SRI
 //
-// The SRI keeps the top `n` bits of its `dst` operand - exactly the
-// `x << (W - n)` term - and fills the low `W - n` bits with `x >> n`. The two
+// The SRI keeps the top `n` bits of its `dst` operand (exactly the
+// `x << (W - n)` term) and fills the low `W - n` bits with `x >> n`. The two
 // bit ranges are disjoint and together cover the lane, so the insert IS the OR.
 //
 // Immediate ranges: `vshlq_n` requires `0..=W-1` and `vsriq_n` requires
 // `1..=W`, so `n == 0` (the identity rotate) cannot be expressed and is
 // special-cased to return the input. The trait's `IMM8` is an `i32` the caller
-// may set to anything, so it is normalized with `& (W - 1)` before dispatch -
-// well-defined for every input, and it agrees with the generic default on the
+// may set to anything, so it is normalized with `& (W - 1)` before dispatch.
+// That is well-defined for every input, and it agrees with the generic default on the
 // default's own well-defined domain (`0..=W`, where both `0` and `W` are the
 // identity).
 //

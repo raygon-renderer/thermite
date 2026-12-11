@@ -33,16 +33,12 @@ impl CoreRegister for F32x4Wasm {
     }
 
     fn zeroupper_z<Z: ZeroUpper>(value: Storage<Self>) -> Storage<Self> {
-        if const { Z::N >= 4 } {
-            value
-        } else if const { Z::N == 3 } {
-            arch::v128_and(value, arch::u32x4(!0, !0, !0, 0))
-        } else if const { Z::N == 2 } {
-            arch::v128_and(value, arch::u32x4(!0, !0, 0, 0))
-        } else if const { Z::N == 1 } {
-            arch::v128_and(value, arch::u32x4(!0, 0, 0, 0))
-        } else {
-            Self::EMPTY
+        crate::const_match! { Z::N;
+            _ if Z::N >= 4 => value,
+            3 => arch::v128_and(value, arch::u32x4(!0, !0, !0, 0)),
+            2 => arch::v128_and(value, arch::u32x4(!0, !0, 0, 0)),
+            1 => arch::v128_and(value, arch::u32x4(!0, 0, 0, 0)),
+            _ => Self::EMPTY,
         }
     }
 
@@ -160,12 +156,12 @@ impl Register for F32x4Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // `blendv` is `u8x16_relaxed_laneselect`, which selects per *byte* on each byte's high
-        // bit - so it needs a fully-smeared per-lane mask, not just the sign bit (unlike x86's
+        // bit, so it needs a fully-smeared per-lane mask, not just the sign bit (unlike x86's
         // `blendv_ps`, which checks only the lane MSB). Arithmetic-shift smears the sign across
         // the whole 32-bit lane.
-        arch::i32x4_shr(value, 31)
+        Self::blendv(arch::i32x4_shr(sel, 31), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -180,11 +176,11 @@ impl Register for F32x4Wasm {
         arch::f32x4_splat(value)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -220,6 +216,8 @@ impl Register for F32x4Wasm {
     }
 
     compress_via_table!();
+
+    impl_lookup_wasm!(wasm_ctrl_x4);
 }
 
 #[thermite_macros::inline_always]
@@ -347,6 +345,11 @@ impl SignedRegister for F32x4Wasm {
         f32::MIN_POSITIVE,
     );
 
+    // The sign bit, smeared to a full-lane mask (`i32x4.shr_s`).
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        arch::i32x4_shr(value, 31)
+    }
+
     fn neg(value: Storage<Self>) -> Storage<Self> {
         arch::f32x4_neg(value)
     }
@@ -393,7 +396,7 @@ impl FloatRegister for F32x4Wasm {
     const EXP_MASK: Storage<Self::Bits> = arch::u32x4(0x7F800000, 0x7F800000, 0x7F800000, 0x7F800000);
 
     // Correctly rounded (bit-identical to hardware FMA) on every engine: the
-    // relaxed madd instruction when a one-time canary proves it is a genuine
+    // relaxed madd instruction when a one-time canary proves it is a true
     // fused FMA (single instruction), else the widen + round-to-odd emulation.
     // Both branches produce identical bits, see `f32x4_fmadd_auto`.
 
@@ -456,6 +459,19 @@ impl FloatRegister for F32x4Wasm {
     }
 
     const NATIVE_CAP: NativeCapability = NativeCapability::NONE;
+
+    // Whether the engine fuses is only known at run time, so pick the whole kernel once.
+    // Unfused, the reduction runs in f64, where the residual is exact without Dekker.
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        if arch::f32x4_nmadd_is_fused() {
+            arch::rem_quot_with::<Self, M, QBITS, QRANGE, true, false>(x, y)
+        } else {
+            arch::rem_quot_widened::<Self, M, QBITS, QRANGE>(x, y)
+        }
+    }
 }
 
 #[thermite_macros::inline_always]

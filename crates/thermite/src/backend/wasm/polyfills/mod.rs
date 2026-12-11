@@ -5,12 +5,16 @@ pub use super::arch::*;
 pub mod bits;
 pub mod casts;
 pub mod cmp;
+pub mod dot;
 pub mod math;
+pub mod widening;
 
 pub use bits::*;
 pub use casts::*;
 pub use cmp::*;
+pub use dot::*;
 pub use math::*;
+pub use widening::*;
 
 pub use crate::backend::generic::polyfills::*;
 
@@ -43,8 +47,8 @@ pub const fn x2indices(a: u8, b: u8) -> v128 {
     )
 }
 
-/// `expand[j] = j / elem` - replicates each lane index across its `elem` byte
-/// slots; `offsets[j] = j % elem` - the intra-lane byte offsets.
+/// `expand[j] = j / elem` replicates each lane index across its `elem` byte
+/// slots, and `offsets[j] = j % elem` holds the intra-lane byte offsets.
 const fn lane_expand_pattern(elem: usize) -> [u8; 16] {
     let mut o = [0u8; 16];
     let mut j = 0;
@@ -82,12 +86,12 @@ const fn lane_offset_pattern(elem: usize) -> [u8; 16] {
 // three instructions plus a constant, for every width except bytes, where the
 // index register already IS the control.
 //
-// No clamp, and deliberately NO NARROWING: the shape
-// `u32x4_min` -> `u16x8_narrow_i32x4` / `u8x16_narrow_i16x8` that the previous
-// scalar-sourced builder used is suspected to miscompile on stable
+// No clamp, and deliberately NO NARROWING. The shape
+// `u32x4_min` -> `u16x8_narrow_i32x4` / `u8x16_narrow_i16x8` (as a
+// scalar-sourced builder would use) is suspected to miscompile on stable
 // (unsigned min feeding a signed-input narrow, see
-// `todo/WASM_SWIZZLE_NARROW_HAZARD.md`), and a bad fold there silently
-// corrupts every shuffle rather than producing a visibly wrong number. The
+// `todo/WASM_SWIZZLE_NARROW_HAZARD.md`). A bad fold there would silently
+// corrupt every shuffle rather than produce a visibly wrong number. The
 // multiply/add recipe touches no signed-source instruction at all.
 //
 // An index one past the addressable range scales to byte `LANES * elem == 16`,

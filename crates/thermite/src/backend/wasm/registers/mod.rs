@@ -36,7 +36,7 @@ pub use u8x16::U8x16Wasm;
 pub use half::{F32x2Wasm, I32x2Wasm, U32x2Wasm};
 
 use crate::{
-    element::FindUSize,
+    element::FindPointerSize,
     isa::InstructionSet,
     register::{IndexableRegister, Storage, array::ArrayRegister},
     simd::{HasIsa, NativeIsa, NativeSimd, Simd, Simd3, Simd3A},
@@ -53,13 +53,17 @@ impl_has_isa!(
     Wasm: F32x4Wasm, I32x4Wasm, U32x4Wasm, F64x2Wasm, I64x2Wasm, U64x2Wasm, I16x8Wasm, U16x8Wasm, I8x16Wasm, U8x16Wasm
 );
 
+impl_block_register_single!(
+    F32x4Wasm, I32x4Wasm, U32x4Wasm, F64x2Wasm, I64x2Wasm, U64x2Wasm, I16x8Wasm, U16x8Wasm, I8x16Wasm, U8x16Wasm
+);
+
 // The other seven natives carry hand-written element-extend impls in their own
 // register files; these three did not, and the x2 halves need them to reach the
 // scalar rung. `single` is `f32x4(v, 0, 0, 0)` and `extract` is a native
 // `*_extract_lane`, so the generic stamp is the same codegen either way.
 impl_native_extend_from_scalar!(F32x4Wasm => f32, I32x4Wasm => i32, U32x4Wasm => u32);
 
-impl HasIsa for Wasm {
+unsafe impl HasIsa for Wasm {
     type Native = Self;
 
     const ISA: InstructionSet = arch::ISA;
@@ -76,7 +80,7 @@ impl NativeIsa for Wasm {
     type NativeAlignment = crate::simd::Align16; // 128-bit vectors = 16 bytes
 
     // No `prefetch` override: WebAssembly has no software-prefetch hint (the engine's
-    // own JIT/host does what it can), so the trait's no-op default is the honest
+    // own JIT/host does what it can), so the trait's no-op default is the correct
     // lowering and `HAS_PREFETCH` stays false.
 }
 
@@ -100,7 +104,11 @@ impl NativeSimd for Wasm {
 // Only provide the concrete index types; usizex* resolves via type alias to u32x* on wasm32
 // and to u64x* on wasm64, so explicit usizex* impls would duplicate and conflict.
 macro_rules! impl_indexable {
-    ($idx:ty => $($ty:ty),* $(,)?) => {$( impl IndexableRegister<$idx> for $ty {} )*};
+    // Each unsigned index type also brings its signed (offset) twin.
+    ($idx:ty => $($ty:ty),* $(,)?) => {$(
+        impl IndexableRegister<$idx> for $ty {}
+        impl IndexableRegister<<$idx as crate::register::Register>::Signed> for $ty {}
+    )*};
 }
 
 // x2: 64-bit native types need u32x2 and u64x2 index support
@@ -116,8 +124,8 @@ impl_indexable!(<Wasm as Simd>::u64x4 => F32x4Wasm, I32x4Wasm, U32x4Wasm);
 impl_indexable!(U16x8Wasm => I16x8Wasm, U16x8Wasm);
 impl_indexable!(<Wasm as Simd>::u32x8 => I16x8Wasm, U16x8Wasm);
 impl_indexable!(<Wasm as Simd>::u64x8 => I16x8Wasm, U16x8Wasm);
-impl_indexable!(<Wasm as Simd>::u32x2 => ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>);
-impl_indexable!(<Wasm as Simd>::u64x2 => ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>);
+impl_indexable!(<Wasm as Simd>::u32x2 => half16::I16x2Wasm, half16::U16x2Wasm, half8::I8x2Wasm, half8::U8x2Wasm);
+impl_indexable!(<Wasm as Simd>::u64x2 => half16::I16x2Wasm, half16::U16x2Wasm, half8::I8x2Wasm, half8::U8x2Wasm);
 impl_indexable!(<Wasm as Simd>::u64x16 => ArrayRegister<I16x8Wasm, 2>, ArrayRegister<U16x8Wasm, 2>);
 
 // 8-bit: same-width self-indexing plus the 16-lane usize/u32/u64 index trio (scalar-fallback
@@ -126,11 +134,31 @@ impl_indexable!(U8x16Wasm => I8x16Wasm, U8x16Wasm);
 impl_indexable!(<Wasm as Simd>::u32x16 => I8x16Wasm, U8x16Wasm);
 impl_indexable!(<Wasm as Simd>::u64x16 => I8x16Wasm, U8x16Wasm);
 
+// 32-lane slots: the index pairs and casts whose chunk counts are more than 2x apart.
+impl_indexable!(ArrayRegister<U32x4Wasm, 8> => ArrayRegister<I8x16Wasm, 2>, ArrayRegister<U8x16Wasm, 2>);
+impl_indexable!(ArrayRegister<U64x2Wasm, 16> => ArrayRegister<I8x16Wasm, 2>, ArrayRegister<U8x16Wasm, 2>);
+impl_indexable!(ArrayRegister<U64x2Wasm, 16> => ArrayRegister<I16x8Wasm, 4>, ArrayRegister<U16x8Wasm, 4>);
+impl_cast_array_2_8!(I8x16Wasm, U8x16Wasm => [F32x4Wasm, I32x4Wasm, U32x4Wasm]);
+impl_packed_fp8!(ArrayRegister<U8x16Wasm, 2> => ArrayRegister<F32x4Wasm, 8>);
+
+// Same-width reinterprets of the 256-bit family, two 128-bit halves each.
+impl_bit_casts_array_halves! {
+    U8x16Wasm as U16x8Wasm,
+    U8x16Wasm as U32x4Wasm,
+    U8x16Wasm as U64x2Wasm,
+    U16x8Wasm as U32x4Wasm,
+    U16x8Wasm as U64x2Wasm,
+    U32x4Wasm as U64x2Wasm,
+}
+
+#[thermite_macros::simd_grid_impl]
 impl Simd for Wasm {
-    type usizex2 = <() as FindUSize<(), Self::u32x2, Self::u64x2>>::Output;
-    type usizex4 = <() as FindUSize<(), Self::u32x4, Self::u64x4>>::Output;
-    type usizex8 = <() as FindUSize<(), Self::u32x8, Self::u64x8>>::Output;
-    type usizex16 = <() as FindUSize<(), Self::u32x16, Self::u64x16>>::Output;
+    type f32x1 = f32;
+    type i32x1 = i32;
+    type u32x1 = u32;
+    type f64x1 = f64;
+    type i64x1 = i64;
+    type u64x1 = u64;
 
     type f32x2 = F32x2Wasm;
     type i32x2 = I32x2Wasm;
@@ -144,28 +172,8 @@ impl Simd for Wasm {
     type i64x2 = I64x2Wasm;
     type u64x2 = U64x2Wasm;
 
-    type f32x8 = ArrayRegister<F32x4Wasm, 2>;
-    type i32x8 = ArrayRegister<I32x4Wasm, 2>;
-    type u32x8 = ArrayRegister<U32x4Wasm, 2>;
-
-    type f64x4 = ArrayRegister<F64x2Wasm, 2>;
-    type i64x4 = ArrayRegister<I64x2Wasm, 2>;
-    type u64x4 = ArrayRegister<U64x2Wasm, 2>;
-
-    type f32x16 = ArrayRegister<F32x4Wasm, 4>;
-    type i32x16 = ArrayRegister<I32x4Wasm, 4>;
-    type u32x16 = ArrayRegister<U32x4Wasm, 4>;
-
-    type f64x8 = ArrayRegister<F64x2Wasm, 4>;
-    type i64x8 = ArrayRegister<I64x2Wasm, 4>;
-    type u64x8 = ArrayRegister<U64x2Wasm, 4>;
-
-    type f64x16 = ArrayRegister<F64x2Wasm, 8>;
-    type i64x16 = ArrayRegister<I64x2Wasm, 8>;
-    type u64x16 = ArrayRegister<U64x2Wasm, 8>;
-
-    type i16x2 = ArrayRegister<i16, 2>;
-    type u16x2 = ArrayRegister<u16, 2>;
+    type i16x2 = half16::I16x2Wasm;
+    type u16x2 = half16::U16x2Wasm;
 
     type i16x4 = half16::I16x4Wasm;
     type u16x4 = half16::U16x4Wasm;
@@ -173,14 +181,11 @@ impl Simd for Wasm {
     type i16x8 = I16x8Wasm;
     type u16x8 = U16x8Wasm;
 
-    type i16x16 = ArrayRegister<I16x8Wasm, 2>;
-    type u16x16 = ArrayRegister<U16x8Wasm, 2>;
-
     type i8x16 = I8x16Wasm;
     type u8x16 = U8x16Wasm;
 
-    type i8x2 = ArrayRegister<i8, 2>;
-    type u8x2 = ArrayRegister<u8, 2>;
+    type i8x2 = half8::I8x2Wasm;
+    type u8x2 = half8::U8x2Wasm;
     type i8x4 = half8::I8x4Wasm;
     type u8x4 = half8::U8x4Wasm;
     type i8x8 = half8::I8x8Wasm;
@@ -189,7 +194,7 @@ impl Simd for Wasm {
 
 // fp8 pack/unpack (generic branchless defaults) on the u8 ladder -> matching f32 widths.
 impl_packed_fp8! {
-    ArrayRegister<u8, 2> => F32x2Wasm,
+    half8::U8x2Wasm => F32x2Wasm,
     half8::U8x4Wasm => F32x4Wasm,
     half8::U8x8Wasm => ArrayRegister<F32x4Wasm, 2>,
     U8x16Wasm => ArrayRegister<F32x4Wasm, 4>,
@@ -206,7 +211,8 @@ impl_bit_casts_identity! {
 // Sub-native byte ladder: lane-wise (see `impl_sad_scalar!`).
 impl_sad_scalar! {
     half8::U8x8Wasm => (half16::U16x4Wasm, U32x2Wasm, u64),
-    half8::U8x4Wasm => (ArrayRegister<u16, 2>, u32, u64),
+    half8::U8x4Wasm => (half16::U16x2Wasm, u32, u64),
+    half8::U8x2Wasm => (u16, u32, u64),
 }
 
 // Wider-element SAD. `u32x4_extadd_pairwise_u16x8` is the native `u16` pair sum; the rest
@@ -242,13 +248,62 @@ const _: () = {
 impl_sad_u32!(@swar U32x4Wasm => U64x2Wasm);
 
 // Sub-native rungs: lane-wise.
-impl_sad_u16!(@scalar half16::U16x4Wasm => (U32x2Wasm, u64));
+impl_sad_u16!(@scalar half16::U16x4Wasm => (U32x2Wasm, u64), half16::U16x2Wasm => (u32, u64));
 impl_sad_u32!(@scalar U32x2Wasm => u64);
+
+// Widening multiply: `extmul_low`/`extmul_high`, lane order native.
+impl_widening_mul! {
+    @native LoHi:
+    U8x16Wasm => U16x8Wasm: (wasm_wmul_evenodd_u8, wasm_wmul_lohi_u8),
+    I8x16Wasm => I16x8Wasm: (wasm_wmul_evenodd_i8, wasm_wmul_lohi_i8),
+    U16x8Wasm => U32x4Wasm: (wasm_wmul_evenodd_u16, wasm_wmul_lohi_u16),
+    I16x8Wasm => I32x4Wasm: (wasm_wmul_evenodd_i16, wasm_wmul_lohi_i16),
+    U32x4Wasm => U64x2Wasm: (wasm_wmul_evenodd_u32, wasm_wmul_lohi_u32),
+    I32x4Wasm => I64x2Wasm: (wasm_wmul_evenodd_i32, wasm_wmul_lohi_i32),
+}
+
+impl_widening_mul! {
+    @lanes
+    half8::U8x8Wasm => half16::U16x4Wasm,
+    half8::U8x4Wasm => half16::U16x2Wasm,
+    half8::I8x8Wasm => half16::I16x4Wasm,
+    half8::I8x4Wasm => half16::I16x2Wasm,
+    half8::U8x2Wasm => u16,
+    half8::I8x2Wasm => i16,
+    half16::U16x4Wasm => U32x2Wasm,
+    half16::I16x4Wasm => I32x2Wasm,
+    half16::U16x2Wasm => u32,
+    half16::I16x2Wasm => i32,
+    U32x2Wasm => u64,
+    I32x2Wasm => i64,
+}
+
+// Dot-accumulate. Sub-native rungs take the lane loop.
+impl_dot_add! {
+    @lanes
+    half8::U8x4Wasm, half8::I8x4Wasm => u32, i32;
+    half8::U8x8Wasm, half8::I8x8Wasm => U32x2Wasm, I32x2Wasm;
+    half16::U16x2Wasm, half16::I16x2Wasm => u32, i32;
+    half16::U16x4Wasm, half16::I16x4Wasm => U32x2Wasm, I32x2Wasm;
+    half16::U16x4Wasm, half16::I16x4Wasm => u64, i64;
+    U32x2Wasm, I32x2Wasm => u64, i64;
+}
+
+// Byte quads and word pairs on `i32x4.dot_i16x8_s`, relaxed byte quads on relaxed-simd.
+impl_dot_add!(@native bytes U8x16Wasm, I8x16Wasm => U32x4Wasm, I32x4Wasm: (wasm_dpb_i32, wasm_dps_none, wasm_dpb_relaxed_i32));
+impl_dot_add!(@native words U16x8Wasm, I16x8Wasm => U32x4Wasm, I32x4Wasm: (wasm_dpw_i32, wasm_dps_none));
+
+impl_dot_add! {
+    @generic
+    U16x8Wasm, I16x8Wasm => U64x2Wasm, I64x2Wasm;
+    U32x4Wasm, I32x4Wasm => U64x2Wasm, I64x2Wasm;
+}
 
 // SIMD128 has widening pairwise adds for the two narrow groupings
 // (`extadd_pairwise`), so 2- and 4-byte SAD are one instruction past the absolute
 // difference. There is no `i64x2` extadd, so the 8-byte grouping chains both and folds
-// the final u32 pair into a u64 lane by hand - still well short of the full SWAR cascade.
+// the final u32 pair into a u64 lane by hand, which is still far shorter than the full
+// SWAR cascade.
 const _: () = {
     use crate::register::{Sad16Register, Sad32Register, Sad64Register, UnsignedIntegerRegister};
 
@@ -281,17 +336,9 @@ const _: () = {
     }
 };
 
-impl Simd3 for Wasm {
-    type usizex3 = <Self as Simd3A>::usizex3A;
-
-    type f32x3 = <Self as Simd3A>::f32x3A;
-    type i32x3 = <Self as Simd3A>::i32x3A;
-    type u32x3 = <Self as Simd3A>::u32x3A;
-
-    type f64x3 = <Self as Simd3A>::f64x3A;
-    type i64x3 = <Self as Simd3A>::i64x3A;
-    type u64x3 = <Self as Simd3A>::u64x3A;
-}
+// No true 3-lane registers: every slot is the padded `Simd3A` one.
+#[thermite_macros::simd_grid_impl]
+impl Simd3 for Wasm {}
 
 impl_concat_bool_register2!(f32, F32x2Wasm);
 impl_concat_bool_register2!(u32, U32x2Wasm);
@@ -300,6 +347,11 @@ impl_concat_bool_register2!(i32, I32x2Wasm);
 impl_concat_bool_register2!(f64, F64x2Wasm);
 impl_concat_bool_register2!(u64, U64x2Wasm);
 impl_concat_bool_register2!(i64, I64x2Wasm);
+
+impl_concat_bool_register2!(i16, half16::I16x2Wasm);
+impl_concat_bool_register2!(u16, half16::U16x2Wasm);
+impl_concat_bool_register2!(i8, half8::I8x2Wasm);
+impl_concat_bool_register2!(u8, half8::U8x2Wasm);
 
 macro_rules! impl_identity_casts {
     ($($from:ty as $to:ty),* $(,)?) => {
@@ -412,17 +464,12 @@ impl_type_casts! {
     U8x16Wasm as I8x16Wasm => identity,
 }
 
-// `u64x4 -> f32x4`, composed through f64 where both legs already exist.
-impl_cast_via! {
-    ArrayRegister<U64x2Wasm, 2> as F32x4Wasm => via ArrayRegister<F64x2Wasm, 2>,
-}
-
 // Cross-width float -> int saturating casts, one row per Simd lane count
 // (`[f32, f64, i32, u32, i64, u64, i16, u16, i8, u8]`), composed from the
 // same-width saturating casts above and the integer-narrowing saturating matrix.
 impl_float_cast_matrix! {
     [F32x2Wasm, F64x2Wasm, I32x2Wasm, U32x2Wasm, I64x2Wasm, U64x2Wasm,
-        ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>],
+        half16::I16x2Wasm, half16::U16x2Wasm, half8::I8x2Wasm, half8::U8x2Wasm],
     [F32x4Wasm, ArrayRegister<F64x2Wasm, 2>, I32x4Wasm, U32x4Wasm, ArrayRegister<I64x2Wasm, 2>,
         ArrayRegister<U64x2Wasm, 2>, half16::I16x4Wasm, half16::U16x4Wasm, half8::I8x4Wasm, half8::U8x4Wasm],
 }
@@ -433,7 +480,7 @@ impl_float_cast_matrix! {
 // to exactly the instructions of its same-signedness twin.
 impl_sign_cast_matrix! {
     [F32x2Wasm, F64x2Wasm, I32x2Wasm, U32x2Wasm, I64x2Wasm, U64x2Wasm,
-        ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>],
+        half16::I16x2Wasm, half16::U16x2Wasm, half8::I8x2Wasm, half8::U8x2Wasm],
     [F32x4Wasm, ArrayRegister<F64x2Wasm, 2>, I32x4Wasm, U32x4Wasm, ArrayRegister<I64x2Wasm, 2>,
         ArrayRegister<U64x2Wasm, 2>, half16::I16x4Wasm, half16::U16x4Wasm, half8::I8x4Wasm, half8::U8x4Wasm],
 }
@@ -464,23 +511,21 @@ impl_cast_from_via! {
     ArrayRegister<U64x2Wasm, 8> as ArrayRegister<I16x8Wasm, 2> => via ArrayRegister<U16x8Wasm, 2>,
 }
 
-// The 8 <-> 16 pairs; the x2 row already has them from the scalar impls.
+// The 8 <-> 16 pairs.
 impl_sign_cast_matrix_8_16! {
+    [half16::I16x2Wasm, half16::U16x2Wasm, half8::I8x2Wasm, half8::U8x2Wasm],
     [half16::I16x4Wasm, half16::U16x4Wasm, half8::I8x4Wasm, half8::U8x4Wasm],
     [I16x8Wasm, U16x8Wasm, half8::I8x8Wasm, half8::U8x8Wasm],
     [ArrayRegister<I16x8Wasm, 2>, ArrayRegister<U16x8Wasm, 2>, I8x16Wasm, U8x16Wasm],
 }
 
-// 64-bit int -> f32, composed through f64. The double rounding is harmless:
-// f64's 53 mantissa bits are past the 2p+2 threshold at which rounding to f64
-// and then to f32 provably matches rounding straight to f32.
-//
-// `cast_from` only - an int -> float conversion cannot leave the destination's
-// range, only lose precision, so a saturating body would be dead weight.
-impl_cast_from_via! {
+// 64-bit int -> f32, which wasm SIMD has no instruction for. Composed through
+// f64 with the input rounded to odd first, so it rounds once like `as`.
+impl_cast_int64_to_f32_via! {
     I64x2Wasm as F32x2Wasm => via F64x2Wasm,
     U64x2Wasm as F32x2Wasm => via F64x2Wasm,
     ArrayRegister<I64x2Wasm, 2> as F32x4Wasm => via ArrayRegister<F64x2Wasm, 2>,
+    ArrayRegister<U64x2Wasm, 2> as F32x4Wasm => via ArrayRegister<F64x2Wasm, 2>,
 }
 
 // 32-bit int -> f64. wasm has both halves of this natively

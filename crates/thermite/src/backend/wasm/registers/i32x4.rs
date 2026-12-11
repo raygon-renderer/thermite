@@ -33,16 +33,12 @@ impl CoreRegister for I32x4Wasm {
     }
 
     fn zeroupper_z<Z: ZeroUpper>(value: Storage<Self>) -> Storage<Self> {
-        if const { Z::N >= 4 } {
-            value
-        } else if const { Z::N == 3 } {
-            arch::v128_and(value, arch::u32x4(!0, !0, !0, 0))
-        } else if const { Z::N == 2 } {
-            arch::v128_and(value, arch::u32x4(!0, !0, 0, 0))
-        } else if const { Z::N == 1 } {
-            arch::v128_and(value, arch::u32x4(!0, 0, 0, 0))
-        } else {
-            Self::EMPTY
+        crate::const_match! { Z::N;
+            _ if Z::N >= 4 => value,
+            3 => arch::v128_and(value, arch::u32x4(!0, !0, !0, 0)),
+            2 => arch::v128_and(value, arch::u32x4(!0, !0, 0, 0)),
+            1 => arch::v128_and(value, arch::u32x4(!0, 0, 0, 0)),
+            _ => Self::EMPTY,
         }
     }
 
@@ -171,9 +167,9 @@ impl Register for I32x4Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // Arithmetic shift right by 31 propagates sign bit to all bits
-        arch::i32x4_shr(value, 31)
+        Self::blendv(arch::i32x4_shr(sel, 31), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -188,11 +184,11 @@ impl Register for I32x4Wasm {
         arch::i32x4(value, 0, 0, 0)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -228,6 +224,8 @@ impl Register for I32x4Wasm {
     }
 
     compress_via_table!();
+
+    impl_lookup_wasm!(wasm_ctrl_x4);
 }
 
 #[thermite_macros::inline_always]
@@ -308,11 +306,11 @@ impl NumericRegister for I32x4Wasm {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        arch::wasm_div_i32x4(lhs, rhs)
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -349,6 +347,10 @@ impl SignedRegister for I32x4Wasm {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I32x4Wasm {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::wasm_mul_low_halves_i32(lhs, rhs) }
+    }
+
     #[cfg(target_arch = "wasm64")]
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         // Extract high 32 bits from the intermediate 64-bit lanes
@@ -430,11 +432,11 @@ impl IntegerRegister for I32x4Wasm {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::zip(value, value, |a, _| a.leading_zeros() as i32)
+        arch::wasm_lzcnt_u32x4(value)
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::zip(value, value, |a, _| a.trailing_zeros() as i32)
+        arch::wasm_tzcnt_u32x4(value)
     }
 }
 

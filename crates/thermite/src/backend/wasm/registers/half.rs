@@ -218,3 +218,6 @@ impl CastRegister<U32x2Wasm> for super::U64x2Wasm {
 impl IndexableRegister<super::U64x2Wasm> for F32x2Wasm {}
 impl IndexableRegister<super::U64x2Wasm> for I32x2Wasm {}
 impl IndexableRegister<super::U64x2Wasm> for U32x2Wasm {}
+impl IndexableRegister<super::I64x2Wasm> for F32x2Wasm {}
+impl IndexableRegister<super::I64x2Wasm> for I32x2Wasm {}
+impl IndexableRegister<super::I64x2Wasm> for U32x2Wasm {}

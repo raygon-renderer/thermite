@@ -61,6 +61,8 @@ impl UnsignedIntegerRegister for U64x2Neon {
     fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
         unsafe { arch::vsubq_u64(Self::splat(64), arch::neon_clz_u64(value)) }
     }
+
+    neon_carry_ops!(u64);
 }
 
 neon_concat_scalar2!(U64x2Neon, elem: u64, suffix: u64);

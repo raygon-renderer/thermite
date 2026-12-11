@@ -1,13 +1,13 @@
-//! Reduced (4-lane) 16-bit registers for the WASM backend and the cast/concat glue bridging
-//! the scalar/array 16-bit halves, the native 128-bit `I16x8Wasm`/`U16x8Wasm`, and the 32-bit
-//! registers they widen into. Mirrors the x86-v2 `half16.rs` structure with WASM intrinsics.
+//! Reduced (2- and 4-lane) 16-bit registers for the WASM backend and the cast/concat glue
+//! bridging them, the native 128-bit `I16x8Wasm`/`U16x8Wasm`, and the 32-bit registers they
+//! widen into. Mirrors the x86-v2 `half16.rs` structure with WASM intrinsics.
 
-use generic_array::typenum::U4;
+use generic_array::typenum::{U4, U6};
 
 use super::arch;
 
 use crate::register::{
-    CastRegister, ConcatRegister, ExtendRegister, IndexableRegister, NumericRegister, Register, Storage,
+    CastRegister, ConcatRegister, CoreRegister, ExtendRegister, IndexableRegister, NumericRegister, Register, Storage,
     array::ArrayRegister, reduced::ReducedRegister,
 };
 
@@ -32,8 +32,8 @@ impl CastRegister<super::I32x4Wasm> for I16x4Wasm {
 impl CastRegister<super::U32x4Wasm> for U16x4Wasm {
     // u32x4 -> u16x4: clamp the high end, then take the low half of each lane.
     //
-    // The obvious lowering is `u16x8.narrow_i32x4_u`, but that reads its source
-    // as *signed*, so it needs the unsigned clamp in front of it - and that pair
+    // The direct lowering is `u16x8.narrow_i32x4_u`, but that reads its source
+    // as _signed_, so it needs the unsigned clamp in front of it, and that pair
     // is miscompiled by LLVM as shipped in Rust 1.97.1. There, the intrinsic
     // lowers to `max_s(x, 0); min_s(x, 0xFFFF); narrow`, whose signed clamps
     // look redundant with our unsigned `min`; dropping the `min` leaves
@@ -56,8 +56,8 @@ impl CastRegister<super::U32x4Wasm> for U16x4Wasm {
     }
 }
 
-// WASM has no 64-bit narrow, so `i64 -> i16` and the 2-lane `i32/i64 -> i16` combos with a
-// scalar `ArrayRegister` destination clamp into range (register `min`/`max`) + truncating narrow.
+// WASM has no 64-bit narrow, so `i64 -> i16` clamps into range (register `min`/`max`) +
+// truncating narrow.
 macro_rules! sat_clamp_narrow16 {
     ($from:ty, $fe:ty, $ie:ty) => {
         #[inline(always)]
@@ -70,65 +70,74 @@ macro_rules! sat_clamp_narrow16 {
     };
 }
 
+/// 2-lane signed 16-bit register, backed by the low 2 lanes of a 128-bit `I16x8Wasm`.
+pub type I16x2Wasm = ReducedRegister<super::I16x8Wasm, U6>;
+/// 2-lane unsigned 16-bit register, backed by the low 2 lanes of a 128-bit `U16x8Wasm`.
+pub type U16x2Wasm = ReducedRegister<super::U16x8Wasm, U6>;
 /// 4-lane signed 16-bit register, backed by the low 4 lanes of a 128-bit `I16x8Wasm`.
 pub type I16x4Wasm = ReducedRegister<super::I16x8Wasm, U4>;
 /// 4-lane unsigned 16-bit register, backed by the low 4 lanes of a 128-bit `U16x8Wasm`.
 pub type U16x4Wasm = ReducedRegister<super::U16x8Wasm, U4>;
 
 // ---------------------------------------------------------------------------------------
-// x4 <- x2 : build a 4-lane reduced register from two 2-lane (scalar-array) halves.
+// x2 <- scalar, and x4 <- x2. The x2 halves keep their data in the low 32 bits. An i32x4
+// shuffle merges two of them and moves the high pair down for `split`. The reduced
+// registers are their own Mask, so the x4 <- x2 data concat also covers
+// `FullConcatRegister`'s mask bound; the x2 <- bool rung is `impl_concat_bool_register2!`
+// in `mod.rs`, and `ExtendRegister<i16> for I16x2Wasm` comes from the extend-from-scalar
+// blanket in `register/reduced.rs`.
 // ---------------------------------------------------------------------------------------
 
-#[thermite_macros::inline_always]
-impl ConcatRegister<ArrayRegister<i16, 2>> for I16x4Wasm {
-    fn concat(lo: Storage<ArrayRegister<i16, 2>>, hi: Storage<ArrayRegister<i16, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i16x8(lo.0[0], lo.0[1], hi.0[0], hi.0[1], 0, 0, 0, 0))
-    }
+macro_rules! impl_x2_ladder16 {
+    ($($e:ty: $x2:ty, $x4:ty, $full:ty, prefix: $p:ident),* $(,)?) => {$(paste::paste! {
+        #[thermite_macros::inline_always]
+        impl ConcatRegister<$e> for $x2 {
+            fn concat(lo: Storage<$e>, hi: Storage<$e>) -> Storage<Self> {
+                ReducedRegister::new(arch::[<$p _replace_lane>]::<1>(
+                    arch::[<$p _replace_lane>]::<0>(<$full as CoreRegister>::EMPTY, lo),
+                    hi,
+                ))
+            }
 
-    fn split(value: Storage<Self>) -> (Storage<ArrayRegister<i16, 2>>, Storage<ArrayRegister<i16, 2>>) {
-        let mut arr = [0i16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        (ArrayRegister([arr[0], arr[1]]), ArrayRegister([arr[2], arr[3]]))
-    }
+            fn split(value: Storage<Self>) -> (Storage<$e>, Storage<$e>) {
+                (arch::[<$p _extract_lane>]::<0>(value.0), arch::[<$p _extract_lane>]::<1>(value.0))
+            }
+        }
+
+        #[thermite_macros::inline_always]
+        impl ConcatRegister<$x2> for $x4 {
+            fn concat(lo: Storage<$x2>, hi: Storage<$x2>) -> Storage<Self> {
+                ReducedRegister::new(arch::i32x4_shuffle::<0, 4, 1, 5>(lo.0, hi.0))
+            }
+
+            fn split(value: Storage<Self>) -> (Storage<$x2>, Storage<$x2>) {
+                (
+                    ReducedRegister::new(value.0),
+                    ReducedRegister::new(arch::i32x4_shuffle::<1, 0, 0, 0>(value.0, value.0)),
+                )
+            }
+        }
+
+        #[thermite_macros::inline_always]
+        impl ExtendRegister<$x2> for $x4 {
+            fn extend(value: Storage<$x2>) -> Storage<Self> {
+                // lanes 2.. of the source are dead, so clear them
+                ReducedRegister::new(<$x2 as CoreRegister>::zeroupper(value).0)
+            }
+            fn extend_unspecified(value: Storage<$x2>) -> Storage<Self> {
+                ReducedRegister::new(value.0)
+            }
+
+            fn narrow(value: Storage<Self>) -> Storage<$x2> {
+                ReducedRegister::new(value.0)
+            }
+        }
+    })*};
 }
 
-#[thermite_macros::inline_always]
-impl ExtendRegister<ArrayRegister<i16, 2>> for I16x4Wasm {
-    fn extend(value: Storage<ArrayRegister<i16, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i16x8(value.0[0], value.0[1], 0, 0, 0, 0, 0, 0))
-    }
-
-    fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<i16, 2>> {
-        let mut arr = [0i16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0], arr[1]])
-    }
-}
-
-#[thermite_macros::inline_always]
-impl ConcatRegister<ArrayRegister<u16, 2>> for U16x4Wasm {
-    fn concat(lo: Storage<ArrayRegister<u16, 2>>, hi: Storage<ArrayRegister<u16, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::u16x8(lo.0[0], lo.0[1], hi.0[0], hi.0[1], 0, 0, 0, 0))
-    }
-
-    fn split(value: Storage<Self>) -> (Storage<ArrayRegister<u16, 2>>, Storage<ArrayRegister<u16, 2>>) {
-        let mut arr = [0u16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        (ArrayRegister([arr[0], arr[1]]), ArrayRegister([arr[2], arr[3]]))
-    }
-}
-
-#[thermite_macros::inline_always]
-impl ExtendRegister<ArrayRegister<u16, 2>> for U16x4Wasm {
-    fn extend(value: Storage<ArrayRegister<u16, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::u16x8(value.0[0], value.0[1], 0, 0, 0, 0, 0, 0))
-    }
-
-    fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<u16, 2>> {
-        let mut arr = [0u16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0], arr[1]])
-    }
+impl_x2_ladder16! {
+    i16: I16x2Wasm, I16x4Wasm, super::I16x8Wasm, prefix: i16x8,
+    u16: U16x2Wasm, U16x4Wasm, super::U16x8Wasm, prefix: u16x8,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -169,7 +178,7 @@ impl ConcatRegister<U16x4Wasm> for super::U16x8Wasm {
 // NOTE: `ExtendRegister<U16x4Wasm> for U16x8Wasm` is provided by the ReducedRegister blanket.
 
 // ---------------------------------------------------------------------------------------
-// Widen casts to 32-bit. x4: I16x4Wasm <-> I32x4Wasm.  x2: ArrayRegister<i16,2> <-> I32x2Wasm.
+// Widen casts to 32-bit. x4: I16x4Wasm <-> I32x4Wasm.  x2: I16x2Wasm <-> I32x2Wasm.
 // ---------------------------------------------------------------------------------------
 
 // --- x4 widen i16 -> i32 (low 4 lanes of the reduced register) ---
@@ -187,42 +196,52 @@ impl CastRegister<U16x4Wasm> for super::U32x4Wasm {
     }
 }
 
-// --- x2 widen i16 -> i32 (ArrayRegister<i16,2> -> I32x2Wasm reduced) ---
+// --- x2 widen i16 -> i32 (I16x2Wasm -> I32x2Wasm, both reduced) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i16, 2>> for super::half::I32x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<i16, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i32x4(value.0[0] as i32, value.0[1] as i32, 0, 0))
+impl CastRegister<I16x2Wasm> for super::half::I32x2Wasm {
+    fn cast_from(value: Storage<I16x2Wasm>) -> Storage<Self> {
+        ReducedRegister::new(arch::i32x4_extend_low_i16x8(value.0))
     }
 }
 
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u16, 2>> for super::half::U32x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<u16, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::u32x4(value.0[0] as u32, value.0[1] as u32, 0, 0))
+impl CastRegister<U16x2Wasm> for super::half::U32x2Wasm {
+    fn cast_from(value: Storage<U16x2Wasm>) -> Storage<Self> {
+        ReducedRegister::new(arch::i32x4_extend_low_u16x8(value.0))
     }
 }
 
-// --- x2 narrow i32 -> i16 (I32x2Wasm reduced -> ArrayRegister<i16,2>) ---
+// --- x2 narrow i32 -> i16 (I32x2Wasm -> I16x2Wasm): same lowering as the x4 pair ---
 #[thermite_macros::inline_always]
-impl CastRegister<super::half::I32x2Wasm> for ArrayRegister<i16, 2> {
+impl CastRegister<super::half::I32x2Wasm> for I16x2Wasm {
+    fn saturating_cast_from(value: Storage<super::half::I32x2Wasm>) -> Storage<Self> {
+        ReducedRegister::new(arch::i16x8_narrow_i32x4(value.0, value.0))
+    }
+
+    #[rustfmt::skip]
     fn cast_from(value: Storage<super::half::I32x2Wasm>) -> Storage<Self> {
-        let mut arr = [0i32; 4];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0] as i16, arr[1] as i16])
+        ReducedRegister::new(arch::i8x16_shuffle::<
+            0, 1, 4, 5, 8, 9, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7,
+        >(value.0, value.0))
     }
-
-    sat_clamp_narrow16!(super::half::I32x2Wasm, i32, i16);
 }
 
 #[thermite_macros::inline_always]
-impl CastRegister<super::half::U32x2Wasm> for ArrayRegister<u16, 2> {
-    fn cast_from(value: Storage<super::half::U32x2Wasm>) -> Storage<Self> {
-        let mut arr = [0u32; 4];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0] as u16, arr[1] as u16])
+impl CastRegister<super::half::U32x2Wasm> for U16x2Wasm {
+    // Clamp then truncate. See `u32x4 -> u16x4` above for why not `u16x8.narrow_i32x4_u`.
+    fn saturating_cast_from(value: Storage<super::half::U32x2Wasm>) -> Storage<Self> {
+        <Self as CastRegister<super::half::U32x2Wasm>>::cast_from(ReducedRegister::new(arch::u32x4_min(
+            value.0,
+            arch::u32x4_splat(0xFFFF),
+        )))
     }
 
-    sat_clamp_narrow16!(super::half::U32x2Wasm, u32, u16);
+    #[rustfmt::skip]
+    fn cast_from(value: Storage<super::half::U32x2Wasm>) -> Storage<Self> {
+        ReducedRegister::new(arch::i8x16_shuffle::<
+            0, 1, 4, 5, 8, 9, 12, 13, 0, 1, 2, 3, 4, 5, 6, 7,
+        >(value.0, value.0))
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -231,7 +250,7 @@ impl CastRegister<super::half::U32x2Wasm> for ArrayRegister<u16, 2> {
 //   widen 16 -> 64: store the source words and rebuild each I64x2Wasm via `i64x2(a, b)`;
 //     `as i64` sign-extends (signed source) or zero-extends (unsigned source).
 //   narrow 64 -> 16: store each I64x2Wasm's lanes and rebuild via `i16x8(...)` truncating `as i16`.
-//   x2:  ArrayRegister<i16,2> <-> I64x2Wasm (native 2-lane).
+//   x2:  I16x2Wasm <-> I64x2Wasm (native 2-lane, via `extend_low` / byte shuffle instead).
 //   x4:  I16x4Wasm <-> ArrayRegister<I64x2Wasm, 2> (the wasm i64x4).
 //   x8:  I16x8Wasm <-> ArrayRegister<I64x2Wasm, 4> (the wasm i64x8).
 //   x16: ArrayRegister<I16x8Wasm, 2> <-> ArrayRegister<I64x2Wasm, 8> (i16x16 / i64x16).
@@ -251,35 +270,39 @@ fn store_qwords(v: arch::v128) -> [i64; 2] {
     arr
 }
 
-// --- x2 widen i16 -> i64 (ArrayRegister<i16,2> -> I64x2Wasm native) ---
+// --- x2 widen i16 -> i64 (I16x2Wasm -> I64x2Wasm native, two chained `extend_low`) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i16, 2>> for super::I64x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<i16, 2>>) -> Storage<Self> {
-        arch::i64x2(value.0[0] as i64, value.0[1] as i64)
+impl CastRegister<I16x2Wasm> for super::I64x2Wasm {
+    fn cast_from(value: Storage<I16x2Wasm>) -> Storage<Self> {
+        arch::i64x2_extend_low_i32x4(arch::i32x4_extend_low_i16x8(value.0))
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u16, 2>> for super::U64x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<u16, 2>>) -> Storage<Self> {
-        arch::u64x2(value.0[0] as u64, value.0[1] as u64)
+impl CastRegister<U16x2Wasm> for super::U64x2Wasm {
+    fn cast_from(value: Storage<U16x2Wasm>) -> Storage<Self> {
+        arch::u64x2_extend_low_u32x4(arch::u32x4_extend_low_u16x8(value.0))
     }
 }
 
-// --- x2 narrow i64 -> i16 (I64x2Wasm native -> ArrayRegister<i16,2>) ---
+// --- x2 narrow i64 -> i16 (I64x2Wasm native -> I16x2Wasm): gather the low word of each lane ---
 #[thermite_macros::inline_always]
-impl CastRegister<super::I64x2Wasm> for ArrayRegister<i16, 2> {
+impl CastRegister<super::I64x2Wasm> for I16x2Wasm {
+    #[rustfmt::skip]
     fn cast_from(value: Storage<super::I64x2Wasm>) -> Storage<Self> {
-        let a = store_qwords(value);
-        ArrayRegister([a[0] as i16, a[1] as i16])
+        ReducedRegister::new(arch::i8x16_shuffle::<
+            0, 1, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        >(value, value))
     }
 
     sat_clamp_narrow16!(super::I64x2Wasm, i64, i16);
 }
 #[thermite_macros::inline_always]
-impl CastRegister<super::U64x2Wasm> for ArrayRegister<u16, 2> {
+impl CastRegister<super::U64x2Wasm> for U16x2Wasm {
+    #[rustfmt::skip]
     fn cast_from(value: Storage<super::U64x2Wasm>) -> Storage<Self> {
-        let a = store_qwords(value);
-        ArrayRegister([a[0] as u16, a[1] as u16])
+        ReducedRegister::new(arch::i8x16_shuffle::<
+            0, 1, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        >(value, value))
     }
 
     sat_clamp_narrow16!(super::U64x2Wasm, u64, u16);
@@ -442,35 +465,31 @@ fn store_dwords(v: arch::v128) -> [i32; 4] {
     unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, v) };
     arr
 }
-// --- x2 (ArrayRegister<i16,2> <-> ReducedRegister<F32x4Wasm,2> = F32x2Wasm) ---
+// --- x2 (I16x2Wasm <-> F32x2Wasm, both reduced) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i16, 2>> for super::half::F32x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<i16, 2>>) -> Storage<Self> {
-        let ints = arch::i32x4(value.0[0] as i32, value.0[1] as i32, 0, 0);
-        ReducedRegister::new(arch::f32x4_convert_i32x4(ints))
+impl CastRegister<I16x2Wasm> for super::half::F32x2Wasm {
+    fn cast_from(value: Storage<I16x2Wasm>) -> Storage<Self> {
+        ReducedRegister::new(arch::f32x4_convert_i32x4(arch::i32x4_extend_low_i16x8(value.0)))
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u16, 2>> for super::half::F32x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<u16, 2>>) -> Storage<Self> {
-        let ints = arch::i32x4(value.0[0] as i32, value.0[1] as i32, 0, 0);
-        ReducedRegister::new(arch::f32x4_convert_i32x4(ints))
+impl CastRegister<U16x2Wasm> for super::half::F32x2Wasm {
+    fn cast_from(value: Storage<U16x2Wasm>) -> Storage<Self> {
+        ReducedRegister::new(arch::f32x4_convert_i32x4(arch::i32x4_extend_low_u16x8(value.0)))
     }
 }
 
-// --- x2 (ArrayRegister<i16,2> <-> F64x2Wasm native) ---
+// --- x2 (I16x2Wasm <-> F64x2Wasm native) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i16, 2>> for super::F64x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<i16, 2>>) -> Storage<Self> {
-        let ints = arch::i32x4(value.0[0] as i32, value.0[1] as i32, 0, 0);
-        arch::f64x2_convert_low_i32x4(ints)
+impl CastRegister<I16x2Wasm> for super::F64x2Wasm {
+    fn cast_from(value: Storage<I16x2Wasm>) -> Storage<Self> {
+        arch::f64x2_convert_low_i32x4(arch::i32x4_extend_low_i16x8(value.0))
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u16, 2>> for super::F64x2Wasm {
-    fn cast_from(value: Storage<ArrayRegister<u16, 2>>) -> Storage<Self> {
-        let ints = arch::i32x4(value.0[0] as i32, value.0[1] as i32, 0, 0);
-        arch::f64x2_convert_low_i32x4(ints)
+impl CastRegister<U16x2Wasm> for super::F64x2Wasm {
+    fn cast_from(value: Storage<U16x2Wasm>) -> Storage<Self> {
+        arch::f64x2_convert_low_i32x4(arch::i32x4_extend_low_u16x8(value.0))
     }
 }
 
@@ -547,7 +566,7 @@ impl CastRegister<super::U16x8Wasm> for ArrayRegister<super::F64x2Wasm, 4> {
 }
 
 // --- x16 16 <-> f32: ArrayRegister<I16x8Wasm, 2> <-> ArrayRegister<F32x4Wasm, 4> is provided
-//     for free by the ArrayRegister 2<->4 reshape cast blanket (array.rs), so no explicit impl. ---
+//     by the ArrayRegister 2<->4 reshape cast blanket (array.rs), so no explicit impl. ---
 
 // --- x16 (ArrayRegister<I16x8Wasm, 2> <-> ArrayRegister<F64x2Wasm, 8>) ---
 #[thermite_macros::inline_always]
@@ -585,113 +604,13 @@ impl CastRegister<ArrayRegister<super::U16x8Wasm, 2>> for ArrayRegister<super::F
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Mask-side concat: the reduced i16x4 register is its own Mask, and `FullConcatRegister`
-// requires that Mask to concat from the i16x2 half's Mask (`ArrayRegister<bool, 2>`).
-// ---------------------------------------------------------------------------------------
-
-#[inline(always)]
-fn bool_to_i16_mask(b: bool) -> i16 {
-    if b { !0 } else { 0 }
-}
-
-#[thermite_macros::inline_always]
-impl ConcatRegister<ArrayRegister<bool, 2>> for I16x4Wasm {
-    fn concat(lo: Storage<ArrayRegister<bool, 2>>, hi: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i16x8(
-            bool_to_i16_mask(lo.0[0]),
-            bool_to_i16_mask(lo.0[1]),
-            bool_to_i16_mask(hi.0[0]),
-            bool_to_i16_mask(hi.0[1]),
-            0,
-            0,
-            0,
-            0,
-        ))
-    }
-
-    fn split(value: Storage<Self>) -> (Storage<ArrayRegister<bool, 2>>, Storage<ArrayRegister<bool, 2>>) {
-        let mut arr = [0i16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        (
-            ArrayRegister([arr[0] != 0, arr[1] != 0]),
-            ArrayRegister([arr[2] != 0, arr[3] != 0]),
-        )
-    }
-}
-
-#[thermite_macros::inline_always]
-impl ExtendRegister<ArrayRegister<bool, 2>> for I16x4Wasm {
-    fn extend(value: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i16x8(
-            bool_to_i16_mask(value.0[0]),
-            bool_to_i16_mask(value.0[1]),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ))
-    }
-
-    fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<bool, 2>> {
-        let mut arr = [0i16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0] != 0, arr[1] != 0])
-    }
-}
-
-#[thermite_macros::inline_always]
-impl ConcatRegister<ArrayRegister<bool, 2>> for U16x4Wasm {
-    fn concat(lo: Storage<ArrayRegister<bool, 2>>, hi: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i16x8(
-            bool_to_i16_mask(lo.0[0]),
-            bool_to_i16_mask(lo.0[1]),
-            bool_to_i16_mask(hi.0[0]),
-            bool_to_i16_mask(hi.0[1]),
-            0,
-            0,
-            0,
-            0,
-        ))
-    }
-
-    fn split(value: Storage<Self>) -> (Storage<ArrayRegister<bool, 2>>, Storage<ArrayRegister<bool, 2>>) {
-        let mut arr = [0i16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        (
-            ArrayRegister([arr[0] != 0, arr[1] != 0]),
-            ArrayRegister([arr[2] != 0, arr[3] != 0]),
-        )
-    }
-}
-
-#[thermite_macros::inline_always]
-impl ExtendRegister<ArrayRegister<bool, 2>> for U16x4Wasm {
-    fn extend(value: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-        ReducedRegister::new(arch::i16x8(
-            bool_to_i16_mask(value.0[0]),
-            bool_to_i16_mask(value.0[1]),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ))
-    }
-
-    fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<bool, 2>> {
-        let mut arr = [0i16; 8];
-        unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0] != 0, arr[1] != 0])
-    }
-}
-
 // Gather/scatter for the reduced 16-bit registers (indexed by the native 4-lane index types)
 // falls back to scalar; only the cross-type index markers are needed.
 impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::u32x4> for I16x4Wasm {}
 impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::u32x4> for U16x4Wasm {}
 impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::u64x4> for I16x4Wasm {}
 impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::u64x4> for U16x4Wasm {}
+impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::i32x4> for I16x4Wasm {}
+impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::i32x4> for U16x4Wasm {}
+impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::i64x4> for I16x4Wasm {}
+impl IndexableRegister<<super::super::Wasm as crate::simd::Simd>::i64x4> for U16x4Wasm {}

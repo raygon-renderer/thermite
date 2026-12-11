@@ -1,3 +1,25 @@
+/// `carrying_add` / `borrowing_sub` bodies for an `UnsignedIntegerRegister` impl,
+/// via `v128.bitselect`. Only each lane's top bit matters: where `a == b` the
+/// carry out is `a` and the borrow out is `d`. Where they differ the carry is
+/// `!s` and the borrow is `b`. 3 and 2 ops against the default's 4.
+macro_rules! wasm_carry_ops {
+    () => {
+        fn carrying_add(a: Storage<Self>, b: Storage<Self>, c: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+            let s = Self::add(Self::add(a, b), c);
+            let x = arch::v128_xor(a, b);
+            // x ? s : a, then ^ x turns the s lanes into !s
+            let top = arch::v128_xor(arch::v128_bitselect(s, a, x), x);
+            (s, crate::register::top_bit_to_lsb::<Self>(top))
+        }
+
+        fn borrowing_sub(a: Storage<Self>, b: Storage<Self>, c: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+            let d = Self::sub(Self::sub(a, b), c);
+            let top = arch::v128_bitselect(b, d, arch::v128_xor(a, b));
+            (d, crate::register::top_bit_to_lsb::<Self>(top))
+        }
+    };
+}
+
 /// Reduces a 4-lane `f32` SIMD vector to a single `f32` value using the specified operation.
 #[rustfmt::skip]
 macro_rules! reduce_32x4 {
@@ -43,7 +65,7 @@ macro_rules! reduce_64x2 {
 ///
 /// wasm SIMD128 has no whole-register byte shift (no `pslldq` analogue), but
 /// `i8x16_shuffle` is a two-source shuffle with compile-time byte indices where
-/// index `>= 16` selects from the second operand - which is exactly an align:
+/// index `>= 16` selects from the second operand. That is exactly an align:
 /// the 16-byte window starting at byte `ob` of `concat(a, b)` is the index run
 /// `ob..ob+16`. One instruction.
 ///
@@ -52,8 +74,8 @@ macro_rules! reduce_64x2 {
 /// to exactly one arm. `ob > 16` means `OFFSET > LANES` (out of range) and falls
 /// back to the generic `swizzle_const` default.
 ///
-/// Without this, wasm had no native `align` on any register and fell through to
-/// `swizzle_const` - two `i8x16_swizzle`s plus a bitselect.
+/// Without this, no wasm register has a native `align`, and every one falls
+/// through to `swizzle_const`: two `i8x16_swizzle`s plus a bitselect.
 #[rustfmt::skip]
 macro_rules! impl_wasm_align_shuffle {
     () => {
@@ -61,7 +83,7 @@ macro_rules! impl_wasm_align_shuffle {
 
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
-            match const { OFFSET * core::mem::size_of::<Self::Element>() } {
+            $crate::const_match! { OFFSET * core::mem::size_of::<Self::Element>();
                 0 => a,
                 1  => arch::i8x16_shuffle::<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16>(a, b),
                 2  => arch::i8x16_shuffle::<2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17>(a, b),
@@ -98,6 +120,27 @@ macro_rules! impl_wasm_align_shuffle {
 /// block, where `arch` is in scope. Each `@body` load is exactly `LANES` bytes
 /// wide, since the argument is only that wide, while `@row` keeps the 8-byte
 /// table row it is handed.
+/// `Register::lookup` as a byte-table swizzle over the table's bytes
+/// (`arch::wasm_lookup_bytes`), with `$ctrl` turning lane indices into byte
+/// indices. Longer tables take the scalar loop. Used inside an
+/// `impl Register` block.
+macro_rules! impl_lookup_wasm {
+    ($ctrl:ident) => {
+        unsafe fn lookup(
+            values: &[Self::Element],
+            indices: $crate::register::Storage<Self::Unsigned>,
+        ) -> $crate::register::Storage<Self> {
+            let bytes = core::mem::size_of_val(values);
+
+            if values.is_empty() || bytes > arch::WASM_LOOKUP_MAX_BYTES {
+                $crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+            } else {
+                unsafe { arch::wasm_lookup_bytes(values.as_ptr().cast(), bytes, arch::$ctrl(indices)) }
+            }
+        }
+    };
+}
+
 #[rustfmt::skip]
 macro_rules! impl_widen_index_bytes_wasm {
     ($shape:ident) => {

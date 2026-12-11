@@ -1,7 +1,7 @@
 //! Reduced (2-lane) 32-bit registers, backed by the low half of a 128-bit
 //! q-register via `ReducedRegister`. NEON has real 64-bit d-registers that
-//! could host these natively; that is a planned follow-up specialization -
-//! the masked-q-register form here is guaranteed-correct and shares all the
+//! could host these natively, and specializing for them is planned. The
+//! masked-q-register form here is correct by construction and shares all the
 //! q-register impls.
 
 use crate::register::{
@@ -43,7 +43,7 @@ macro_rules! impl_half_ladder {
 
         // `ExtendRegister<$e> for $half` comes from the generic extend-from-scalar
         // blanket in `register/reduced.rs`, which composes `$full`'s own
-        // `neon_extend_scalar!` impl - same `vsetq_lane`/`vgetq_lane` codegen.
+        // `neon_extend_scalar!` impl, with the same `vsetq_lane`/`vgetq_lane` codegen.
 
         impl ConcatRegister<$half> for $full {
             #[inline(always)]
@@ -136,3 +136,6 @@ impl CastRegister<U32x2Neon> for super::U64x2Neon {
 impl IndexableRegister<super::U64x2Neon> for F32x2Neon {}
 impl IndexableRegister<super::U64x2Neon> for I32x2Neon {}
 impl IndexableRegister<super::U64x2Neon> for U32x2Neon {}
+impl IndexableRegister<super::I64x2Neon> for F32x2Neon {}
+impl IndexableRegister<super::I64x2Neon> for I32x2Neon {}
+impl IndexableRegister<super::I64x2Neon> for U32x2Neon {}

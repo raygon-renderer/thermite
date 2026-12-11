@@ -40,14 +40,7 @@ impl CoreRegister for U16x8Wasm {
         if const { Z::N >= 8 } {
             value
         } else {
-            let mut arr = [0u16; 8];
-            unsafe { arch::v128_store(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 8 - Z::N };
-            while i < 8 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::v128_load(arr.as_ptr() as *const _) }
+            arch::v128_and(value, arch::wasm_zeroupper_mask_bytes::<Z, 2>())
         }
     }
 
@@ -142,6 +135,11 @@ impl ExtendRegister<u16> for U16x8Wasm {
 #[thermite_macros::inline_always]
 impl Register for U16x8Wasm {
     type Element = u16;
+
+    impl_interleave_by_via_wider!(
+        4 => super::U32x4Wasm: identity, identity;
+        8 => super::U64x2Wasm: identity, identity;
+    );
     type Signed = super::I16x8Wasm;
     type Unsigned = super::U16x8Wasm;
 
@@ -157,8 +155,8 @@ impl Register for U16x8Wasm {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        arch::i16x8_shr(value, 15)
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(arch::i16x8_shr(sel, 15), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -173,11 +171,11 @@ impl Register for U16x8Wasm {
         arch::u16x8_splat(value)
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::v128_load(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::v128_store(ptr as *mut _, value) }
     }
 
@@ -198,6 +196,8 @@ impl Register for U16x8Wasm {
     }
 
     compress_via_table!();
+
+    impl_lookup_wasm!(wasm_ctrl_x8);
 }
 
 #[rustfmt::skip] #[thermite_macros::inline_always]
@@ -301,10 +301,10 @@ impl NumericRegister for U16x8Wasm {
         arch::i16x8_mul(lhs, rhs)
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        arch::wasm_div_u16x8(lhs, rhs)
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         arch::u16x8_min(lhs, rhs)
@@ -316,6 +316,10 @@ impl NumericRegister for U16x8Wasm {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U16x8Wasm {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::wasm_mul_low_halves_u16(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         Self::zip(lhs, rhs, |a, b| ((a as u32 * b as u32) >> 16) as u16)
     }
@@ -348,10 +352,10 @@ impl IntegerRegister for U16x8Wasm {
         Self::count_ones(Self::not(value))
     }
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::map(value, |x| x.leading_zeros() as u16)
+        arch::wasm_lzcnt_u16x8(value)
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::map(value, |x| x.trailing_zeros() as u16)
+        arch::wasm_tzcnt_u16x8(value)
     }
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
         Self::map(value, |x| x.leading_ones() as u16)
@@ -363,6 +367,12 @@ impl IntegerRegister for U16x8Wasm {
 
 #[thermite_macros::inline_always]
 impl UnsignedIntegerRegister for U16x8Wasm {
+    wasm_carry_ops!();
+
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        arch::i16x8_sub(arch::u16x8_splat(16), arch::wasm_lzcnt_u16x8(value))
+    }
+
     /// 2D Morton via an `i8x16.swizzle` nibble-LUT; every other `N` uses the cascade.
     fn morton<const N: usize>(values: [Storage<Self>; N]) -> Storage<Self> {
         if const { N == 2 } {
