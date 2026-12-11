@@ -199,7 +199,7 @@ fn halley_converges_cubically() {
     let (x0, tol) = (V::splat(1.5), V::splat(1e-14));
     let cube = |x: V| (x * x * x - a, V::splat(3.0) * x * x, V::splat(6.0) * x);
     let (root, conv) = StandardNewton::new(tol).solve_halley::<Cap, _>(x0, GenericMask::TRUTHY, cube);
-    assert!(conv.all(), "halley lanes {:?}", conv.bitmask());
+    assert!(conv.all(), "halley lanes {conv:?}");
     for (r, a) in root.into_array().iter().zip([2.0f64, 3.0, 5.0, 7.0]) {
         assert!((r - a.cbrt()).abs() <= 4.0 * f64::EPSILON * a.cbrt(), "cbrt({a}) = {r}");
     }

@@ -9,10 +9,9 @@
 //! gate on V3 `ne` using the unordered `_CMP_NEQ_UQ`: with the ordered
 //! `_CMP_NEQ_OQ`, `is_nan(NaN)` is `false` on f32x8/f64x{2,4}.
 //!
-//! Semantics oracles match thermite's *comparison-based* definitions, which
-//! differ from the sign-bit ones for +-0.0:
-//!   - `is_negative(x) == (x < 0)`   -> `is_negative(-0.0)` is `false`
-//!   - `is_positive(x) == (x >= 0)`  -> `is_positive(-0.0)` is `true`
+//! Float `is_negative` / `is_positive` are the IEEE sign bit and its complement,
+//! so `is_negative(-0.0)` is `true` and a NaN goes by its sign bit. Integer ones
+//! are the comparisons `x < 0` / `x >= 0`.
 #![cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
@@ -115,8 +114,8 @@ macro_rules! float_preds {
         pred!(label, <$S as Simd>::$reg, $e, is_normal, |x| x.is_normal());
         pred!(label, <$S as Simd>::$reg, $e, is_subnormal, |x| x.is_subnormal());
         pred!(label, <$S as Simd>::$reg, $e, is_zero_or_subnormal, |x| x == 0.0 || x.is_subnormal());
-        pred!(label, <$S as Simd>::$reg, $e, is_negative, |x| x < 0.0);
-        pred!(label, <$S as Simd>::$reg, $e, is_positive, |x| x >= 0.0);
+        pred!(label, <$S as Simd>::$reg, $e, is_negative, |x| x.is_sign_negative());
+        pred!(label, <$S as Simd>::$reg, $e, is_positive, |x| x.is_sign_positive());
         signum_float!(label, <$S as Simd>::$reg, $e);
     }};
 }

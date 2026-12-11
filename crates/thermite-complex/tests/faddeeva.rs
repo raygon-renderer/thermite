@@ -477,15 +477,24 @@ fn f32_clamps_to_its_own_ladder() {
 
         assert!(d <= 1e-5 * n, "f32 w({x} + {y}i) relative error {:e}", d / n);
 
-        // Identical, not merely close: both policies resolve to the same N. Only outside
-        // the near-real-axis box, though, because the correction is gated at `Best`, so inside
-        // it the two policies deliberately run different code.
+        // Both policies resolve to the same N. Only outside the near-real-axis box, though,
+        // because the correction is gated at `Best`, so inside it the two policies
+        // deliberately run different code.
         if y.abs() >= 1e-3 || x.abs() >= 1e2 {
-            assert_eq!(
-                parts32(f(x as f32, y as f32).faddeeva_w_p::<Performance>()),
-                (re, im),
-                "f32 w({x} + {y}i): Performance vs Precision"
-            );
+            let got = parts32(f(x as f32, y as f32).faddeeva_w_p::<Performance>());
+            if y >= 0.0 {
+                // Identical, not merely close.
+                assert_eq!(got, (re, im), "f32 w({x} + {y}i): Performance vs Precision");
+            } else {
+                // Below the axis the reflection's `e^{-z^2}` runs each policy's own exp
+                // kernel, so the two may differ by a few ulp.
+                let close = |a: f32, b: f32| (a - b).abs() <= 4.0 * f32::EPSILON * a.abs().max(b.abs());
+                assert!(
+                    close(got.0, re) && close(got.1, im),
+                    "f32 w({x} + {y}i): Performance {got:?} vs Precision {:?}",
+                    (re, im)
+                );
+            }
         }
     }
 }

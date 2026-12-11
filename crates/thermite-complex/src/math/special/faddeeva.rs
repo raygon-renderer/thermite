@@ -324,8 +324,8 @@ where
     if thermite::unlikely(lower.any()) {
         // `2 e^{-z^2} - w(-z)`: the exponential dominates below the axis, and its
         // argument's rounding is `|z|^2` half-ulps of the result unless carried.
-        // At every tier: the lower-half-plane lanes are the only ones paying, and the
-        // f32 ladder test holds `Precision` and `Performance` to identical bits.
+        // At every tier: the lower-half-plane lanes are the only ones paying. The
+        // exponential itself follows the policy, so tiers may differ by an ulp here.
         let refl = super::two_word::exp_neg_square::<P, V>(z, z.square());
         res = lower.select(refl + refl - w, w);
     }
