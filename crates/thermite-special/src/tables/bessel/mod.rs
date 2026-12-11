@@ -3,7 +3,7 @@
 //! Coefficients from Boost.Math's I0/I1 rational approximations (BSL-1.0), taking the
 //! 24-digit sets for f32 and the 53-digit sets for f64. All arrays are
 //! **constant-term-first**, matching `evaluate_polynomial` there and
-//! [`poly_n`](thermite::math::CoreMath::poly_n) here.
+//! [`poly`](thermite::math::CoreMath::poly) here.
 //!
 //! # Why three regions and not two
 //!
@@ -13,10 +13,10 @@
 //! the exponent instead, so f64 never needs [`BesselI::far`] and only reads it on the
 //! `unlikely` overflow path.
 //!
-//! f32 is the exception, a genuine accuracy region rather than an overflow one:
-//! its `large` fit is minimax over `[7.75, 50]`, and its constant term is
+//! f32 is the exception, where the third region is for accuracy rather than overflow.
+//! Its `large` fit is minimax over `[7.75, 50]`, and its constant term is
 //! `3.98942651588e-1` against a true limit of `3.98942280401e-1`. Extending it to infinity
-//! is wrong by about 16 ulp, so the far fit earns its place.
+//! is wrong by about 16 ulp, so f32 needs the separate far fit.
 //!
 //! `far` is spelled for every table even where it is unreachable (f32 `I_1`, whose single
 //! large fit is already the exp-split form and is valid to infinity) so that the kernel has
@@ -28,27 +28,6 @@
 
 pub mod airy;
 pub mod jy;
-
-/// The three minimax fits behind one modified Bessel order, plus their breakpoints.
-///
-/// * `small` is in `a = x^2/4`. `I_0` reads it as `1 + a P(a)`, and `I_1` as
-///   `(x/2)(1 + a(1/2 + a P(a)))`, which is Boost's nested `Q` written out.
-/// * `large` and `far` are in `1/x`, and both give the **scaled** value
-///   `e^{-x} I_n(x) = P(1/x)/sqrt(x)`. The unscaled form multiplies the exponential back
-///   in at the call site, which is why the scaled entry points cost one transcendental
-///   less rather than one more.
-pub struct BesselI<E, const NS: usize, const NL: usize, const NF: usize> {
-    /// Constant-term-first in `a = x^2/4`, for `x < small_threshold`.
-    pub small: [E; NS],
-    /// Constant-term-first in `1/x`, for `small_threshold <= x < far_threshold`.
-    pub large: [E; NL],
-    /// Constant-term-first in `1/x`, for `x >= far_threshold`.
-    pub far: [E; NF],
-    /// Where the ascending series hands over to the asymptotic form. 7.75 in every table.
-    pub small_threshold: E,
-    /// Where `large` hands over to `far`.
-    pub far_threshold: E,
-}
 
 /// Boost.Math `bessel_i0_imp<float, 24>` (BSL-1.0).
 pub const BESSEL_I0_F32: BesselI<f32, 9, 5, 3> = BesselI {
@@ -82,10 +61,10 @@ pub const BESSEL_I0_F32: BesselI<f32, 9, 5, 3> = BesselI {
 /// Boost.Math `bessel_i0_imp<double, 53>` (BSL-1.0).
 ///
 /// The `large` fit is degree 21 with coefficients running to `2.2e15` in alternating sign.
-/// That is not a defect: at `1/x <= 0.129` the tail terms are still shrinking, and the
-/// polynomial tends to `1/sqrt(2 pi)` as `1/x -> 0`, which is the correct asymptotic limit,
-/// so extending it past its fitted `[7.75, 500]` costs nothing, and `far` is only ever read
-/// where `exp(x)` itself would overflow.
+/// That is not a defect. At `1/x <= 0.129` the tail terms are still shrinking, and the
+/// polynomial tends to `1/sqrt(2 pi)` as `1/x -> 0`, which is the correct asymptotic limit.
+/// Extending it past its fitted `[7.75, 500]` therefore loses no accuracy, and `far` is only
+/// read where `exp(x)` itself would overflow.
 pub const BESSEL_I0_F64: BesselI<f64, 15, 22, 5> = BesselI {
     small: [
         1.00000000000000000e+00,
@@ -225,44 +204,6 @@ pub const BESSEL_I1_F64: BesselI<f64, 13, 22, 5> = BesselI {
     far_threshold: 500.0,
 };
 
-/// The two rational fits behind one modified Bessel function of the **second** kind, plus the
-/// constant split out of the large one.
-///
-/// The shape differs from [`BesselI`] in three ways, all forced by `$K_\nu$` having a
-/// logarithmic singularity at the origin rather than a finite value:
-///
-/// * The small arm is not the whole answer. `$K_0 = P(x^2) - \ln(x) I_0(x)$` and
-///   `$K_1 = R(x^2)x + 1/x + \ln(x) I_1(x)$`, so the kernels _call the `I` kernels_ rather
-///   than carrying a second copy of those coefficients. Boost fits its own cut-down `I` on
-///   `[0,1]` instead. Reusing the shipped one costs a longer Horner and removes a table.
-/// * Both arms are rationals here, where `$I$` needed only polynomials. `small_den` is `[1]`
-///   wherever the source uses a plain polynomial, which folds away.
-/// * `large_offset` is Boost's `Y`: a constant deliberately split out of the large fit so the
-///   rational itself stays small and contributes less relative error. It is exactly
-///   representable and must not be folded into the coefficients.
-///
-/// There is no `far` region. The third arm in the scalar sources guards `$e^{-x}$` against
-/// _underflow_ (`$K$` decays where `$I$` grows), and the kernel handles it the same way, by
-/// halving the exponent under [`thermite::unlikely`].
-pub struct BesselK<E, const NS: usize, const DS: usize, const NL: usize, const DL: usize> {
-    /// Numerator, constant-term-first, in `x^2`, for `x <= small_threshold`.
-    pub small_num: [E; NS],
-    /// Denominator for the same, or `[1]` where the source fit is a plain polynomial.
-    pub small_den: [E; DS],
-    /// Numerator, constant-term-first, in `1/x`, for `x > small_threshold`.
-    pub large_num: [E; NL],
-    /// Denominator for the same.
-    pub large_den: [E; DL],
-    /// Boost's `Y`, added to the large rational before scaling.
-    pub large_offset: E,
-    /// Where the series hands over to the asymptotic form. 1 in every table.
-    pub small_threshold: E,
-    /// Past this, `exp(-x)` is halved and applied twice so it cannot reach zero before
-    /// `1/sqrt(x)` scales the product back up. Set below each type's `exp` underflow point
-    /// (about 745 for f64, 103 for f32).
-    pub exp_split_threshold: E,
-}
-
 /// Boost.Math `bessel_k0_imp<float, 24>` (BSL-1.0).
 pub const BESSEL_K0_F32: BesselK<f32, 5, 1, 4, 4> = BesselK {
     small_num: [
@@ -372,21 +313,82 @@ pub const BESSEL_K1_F64: BesselK<f64, 4, 4, 9, 9> = BesselK {
     exp_split_threshold: 700.0,
 };
 
+/// The three minimax fits behind one modified Bessel order, plus their breakpoints.
+///
+/// * `small` is in `a = x^2/4`. `I_0` reads it as `1 + a P(a)`, and `I_1` as
+///   `(x/2)(1 + a(1/2 + a P(a)))`, which is Boost's nested `Q` written out.
+/// * `large` and `far` are in `1/x`, and both give the **scaled** value
+///   `e^{-x} I_n(x) = P(1/x)/sqrt(x)`. The unscaled form multiplies the exponential back
+///   in at the call site, which is why the scaled entry points cost one transcendental
+///   less rather than one more.
+pub struct BesselI<E, const NS: usize, const NL: usize, const NF: usize> {
+    /// Constant-term-first in `a = x^2/4`, for `x < small_threshold`.
+    pub small: [E; NS],
+    /// Constant-term-first in `1/x`, for `small_threshold <= x < far_threshold`.
+    pub large: [E; NL],
+    /// Constant-term-first in `1/x`, for `x >= far_threshold`.
+    pub far: [E; NF],
+    /// Where the ascending series hands over to the asymptotic form. 7.75 in every table.
+    pub small_threshold: E,
+    /// Where `large` hands over to `far`.
+    pub far_threshold: E,
+}
+
+/// The two rational fits behind one modified Bessel function of the **second** kind, plus the
+/// constant split out of the large one.
+///
+/// The shape differs from [`BesselI`] in three ways, all forced by `$K_\nu$` having a
+/// logarithmic singularity at the origin rather than a finite value:
+///
+/// * The small arm is not the whole answer. `$K_0 = P(x^2) - \ln(x) I_0(x)$` and
+///   `$K_1 = R(x^2)x + 1/x + \ln(x) I_1(x)$`, so the kernels _call the `I` kernels_ rather
+///   than carrying a second copy of those coefficients. Boost fits its own cut-down `I` on
+///   `[0,1]` instead. Reusing the shipped one costs a longer Horner and removes a table.
+/// * Both arms are rationals here, where `$I$` needed only polynomials. `small_den` is `[1]`
+///   wherever the source uses a plain polynomial, which folds away.
+/// * `large_offset` is Boost's `Y`: a constant deliberately split out of the large fit so the
+///   rational itself stays small and contributes less relative error. It is exactly
+///   representable and must not be folded into the coefficients.
+///
+/// There is no `far` region. The third arm in the scalar sources guards `$e^{-x}$` against
+/// _underflow_ (`$K$` decays where `$I$` grows), and the kernel handles it the same way, by
+/// halving the exponent under [`thermite::unlikely`].
+pub struct BesselK<E, const NS: usize, const DS: usize, const NL: usize, const DL: usize> {
+    /// Numerator, constant-term-first, in `x^2`, for `x <= small_threshold`.
+    pub small_num: [E; NS],
+    /// Denominator for the same, or `[1]` where the source fit is a plain polynomial.
+    pub small_den: [E; DS],
+    /// Numerator, constant-term-first, in `1/x`, for `x > small_threshold`.
+    pub large_num: [E; NL],
+    /// Denominator for the same.
+    pub large_den: [E; DL],
+    /// Boost's `Y`, added to the large rational before scaling.
+    pub large_offset: E,
+    /// Where the series hands over to the asymptotic form. 1 in every table.
+    pub small_threshold: E,
+    /// Past this, `exp(-x)` is halved and applied twice so it cannot reach zero before
+    /// `1/sqrt(x)` scales the product back up. Set below each type's `exp` underflow point
+    /// (about 745 for f64, 103 for f32).
+    pub exp_split_threshold: E,
+}
+
 /// The fits behind one _oscillatory_ Bessel function of the first kind, `$J_0$` or `$J_1$`.
 ///
 /// Three regions, and the two below 8 are **root-factored**: each carries a zero of the
-/// function, split into `root_hi/256` and a small residual so that `(x - root_hi/256) - root_lo`
-/// is computed exactly near it. Without that the rational alone would lose every significant
+/// function, split into `root_hi/256` and two small residuals so that
+/// `((x - root_hi/256) - root_lo) - root_lo2` is computed exactly near it. Two words are not
+/// enough: the rounding of `root_lo` alone (~1e-19 in f64) is a few parts in 1e3 of `x - root`
+/// at the double nearest the zero. Without that the rational alone would lose every significant
 /// digit at the zero, because the value passes through 0 while the coefficients do not.
 ///
 /// The `hi` region is the Hankel asymptotic: an amplitude pair `(pc/qc, ps/qs)` in `$(8/x)^2$`
 /// against `sin x` and `cos x`. One region for all `x > 8`, where fdlibm splits the same
 /// envelope four ways (see the kernel's module docs for why that matters here and not there).
 pub struct BesselJ<E, const N1: usize, const N2: usize, const NH: usize> {
-    /// `(0, 4]`: rational in `x^2`, times the factored root.
+    /// `(0, 4]`: rational in `x^2 - shift1`, times the factored root.
     pub p1: [E; N1],
     pub q1: [E; N1],
-    /// `(4, 8]`: rational in `1 - x^2/64`, times the factored root.
+    /// `(4, 8]`: rational in `x^2 - shift2`, times the factored root.
     pub p2: [E; N2],
     pub q2: [E; N2],
     /// `(8, inf)`: the Hankel amplitude pair, both in `(8/x)^2`.
@@ -394,14 +396,21 @@ pub struct BesselJ<E, const N1: usize, const N2: usize, const NH: usize> {
     pub qc: [E; NH],
     pub ps: [E; NH],
     pub qs: [E; NH],
-    /// First zero, and its exact split.
+    /// First zero, and its exact split: `hi/256 + lo + lo2`, with `lo2` what the rounded
+    /// `lo` still misses of the true zero.
     pub root1: E,
     pub root1_hi: E,
     pub root1_lo: E,
+    pub root1_lo2: E,
     /// Second zero, and its exact split.
     pub root2: E,
     pub root2_hi: E,
     pub root2_lo: E,
+    pub root2_lo2: E,
+    /// Each region's rational is in `t = x^2 - shift`, not `x^2`: same function by exact
+    /// algebra, better conditioned (see `scripts/bessel_jy_tables.py`).
+    pub shift1: E,
+    pub shift2: E,
 }
 
 /// The fits behind one oscillatory Bessel function of the second kind, `$Y_0$` or `$Y_1$`.
@@ -412,7 +421,7 @@ pub struct BesselJ<E, const N1: usize, const N2: usize, const NH: usize> {
 /// calls `I`. Writing the log as `$\ln(x/x_k)$` about the region's own root, rather than
 /// `$\ln x$`, is what keeps that term from swamping the rational near the zero.
 ///
-/// `$Y_0$` genuinely has three regions below 8. `$Y_1$` has two and repeats the second, so the
+/// `$Y_0$` has three regions below 8. `$Y_1$` has two and repeats the second, so the
 /// kernel has one shape and the unused threshold is simply never reached.
 pub struct BesselY<E, const N1: usize, const N2: usize, const N3: usize, const NH: usize> {
     pub p1: [E; N1],
@@ -428,13 +437,20 @@ pub struct BesselY<E, const N1: usize, const N2: usize, const N3: usize, const N
     pub root1: E,
     pub root1_hi: E,
     pub root1_lo: E,
+    pub root1_lo2: E,
     pub root2: E,
     pub root2_hi: E,
     pub root2_lo: E,
+    pub root2_lo2: E,
     pub root3: E,
     pub root3_hi: E,
     pub root3_lo: E,
+    pub root3_lo2: E,
     /// Upper edge of region 1, then of region 2. Region 3 runs to 8.
     pub threshold1: E,
     pub threshold2: E,
+    /// Each region's rational is in `t = x^2 - shift`, as for [`BesselJ`].
+    pub shift1: E,
+    pub shift2: E,
+    pub shift3: E,
 }

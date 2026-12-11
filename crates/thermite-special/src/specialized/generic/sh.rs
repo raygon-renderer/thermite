@@ -71,8 +71,8 @@
 //! # Domain and gradient semantics
 //!
 //! `(x, y, z)` is assumed to be a **unit vector**. Nothing renormalizes. Off the unit
-//! sphere the recurrences still evaluate a perfectly good polynomial in `(x, y, z)`
-//! (the one that agrees with `$Y_{\ell m}$` on the sphere), which is exactly what
+//! sphere the recurrences still evaluate a well-defined polynomial in `(x, y, z)`
+//! (the one that agrees with `$Y_{\ell m}$` on the sphere), which is what
 //! [`sh_d_impl`]'s derivatives differentiate: the **ambient Cartesian gradient of that
 //! polynomial form**, evaluated at the given point. This is the convention machine
 //! learning interatomic potentials and finite-difference checks want. A caller who
@@ -93,36 +93,11 @@ use thermite::{
     register::FloatElement,
 };
 
-/// Triangular index base: `q_l^m` lives at `tri(l) + m`.
-///
-/// `tri(L) + L = L(L+3)/2 < (L+1)^2` for every `L`, so the triangular tables always
-/// fit in the same `N = (L+1)^2` allocation the flat output uses.
-#[inline(always)]
-pub const fn tri(l: usize) -> usize {
-    l * (l + 1) / 2
-}
-
-/// `sqrt` for positive finite values in const context.
-///
-/// Bit-shift seed plus Newton iterations. Converges to within 1 ulp long before the
-/// iteration cap for any normal positive input. Not guaranteed correctly rounded
-/// (irrelevant at 1 ulp for approximation coefficients), but fully deterministic,
-/// which is what matters for reproducible tables.
-const fn csqrt(x: f64) -> f64 {
-    assert!(x > 0.0 && x < f64::INFINITY);
-
-    // Halving the exponent bits lands within ~2x of sqrt(x), and each Newton step then
-    // squares the relative accuracy, so 6 steps are already past f64 precision.
-    let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1FF8_0000_0000_0000);
-
-    let mut i = 0;
-    while i < 8 {
-        y = 0.5 * (y + x / y);
-        i += 1;
-    }
-
-    y
-}
+/// Highest degree the stamped ladders below cover. Beyond it the kernels fall back to
+/// the rolled, runtime-coefficient path ([`sh_table_impl`] + [`sh_eval_impl`]), which
+/// is correct at any degree but roughly an order of magnitude slower. Extending the
+/// ladder is mechanical: append literals to every `0 1 2 ... 16` list.
+pub const MAX_DEGREE: usize = 16;
 
 /// Precomputed recurrence coefficients for all `(l, m)` with `l <= L`.
 ///
@@ -135,7 +110,7 @@ const fn csqrt(x: f64) -> f64 {
 /// Instantiated two ways. `ShTable<E, N>` over a scalar element is the compile-time
 /// form behind [`ShConsts`], read by the unrolled kernels. `ShTable<V, N>` over a
 /// _vector_ is the runtime form produced by [`sh_table_impl`] and consumed by
-/// [`sh_eval_impl`], which is what lifts the degree cap and makes the kernels work on
+/// [`sh_eval_impl`], which is what removes the degree cap and makes the kernels work on
 /// element types that have no const table.
 ///
 /// `#[repr(C)]` so that the two are layout-compatible when the element and vector
@@ -147,7 +122,7 @@ const fn csqrt(x: f64) -> f64 {
 /// `L = 4` on `f32x8`, 54 KB at `L = 16`), and implicit copies of that are not
 /// something to make easy. Pass it by reference. It is read-only after filling.
 #[repr(C)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, thermite::Promote)]
 pub struct ShTable<E, const N: usize> {
     /// Diagonal values `q_m^m`, pure constants, since the `$\sin^m\theta$` that made
     /// the diagonal `z`-dependent lives in the azimuthal recurrence instead.
@@ -162,6 +137,118 @@ pub struct ShTable<E, const N: usize> {
     pub f: [E; N],
     /// `m` as a float, for the azimuthal derivative factor (`d c_m = m c_{m-1}` etc.).
     pub mf: [E; N],
+}
+
+/// Compile-time spherical-harmonic coefficient tables for one element type, at one
+/// degree and one phase convention.
+///
+/// Follows the per-element const-table pattern of `thermite-complex`'s `Weideman`
+/// trait: the `f64` table is computed once in const eval and narrowed per element, so
+/// the kernels read plain constants and pay no runtime conversion. `CS` is baked into
+/// the table rather than applied at runtime, so the phase has no runtime cost.
+/// The two conventions differ only in which constants get emitted.
+pub trait ShConsts<const L: usize, const N: usize, const CS: bool>: FloatElement {
+    const TABLE: ShTable<Self, N>;
+}
+
+impl<const L: usize, const N: usize, const CS: bool> ShConsts<L, N, CS> for f64 {
+    const TABLE: ShTable<f64, N> = build_f64::<L, N, CS>();
+}
+
+impl<const L: usize, const N: usize, const CS: bool> ShConsts<L, N, CS> for f32 {
+    const TABLE: ShTable<f32, N> = build_f32::<L, N, CS>();
+}
+
+impl<V: FloatVector, const N: usize> ShTable<V, N> {
+    /// An all-zero table, to be filled by [`sh_table_impl`].
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self {
+            qmm: [V::ZERO; N],
+            em: [V::ZERO; N],
+            a: [V::ZERO; N],
+            nb: [V::ZERO; N],
+            f: [V::ZERO; N],
+            mf: [V::ZERO; N],
+        }
+    }
+}
+
+/// Scalar-layer bridge for the table arguments, mirroring `thermite`'s `Unwrap for
+/// &mut [Vector<R>; N]`.
+///
+/// The `ScalarSpecialMath` aggregate runs the vector kernels at width 1, wrapping each
+/// argument on the way in. A table is a by-reference parameter, so it is reinterpreted
+/// in place rather than copied. This is sound because `Vector<R>` is
+/// `#[repr(transparent)]` over `Storage<R>`, `R: Register<Storage = R>` pins that to
+/// `R`, and [`ShTable`] is `#[repr(C)]` so the two instantiations agree on layout.
+impl<'a, R, const N: usize> Unwrap for &'a ShTable<Vector<R>, N>
+where
+    R: thermite::register::Register<Storage = R>,
+{
+    type Unwrapped = &'a ShTable<R, N>;
+
+    #[inline(always)]
+    fn wrap(value: Self::Unwrapped) -> Self {
+        // SAFETY: see the doc comment above (repr(transparent) + repr(C)).
+        unsafe { &*(value as *const ShTable<R, N> as *const ShTable<Vector<R>, N>) }
+    }
+
+    #[inline(always)]
+    fn unwrap(self) -> Self::Unwrapped {
+        // SAFETY: as in `wrap`.
+        unsafe { &*(self as *const ShTable<Vector<R>, N> as *const ShTable<R, N>) }
+    }
+}
+
+impl<'a, R, const N: usize> Unwrap for &'a mut ShTable<Vector<R>, N>
+where
+    R: thermite::register::Register<Storage = R>,
+{
+    type Unwrapped = &'a mut ShTable<R, N>;
+
+    #[inline(always)]
+    fn wrap(value: Self::Unwrapped) -> Self {
+        // SAFETY: see the doc comment above (repr(transparent) + repr(C)).
+        unsafe { &mut *(value as *mut ShTable<R, N> as *mut ShTable<Vector<R>, N>) }
+    }
+
+    #[inline(always)]
+    fn unwrap(self) -> Self::Unwrapped {
+        // SAFETY: as in `wrap`.
+        unsafe { &mut *(self as *mut ShTable<Vector<R>, N> as *mut ShTable<R, N>) }
+    }
+}
+
+/// Triangular index base: `q_l^m` lives at `tri(l) + m`.
+///
+/// `tri(L) + L = L(L+3)/2 < (L+1)^2` for every `L`, so the triangular tables always
+/// fit in the same `N = (L+1)^2` allocation the flat output uses.
+#[inline(always)]
+pub const fn tri(l: usize) -> usize {
+    l * (l + 1) / 2
+}
+
+/// `sqrt` for positive finite values in const context.
+///
+/// Bit-shift seed plus Newton iterations. Converges to within 1 ulp long before the
+/// iteration cap for any normal positive input. Not guaranteed correctly rounded
+/// (irrelevant at 1 ulp for approximation coefficients), but fully deterministic,
+/// as reproducible tables require.
+const fn csqrt(x: f64) -> f64 {
+    assert!(x > 0.0 && x < f64::INFINITY);
+
+    // Halving the exponent bits lands within ~2x of sqrt(x), and each Newton step then
+    // squares the relative accuracy, so 6 steps are already past f64 precision.
+    let mut y = f64::from_bits((x.to_bits() >> 1) + 0x1FF8_0000_0000_0000);
+
+    let mut i = 0;
+    while i < 8 {
+        y = 0.5 * (y + x / y);
+        i += 1;
+    }
+
+    y
 }
 
 const fn build_f64<const L: usize, const N: usize, const CS: bool>() -> ShTable<f64, N> {
@@ -252,7 +339,7 @@ const fn build_f64<const L: usize, const N: usize, const CS: bool>() -> ShTable<
     // now always disagree: the ratio (-1)^m / (-1)^{m+1} is -1 for every m. So the
     // derivative ratios flip globally, independent of m's parity. Miss this and the
     // values are right while every z-gradient carries the wrong sign.
-    if CS {
+    if const { CS } {
         let mut m = 1;
         while m <= L {
             if m % 2 == 1 {
@@ -300,112 +387,6 @@ const fn build_f32<const L: usize, const N: usize, const CS: bool>() -> ShTable<
     }
 }
 
-/// Compile-time spherical-harmonic coefficient tables for one element type, at one
-/// degree and one phase convention.
-///
-/// Follows the per-element const-table pattern of `thermite-complex`'s `Weideman`
-/// trait: the `f64` table is computed once in const eval and narrowed per element, so
-/// the kernels read plain constants and pay no runtime conversion. `CS` is baked into
-/// the table rather than applied at runtime, so the phase costs literally nothing.
-/// The two conventions differ only in which constants get emitted.
-pub trait ShConsts<const L: usize, const N: usize, const CS: bool>: FloatElement {
-    const TABLE: ShTable<Self, N>;
-}
-
-impl<const L: usize, const N: usize, const CS: bool> ShConsts<L, N, CS> for f64 {
-    const TABLE: ShTable<f64, N> = build_f64::<L, N, CS>();
-}
-
-impl<const L: usize, const N: usize, const CS: bool> ShConsts<L, N, CS> for f32 {
-    const TABLE: ShTable<f32, N> = build_f32::<L, N, CS>();
-}
-
-impl<V: FloatVector, const N: usize> ShTable<V, N> {
-    /// An all-zero table, to be filled by [`sh_table_impl`].
-    #[inline(always)]
-    pub fn zeroed() -> Self {
-        Self {
-            qmm: [V::ZERO; N],
-            em: [V::ZERO; N],
-            a: [V::ZERO; N],
-            nb: [V::ZERO; N],
-            f: [V::ZERO; N],
-            mf: [V::ZERO; N],
-        }
-    }
-
-    /// Lifts every entry into a composite `W` whose primal is `V`, via
-    /// [`from_primal`](PrimalProjection::from_primal), so constants with zeroed
-    /// augmentation. The identity copy when `W` is its own primal.
-    ///
-    /// Hand-rolled loops rather than `array::map`, which fails to inline in
-    /// `target_feature` code.
-    #[inline(always)]
-    pub fn lift<W>(&self) -> ShTable<W, N>
-    where
-        W: FloatVector + PrimalProjection<Primal = V>,
-    {
-        let mut out = ShTable::<W, N>::zeroed();
-        let mut i = 0;
-        while i < N {
-            out.qmm[i] = W::from_primal(self.qmm[i]);
-            out.em[i] = W::from_primal(self.em[i]);
-            out.a[i] = W::from_primal(self.a[i]);
-            out.nb[i] = W::from_primal(self.nb[i]);
-            out.f[i] = W::from_primal(self.f[i]);
-            out.mf[i] = W::from_primal(self.mf[i]);
-            i += 1;
-        }
-        out
-    }
-}
-
-/// Scalar-layer bridge for the table arguments, mirroring `thermite`'s `Unwrap for
-/// &mut [Vector<R>; N]`.
-///
-/// The `ScalarSpecialMath` aggregate runs the vector kernels at width 1, wrapping each
-/// argument on the way in. A table is a by-reference parameter, so it is reinterpreted
-/// in place rather than copied. This is sound because `Vector<R>` is
-/// `#[repr(transparent)]` over `Storage<R>`, `R: Register<Storage = R>` pins that to
-/// `R`, and [`ShTable`] is `#[repr(C)]` so the two instantiations agree on layout.
-impl<'a, R, const N: usize> Unwrap for &'a ShTable<Vector<R>, N>
-where
-    R: thermite::register::Register<Storage = R>,
-{
-    type Unwrapped = &'a ShTable<R, N>;
-
-    #[inline(always)]
-    fn wrap(value: Self::Unwrapped) -> Self {
-        // SAFETY: see the doc comment above (repr(transparent) + repr(C)).
-        unsafe { &*(value as *const ShTable<R, N> as *const ShTable<Vector<R>, N>) }
-    }
-
-    #[inline(always)]
-    fn unwrap(self) -> Self::Unwrapped {
-        // SAFETY: as in `wrap`.
-        unsafe { &*(self as *const ShTable<Vector<R>, N> as *const ShTable<R, N>) }
-    }
-}
-
-impl<'a, R, const N: usize> Unwrap for &'a mut ShTable<Vector<R>, N>
-where
-    R: thermite::register::Register<Storage = R>,
-{
-    type Unwrapped = &'a mut ShTable<R, N>;
-
-    #[inline(always)]
-    fn wrap(value: Self::Unwrapped) -> Self {
-        // SAFETY: see the doc comment above (repr(transparent) + repr(C)).
-        unsafe { &mut *(value as *mut ShTable<R, N> as *mut ShTable<Vector<R>, N>) }
-    }
-
-    #[inline(always)]
-    fn unwrap(self) -> Self::Unwrapped {
-        // SAFETY: as in `wrap`.
-        unsafe { &mut *(self as *mut ShTable<Vector<R>, N> as *mut ShTable<R, N>) }
-    }
-}
-
 // Index-safety invariant shared by everything below: `N == (L + 1)^2` is
 // const-asserted in both kernels, and for `m <= l <= L`
 //   flat:       l(l+1) + m  <=  L(L+1) + L  =  N - 1
@@ -447,12 +428,6 @@ fn emit<V: FloatVector, const N: usize>(out: &mut [V; N], l: usize, m: usize, q:
         put(out, base - m, q * s);
     }
 }
-
-/// Highest degree the stamped ladders below cover. Beyond it the kernels fall back to
-/// the rolled, runtime-coefficient path ([`sh_table_impl`] + [`sh_eval_impl`]), which
-/// is correct at any degree but roughly an order of magnitude slower. Extending the
-/// ladder is mechanical: append literals to every `0 1 2 ... 16` list.
-pub const MAX_DEGREE: usize = 16;
 
 // --- The literal ladders ---
 //
@@ -508,6 +483,52 @@ macro_rules! sh_value_columns {
             $qc = q_next;
         }
     )* };
+}
+
+/// All real spherical harmonics through degree `L` at the unit direction `(x, y, z)`.
+///
+/// `out[l * (l + 1) + m]` receives `$Y_{\ell m}$` for `m` in `-l..=l`, and `N` must
+/// equal `(L + 1)^2` (compile-time checked). See the module docs for
+/// conventions, the algorithm, and the unit-vector requirement.
+///
+/// The policy parameter is currently unused (the evaluation is pure polynomial
+/// arithmetic with one fixed, FMA-preferring lowering). It is accepted so the
+/// signature matches every sibling kernel and leaves room for policy-driven variants.
+// The `unused_comparisons`/`unused_assignments` allows are ladder artifacts: the
+// `0 <= L` guard of the first stamped column and the dead state hand-off of the last
+// stamped row are structurally unavoidable in machine-stamped straight-line code.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    clippy::int_plus_one,
+    unused_comparisons,
+    unused_assignments
+)]
+#[inline(always)]
+pub fn sh_impl<P, E, V, const L: usize, const N: usize, const CS: bool>(x: V, y: V, z: V, out: &mut [V; N])
+where
+    P: Policy,
+    E: FloatElement + ShConsts<L, N, CS>,
+    V: FloatVector<Element = E> + CoreMath,
+{
+    const {
+        assert!(N == (L + 1) * (L + 1));
+    }
+
+    // Above the stamped ladder there is no unrolled code to run, so this delegates to
+    // the general path rather than silently leaving the high bands unwritten. Note the
+    // guard cannot live in the caller: rustc monomorphizes both arms of an `if const`
+    // whose condition involves a generic const parameter, so a cap assert here would
+    // fire from a statically-dead call site.
+    if const { L > MAX_DEGREE } {
+        let mut table = ShTable::<V, N>::zeroed();
+        sh_table_impl::<V, L, N, CS>(&mut table);
+        sh_eval_impl::<V, L, N>(&table, x, y, z, out);
+        return;
+    }
+
+    let t = &<E as ShConsts<L, N, CS>>::TABLE;
+
+    sh_value_columns!(L, V, t, x, y, z, out);
 }
 
 /// Scratch-fill ladder: the same z-recurrence with the triangular `q` array as the
@@ -612,52 +633,6 @@ macro_rules! sh_grad_columns {
     )* };
 }
 
-/// All real spherical harmonics through degree `L` at the unit direction `(x, y, z)`.
-///
-/// `out[l * (l + 1) + m]` receives `$Y_{\ell m}$` for `m` in `-l..=l`, and `N` must
-/// equal `(L + 1)^2` (compile-time checked). See the module docs for
-/// conventions, the algorithm, and the unit-vector requirement.
-///
-/// The policy parameter is currently unused (the evaluation is pure polynomial
-/// arithmetic with one fixed, FMA-preferring lowering). It is accepted so the
-/// signature matches every sibling kernel and leaves room for policy-driven variants.
-// The `unused_comparisons`/`unused_assignments` allows are ladder artifacts: the
-// `0 <= L` guard of the first stamped column and the dead state hand-off of the last
-// stamped row are structurally unavoidable in machine-stamped straight-line code.
-#[allow(
-    clippy::extra_unused_type_parameters,
-    clippy::int_plus_one,
-    unused_comparisons,
-    unused_assignments
-)]
-#[inline(always)]
-pub fn sh_impl<P, E, V, const L: usize, const N: usize, const CS: bool>(x: V, y: V, z: V, out: &mut [V; N])
-where
-    P: Policy,
-    E: FloatElement + ShConsts<L, N, CS>,
-    V: FloatVector<Element = E> + CoreMath,
-{
-    const {
-        assert!(N == (L + 1) * (L + 1));
-    }
-
-    // Above the stamped ladder there is no unrolled code to run, so this delegates to
-    // the general path rather than silently leaving the high bands unwritten. Note the
-    // guard cannot live in the caller: rustc monomorphizes both arms of an `if const`
-    // whose condition involves a generic const parameter, so a cap assert here would
-    // fire from a statically-dead call site.
-    if const { L > MAX_DEGREE } {
-        let mut table = ShTable::<V, N>::zeroed();
-        sh_table_impl::<V, L, N, CS>(&mut table);
-        sh_eval_impl::<V, L, N>(&table, x, y, z, out);
-        return;
-    }
-
-    let t = &<E as ShConsts<L, N, CS>>::TABLE;
-
-    sh_value_columns!(L, V, t, x, y, z, out);
-}
-
 /// [`sh_impl`] plus the ambient Cartesian gradient of every harmonic.
 ///
 /// `out` receives the values exactly as [`sh_impl`] produces them, and `ddx`/`ddy`/`ddz`
@@ -722,15 +697,14 @@ pub fn sh_d_impl<P, E, V, const L: usize, const N: usize, const CS: bool>(
 // rodata, roughly half a megabyte at `L = 100`), and element types that have no
 // `ShConsts` impl at all, which is every composite.
 //
-// Numerically this IS the fast path, not an approximation of it: identical
-// recurrence, identical `O(1)` intermediates, no overflow at any degree. Only the
-// provenance of the coefficients differs, so the two can be diffed directly.
+// Numerically this matches the fast path: identical recurrence, identical `O(1)`
+// intermediates, no overflow at any degree. Only the source of the coefficients
+// differs, so the two can be diffed directly.
 //
-// All three are `#[inline(always)]`, not `#[inline]`. That is rule zero, not a
-// preference: target features propagate into a callee only when it is inlined, so a
-// merely-`#[inline]` kernel that rustc declines to inline compiles at the base ISA. It
-// was measured doing exactly that: 1851 instructions of SSE2 with no FMA and not one
-// `ymm` register, called from an AVX2 caller.
+// All three are `#[inline(always)]` rather than `#[inline]` (the crate's rule zero).
+// Target features propagate into a callee only when it is inlined, so an `#[inline]`
+// kernel that rustc declines to inline compiles at the base ISA. Measured: 1851
+// instructions of SSE2 with no FMA and no `ymm` register, called from an AVX2 caller.
 //
 // Everything here needs nothing beyond `FloatVector` (add, mul, div, sqrt). Notably
 // `l` and `m` are carried as running `V` values incremented by `V::ONE` rather than
@@ -885,17 +859,17 @@ where
 }
 
 /// [`sh_eval_impl`] over a table stored in `W`'s _primal_ type, each coefficient
-/// lifted through [`from_primal`](PrimalProjection::from_primal) as it is read.
+/// promoted through [`from_primal`](PrimalProjection::from_primal) as it is read.
 ///
-/// The generic fallback behind `spherical_harmonics_with` now that tables are
+/// The generic fallback behind `spherical_harmonics_with`, whose tables are
 /// `Self::Primal`-typed. For a type that is its own primal (`Vector`, `Compensated`)
-/// the lift is the identity and this folds to exactly [`sh_eval_impl`], FMAs
+/// the promotion is the identity and this folds to exactly [`sh_eval_impl`], FMAs
 /// included. A composite gets correct-but-unspecialized code (its constants carry
 /// zeroed augmentation through full composite multiplies), which is why `Dual`
 /// overrides the method with [`sh_eval_mixed_impl`] instead.
 #[allow(clippy::extra_unused_type_parameters)]
 #[inline(always)]
-pub fn sh_eval_lifted_impl<W, const L: usize, const N: usize>(
+pub fn sh_eval_promoted_impl<W, const L: usize, const N: usize>(
     t: &ShTable<W::Primal, N>,
     x: W,
     y: W,
@@ -982,8 +956,8 @@ pub fn sh_eval_mixed_impl<W, R, const L: usize, const N: usize>(
 
     let mut m = 0;
     while m <= L {
-        // The table is `R::Primal`-typed. `R::from_primal` lifts an entry to `R` (the
-        // identity for a plain real `R`), and `W::ONE * r` lifts that into `W` without
+        // The table is `R::Primal`-typed. `R::from_primal` promotes an entry to `R` (the
+        // identity for a plain real `R`), and `W::ONE * r` promotes that into `W` without
         // needing a conversion trait: for a real `W` it is the identity LLVM folds
         // away, and for a `Dual` it produces the constant with a zero derivative
         // directly.

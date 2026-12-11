@@ -17,12 +17,11 @@
 //!
 //! # Why the crossover is so far out
 //!
-//! Because these auxiliaries are harder than the Fresnel ones, and for a structural
-//! reason worth recording. `f(x) = int_0^inf e^{-xt}/(1+t^2) dt` (verified to 12
-//! digits), so `P(v) = x f` is a _Stieltjes_ function: its asymptotic series
-//! `sum (-1)^k (2k)! v^k` diverges, and the branch cut reaches `v = 0`. Polynomial
-//! convergence at that endpoint is therefore sub-geometric. It shows.
-//! Measured degree for f64, at contribution-weighted targets:
+//! These auxiliaries are harder to fit than the Fresnel ones, for a structural reason.
+//! `f(x) = int_0^inf e^{-xt}/(1+t^2) dt` (verified to 12 digits), so `P(v) = x f` is a
+//! _Stieltjes_ function: its asymptotic series `sum (-1)^k (2k)! v^k` diverges, and the
+//! branch cut reaches `v = 0`. Polynomial convergence at that endpoint is therefore
+//! sub-geometric. Measured degree for f64, at contribution-weighted targets:
 //!
 //! | range | deg P | amplification | deg Q |
 //! |---|---|---|---|
@@ -38,7 +37,7 @@
 //! `P` is fitted at plain relative accuracy because `|Ci| ~ f`, so `f`'s error is
 //! the result's error. `Q` is relaxed by a factor `x`, contributing at `1/x^2`
 //! against a `1/x` result. Re-fitting `Q` at plain relative accuracy adds degrees
-//! and buys nothing.
+//! for no gain.
 //!
 //! # Accuracy
 //!
@@ -106,8 +105,8 @@ where
     // One division: rx = 1/x, then f = P(v)/x and g = Q(v)/x^2 with v = rx^2.
     let rx = ax.approx_reciprocal_p::<P>();
     let v = rx * rx;
-    let f = v.poly_n_p::<P, NP>(aux_p) * rx;
-    let g = v.poly_n_p::<P, NQ>(aux_q) * v;
+    let f = v.poly_p::<P, _>(aux_p) * rx;
+    let g = v.poly_p::<P, _>(aux_q) * v;
 
     let (sin_x, cos_x) = ax.sin_cos_p::<P>();
 
@@ -141,8 +140,8 @@ where
 ///
 /// `Ci = (gamma + ln x) - x^2 B(v)` cancels near the zero at `x ~ 0.6165`, where the
 /// two terms are equal and opposite. That is the function's own conditioning, not
-/// the form's: `Ci` is genuinely zero there and no rearrangement recovers relative
-/// accuracy. Splitting off `Cin` is what keeps everything _else_ accurate. It
+/// the form's: `Ci` is zero there and no rearrangement recovers relative accuracy.
+/// Splitting off `Cin` keeps everything _else_ accurate. It
 /// isolates the logarithmic singularity, so the small-argument fit never has to
 /// represent it.
 #[inline(always)]
@@ -162,7 +161,7 @@ where
     let a = chebyshev_series::<P, E, V, 1, NSI, true>(t, cheb_si);
     let b = chebyshev_series::<P, E, V, 1, NCI, true>(t, cheb_cin);
 
-    // ln(0) is -inf and v*b is 0 there, so Ci(0) = -inf falls out without a guard.
+    // ln(0) is -inf and v*b is 0 there, so Ci(0) = -inf needs no guard.
     let ci = (V::EULER_GAMMA + ax.ln_p::<P>()) - v * b;
     (ax * a, ci)
 }

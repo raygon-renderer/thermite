@@ -64,7 +64,7 @@ const NEG_REFS: &[(f64, f64)] = &[
 
 #[test]
 fn f64_matches_mpmath() {
-    // Best takes N = 32, and the measured floor at N = 40 is ~1.2 ulp.
+    // Best takes N = 40, the top of the ladder (see the ulp tests at the bottom).
     for &(x, want) in REFS.iter().chain(NEG_REFS) {
         let v = D::splat(x);
         close(
@@ -79,8 +79,8 @@ fn f64_matches_mpmath() {
 
 #[test]
 fn f64_lower_tiers_stay_within_their_ladder_rung() {
-    // The N ladder is 8/16/24/32/40 for Worst/Medium/Average/Best/Reference, with
-    // measured normwise errors 3.1e-4, 4.3e-7, 4.2e-10, 3.1e-13, 8.7e-16.
+    // The N ladder is 8/16/24/40/40 for Worst/Medium/Average/Best/Reference, with
+    // measured normwise errors 3.1e-4, 4.3e-7, 4.2e-10, 8.7e-16, 8.7e-16.
     for &(x, want) in REFS.iter().chain(NEG_REFS) {
         let v = D::splat(x);
         close(
@@ -196,6 +196,177 @@ fn asymptotic_tail_and_special_values() {
 
     // Overflows to the left, which is the true behaviour: erfcx ~ 2 e^{x^2} there.
     assert_eq!(D::splat(-30.0).erfcx().extract::<0>(), f64::INFINITY);
+}
+
+/// `(x, erfcx(x))` from mpmath at 50 digits, across the whole negative side up to
+/// the overflow point. Generic mantissas on purpose: a half-integer `x` has an exact
+/// `x * x`, so a table of half-integers sees nothing. The positive side is a reciprocal and a Horner.
+/// Every transcendental the function has lives here, in the reflection's `e^{x^2}`.
+const NEG_ULP_REFS: &[(f64, f64)] = &[
+    (-26.6, 3.8943377196055849981e+307),
+    (-26.55, 2.7308385532150414788e+306),
+    (-25.97076, 1.6754636130744702587e+293),
+    (-25.214287, 2.5598033332015089919e+276),
+    (-22.849414, 1.1074401870579357658e+227),
+    (-22.011581, 5.2591834201010791585e+210),
+    (-21.727349, 2.0978178482343178972e+205),
+    (-21.151056, 3.8915559112702783231e+194),
+    (-18.623352, 8.4538583562132181439e+150),
+    (-18.130599, 1.1526907376173256164e+143),
+    (-17.349764, 1.0712335704784228191e+131),
+    (-17.031207, 1.8765544203515757175e+126),
+    (-16.72698, 6.5026569094275752887e+121),
+    (-15.617389, 1.6853386123712568874e+106),
+    (-15.512404, 6.4171581786048076877e+104),
+    (-15.393228, 1.6134114691149273136e+103),
+    (-14.615228, 1.1707247764819206124e+93),
+    (-14.300873, 1.3205422744556320256e+89),
+    (-13.547047, 1.008861191201545394e+80),
+    (-12.109386, 9.6553833405634375433e+63),
+    (-11.591611, 4.5206571128479376114e+58),
+    (-11.431196, 1.1252878508108623478e+57),
+    (-11.349759, 1.760171646956373367e+56),
+    (-10.612033, 1.6188597071738206889e+49),
+    (-9.968535, 2.8681815653576667539e+43),
+    (-9.790756, 8.5511127385488208811e+41),
+    (-8.681568, 1.0805412255520429054e+33),
+    (-8.4249, 1.3390351372075235473e+31),
+    (-8.274768, 1.0913111295986814732e+30),
+    (-8.043825, 2.5190584666211272874e+28),
+    (-7.774646, 3.564611914421434671e+26),
+    (-6.015833, 10429282446165705.324),
+    (-5.557906, 52062512991695.253262),
+    (-4.889249, 48165217292.196499298),
+    (-4.097503, 39140880.355214068173),
+    (-3.92276, 9637701.2988977817021),
+    (-3.380752, 183988.84217398407527),
+    (-3.221494, 64290.564926903786329),
+    (-2.503895, 1056.2055097780682671),
+    (-2.019562, 117.8757490303961777),
+    (-1.951169, 89.775112876226386483),
+    (-1.763908, 44.620467544570674943),
+    (-1.679431, 33.275594943222075533),
+    (-1.636972, 28.860253530342674811),
+    (-1.334441, 11.517484495387137129),
+    (-1.093635, 6.2106815125030175703),
+    (-0.1234567, 1.1560884306429336108),
+];
+
+/// The negative side in ulps at `Best`. `erfcx` has no zero, so plain ulps of the
+/// value are the right measure everywhere.
+///
+/// Contract: single digits. The Weideman table floors at ~1.2 ulp, `exp` at `Best`
+/// is about an ulp, and the reflection `2e^{x^2} - erfcx(|x|)` does not cancel for
+/// `x < -0.25`. What can break it is `x * x` rounding before the `exp`: a relative
+/// `eps` on `x^2` becomes `x^2 * eps` on `e^{x^2}`, i.e. `x^2` ulps, up to 676 at the
+/// overflow edge.
+#[test]
+fn f64_negative_side_in_ulps() {
+    let mut worst = (0.0f64, 0.0f64);
+    for &(x, want) in NEG_ULP_REFS {
+        let got = D::splat(x).erfcx_p::<BestPrecision<DefaultPolicy>>().extract::<0>();
+        let ulps = (got - want).abs() / (want * f64::EPSILON);
+        println!("erfcx({x:>6}) = {got:.17e}  {ulps:8.2} ulp");
+        if ulps > worst.0 {
+            worst = (ulps, x);
+        }
+    }
+    println!("erfcx f64 negative side, worst {:.2} ulp at x = {}", worst.0, worst.1);
+    assert!(worst.0 < 8.0, "erfcx f64 (Best): {:.2} ulp at x = {}", worst.0, worst.1);
+}
+
+/// `(x, erfcx(x))` from mpmath at 50 digits on the positive side, log-spaced with
+/// generic mantissas, plus the origin and the far tail.
+const POS_ULP_REFS: &[(f64, f64)] = &[
+    (0.0, 1.0),
+    (0.001, 0.9988726200811514086),
+    (0.011285, 0.98739251927223463979),
+    (0.012744, 0.98578080154549987109),
+    (0.014015, 0.98438013450355823654),
+    (0.01616, 0.98202339743793037611),
+    (0.020766, 0.97699266048721188403),
+    (0.021352, 0.97635553569544504663),
+    (0.035582, 0.96108298715126541595),
+    (0.044291, 0.95192116532274650705),
+    (0.046316, 0.94981066004686056589),
+    (0.070275, 0.92539235240936112887),
+    (0.094096, 0.90208845357773606384),
+    (0.11532, 0.88210301798866553589),
+    (0.348224, 0.70262974309126066639),
+    (0.383114, 0.68090518781252258209),
+    (0.398708, 0.67155305013320013868),
+    (0.420504, 0.65883468721427754392),
+    (0.426359, 0.65548645000644568396),
+    (0.561314, 0.58555679586473183716),
+    (0.599024, 0.56824128812294782212),
+    (0.618985, 0.55942494286601109954),
+    (0.656046, 0.54366203551639105944),
+    (0.706862, 0.52325170199097568765),
+    (0.910339, 0.45338068100489556877),
+    (1.137226, 0.39280657757234344614),
+    (1.427149, 0.33392278367455117401),
+    (1.601731, 0.30569470343508107745),
+    (1.741891, 0.28603800061563346405),
+    (1.944146, 0.26149384457501460745),
+    (2.082444, 0.24686666350842561174),
+    (2.67322, 0.19863670946419326165),
+    (3.001468, 0.17892136692073515444),
+    (5.962372, 0.093346697811913613477),
+    (6.819552, 0.081868969925611697171),
+    (8.724779, 0.064248558953355616457),
+    (8.881676, 0.063127663653678057931),
+    (17.168685, 0.03280608811061570739),
+    (23.804126, 0.023680476852512440486),
+    (27.0, 0.020881607990420940674),
+    (27.395358, 0.020580656741769606047),
+    (30.543637, 0.018461707362631134063),
+    (31.031066, 0.018172017783854360792),
+    (100.0, 0.0056416137829894329036),
+    (1000000.0, 5.6418958354747419216e-7),
+];
+
+fn worst_ulps(f: impl Fn(f64) -> f64, refs: &[(f64, f64)]) -> (f64, f64) {
+    let mut worst = (0.0f64, 0.0f64);
+    for &(x, want) in refs {
+        let ulps = (f(x) - want).abs() / (want * f64::EPSILON);
+        if ulps > worst.0 {
+            worst = (ulps, x);
+        }
+    }
+    worst
+}
+
+/// The positive side at the two top rungs of the ladder, in ulps.
+///
+/// The table doc says the `N = 40` rung floors at 1.22 ulp on the real axis, so the
+/// contract at both `Best` and `Reference` is a few ulps. The `N = 32` rung measures
+/// 138 ulp at the origin against this table: at these tiers the rung, not the fit, sets
+/// the error.
+#[test]
+fn f64_positive_side_in_ulps_per_ladder_rung() {
+    let best = worst_ulps(
+        |x| D::splat(x).erfcx_p::<BestPrecision<DefaultPolicy>>().extract::<0>(),
+        POS_ULP_REFS,
+    );
+    let reference = worst_ulps(
+        |x| {
+            D::splat(x)
+                .erfcx_p::<thermite::math::policy::policies::Reference>()
+                .extract::<0>()
+        },
+        POS_ULP_REFS,
+    );
+    println!(
+        "erfcx f64 positive side: Best worst {:.2} ulp at x = {}; Reference worst {:.2} ulp at x = {}",
+        best.0, best.1, reference.0, reference.1
+    );
+    assert!(best.0 < 4.0, "erfcx f64 (Best): {:.2} ulp at x = {}", best.0, best.1);
+    assert!(
+        reference.0 < 4.0,
+        "erfcx f64 (Reference): {:.2} ulp at x = {}",
+        reference.0,
+        reference.1
+    );
 }
 
 /// A wide backend, with lanes on both sides of the sign branch in one call.

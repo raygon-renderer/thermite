@@ -33,8 +33,8 @@
 //!    Both brackets are scalars, finite and smooth for every `$\varepsilon$` (the second is
 //!    `$-\mathrm{expm1}(u)/\varepsilon$` with
 //!    `$u = \ln\Gamma(1-\varepsilon) - \sum_{k \le m}\ln(1 + \varepsilon/k)$`), so there is
-//!    no near-integer threshold and no Taylor arm. Roughan's Series 3 and its `1e-3`
-//!    switch are what this replaces. At `$\varepsilon = 0$` it collapses to Wood 9.5's
+//!    no near-integer threshold and no Taylor arm (Roughan's Series 3 needs a `1e-3`
+//!    switch). At `$\varepsilon = 0$` it collapses to Wood 9.5's
 //!    `$H_m - L$` exactly, and every coefficient of the integer case is a table read.
 //! 3. **Far field**, otherwise. Integer order takes the inversion formula (Crandall 1.3),
 //!    `$\mathrm{Li}_n(z) = -(-1)^n \mathrm{Li}_n(1/z) - \frac{(2\pi i)^n}{n!} B_n\!\big(\tfrac{\mu}{2\pi i}\big) - \sigma(z)\,\frac{2\pi i\,\mu^{n-1}}{(n-1)!}$`,
@@ -66,7 +66,7 @@
 //! so that `$\varepsilon \to 0$` is exact. Angles are carried as multiples of `$\pi$` and go
 //! through the `_pi` trig, which is exact on the axes. On the cut near `$z = 1$` the lead
 //! term's imaginary part is enormous and a radian phase error leaks it into the real part.
-//! All verified against mpmath before being written (scratch `goertzel.py`, 2026-09-02).
+//! All verified against mpmath.
 
 use thermite::{
     LargeInt,
@@ -89,119 +89,6 @@ pub const KMAX: usize = 80;
 
 /// Root-count cap. `|z| = 1e308` asks for 341.
 pub const MMAX: usize = 512;
-
-/// Unity-series boundary on `|mu| / 2pi`. Roughan's 0.512 rather than 0.5: the extra sliver
-/// is what closes the gap the series-1 rule leaves near the negative axis.
-#[inline(always)]
-pub fn t1<E: FloatElement>() -> E {
-    const_element!(ratio <E>: 512 / 1000)
-}
-
-/// `-ln 0.5113`, the worst ratio the defining series meets (the negative-axis crossing).
-#[inline(always)]
-fn ln_inv_series_ratio<E: FloatElement>() -> E {
-    const_element!(ratio <E>: 6708 / 10000)
-}
-
-/// `-ln 0.512` and `-ln 0.6`: the unity series' ratio in region 2 and in the root arm
-/// (`alpha / 2` with Roughan's `alpha = 1.2`).
-#[inline(always)]
-fn ln_inv_unity_ratio<E: FloatElement>(root_lanes: bool) -> E {
-    if root_lanes {
-        const_element!(ratio <E>: 5108 / 10000)
-    } else {
-        const_element!(ratio <E>: 6694 / 10000)
-    }
-}
-
-/// Mantissa bits the policy's precision tier asks the series to reach.
-#[inline(always)]
-fn effective_bits<E: FloatElementWithBits>(precision: PrecisionPolicy) -> u32 {
-    let m = E::MANTISSA_BITS + 1;
-    match precision {
-        PrecisionPolicy::Worst => m / 2,
-        PrecisionPolicy::Medium => m * 3 / 4,
-        _ => m,
-    }
-}
-
-#[inline(always)]
-fn int<E: FloatElement>(k: usize) -> E {
-    E::from_int(k as LargeInt)
-}
-
-/// Terms for a tail `r^k k^-s` (`ln_inv_ratio = -ln r`) to fall below `2^-bits`: the
-/// smallest `k` with `k ln(1/r) + s ln k >= bits ln 2`, plus two. Non-negative orders drop
-/// the helping `s ln k` term and take the plain geometric count, but negative orders grow
-/// before they decay (`s = -3.7`, `z = -1/2` needs 77 terms, not 57) and keep it. The
-/// search is a comparison loop in `E`, so no count is ever converted out of a float.
-#[inline(always)]
-fn terms<P: Policy, E>(bits: u32, ln_inv_ratio: E, s: E) -> usize
-where
-    E: FloatElement + ScalarMathWithPolicy,
-{
-    let target = E::from_int(bits as LargeInt) * E::LN_2;
-    let mut k = 1usize;
-    if s < E::ZERO {
-        while k < KMAX && int::<E>(k) * ln_inv_ratio + s * int::<E>(k).scalar_ln_p::<P>() < target {
-            k += 1;
-        }
-    } else {
-        while k < KMAX && int::<E>(k) * ln_inv_ratio < target {
-            k += 1;
-        }
-    }
-    (k + 2).min(KMAX)
-}
-
-/// `zeta(n)` at an integer: the table for `n >= 2` (exactly 1 past it), `-1/2` at zero,
-/// `-B_{j+1}/(j+1)` at `-j` (zero for even `j`).
-///
-/// Past the Bernoulli table it returns **zero**, not infinity: the table ends where
-/// `B_{2n}` overflows the format, and every use here divides by a `k!` that overflowed
-/// earlier still, so the true coefficient is far below the format's precision and the
-/// honest value of `inf/inf` is 0, not NaN. Reached in binary32 from `k = 58`.
-#[inline(always)]
-pub fn zeta_int<E: FloatElement + PolylogConsts + BernoulliNumbers>(n: isize) -> E {
-    if n >= 2 {
-        return E::ZETA_INT.get((n - 2) as usize).copied().unwrap_or(E::ONE);
-    }
-    if n == 1 {
-        return E::ORDER_MAX;
-    }
-    if n == 0 {
-        return -const_element!(ratio <E>: 1 / 2);
-    }
-    let j = (-n) as usize;
-    if j.is_multiple_of(2) {
-        return E::ZERO;
-    }
-    // B_{j+1} with j+1 even: table entry i holds B_{2i+2}.
-    match E::B2N.get(j.div_ceil(2) - 1) {
-        Some(&b) => -b / int::<E>(j + 1),
-        None => E::ZERO,
-    }
-}
-
-/// Finite and not NaN (a NaN fails the comparison on its own).
-#[inline(always)]
-fn finite<E: FloatElement>(x: E) -> bool {
-    SignedElement::abs(x) < E::ORDER_MAX
-}
-
-/// The number of m-th roots the far field needs when the widest lane's `Re ln z` is
-/// `re_mu_max`: the smallest `m >= 2` with `Re mu / m <= sqrt(alpha^2 - 1) pi = 2.0839`
-/// (`alpha = 1.2`), capped. The identity holds for any `m`, so the widest lane sets it for
-/// the packet. A comparison loop, so no count is converted out of a float.
-#[inline(always)]
-pub fn root_count<E: FloatElement>(re_mu_max: E) -> usize {
-    let step = const_element!(ratio <E>: 20839 / 10000);
-    let mut m = 2usize;
-    while m < MMAX && int::<E>(m) * step < re_mu_max {
-        m += 1;
-    }
-    m
-}
 
 /// Everything about the order, computed once per call in the element type. Shared with
 /// the complex kernel in thermite-complex. Not a stable surface.
@@ -396,8 +283,8 @@ impl<E: PolylogElement> PolylogPlan<E> {
                 (s - int::<E>(k)).scalar_zeta_p::<P>()
             };
             // A non-finite zeta (the reflection's Gamma overflowing the format, binary32 from
-            // k ~ 34 at negative s) sits where k! has overflowed too: the coefficient is
-            // negligible and the honest value is 0, not inf/inf.
+            // k ~ 34 at negative s) sits where k! has overflowed too. The coefficient is
+            // negligible there, so it is taken as 0 rather than inf/inf.
             c[k] = if (fused && k == m) || !finite(zk) {
                 E::ZERO
             } else {
@@ -495,6 +382,119 @@ impl<E: PolylogElement> PolylogPlan<E> {
             sigma_scale,
         }
     }
+}
+
+/// Unity-series boundary on `|mu| / 2pi`. Roughan's 0.512 rather than 0.5: the extra sliver
+/// is what closes the gap the series-1 rule leaves near the negative axis.
+#[inline(always)]
+pub fn t1<E: FloatElement>() -> E {
+    const_element!(ratio <E>: 512 / 1000)
+}
+
+/// `-ln 0.5113`, the worst ratio the defining series meets (the negative-axis crossing).
+#[inline(always)]
+fn ln_inv_series_ratio<E: FloatElement>() -> E {
+    const_element!(ratio <E>: 6708 / 10000)
+}
+
+/// `-ln 0.512` and `-ln 0.6`: the unity series' ratio in region 2 and in the root arm
+/// (`alpha / 2` with Roughan's `alpha = 1.2`).
+#[inline(always)]
+fn ln_inv_unity_ratio<E: FloatElement>(root_lanes: bool) -> E {
+    if root_lanes {
+        const_element!(ratio <E>: 5108 / 10000)
+    } else {
+        const_element!(ratio <E>: 6694 / 10000)
+    }
+}
+
+/// Mantissa bits the policy's precision tier asks the series to reach.
+#[inline(always)]
+fn effective_bits<E: FloatElementWithBits>(precision: PrecisionPolicy) -> u32 {
+    let m = E::MANTISSA_BITS + 1;
+    match precision {
+        PrecisionPolicy::Worst => m / 2,
+        PrecisionPolicy::Medium => m * 3 / 4,
+        _ => m,
+    }
+}
+
+#[inline(always)]
+fn int<E: FloatElement>(k: usize) -> E {
+    E::from_int(k as LargeInt)
+}
+
+/// Terms for a tail `r^k k^-s` (`ln_inv_ratio = -ln r`) to fall below `2^-bits`: the
+/// smallest `k` with `k ln(1/r) + s ln k >= bits ln 2`, plus two. Non-negative orders drop
+/// the helping `s ln k` term and take the plain geometric count, but negative orders grow
+/// before they decay (`s = -3.7`, `z = -1/2` needs 77 terms, not 57) and keep it. The
+/// search is a comparison loop in `E`, so no count is ever converted out of a float.
+#[inline(always)]
+fn terms<P: Policy, E>(bits: u32, ln_inv_ratio: E, s: E) -> usize
+where
+    E: FloatElement + ScalarMathWithPolicy,
+{
+    let target = E::from_int(bits as LargeInt) * E::LN_2;
+    let mut k = 1usize;
+    if s < E::ZERO {
+        while k < KMAX && int::<E>(k) * ln_inv_ratio + s * int::<E>(k).scalar_ln_p::<P>() < target {
+            k += 1;
+        }
+    } else {
+        while k < KMAX && int::<E>(k) * ln_inv_ratio < target {
+            k += 1;
+        }
+    }
+    (k + 2).min(KMAX)
+}
+
+/// `zeta(n)` at an integer: the table for `n >= 2` (exactly 1 past it), `-1/2` at zero,
+/// `-B_{j+1}/(j+1)` at `-j` (zero for even `j`).
+///
+/// Past the Bernoulli table it returns **zero**, not infinity: the table ends where
+/// `B_{2n}` overflows the format, and every use here divides by a `k!` that overflowed
+/// earlier still, so the true coefficient is far below the format's precision and 0 is the
+/// right stand-in for that `inf/inf`, rather than NaN. Reached in binary32 from `k = 58`.
+#[inline(always)]
+pub fn zeta_int<E: FloatElement + PolylogConsts + BernoulliNumbers>(n: isize) -> E {
+    if n >= 2 {
+        return E::ZETA_INT.get((n - 2) as usize).copied().unwrap_or(E::ONE);
+    }
+    if n == 1 {
+        return E::ORDER_MAX;
+    }
+    if n == 0 {
+        return -const_element!(ratio <E>: 1 / 2);
+    }
+    let j = (-n) as usize;
+    if j.is_multiple_of(2) {
+        return E::ZERO;
+    }
+    // B_{j+1} with j+1 even: table entry i holds B_{2i+2}.
+    match E::B2N.get(j.div_ceil(2) - 1) {
+        Some(&b) => -b / int::<E>(j + 1),
+        None => E::ZERO,
+    }
+}
+
+/// Finite and not NaN (a NaN fails the comparison on its own).
+#[inline(always)]
+fn finite<E: FloatElement>(x: E) -> bool {
+    SignedElement::abs(x) < E::ORDER_MAX
+}
+
+/// The number of m-th roots the far field needs when the widest lane's `Re ln z` is
+/// `re_mu_max`: the smallest `m >= 2` with `Re mu / m <= sqrt(alpha^2 - 1) pi = 2.0839`
+/// (`alpha = 1.2`), capped. The identity holds for any `m`, so the widest lane sets it for
+/// the packet. A comparison loop, so no count is converted out of a float.
+#[inline(always)]
+pub fn root_count<E: FloatElement>(re_mu_max: E) -> usize {
+    let step = const_element!(ratio <E>: 20839 / 10000);
+    let mut m = 2usize;
+    while m < MMAX && int::<E>(m) * step < re_mu_max {
+        m += 1;
+    }
+    m
 }
 
 /// The defining series `sum_{k=1}^{terms} d_k z^k` at a real `z`, Horner.
@@ -641,8 +641,8 @@ where
     // which lands every far lane in the series region. Only far lanes reflect: next to
     // z = 1 the rounding of 1/z is amplified by (p+1)/|mu| (measured 2.5e-13 at 1.001), and
     // the unity series needs no help there. `ln(1/z) = -ln z` exactly, so `a` just flips.
-    // The closed rational form in z/(1-z) was tried first and cancels ~2000x near |z| = 1
-    // at p = 6, as Wood warns.
+    // The closed rational form in z/(1-z) is not used: it cancels ~2000x near |z| = 1 at
+    // p = 6, as Wood warns.
     let negative = matches!(order, PolylogOrder::Integer(k) if k < E::Signed::ZERO);
     let none = V::ZERO.cmp_ne(V::ZERO);
     let reflect = if negative { far } else { none };

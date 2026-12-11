@@ -1,9 +1,9 @@
 //! The Bessel family and what is built on it.
 //!
-//! One directory, seven kernels, all sharing the two recurrence directions (`J`/`I` are the
+//! One directory, eight kernels, all sharing the two recurrence directions (`J`/`I` are the
 //! minimal solutions and walk down on ratios, while `Y`/`K` are dominant and walk up) and the
 //! envelope-relative accuracy contract the oscillating members need. Read
-//! [`jy`](self::jy) first for that contract. It is the decision everything else is graded by.
+//! [`jy`] first for that contract, which every other module is graded against.
 //!
 //! | module | what | order |
 //! |---|---|---|
@@ -14,6 +14,7 @@
 //! | [`jy_real`] | `$J_\nu$`, `$Y_\nu$` at arbitrary real order: series, Steed, Temme, Hankel | real |
 //! | [`ik_real`] | `$I_\nu$`, `$K_\nu$` at arbitrary real order, generic over a real or complex argument | real |
 //! | [`airy`] | `$\mathrm{Ai}$`, `$\mathrm{Bi}$` and derivatives, as Bessel functions at thirds | - |
+//! | [`ratio`] | `$I_\nu / I_{\nu-1}$` (the von Mises-Fisher mean resultant length) and its inverse | real |
 //!
 //! The order dispatch (which of these a runtime [`BesselOrder`](crate::BesselOrder) reaches)
 //! is in the per-element impls (`specialized/pd.rs`, `ps.rs`). The entry-point stamping and

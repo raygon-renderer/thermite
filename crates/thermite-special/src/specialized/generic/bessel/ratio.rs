@@ -13,10 +13,10 @@
 //!
 //! # Forward, in three arms
 //!
-//! The obvious quotient of the two scaled Bessel functions fails at small `x` when the
+//! The direct quotient of the two scaled Bessel functions fails at small `x` when the
 //! order is large: `e^{-x} I_nu(x)` is `(x/2)^nu / Gamma(nu+1)` there and underflows to
-//! zero (`I_150(0.5)` is `1e-457`) while the ratio, about `x / 2nu`, is ordinary. And it
-//! keeps failing well past that: the scaled `I_nu(x)` is below `e^{-0.17 nu}` at `x = nu`.
+//! zero (`I_150(0.5)` is `1e-457`) while the ratio, about `x / 2nu`, is ordinary. It also
+//! fails well beyond that: the scaled `I_nu(x)` is below `e^{-0.17 nu}` at `x = nu`.
 //!
 //! - `x <= 0.9 sqrt(nu)`: the ratio of the two power series, `A = (x / 2nu) S_nu / S_{nu-1}`
 //!   with `S_a = sum (x^2/4)^k / (k! (a+1)_k)`, twelve terms each (`1 / (4^12 12!)` at the
@@ -24,14 +24,15 @@
 //! - `x < 8 nu`: the Perron continued fraction for `I_{nu}/I_{nu-1}`
 //!   (`cf1_i_ratio`, the Bessel kernels' own), which converges for every `(nu, x)` in about
 //!   `6 sqrt(x)` iterations.
-//! - else: the quotient of the scaled Bessels from [`bessel_iv`], where `x` dominates the
+//! - else: the quotient of the scaled Bessels from [`bessel_iv`](crate::specialized::SpecializedSpecialMath::bessel_iv), where `x` dominates the
 //!   order and both are ordinary numbers, and the asymptotic arm inside is fast.
 //!
 //! # The derivative
 //!
 //! From the recurrence `I_{nu-1} - I_{nu+1} = (2 nu / x) I_nu`:
-//! `A' = 1 - A^2 - (2 nu - 1) A / x`, a closed form in `A` itself, which is what makes
-//! the inverse a one-evaluation Newton and gives `Dual` its factor for free.
+//! `A' = 1 - A^2 - (2 nu - 1) A / x`, a closed form in `A` itself. Each Newton step of the
+//! inverse therefore needs one evaluation, and `Dual` gets its derivative factor with no
+//! extra Bessel call.
 //!
 //! # Inverse
 //!
@@ -43,9 +44,9 @@
 //!
 //! The inverse is ill-conditioned as `r -> 1`, where `kappa ~ (p-1)/(2(1-r))`: an ulp of
 //! `r` moves `kappa` by `2 kappa^2 eps / (p-1)`, so the _relative_ error grows like
-//! `kappa`, and the result is the exact inverse of the given `r` only to that extent. A
-//! complement form taking `1 - r`, the way `inv_langevin_1m` does for `p = 3`, is the
-//! remedy and is not built.
+//! `kappa`, and the result is the exact inverse of the given `r` only to that extent. The
+//! complement form `inv_bessel_i_ratio_1m_impl` takes `1 - r`, the way `inv_langevin_1m`
+//! does for `p = 3`, and is well conditioned there.
 
 use thermite::{
     element::FloatElement,
@@ -58,9 +59,9 @@ use thermite::{
 };
 
 use super::ik_real::cf1_i_ratio;
-use crate::specialized::generic::ndtr::residual_tolerance;
 use crate::BesselOrder;
 use crate::specialized::SpecializedSpecialMath;
+use crate::specialized::generic::ndtr::residual_tolerance;
 
 /// `A' = 1 - A^2 - (2 nu - 1) A / x` from `A` itself.
 #[inline(always)]

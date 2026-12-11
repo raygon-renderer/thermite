@@ -48,7 +48,7 @@ use crate::tables::factorial::Factorials;
 /// # Current limits (deliberate, documented rather than patched)
 ///
 /// * **Reflection stops at `n = 20`**, the cot-pi table's reach (Boost tabulates the
-///   same range, with its runtime coefficient recurrence past it queued work). Negative
+///   same range, and porting its runtime coefficient recurrence past it is queued work). Negative
 ///   arguments at `n > 20` return NaN. The positive axis is unaffected.
 /// * **Direct powers bound the domain.** `x^(n+1)` is formed directly at arguments up
 ///   to `max(x, N)`, so lanes where `(n+1) log10(max(x, N))` exceeds the format's
@@ -78,7 +78,7 @@ where
     let reflect = x0.cmp_le(V::ZERO);
     let sign_neg = (n - 1) & 1 == 1;
 
-    // Every order-dependent coefficient is exact integer scalar math lifted into E
+    // Every order-dependent coefficient is exact integer scalar math promoted into E
     // without casts (`from_int`/`from_ratio` are exact-or-panic, and stay exact here:
     // the largest integer formed is bounded by the factorial table's reach, well under
     // 2^24), or a correctly rounded factorial from the generated table. No f64

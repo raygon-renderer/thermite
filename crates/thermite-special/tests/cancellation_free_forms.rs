@@ -64,9 +64,8 @@ fn lbeta_covers_the_range_beta_cannot() {
     let direct_f32 = F::splat(200.0).beta(F::splat(200.0)).extract::<0>();
     assert_eq!(direct_f32, 0.0, "precondition: f32 beta is expected to underflow here");
 
-    // On the default policy. This originally had to run at `Best` because the f32
-    // `lgamma` below that tier was wrong for arguments this large, the defect this test
-    // first tripped over. See `tests/lgamma_large_argument.rs`.
+    // On the default policy, which relies on f32 `lgamma` below `Best` being right for
+    // arguments this large. See `tests/lgamma_large_argument.rs`.
     let log_f32 = F::splat(200.0).lbeta(F::splat(200.0)).extract::<0>();
     close("lbeta f32", log_f32 as f64, -278.64189378441853349, 1e-4);
 }

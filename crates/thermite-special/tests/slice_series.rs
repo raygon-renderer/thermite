@@ -13,7 +13,7 @@
 //!   `from_ratio` calls that become literals only if the loop unrolls, so merging them
 //!   would put a division or a square root per step behind an `assume`, with no test able
 //!   to see the loss. Until that is measured they stay split, and for them the bit-for-bit
-//!   assertion is load-bearing: duplicated code drifts, and anything less than equality
+//!   assertion is critical: duplicated code drifts, and anything less than equality
 //!   means one of the two was edited alone.
 
 use thermite::math::policy::policies::{Performance, Precision};

@@ -17,18 +17,18 @@
 //!
 //! # Why Chebyshev below and Horner above
 //!
-//! Measurement, not symmetry. The small-argument fit in the monomial basis has an
+//! The choice was measured. The small-argument fit in the monomial basis has an
 //! error amplification (`sum |c_k| |w|^k / |f|`) of 3482 at this crossover, and
 //! 1.26e5 if the crossover moves to 3. The same fit in the Chebyshev basis summed
 //! by Clenshaw sits at 5.8 and 7.0. Monomial Horner would cap the f64 kernel at
 //! about 4e-13. Clenshaw costs two operations per term against Horner's one and
-//! buys three orders of magnitude, which is also what lets the crossover sit far
+//! gains three orders of magnitude, which is also what lets the crossover sit far
 //! enough out for the auxiliaries to be well conditioned. Their own amplification
 //! is 1.02 there, so they keep Horner.
 //!
 //! # The phase
 //!
-//! `t = pi x^2 / 2` computed as `x*x*0.5` is worthless long before the function is:
+//! `t = pi x^2 / 2` computed as `x*x*0.5` loses its accuracy long before the function does:
 //! measured against a 45-digit oracle, `sin(pi*(x*x*0.5))` in binary64 is 5.2e-13
 //! off at `x = 123`, 9.8e-11 at 1234, **5.3e-6 at 98765**, and returns the wrong
 //! sign by `x ~ 1e9`. Since `C` and `S` are `1/2` plus a term of size `1/(pi x)`,
@@ -38,9 +38,9 @@
 //! splits as `p + e` with `e` always representable, halving is exact, and each half
 //! reduces mod 2 exactly by Sterbenz. Both halves must be reduced _before_ being
 //! added. `|e/2|` reaches `ulp(x^2)/4`, which is 32 at `x = 1e9`, and adding that
-//! to an already-reduced `p/2` rounds the latter's low bits straight off. Measured
+//! to an already-reduced `p/2` rounds off the latter's low bits. Measured
 //! 2.80 ulp (`C`) and 2.64 (`S`) in f64 over `x` from 1e-4 to 1e15, and 2.14 / 3.40
-//! in f32 out to 1e7. The naive phase alone is worth thousands of ulp there.
+//! in f32 out to 1e7. The naive phase alone costs thousands of ulp there.
 //!
 //! Above `x = 1.147e16` (f64) / `2.136e7` (f32) the correction has fallen under
 //! half an ulp of `1/2` and both functions are exactly `1/2`. Below that `x^2`
@@ -81,16 +81,21 @@ where
         return rem2(p * V::HALF);
     }
 
-    // `mul_sub`, deliberately, not `mul_sube`. The residual has to be EXACT: it is
-    // multiplied by nothing and added to a quantity of size 1, so any error in it is
-    // an error in the phase, and only a fused (or correctly-rounded emulated)
-    // multiply-add produces it. On a backend with hardware FMA the two spellings emit
-    // the same instruction. On one without, this is the one place in the kernel that
-    // pays for the emulation, which buys the entire large-argument accuracy claim.
-    // A Veltkamp split would be the same result in about eight ordinary operations,
-    // but needs a per-format splitting constant, and the emulation is already
-    // correctly rounded here.
-    let e = x.mul_sub(x, p);
+    // The residual has to be EXACT: it is multiplied by nothing and added to a
+    // quantity of size 1, so any error in it is an error in the phase. `two_square`
+    // is that residual on every real vector type: one fused instruction with a
+    // hardware FMA, Dekker's split (about eight ordinary operations) without one,
+    // where the correctly-rounded emulated `mul_sub` on non-FMA backends is ~27x a
+    // multiply. A composite (`Dual`, `Complex`) has no bits to split and
+    // keeps the emulated form, which is exact there too.
+    let words = thermite::with_bits!([x]: [V; 1] as fn(v: [W; _]) -> [V; 2] {
+        let (p, e) = v[0].two_square();
+        [W::cast_into(p), W::cast_into(e)]
+    });
+    let (p, e) = match words {
+        Some([p, e]) => (p, e),
+        None => (p, x.mul_sub(x, p)),
+    };
 
     rem2(rem2(p * V::HALF) + rem2(e * V::HALF))
 }
@@ -132,8 +137,8 @@ where
     // f = P(u) r x = P(u)/(pi x) and g = Q(u) u x = Q(u)/(pi^2 x^3).
     let r = V::FRAC_1_PI.approx_div_p::<P>(q);
     let u = r * r;
-    let f = (u.poly_n_p::<P, NP>(aux_p) * r) * ax;
-    let g = (u.poly_n_p::<P, NQ>(aux_q) * u) * ax;
+    let f = (u.poly_p::<P, _>(aux_p) * r) * ax;
+    let g = (u.poly_p::<P, _>(aux_q) * u) * ax;
 
     let (sin_t, cos_t) = phase_half_x2::<P, E, V>(ax).sincos_pi_p::<P>();
 
@@ -147,8 +152,8 @@ where
         s = is_small.select(ss, s);
     }
 
-    // Past the cutoff `f` and `g` have fallen under half an ulp of 1/2. Naming it is
-    // a shortcut and also what keeps the infinities right, since `q` is
+    // Past the cutoff `f` and `g` have fallen under half an ulp of 1/2. Selecting 1/2 there
+    // is a shortcut, and also keeps the infinities right, since `q` is
     // +inf there and the auxiliary branch would otherwise take the trig of a NaN.
     let done = ax.cmp_gt(V::splat(cutoff));
     c = done.select(V::HALF, c);

@@ -23,6 +23,9 @@
 use thermite::prelude::*;
 use thermite_special::SpecialMath;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -217,14 +220,13 @@ fn values_at_the_origin_match_the_closed_form() {
 
 #[test]
 fn lanes_carrying_different_arguments_stay_independent() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
-    let xs = [XS[0], XS[3], XS[6], XS[8]];
+    // Lane `i` takes case `i % 4`.
+    let cases = [XS[0], XS[3], XS[6], XS[8]];
     macro_rules! check {
         ($n:literal) => {{
-            let got = D4::new(xs).hermite_n::<$n>();
-            for (lane, &x) in xs.iter().enumerate() {
+            let got = spread::<W>(&cases).hermite_n::<$n>();
+            for lane in 0..W::LANES {
+                let x = cases[lane % 4];
                 let want = D::splat(x).hermite_n::<$n>().extract::<0>();
                 assert_eq!(got.as_slice()[lane], want, "H_{} lane {lane} at x={x}", $n);
             }

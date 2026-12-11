@@ -11,6 +11,9 @@
 use thermite::prelude::*;
 use thermite_special::SpecialMath;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -118,18 +121,16 @@ fn edges() {
 
 #[test]
 fn lanes_stay_independent() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
     // Mixed small and large k in one vector must equal the per-lane scalars, which each
-    // take a uniform branch.
+    // take a uniform branch. Lane `i` takes case `i % 4`.
     let ks = [2.0, 8.5, 9.0, 100.0];
     let ls = [1.5, 8.0, 12.0, 90.0];
-    let got = D4::new(ks).poisson_pmf(D4::new(ls));
-    for lane in 0..4 {
+    let got = spread::<W>(&ks).poisson_pmf(spread::<W>(&ls));
+    for lane in 0..W::LANES {
+        let k = lane % 4;
         assert_eq!(
             got.as_slice()[lane],
-            D::splat(ks[lane]).poisson_pmf(D::splat(ls[lane])).extract::<0>(),
+            D::splat(ks[k]).poisson_pmf(D::splat(ls[k])).extract::<0>(),
             "lane {lane}"
         );
     }

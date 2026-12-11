@@ -16,11 +16,11 @@
 //! amplitude is `u` itself and they degenerate to `sin u`, `cos u` and `1`. At `k = 1` they
 //! become `tanh u`, `sech u` and `sech u`.
 //!
-//! They are returned together because they are a closed system, not merely because it is
-//! cheaper: differentiating any one of them produces a product of the other two
+//! They are returned together because they form a closed system, as well as for cost:
+//! differentiating any one of them produces a product of the other two
 //! (`$\mathrm{sn}' = \mathrm{cn}\,\mathrm{dn}$`,
 //! `$\mathrm{cn}' = -\mathrm{sn}\,\mathrm{dn}$`,
-//! `$\mathrm{dn}' = -k^2\mathrm{sn}\,\mathrm{cn}$`), exactly the way `sin` and `cos` close
+//! `$\mathrm{dn}' = -k^2\mathrm{sn}\,\mathrm{cn}$`), the way `sin` and `cos` close
 //! under differentiation. The other nine Jacobi functions in Glaisher's notation (`ns`,
 //! `nc`, `nd`, `sc`, `sd`, `cs`, `cd`, `ds`, `dc`) are reciprocals and ratios of these
 //! three, so a caller holding the triple holds all twelve.
@@ -33,17 +33,17 @@
 //!
 //! - The textbook descent (A&S 16.4, and Boost's `jacobi_elliptic`) carries an _angle_
 //!   back up, `$\varphi_{n-1} = \tfrac12(\varphi_n + \arcsin(\tfrac{c_n}{a_n}\sin\varphi_n))$`.
-//!   That is one `sin` and one `asin` per level, on a ladder several levels deep, the
-//!   worst possible shape for a vector unit, where every lane pays for both.
+//!   That is one `sin` and one `asin` per level, on a ladder several levels deep, a poor
+//!   shape for a vector unit, where every lane pays for both.
 //! - Bulirsch carries the _tangent_ of the angle instead. The half-angle step becomes
 //!   rational, so the entire climb is multiplies and divides, and the whole function needs
 //!   exactly **one `sin_cos`**, at the bottom of the ladder where the modulus is zero and
 //!   the amplitude is just the argument.
 //!
 //! Measured against mpmath at 40 digits over `k` in `[0, 1)` and `|u| <= 8`, worst absolute
-//! error 8.3 eps for `sn`, 4.1 for `cn`, 3.8 for `dn`. Absolute is the honest metric here:
-//! all three are bounded by 1 and all three have zeros, so relative error at a zero is
-//! governed by how well the zero's location is known, exactly as for `sin`.
+//! error 8.3 eps for `sn`, 4.1 for `cn`, 3.8 for `dn`. Absolute error is the right metric
+//! here: all three are bounded by 1 and all three have zeros, so relative error at a zero is
+//! governed by how well the zero's location is known, as for `sin`.
 //!
 //! Accuracy degrades with `|u|` the way `sin`'s does and for the same reason: the one
 //! trig call takes `u` scaled by the AGM limit, so a large `|u|` is a large argument to
@@ -95,7 +95,7 @@ where
 
     // The AGM ladder on (a, b) = (1, k'), recording both sequences: the climb needs every
     // rung, and `b` cannot be recovered from `a` alone (b_i = 2 a_{i+1} - a_i loses all of
-    // b_0's digits when k' is small, which is exactly the case that needs the depth).
+    // b_0's digits when k' is small, which is the case that needs the depth).
     let mut asq = [V::ZERO; NMAX];
     let mut bsq = [V::ZERO; NMAX];
 
@@ -105,7 +105,7 @@ where
 
     // Same threshold and same pre-update gap test as `agm_complete_ke`: the limit sits near
     // the midpoint of the pair, so the gap going _into_ a rung is what bounds the error
-    // coming out of it. See the load-bearing note on that function.
+    // coming out of it. See the note in that function.
     let thresh = V::SQRT_EPSILON;
     let mut depth = NMAX - 1;
     for i in 0..NMAX {

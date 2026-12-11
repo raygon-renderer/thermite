@@ -5,17 +5,17 @@
 //! # Forward
 //!
 //! `coth(x)` and `1/x` both grow like `1/x` while their difference is only `x/3`, so
-//! the direct form loses relative accuracy as `3u/x^2`. That is not a corner case, at
-//! `x = 0.1` it is already 300 ulp. Below the crossover `X0 = 2` the function is therefore an odd
-//! polynomial `x * p(x^2)` (minimax, fitted to `L(x)/x`), and above it
+//! the direct form loses relative accuracy as `3u/x^2`, which at `x = 0.1` is already
+//! 300 ulp. Below the crossover `X0 = 2` the function is therefore an odd polynomial
+//! `x * p(x^2)` (minimax, fitted to `L(x)/x`), and above it
 //!
 //! ```math
 //! L(x) = 1 - \frac{1}{x} + \frac{2q}{1 - q}, \qquad q = e^{-2x}
 //! ```
 //!
 //! which is `1 - small` and cancels nothing. `q` rather than `expm1(2x)` because it
-//! never overflows (`q -> 0` is the correct limit and `L(inf) = 1` falls out), and it
-//! also gives the derivative for free: `csch^2(x) = 4q/(1-q)^2`.
+//! never overflows (`q -> 0` is the correct limit, so `L(inf) = 1` needs no special case),
+//! and it also gives the derivative with no extra transcendental: `csch^2(x) = 4q/(1-q)^2`.
 //!
 //! # Inverse
 //!
@@ -28,12 +28,12 @@
 //!
 //! The seed is then polished with one step. f32 takes Newton, `x <- x - f/f'` for
 //! `f = L(x) - y`: the error squares with constant ~1, so the `8e-5` seed lands at
-//! `~6e-9`, past f32. f64 takes Halley, `x <- x - 2ff'/(2f'^2 - ff'')`: `L''` is
-//! nearly free on both branches (`2 csch^2 coth - 2/x^3` from the same `q`, and the
+//! `~6e-9`, past f32. f64 takes Halley, `x <- x - 2ff'/(2f'^2 - ff'')`: `L''` costs
+//! little on both branches (`2 csch^2 coth - 2/x^3` from the same `q`, and the
 //! differentiated identity below 2), the step still has one division, and the error
 //! cubes with constant `f'''/(6f') - (f''/(2f'))^2` at most ~0.07 (small `y`) and
 //! ~2e-4 at the tail crossover. So f64's `1.1e-6` seed (deg 8 rather than f32's deg 4
-//! exactly for this) reaches full precision in one step where Newton needed two, i.e.
+//! for this reason) reaches full precision in one step where Newton needed two, i.e.
 //! a second exp and division. `L` is monotone and concave on `x > 0`, so from any
 //! positive seed either iteration is safe without safeguards.
 //!
@@ -44,7 +44,7 @@
 //!
 //! `L^-1` itself is ill-conditioned near 1 (a relative error `u` in `y` moves the
 //! result by `u/(1-y)`), so callers with `1 - y` in hand should compute it exactly
-//! before rounding, exactly as they would for `acos` near 1.
+//! before rounding, as they would for `acos` near 1.
 
 use thermite::{
     element::{FloatElement, FloatElementWithBits},
@@ -71,7 +71,7 @@ const Y1_DEN: thermite::LargeInt = 100;
 
 /// Refinement steps for a given precision policy. One step (Newton from f32's ~8e-5
 /// seed, Halley from f64's ~1e-6 seed, see the module docs) reaches the type's full
-/// precision. `Reference` takes a second for good measure, `Worst` ships the seed.
+/// precision. `Reference` takes a second step as margin, and `Worst` returns the seed.
 #[inline(always)]
 pub const fn refine_steps(precision: PrecisionPolicy) -> usize {
     match precision {
@@ -161,8 +161,8 @@ where
     let ax = x.abs();
     let is_small = ax.cmp_le(V::splat(<E as FloatElement>::ConstInt::<X0_NUM>::VALUE));
 
-    // Odd polynomial on the signed input, so the sign rides along for free.
-    let p = (x * x).poly_n_p::<P, _>(small);
+    // Odd polynomial on the signed input, so the sign needs no fixup.
+    let p = (x * x).poly_p::<P, _>(small);
     let l_small = x * p;
     // 1 - L*(L + 2/x) with L = x p: 2L/x = 2p, no division needed, as -L*L + (1 - 2p).
     let mut dl = l_small.nmul_adde(l_small, p.nmul_adde(V::TWO, V::ONE));
@@ -199,14 +199,15 @@ where
 
 /// `L^-1(y)` (or, with `ONE_MINUS`, `L^-1(1 - t)` from `t` directly): seed plus
 /// [`refine_steps`] of Newton (`HALLEY = false`) or Halley, see the module docs. Halley's
-/// `L''` costs a reciprocal and a few FMAs on top of Newton, which buys f64 a whole
-/// second step. f32 is already done after one Newton and would only pay.
+/// `L''` costs a reciprocal and a few FMAs on top of Newton, which saves f64 a second
+/// step. f32 already reaches full precision after one Newton step, so Halley would only
+/// add cost there.
 ///
 /// The complement is a re-entry point, not a second implementation: the kernel already
 /// works in `t = 1 - y` (the tail seed is `1/t`, the large-branch residual consumes `t`),
 /// so `ONE_MINUS` only changes where `t` comes from, exact from the caller instead of
-/// rounded from `y`. That is the whole difference between a result conditioned by
-/// `1/(1-y)` and one accurate to `u` at any sharpness.
+/// rounded from `y`. That exact `t` makes the result accurate to `u` at any sharpness,
+/// rather than conditioned by `1/(1-y)`.
 #[inline(always)]
 pub fn inv_langevin<P, E, V, const NF: usize, const NI: usize, const HALLEY: bool, const ONE_MINUS: bool>(
     input: V,
@@ -236,7 +237,7 @@ where
 
     let use_tail = y.cmp_ge(V::splat(<E as FloatElement>::ConstRatio::<Y1_NUM, Y1_DEN>::VALUE));
     let s = y * y;
-    let num = use_tail.select(opy, y * s.poly_n_p::<P, _>(seed_poly));
+    let num = use_tail.select(opy, y * s.poly_p::<P, _>(seed_poly));
     let mut x = num * inv;
 
     let x0 = V::splat(<E as FloatElement>::ConstInt::<X0_NUM>::VALUE);
@@ -251,7 +252,7 @@ where
         // differentiating that identity: L'' = -2 L L' - 2 (L' - p)/x. It cancels near
         // 0 (L'' ~ -2x/15), which Halley's correction term does not mind. The clamp
         // only keeps x = 0 (y = 0, whose step is exactly zero anyway) finite.
-        let p = (x * x).poly_n_p::<P, _>(small);
+        let p = (x * x).poly_p::<P, _>(small);
         let l = x * p;
         let mut r = l - y;
         let mut dl = l.nmul_adde(l, p.nmul_adde(V::TWO, V::ONE));
@@ -289,8 +290,8 @@ where
 
     // y = 1 (t = 0) is the pole (the seed already gives +inf there, but a step on it is
     // 0/0), and y > 1 (t < 0) is out of the domain. In complement mode these are read off
-    // `t` itself: a `t` below u/2 rounds `1 - t` to exactly 1, and is a perfectly good
-    // finite input. The negative branch (t > 1) went through the rounded `1 - |y|`, so
+    // `t` itself: a `t` below u/2 rounds `1 - t` to exactly 1, but is a valid finite
+    // input. The negative branch (t > 1) went through the rounded `1 - |y|`, so
     // its pole (t = 2) is read off `y` as before.
     let (at_pole, out_of_domain) = if const { ONE_MINUS } {
         let neg = y_in.is_negative();

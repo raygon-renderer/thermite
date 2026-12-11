@@ -31,6 +31,7 @@ cfg-if = "1"
 crunchy = "0.2"
 thermite = { workspace = true }
 paste = "1"
+hexf = "0.2.1"
 libm = { version = "0.2.15", default-features = false, features = ["arch"] }
 
 [dev-dependencies]

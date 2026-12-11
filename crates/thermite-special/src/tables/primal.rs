@@ -1,4 +1,4 @@
-//! Gamma-family coefficient tables lifted into a _primal_ vector type.
+//! Gamma-family coefficient tables promoted into a _primal_ vector type.
 //!
 //! [`gamma`](crate::tables::gamma) holds the coefficients as bare elements. This module hands
 //! them over already splatted into a vector type, selected by that type rather than by

@@ -22,9 +22,9 @@
 //! `$\zeta$` series. The series has **no subtraction of near-equal quantities anywhere**, so it
 //! is uniformly accurate across the range including at `$v = 0$`, where it simply returns zero.
 //!
-//! The alternative was a fitted rational, which would have needed the parked minimax tooling.
-//! Every coefficient here is `$\zeta(k)/k$` computed to 60 digits and rounded once: exact
-//! constants, not an approximation. See [`crate::tables::lgamma1p`].
+//! The alternative is a fitted rational, which needs a minimax fit. Here every coefficient is
+//! `$\zeta(k)/k$` computed to 60 digits and rounded once, so the constants carry no fitting
+//! error. See [`crate::tables::lgamma1p`].
 //!
 //! Both signs come out of one evaluation, because the series splits by parity and Temme wants
 //! `$\pm v$` anyway.
@@ -52,9 +52,9 @@ where
     let w = v * v;
 
     // Even `k` contributes `w * P_even(w)`, odd `k` contributes `v * P_odd(w)`. The sign of
-    // `v` only reaches the odd half, which is the whole point of splitting them.
-    let even = w * w.poly_n_p::<P, NE>(&t.even);
-    let odd = v * w.poly_n_p::<P, NO>(&t.odd);
+    // `v` only reaches the odd half, which is why they are split.
+    let even = w * w.poly_p::<P, _>(&t.even);
+    let odd = v * w.poly_p::<P, _>(&t.odd);
 
     (even + odd, even - odd)
 }
@@ -126,12 +126,11 @@ mod tests {
         }
     }
 
-    /// The property the whole module exists for: `Gamma(1+v) - 1` keeps full **relative**
+    /// The property this module exists for: `Gamma(1+v) - 1` keeps full **relative**
     /// accuracy as `v -> 0`, where `tgamma(1 + v) - 1` has none left.
     ///
     /// At `v = 1e-8` the true value is about `-5.77e-9`, and forming it by subtraction leaves
-    /// roughly 27 bits. The naive route is checked here to be as bad as claimed rather than
-    /// merely asserted to be.
+    /// roughly 27 bits.
     #[test]
     fn tgamma1pm1_survives_where_subtraction_does_not() {
         for &(v, want) in &[

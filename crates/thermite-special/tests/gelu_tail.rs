@@ -2,19 +2,18 @@
 //!
 //! `GELU(x) = 0.5 x (1 + erf(ax/sqrt2))`, and that spelling is a trap: once `erf` rounds
 //! to exactly -1 the sum is `0.5x - 0.5x` and the function returns **+0.0** where the
-//! answer is a small, perfectly representable negative number. float32 crossed that line
-//! at about x = -5 and float64 at about x = -8.3, so `gelu(-6.0f32)` returned zero for
-//! an answer of -5.92e-9.
+//! answer is a small, perfectly representable negative number. float32 crosses that line
+//! at about x = -5 and float64 at about x = -8.3, so that form gives `gelu(-6.0f32)` as
+//! zero for an answer of -5.92e-9.
 //!
 //! The kernels evaluate `0.5 x erfc(-ax/sqrt2)` instead, which is the same value by an
-//! exact identity and has no cancellation anywhere. These probes sit past the old cliff
-//! specifically, because a test written on ordinary arguments cannot see the bug at all -
-//! `gelu` agrees with itself to the last bit above x = -4.
+//! exact identity and has no cancellation anywhere. These probes sit past the `1 + erf`
+//! cliff specifically, because a test written on ordinary arguments cannot see the failure
+//! at all: `gelu` agrees with itself to the last bit above x = -4.
 //!
-//! Found by the Python accuracy harness on the day `gelu` was first
-//! exposed to it. It showed up as `precision` disagreeing with `reference`, and that is
-//! not a coincidence: the `is_reference` arm was already written with `erfc`, so the two
-//! lowerings of the same function had disagreed since the day they were written.
+//! The failure shows up as `precision` disagreeing with `reference` when the two lowerings
+//! of the same function are spelled differently, which is why differential checks between
+//! lowerings are worth running even on functions that look finished.
 #![cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
@@ -34,10 +33,10 @@ type F = Vector<f32>;
 
 /// `(x, gelu(x, 1.0))` from mpmath at `dps = 40`, as `0.5*x*erfc(-x/sqrt(2))`.
 ///
-/// Generated, not typed. A hand-written first draft of this table was wrong in the
-/// seventh digit at nine of the twelve points and failed the kernel that was correct.
+/// Generated, not typed. A hand-written table of these values goes wrong in the seventh
+/// digit and fails a correct kernel.
 ///
-/// Everything below -5 is past the point where the old `1 + erf` form returned zero.
+/// Everything below -5 is past the point where the `1 + erf` form returns zero.
 const REFS: &[(f64, f64)] = &[
     (-12.0, -2.1317785344932148e-32),
     (-9.0, -1.0157295653584566e-18),
@@ -137,10 +136,10 @@ fn gelu_f32_left_tail_is_not_zero() {
     });
 }
 
-/// The specific regression: a finite, representable, NEGATIVE answer where the old form
-/// produced `+0.0`. Checked apart from the tolerance sweep because "not zero, and
-/// negative" is the property that broke, and it holds at every tier including the ones
-/// whose magnitude is only approximate.
+/// The specific regression: a finite, representable, NEGATIVE answer where the `1 + erf`
+/// form produces `+0.0`. Checked apart from the tolerance sweep because "not zero, and
+/// negative" is the property that form breaks, and one that holds at every tier including
+/// the ones whose magnitude is only approximate.
 #[test]
 fn gelu_tail_keeps_its_sign_at_every_tier() {
     for_each_tier!(|P| {
@@ -162,7 +161,7 @@ fn gelu_tail_keeps_its_sign_at_every_tier() {
     });
 }
 
-/// `gelu_d` shares the value path, so it inherits the same bug and the same fix. The
+/// `gelu_d` shares the value path, so it needs the same `erfc` spelling. The
 /// derivative is checked only for being finite and positive in the tail, and its accuracy is
 /// not what this file is about.
 #[test]

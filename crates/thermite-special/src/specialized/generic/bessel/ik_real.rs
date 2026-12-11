@@ -1,13 +1,13 @@
 //! Modified Bessel `$I_\nu$` and `$K_\nu$` at **arbitrary real order**.
 //!
-//! The modified twin of [`bessel_nu`](super::jy_real), and built for the same reason that
-//! one was: Boost's Airy functions reach `$\mathrm{Ai}$` and `$\mathrm{Bi}$` for `$x > 0$`
+//! The modified-Bessel counterpart of [`bessel_nu`](super::jy_real), built for the same
+//! reason: Boost's Airy functions reach `$\mathrm{Ai}$` and `$\mathrm{Bi}$` for `$x > 0$`
 //! through `cyl_bessel_k(1/3, p)` and `cyl_bessel_i(\pm 1/3, p)`, not through `$J$`. Only the
 //! `$x < 0$` branch is `$J_{\pm 1/3}$`, which [`bessel_nu`](super::jy_real) already covers.
 //!
 //! Port target: Boost.Math's `temme_ik`, `CF1_ik` and `CF2_ik`, assembled in its
 //! `bessel_ik`. Modelled first in
-//! `notes/special/tools/model_bessel_ik.py`, which is where the three departures below were
+//! `python/bessel/model_bessel_ik.py`, which is where the three departures below were
 //! measured rather than argued.
 //!
 //! # One body, two arithmetics
@@ -27,36 +27,36 @@
 //!
 //! | `x` | `K` | `I` |
 //! |---|---|---|
-//! | `<= 2` | [`temme_ik`] + upward recurrence | Wronskian, from `K` and [`cf1_i_ratio`] |
-//! | `2 .. max(40, nu^2/3)` | [`cf2_ik`] + upward recurrence | same |
-//! | above that | [`cf2_ik`] + upward recurrence | [`asymptotic_series_g`](super::ik::asymptotic_series_g) |
+//! | `<= 2` | [`temme_ik`] + upward recurrence | Wronskian, from `K` and `cf1_i_ratio` |
+//! | `2 .. max(40, nu^2/3)` | `cf2_ik` + upward recurrence | same |
+//! | above that | `cf2_ik` + upward recurrence | [`asymptotic_series_g`](super::ik::asymptotic_series_g) |
 //!
-//! **Boost's fourth arm is deleted.** It takes an ascending series for `$I$` whenever
+//! **Boost's fourth arm is omitted.** It takes an ascending series for `$I$` whenever
 //! `$x/\nu < 0.25$`. Measured against the continued fraction alone over
 //! orders to 100 and `$x$` to 10 (the whole region where that test can fire), the series is
 //! 0.0 to 2.8 eps and the fraction 0.5 to **5.2 eps**. Both are inside the crate's contract, so
-//! the arm buys nothing a vector packet would not pay for anyway. It also needs a `powf` and a
-//! `tgamma`, and its own prefactor overflows at order 200 where the fraction does not care.
+//! in a vector packet the arm would add cost and no accuracy. It also needs a `powf` and a
+//! `tgamma`, and its prefactor overflows at order 200, where the fraction is unaffected.
 //!
-//! **`CF2_ik`'s renormalisation is deleted too.** Boost rescales `q`, `prev`, `current` and `C`
+//! **`CF2_ik`'s renormalisation is omitted too.** Boost rescales `q`, `prev`, `current` and `C`
 //! whenever `$q < \varepsilon$`, and its comment says why: "particularly an issue for types
 //! which have many digits precision but a narrow exponent range. A typical example being a
 //! double double type." Measured in binary64 over `$u \in [-1/2, 1/2]$` and `$x$` from 2.001 to
-//! `$10^5$`, with and without: **7.72 eps either way**, identical. It is dead code at this
-//! precision, and a per-lane select if kept.
+//! `$10^5$`, with and without: **7.72 eps either way**. It has no effect at this precision and
+//! would cost a per-lane select.
 //!
 //! # What each arm costs
 //!
-//! `$K$` gets cheaper as `$x$` grows and needs **no asymptotic arm at all**: [`cf2_ik`] takes
+//! `$K$` gets cheaper as `$x$` grows and needs **no asymptotic arm at all**: `cf2_ik` takes
 //! 9 iterations at `$x = 100$` and **2 at `$x = 10^8$`**, at 1 eps throughout. `$I$` is the
-//! opposite: [`cf1_i_ratio`] grows like `$\sqrt{x}$` (39 iterations at 40, 428 at 5000, and
-//! simply fails to converge by `$x = 10^6$`), which is what the asymptotic handover is for.
+//! opposite: `cf1_i_ratio` grows like `$\sqrt{x}$` (39 iterations at 40, 428 at 5000, and
+//! fails to converge by `$x = 10^6$`), which is what the asymptotic handover is for.
 //! Boost's own comment calls that growth `$O(x)$`. Measured here it is `$O(\sqrt{x})$`.
 //!
 //! # Scaling
 //!
 //! Everything is carried in the crate's `SCALED` convention, `$(e^{-x}I_\nu,\; e^{x}K_\nu)$`,
-//! because that is the form the algorithm _natively produces_: [`cf2_ik`] has the `$e^{-x}$` as
+//! because that is the form the algorithm _natively produces_: `cf2_ik` has the `$e^{-x}$` as
 //! an explicit factor, and once `$K$` is scaled the Wronskian returns `$I$` **already scaled,
 //! with no exponential anywhere**. The unscaled form is the one paying for a transcendental,
 //! the reverse of the small-`$x$` arm where Temme's series is naturally unscaled.
@@ -79,22 +79,22 @@ use crate::tables::lgamma1p::LogGamma1p;
 /// `$\lvert\nu\rvert \le 1/2$`.
 ///
 /// Temme, _Journal of Computational Physics_ vol 19, 324 (1975). Boost's `temme_ik`.
-/// The structural twin of
+/// Structurally the same as
 /// [`temme_y_nu`](super::jy_real::temme_y_nu): the same `gamma1`/`gamma2` limits, the same
 /// `coef` chain, the same paired-Additive shape through
-/// [`sum_pair`](thermite::math::algorithms::sum_pair), combined differently and with the
+/// [`sum_pair`], combined differently and with the
 /// `coef` multiplier positive rather than negative, since `$I$`/`$K$` do not oscillate.
 ///
 /// # Two of the four limits are shipped functions, not guards
 ///
 /// `$c = \sin(\pi\nu)/(\pi\nu)$` is exactly [`sinc_pi`](thermite::math::TranscendentalMath::sinc_pi)
-/// and `$d = \sinh\sigma/\sigma$` is exactly [`sinhc`](thermite::math::RealMath::sinhc), so
+/// and `$d = \sinh\sigma/\sigma$` is exactly [`sinhc`](thermite::math::TranscendentalMath::sinhc), so
 /// neither needs the `$0/0$` select Boost writes for it. Only `gamma1` keeps one, and its
 /// limit is `$-\gamma$`.
 ///
 /// # Precondition
 ///
-/// `$\lvert\nu\rvert \le 1/2$` is not a suggestion. The series is built around
+/// `$\lvert\nu\rvert \le 1/2$` is required, because the series is built around
 /// `$\Gamma(1\pm\nu)$` near one. The caller reduces the order and walks `$K$` up, which is
 /// stable because `$K$` is the dominant solution.
 #[inline(always)]
@@ -130,10 +130,10 @@ where
 
     // Everything on the argument is `C`. `(z/2)^nu` with a real exponent.
     //
-    // The real coefficients that multiply a `C` inside an FMA are lifted with
+    // The real coefficients that multiply a `C` inside an FMA are promoted with
     // `from_primal` rather than written as `C * R`: on the real line `from_primal` is the
-    // identity and the FMA fuses exactly as it did before this body was shared, so the
-    // real instantiation is bit-identical to the pre-generic kernel.
+    // identity and the FMA fuses exactly as in a real-only kernel, so the real
+    // instantiation is bit-identical to one.
     let log_half_z = (z * C::HALF).ln_p::<P>();
     let b = (z * C::HALF).powf_p::<P>(C::from_primal(nu));
     let sigma = -(log_half_z * nu);
@@ -183,10 +183,9 @@ where
 ///
 /// The same continued fraction as [`cf1_j_ratio`](super::jy_real) with `$a_j = +1$` instead
 /// of `$-1$`, and **no sign chain**: every convergent is positive because `$I_\nu$` does not
-/// oscillate. That is one fewer piece of state than the oscillating twin needs, and is why
-/// the magnitude here arrives without a separate parity to carry.
+/// oscillate, so there is no parity state to carry.
 ///
-/// # Converged lanes freeze, and `needed` is not an optimization
+/// # Converged lanes freeze, and `needed` bounds the trip count
 ///
 /// The running value is built by multiplication at the noise floor, so extra steps past
 /// convergence walk a lane off its answer, the strict form of the freeze rule in
@@ -195,7 +194,7 @@ where
 /// 39 iterations at `$x = 40$`, 428 at 5000, and no convergence at all by `$10^6$`.
 ///
 /// The `tiny` sentinel is `sqrt(MIN_POSITIVE)`, which survives being squared by a complex
-/// reciprocal, and `MIN_POSITIVE` itself would not.
+/// reciprocal. `MIN_POSITIVE` itself would underflow.
 #[inline(always)]
 pub(crate) fn cf1_i_ratio<P, E, R, C>(nu: R, z: C, needed: C::Mask) -> C
 where
@@ -254,7 +253,7 @@ where
 /// Thompson and Barnett's `$z_1/z_0 = U(\nu+3/2,\,2\nu+1,\,2x)/U(\nu+1/2,\,2\nu+1,\,2x)$`
 /// (_Computer Physics Communications_ vol 47, 245). Boost's `CF2_ik`.
 ///
-/// Unlike the oscillating twin's [`cf2_pq`](super::jy_real), this is **entirely real
+/// Unlike [`cf2_pq`](super::jy_real) for `J`/`Y`, this is **entirely real
 /// arithmetic** on the real line: no complex Lentz, no six accumulators. It carries a
 /// fraction `f` and a series `S` side by side, and the series is the slower of the two to
 /// converge, so `S` sets the stopping test.
@@ -262,9 +261,9 @@ where
 /// # The scaled form is the native one
 ///
 /// Boost writes `$K_\nu = \sqrt{\pi/2x}\;e^{-x}/S$`, with the exponential as an explicit
-/// factor rather than something the algorithm computes. Dropping it gives `$e^{x}K_\nu$` for
-/// free, which is the crate's `SCALED` convention, which is why nothing in this file's large-
-/// `$x$` path evaluates an exponential at all.
+/// factor rather than something the algorithm computes. Dropping it gives `$e^{x}K_\nu$`
+/// directly, which is the crate's `SCALED` convention. As a result nothing in this file's
+/// large-`$x$` path evaluates an exponential.
 ///
 /// # Cost falls with `x`
 ///
@@ -311,7 +310,7 @@ where
     while i < P::POLICY.max_iterations {
         C::_loop_hint();
 
-        a -= (kf - R::ONE) * R::TWO;
+        a -= kf.mul_sube(R::TWO, R::TWO);
         b += C::TWO;
 
         d = C::ONE / d.mul_adde(C::from_primal(a), b);
@@ -319,14 +318,24 @@ where
         f = f.add_c(active, delta);
 
         // The `q` recurrence and the series that rides on it. Boost renormalises this trio
-        // when `q` gets small. Measured, that is worth exactly nothing in binary64, see the
-        // module docs.
+        // when `q` gets small. Measured, that has no effect in binary64 (see the module
+        // docs).
         let q = (prev - (b - C::TWO) * current) / a;
         prev = current;
         current = q;
         cc *= -a / kf;
         qq = q.mul_adde(C::from_primal(cc), qq);
-        s = qq.mul_adde(delta, s);
+        // Masked, for the same reason `f` is: the loop runs until the LAST lane converges, and
+        // `cc` grows factorially (`a ~ -2k^2`), so a lane that finished at iteration 2 would
+        // otherwise keep folding `inf * 0` into its own `s`. In f32 `cc` overflows within a few
+        // dozen iterations while a large-`z` lane's `delta` has already underflowed to a hard
+        // zero, and the resulting NaN would reach `kv = sqrt(pi/2z) / s` below.
+        //
+        // `_m` and not `_c`: the merge variant keeps `src`, and `s` is the accumulator that has
+        // to survive. `_c` would keep `self`, which is `qq`. Written this way the FMA is kept
+        // as well: one merge-masked instruction where the ISA has one, and an FMA plus a
+        // blend where it does not, against the multiply-add-blend a masked add would cost.
+        s = qq.mul_adde_m(s, active, delta, s);
 
         active &= (qq * delta).abs().cmp_gt(s.abs() * tol);
         if active.none() {
@@ -351,7 +360,7 @@ where
 /// to a halved exponential. It comes from the `BesselI` table so that both asymptotic paths in
 /// the crate use one constant.
 ///
-/// # Order reduction, unlike the oscillating twin
+/// # Order reduction, unlike `bessel_jy_real`
 ///
 /// `bessel_jy_real` reduces the order only in its small-`x`
 /// region, because Steed and the Hankel expansion take `$\nu$` directly. Here **both** `$K$`
@@ -360,7 +369,7 @@ where
 /// direction and costs exactly `$n$` steps with no trip count and no `$x$` dependence, the
 /// same shape the integer-order `$K$` kernel ships.
 ///
-/// # `I` comes out of the Wronskian, which is the whole trick
+/// # `I` comes from the Wronskian
 ///
 /// `$I_\nu K_{\nu+1} + I_{\nu+1}K_\nu = 1/x$` with `$f = I_{\nu+1}/I_\nu$` from
 /// `cf1_i_ratio` gives `$I_\nu = (1/x)/(K_\nu f + K_{\nu+1})$`. Both `$K$` values are already
@@ -373,8 +382,8 @@ where
 /// `$K_{-\nu} = K_\nu$` at every order, so `$K$` needs nothing. `$I$` does:
 /// `$I_{-\nu} = I_\nu + \tfrac{2}{\pi}\sin(\nu\pi)K_\nu$`, which in the scaled domain picks up
 /// an `$e^{-2x}$` because the two families are scaled in opposite directions. That factor is a
-/// second exponential and **must not** be recovered from an `expm1` already in hand, see the
-/// measured account on `bessel_ik_half`.
+/// second exponential and **must not** be recovered from an `expm1` already in hand (see the
+/// measurements on `bessel_ik_half`).
 ///
 /// # Off the domain
 ///
@@ -461,9 +470,9 @@ where
     // `cf1_i_ratio` runs 39 at the crossover and 428 by `x = 5000`. A caller wanting only `K`
     // (`Ai` on the positive axis) skips it explicitly rather than trusting dead-code
     // elimination of an unused loop, the distinction Boost's `need_i` / `need_k` flags make.
-    let i_a = match const { NEED_I } {
+    let i_a = thermite::const_match! { NEED_I;
         false => C::ZERO,
-        true => {
+        _ => {
             let third: R = const_splat!(ratio <E>: 1 / 3);
             let thresh = (a * a * third).max(const_splat!(int <E>: 40));
             let use_asym = C::beyond(z, thresh);
@@ -501,19 +510,17 @@ where
         }
     };
 
-    let (i_out, k_out) = match const { SCALED } {
-        true => (i_a, k_a),
-        false => {
-            let i_out = match const { NEED_I } {
-                false => i_a,
-                true => {
-                    let far = C::exp_far(z, R::splat(far_threshold));
-                    super::ik::unscale_i_pair_masked::<P, C>(i_a, i_a, z, far).0
-                }
-            };
+    let (i_out, k_out) = if const { SCALED } {
+        (i_a, k_a)
+    } else {
+        let i_out = if const { NEED_I } {
+            let far = C::exp_far(z, R::splat(far_threshold));
+            super::ik::unscale_i_pair_masked::<P, C>(i_a, i_a, z, far).0
+        } else {
+            i_a
+        };
 
-            (i_out, k_a * (-z).exp_p::<P>())
-        }
+        (i_out, k_a * (-z).exp_p::<P>())
     };
 
     // Off the domain and not at the origin: undefined, as for the integer `K`.

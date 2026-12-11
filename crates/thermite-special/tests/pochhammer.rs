@@ -153,11 +153,11 @@ fn empty_product_is_one() {
     }
 }
 
-// Extreme arguments must saturate, never produce NaN. This used to need a guard: shifting
-// both arguments by a shared amount walked `z + m` far past where it needed to go, `(z+m)^9`
-// overflowed, and `exp(huge) * 0` gave NaN. Shifting each argument only as far as it needs
-// makes every product bounded by 18^9, so `exp` saturating is already the right answer and
-// there is nothing to repair. Kept as a regression test on that structure.
+// Extreme arguments must saturate, never produce NaN. Shifting both arguments by a shared
+// amount walks `z + m` far past where it needs to go, `(z+m)^9` overflows, and
+// `exp(huge) * 0` gives NaN. Shifting each argument only as far as it needs makes every
+// product bounded by 18^9, so `exp` saturating is already the right answer and there is
+// nothing to repair. A regression test on that structure.
 #[test]
 fn extreme_arguments_saturate_instead_of_producing_nan() {
     for &(z, m) in &[

@@ -11,9 +11,9 @@ use thermite::{
 /// The two halves of `$\psi_0(x) = \pi^{-1/4} e^{-x^2/2}$`, as `(f, g)` with
 /// `f = e^{-x^2/4}` and `g = pi^{-1/4} f`, so `psi_0 = g * f`.
 ///
-/// Splitting the Gaussian in half is what buys the Hermite functions their range. Run
-/// naively from `psi_0`, the recurrence carries `psi_k` values that are `O(1)` at most,
-/// but the *seed* underflows once `x^2/2` passes the exponent range (about 87 in
+/// Splitting the Gaussian in half extends the Hermite functions' range. Run directly
+/// from `psi_0`, the recurrence carries `psi_k` values that are `O(1)` at most,
+/// but the _seed_ underflows once `x^2/2` passes the exponent range (about 87 in
 /// binary32, 708 in binary64), and past a turning point `$x \approx \sqrt{2n+1}$` the true
 /// `psi_n(x)` there is `O(1)`, so degrees above roughly 87 / 708 return zero where they
 /// should not. Seeding with `g = pi^{-1/4} f` instead carries `psi_k / f`, which grows only
@@ -22,20 +22,20 @@ use thermite::{
 /// every degree for `|x|` under about 18.7 (binary32) or 53 (binary64), which covers every
 /// degree up to about 175 / 1400 everywhere on the line.
 ///
-/// `x^2` is the whole error budget for a Gaussian: an absolute error `d` in the exponent
+/// `x^2` sets the error of a Gaussian: an absolute error `d` in the exponent
 /// is a relative error `d` in the value, and rounding `x*x` costs `x^2 eps`. Under a
-/// `Best`-or-better policy on true-FMA hardware the residual of the square is recovered
-/// exactly and applied to first order, taking the seed from `O(x^2 eps)` to `O(eps)`. As
-/// in `compound`, no correction is attempted without a fused multiply-add: the residual is
-/// only a residual if the product was single-rounded.
+/// `Best`-or-better policy the residual of the square is recovered exactly and applied
+/// to first order, taking the seed from `O(x^2 eps)` to `O(eps)`.
 ///
-/// `EXACT_FMA` says whether the multiply-add is a single rounding. `V::HAS_NATIVE_FMA`
-/// cannot: a `Complex` or `Dual` over a hardware-FMA vector answers `True` while rounding
-/// more than once, so `x.mul_sube(x, q)` on it is the residual of nothing. `ps`/`pd` pass
-/// `true`; the `SpecializedSpecialMath` defaults pass `false`. A composite that knows its
-/// arithmetic is single-rounded may pass `true` from its own override.
+/// On a real vector type the residual comes from `two_square` through `with_bits!`:
+/// exact with or without a hardware FMA. `with_bits!` is `None` on a composite, whose
+/// component-wise arithmetic has no single residual. There `COMPOSITE_FMA` says whether
+/// the composite's _value channel_ is the real computation, so `x.mul_sube(x, q)` on a
+/// hardware-FMA vector is the true residual anyway. `Dual` passes `true` (its value is
+/// bit-for-bit the real one and the derivative is proportional to the value), the
+/// `SpecializedSpecialMath` defaults pass `false`, and `ps`/`pd` never reach the flag.
 #[inline(always)]
-fn seed<P, E, V, const EXACT_FMA: bool>(x: V) -> (V, V)
+fn seed<P, E, V, const COMPOSITE_FMA: bool>(x: V) -> (V, V)
 where
     P: Policy,
     E: FloatElement,
@@ -43,16 +43,33 @@ where
 {
     let neg_quarter = V::splat(<E as FloatElement>::ConstRatio::<{ -1 }, 4>::VALUE);
 
-    let q = x * x;
-    let mut f = (q * neg_quarter).exp_p::<P>();
+    // e^{-(q + q_lo)/4} = f * (1 - q_lo/4) to first order, and q_lo/4 is at most an ulp
+    // of q/4 so the second-order term is below working precision. Guarded on a finite
+    // square: past overflow f is already the correct zero and the residual is NaN.
+    let corrected = |q: V, q_lo: V| {
+        let f = (q * neg_quarter).exp_p::<P>();
+        q.is_finite().select((q_lo * neg_quarter).mul_adde(f, f), f)
+    };
 
-    if const { EXACT_FMA && P::POLICY.precision.ge(PrecisionPolicy::Best) && matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
-        // e^{-(q + q_lo)/4} = f * (1 - q_lo/4) to first order, and q_lo/4 is at most an ulp of
-        // q/4 so the second-order term is below working precision. Guarded on a finite
-        // square: past overflow f is already the correct zero and the residual is NaN.
-        let q_lo = x.mul_sube(x, q);
-        f = q.is_finite().select((q_lo * neg_quarter).mul_adde(f, f), f);
+    if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        let words = thermite::with_bits!([x]: [V; 1] as fn(v: [W; _]) -> [V; 2] {
+            let (q, q_lo) = v[0].two_square();
+            [W::cast_into(q), W::cast_into(q_lo)]
+        });
+
+        if let Some([q, q_lo]) = words {
+            let f = corrected(q, q_lo);
+            return (f, V::FRAC_1_SQRT_SQRT_PI * f);
+        }
+
+        if const { COMPOSITE_FMA && matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
+            let q = x * x;
+            let f = corrected(q, x.mul_sube(x, q));
+            return (f, V::FRAC_1_SQRT_SQRT_PI * f);
+        }
     }
+
+    let f = (x * x * neg_quarter).exp_p::<P>();
 
     (f, V::FRAC_1_SQRT_SQRT_PI * f)
 }
@@ -66,18 +83,18 @@ where
 /// ```
 ///
 /// which keeps every intermediate `O(1)`: the polynomial's growth and the Gaussian's decay
-/// cancel *inside* each step instead of being formed separately and multiplied. Both
+/// cancel _inside_ each step instead of being formed separately and multiplied. Both
 /// square roots are literals under the unrolled loop, so the per-step cost is one FMA on
-/// the critical path plus one multiply beside it. See [`seed`] for the range and the
+/// the critical path plus one multiply beside it. See `seed` for the range and the
 /// precision of the Gaussian factor.
 #[inline(always)]
-pub fn hermite_function_n<P, E, V, const N: usize, const EXACT_FMA: bool>(x: V) -> V
+pub fn hermite_function_n<P, E, V, const N: usize, const COMPOSITE_FMA: bool>(x: V) -> V
 where
     P: Policy,
     E: FloatElement,
     V: FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
 {
-    let (f, g0) = seed::<P, E, V, EXACT_FMA>(x);
+    let (f, g0) = seed::<P, E, V, COMPOSITE_FMA>(x);
 
     if const { N == 0 } {
         return g0 * f;
@@ -107,13 +124,13 @@ where
 /// `a_k` and `b_k` are computed per step rather than folded. Both are a correctly rounded
 /// division and square root either way, so the result agrees with the const form to the bit.
 #[inline(always)]
-pub fn hermite_function<P, E, V, const EXACT_FMA: bool>(x: V, n: u32) -> V
+pub fn hermite_function<P, E, V, const COMPOSITE_FMA: bool>(x: V, n: u32) -> V
 where
     P: Policy,
     E: FloatElement,
     V: FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
 {
-    let (f, g0) = seed::<P, E, V, EXACT_FMA>(x);
+    let (f, g0) = seed::<P, E, V, COMPOSITE_FMA>(x);
 
     if n == 0 {
         return g0 * f;
@@ -137,7 +154,7 @@ where
 
 /// Runtime-length form of [`hermite_function_series`].
 ///
-/// A genuine port of the recurrence rather than a fold over the const kernel: a series
+/// A separate implementation of the recurrence rather than a fold over the const kernel: a series
 /// carries `k`-dependent state and does not partition the way the slice reductions in
 /// `thermite` do. Both forms must be edited together.
 ///
@@ -148,7 +165,7 @@ where
 ///
 /// The empty series is `0`, where the const form refuses to compile.
 #[inline(always)]
-pub fn hermite_function_series_slice<P, E, V, const EXACT_FMA: bool>(x: V, coeffs: &[E]) -> V
+pub fn hermite_function_series_slice<P, E, V, const COMPOSITE_FMA: bool>(x: V, coeffs: &[E]) -> V
 where
     P: Policy,
     E: FloatElement,
@@ -160,7 +177,7 @@ where
         return V::ZERO;
     }
 
-    let (f, g0) = seed::<P, E, V, EXACT_FMA>(x);
+    let (f, g0) = seed::<P, E, V, COMPOSITE_FMA>(x);
 
     if n == 1 {
         return (f * V::splat(coeffs[0])) * g0;
@@ -202,7 +219,7 @@ where
 /// S   = pi^{-1/4} f * (f c_0 + sqrt(2) x y_1 - sqrt(1/2) y_2)
 /// ```
 #[inline(always)]
-pub fn hermite_function_series<P, E, V, const N: usize, const EXACT_FMA: bool>(x: V, coeffs: &[E; N]) -> V
+pub fn hermite_function_series<P, E, V, const N: usize, const COMPOSITE_FMA: bool>(x: V, coeffs: &[E; N]) -> V
 where
     P: Policy,
     E: FloatElement,
@@ -212,7 +229,7 @@ where
         assert!(N >= 1, "hermite_function_series: N must be at least 1");
     }
 
-    let (f, g0) = seed::<P, E, V, EXACT_FMA>(x);
+    let (f, g0) = seed::<P, E, V, COMPOSITE_FMA>(x);
 
     // S = c_0 psi_0
     if const { N == 1 } {
@@ -244,7 +261,7 @@ where
         y1 = yk;
     }
 
-    // S = g0 * (sqrt(2) x y_1 + (f c_0 - sqrt(1/2) y_2)); b_1 = -sqrt(1/2) = -1/sqrt(2).
+    // S = g0 * (sqrt(2) x y_1 + (f c_0 - sqrt(1/2) y_2)), with b_1 = -sqrt(1/2) = -1/sqrt(2).
     sqrt2_x.mul_adde(y1, y2.mul_adde(-V::FRAC_1_SQRT_2, f * V::splat(coeffs[0]))) * g0
 }
 

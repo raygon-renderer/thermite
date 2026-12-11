@@ -14,37 +14,15 @@ use thermite::{
     register::FloatElement,
 };
 
-/// Whether a negative Bessel order owes its result a sign flip.
+/// The shared Bessel kernels a downstream arithmetic instantiates for itself.
 ///
-/// The four families reflect differently at negative **integer** order:
-/// `$J_{-n} = (-1)^n J_n$` and `$Y_{-n} = (-1)^n Y_n$`, while `$I_{-n} = I_n$` and
-/// `$K_{-n} = K_n$` outright. Every kernel evaluates at `|N|` (the absolute value cannot live
-/// in a const-generic argument without `generic_const_exprs`), so this is the sign the entry
-/// point still owes, and is `true` only for `J`/`Y` at odd negative orders.
-///
-/// A flip is exact, so it costs no accuracy and the `Reference` tier stays bit-identical.
-#[inline(always)]
-pub(crate) const fn bessel_reflect_negates(n: i32) -> bool {
-    n < 0 && n % 2 != 0
+/// `thermite-complex` runs `bessel_ik_real` in complex arithmetic with its own
+/// [`BesselDetails`], and nothing here is API for anyone else.
+#[doc(hidden)]
+pub mod kernels {
+    pub use crate::specialized::generic::bessel::ik::{asymptotic_series_g, unscale_i_pair_masked};
+    pub use crate::specialized::generic::bessel::ik_real::bessel_ik_real;
 }
-
-/// The per-lane twin of [`bessel_reflect_negates`], for the runtime-order `J`/`Y` entries.
-///
-/// Returns `(|nu|, flip)`: the magnitude to evaluate at, and the lanes owed a negation. The
-/// recurrences only walk upward from order 0, so a negative order has to arrive as its
-/// magnitude and be reflected afterwards.
-///
-/// The parity test stays in the float domain deliberately. `nu` is an exact integer here, so
-/// `nu/2` is either integral or exactly half-integral, and comparing against its own floor
-/// answers "odd?" without casting an integer mask across to the float mask type.
-#[inline(always)]
-pub(crate) fn bessel_reflect_v<V: thermite::vector::FloatVector>(nu: V) -> (V, V::Mask) {
-    let na = nu.abs();
-    let half = na * V::HALF;
-
-    (na, nu.cmp_lt(V::ZERO) & half.cmp_ne(half.floor()))
-}
-
 /// Stamps the spherical Bessel entry points for one element type.
 ///
 /// The four families share two kernels and one derivative formula. What differs per entry is
@@ -84,6 +62,14 @@ macro_rules! impl_sph_bessel_entries {
 
         #[inline(always)]
         fn sph_bessel_j_with_deriv_n<P: Policy, const N: usize>(self) -> (Self, Self) {
+            if const { N == 0 } {
+                // `j_0' = -j_1` outright. The recurrence form `j_{-1} - j_0/x` subtracts two
+                // `1/x` terms to leave `-x/3`, losing `2 log2(1/x)` bits at small `x`.
+                // The value stays the order-0 kernel's, so it matches `sph_bessel_j_n::<0>`.
+                let v = generic::bessel::spherical::sph_jy_impl_n::<P, $e, _, 0>(self).1;
+                let next = generic::bessel::spherical::sph_jy_impl_n::<P, $e, _, 1>(self).1;
+                return (v, Self::ZERO - next);
+            }
             let (prev, v, _, _) = generic::bessel::spherical::sph_jy_impl_n::<P, $e, _, N>(self);
             (v, generic::bessel::spherical::sph_deriv_n::<$e, _, N,false>(self, prev, v))
         }
@@ -96,11 +82,21 @@ macro_rules! impl_sph_bessel_entries {
 
         #[inline(always)]
         fn sph_bessel_i_with_deriv_n<P: Policy, const N: usize, const SCALED: bool>(self) -> (Self, Self) {
-            let (prev, v, _, _) = generic::bessel::spherical::sph_ik_impl_n::<P, $e, _, N,SCALED>(self, $bi0.far_threshold);
-            let d = generic::bessel::spherical::sph_deriv_n::<$e, _, N,false>(self, prev, v);
-            // `d/dx (e^{-x} i_n) = e^{-x}(i_n' - i_n)`: the scaling's own derivative, which
-            // does not cancel.
-            (v, if const { SCALED } { d - v } else { d })
+            let (v, d) = if const { N == 0 } {
+                // `i_0' = i_1` outright, as `j_0' = -j_1`: the recurrence cancels at small `x`.
+                let v = generic::bessel::spherical::sph_ik_impl_n::<P, $e, _, 0,SCALED>(self, $bi0.far_threshold).1;
+                let next = generic::bessel::spherical::sph_ik_impl_n::<P, $e, _, 1,SCALED>(self, $bi0.far_threshold).1;
+                (v, next)
+            } else {
+                let (prev, v, _, _) = generic::bessel::spherical::sph_ik_impl_n::<P, $e, _, N,SCALED>(self, $bi0.far_threshold);
+                (v, generic::bessel::spherical::sph_deriv_n::<$e, _, N,false>(self, prev, v))
+            };
+            // `d/dx (e^{-x} i_n) = e^{-x}(i_n' - i_n)`, where `i_{n-1} - i_n` cancels at large
+            // `x`: the far lanes take the term-by-term form at order `n + 1/2`.
+            (v, if const { SCALED } {
+                let n = N as $e;
+                generic::bessel::ik::scaled_i_deriv_far::<$e, Self>(self, v, d - v, Self::splat(n + 0.5), Self::splat(n + 1.0))
+            } else { d })
         }
 
         #[inline(always)]
@@ -110,7 +106,11 @@ macro_rules! impl_sph_bessel_entries {
             let d = generic::bessel::spherical::sph_deriv_n::<$e, _, N,true>(self, prev, v);
             // At the origin `d + v` is `-inf + inf`, but the derivative of `e^{x} k_n` is still
             // `-inf` there, which `d` already holds.
-            (v, if const { SCALED } { self.is_zero().select(d, d + v) } else { d })
+            (v, if const { SCALED } {
+                let n = N as $e;
+                let d = self.is_zero().select(d, d + v);
+                generic::bessel::ik::scaled_k_deriv_far::<$e, Self>(self, v, d, Self::splat(n + 0.5), Self::splat(n + 1.0))
+            } else { d })
         }
 
         // ---- runtime-order twins, one line each -------------------------------------------
@@ -147,6 +147,12 @@ macro_rules! impl_sph_bessel_entries {
 
         #[inline(always)]
         fn sph_bessel_j_with_deriv<P: Policy>(self, n: u32) -> (Self, Self) {
+            if n == 0 {
+                // As the const form: `j_0' = -j_1`.
+                let v = generic::bessel::spherical::sph_jy_impl::<P, $e, _>(self, 0).1;
+                let next = generic::bessel::spherical::sph_jy_impl::<P, $e, _>(self, 1).1;
+                return (v, Self::ZERO - next);
+            }
             let (prev, v, _, _) = generic::bessel::spherical::sph_jy_impl::<P, $e, _>(self, n);
             (v, generic::bessel::spherical::sph_deriv::<$e, _, false>(self, n, prev, v))
         }
@@ -159,16 +165,30 @@ macro_rules! impl_sph_bessel_entries {
 
         #[inline(always)]
         fn sph_bessel_i_with_deriv<P: Policy, const SCALED: bool>(self, n: u32) -> (Self, Self) {
-            let (prev, v, _, _) = generic::bessel::spherical::sph_ik_impl::<P, $e, _, SCALED>(self, n, $bi0.far_threshold);
-            let d = generic::bessel::spherical::sph_deriv::<$e, _, false>(self, n, prev, v);
-            (v, if const { SCALED } { d - v } else { d })
+            let (v, d) = if n == 0 {
+                // As the const form: `i_0' = i_1`.
+                let v = generic::bessel::spherical::sph_ik_impl::<P, $e, _, SCALED>(self, 0, $bi0.far_threshold).1;
+                let next = generic::bessel::spherical::sph_ik_impl::<P, $e, _, SCALED>(self, 1, $bi0.far_threshold).1;
+                (v, next)
+            } else {
+                let (prev, v, _, _) = generic::bessel::spherical::sph_ik_impl::<P, $e, _, SCALED>(self, n, $bi0.far_threshold);
+                (v, generic::bessel::spherical::sph_deriv::<$e, _, false>(self, n, prev, v))
+            };
+            (v, if const { SCALED } {
+                let n = n as $e;
+                generic::bessel::ik::scaled_i_deriv_far::<$e, Self>(self, v, d - v, Self::splat(n + 0.5), Self::splat(n + 1.0))
+            } else { d })
         }
 
         #[inline(always)]
         fn sph_bessel_k_with_deriv<P: Policy, const SCALED: bool>(self, n: u32) -> (Self, Self) {
             let (_, _, prev, v) = generic::bessel::spherical::sph_ik_impl::<P, $e, _, SCALED>(self, n, $bi0.far_threshold);
             let d = generic::bessel::spherical::sph_deriv::<$e, _, true>(self, n, prev, v);
-            (v, if const { SCALED } { self.is_zero().select(d, d + v) } else { d })
+            (v, if const { SCALED } {
+                let n = n as $e;
+                let d = self.is_zero().select(d, d + v);
+                generic::bessel::ik::scaled_k_deriv_far::<$e, Self>(self, v, d, Self::splat(n + 0.5), Self::splat(n + 1.0))
+            } else { d })
         }
     };
 }
@@ -176,9 +196,9 @@ macro_rules! impl_sph_bessel_entries {
 /// Stamps the ten Airy entry points for one element type.
 ///
 /// They differ only in which of the four outputs each asks the kernel for, and whether the
-/// exponential is factored out: four `const bool`s and one more. Writing them out twice, once
-/// per element, would be eighty lines of near-identical text in which a single transposed flag
-/// would be invisible. Here the flags line up in a column.
+/// exponential is factored out: four `const bool`s and one more. Writing them out once per
+/// element would be eighty lines of near-identical text, where a single transposed flag is
+/// hard to spot. Here the flags line up in a column.
 ///
 /// The flag order is `(Ai, Ai', Bi, Bi')`, matching the return tuple and SciPy's `airy`.
 macro_rules! impl_airy_entries {
@@ -335,12 +355,33 @@ pub trait BesselDetails<V: thermite::vector::FloatVector + PrimalProjection> {
 
 impl<E: FloatElement, V: thermite::vector::FloatVector<Element = E> + SpecializedPrimalMath<E>> BesselDetails<V> for V {}
 
-/// The shared Bessel kernels a downstream arithmetic instantiates for itself.
+/// Whether a negative Bessel order owes its result a sign flip.
 ///
-/// `thermite-complex` runs `bessel_ik_real` in complex arithmetic with its own
-/// [`BesselDetails`], and nothing here is API for anyone else.
-#[doc(hidden)]
-pub mod kernels {
-    pub use crate::specialized::generic::bessel::ik::{asymptotic_series_g, unscale_i_pair_masked};
-    pub use crate::specialized::generic::bessel::ik_real::bessel_ik_real;
+/// The four families reflect differently at negative **integer** order:
+/// `$J_{-n} = (-1)^n J_n$` and `$Y_{-n} = (-1)^n Y_n$`, while `$I_{-n} = I_n$` and
+/// `$K_{-n} = K_n$` outright. Every kernel evaluates at `|N|` (the absolute value cannot live
+/// in a const-generic argument without `generic_const_exprs`), so this is the sign the entry
+/// point still owes, and is `true` only for `J`/`Y` at odd negative orders.
+///
+/// A flip is exact, so it costs no accuracy and the `Reference` tier stays bit-identical.
+#[inline(always)]
+pub(crate) const fn bessel_reflect_negates(n: i32) -> bool {
+    n < 0 && n % 2 != 0
+}
+
+/// The per-lane twin of [`bessel_reflect_negates`], for the runtime-order `J`/`Y` entries.
+///
+/// Returns `(|nu|, flip)`: the magnitude to evaluate at, and the lanes owed a negation. The
+/// recurrences only walk upward from order 0, so a negative order has to arrive as its
+/// magnitude and be reflected afterwards.
+///
+/// The parity test stays in the float domain deliberately. `nu` is an exact integer here, so
+/// `nu/2` is either integral or exactly half-integral, and comparing against its own floor
+/// answers "odd?" without casting an integer mask across to the float mask type.
+#[inline(always)]
+pub(crate) fn bessel_reflect_v<V: thermite::vector::FloatVector>(nu: V) -> (V, V::Mask) {
+    let na = nu.abs();
+    let half = na * V::HALF;
+
+    (na, nu.cmp_lt(V::ZERO) & half.cmp_ne(half.floor()))
 }

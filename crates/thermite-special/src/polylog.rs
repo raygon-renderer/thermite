@@ -43,7 +43,11 @@ use thermite::prelude::*;
 
 /// The order `$s$` of a polylogarithm, tagged with the class of order it carries. See the
 /// [module documentation](self).
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// The order is a scalar in both the vector and the scalar spelling of `polylog`, so it
+/// crosses the scalar surface unchanged (`Unwrapped = Self`).
+#[derive(Debug, Clone, Copy, PartialEq, Unwrap)]
+#[unwrap(identity)]
 pub enum PolylogOrder<E, S> {
     /// `$s = n$`, a whole number of either sign, in the vector's signed lane type. The
     /// tabulated arm for `$n \ge 1$`, closed forms at `0` and `1`, the reflected series for
@@ -77,21 +81,5 @@ impl<E: FloatElement, S: SignedIntegerElement> PolylogOrder<E, S> {
                 }
             }
         }
-    }
-}
-
-/// The order is a scalar in both the vector and the scalar spelling of `polylog`, so it
-/// crosses the scalar surface unchanged.
-impl<E, S> Unwrap for PolylogOrder<E, S> {
-    type Unwrapped = Self;
-
-    #[inline(always)]
-    fn wrap(value: Self) -> Self {
-        value
-    }
-
-    #[inline(always)]
-    fn unwrap(self) -> Self {
-        self
     }
 }

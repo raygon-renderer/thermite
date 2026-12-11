@@ -2,7 +2,7 @@
 //! oracle (`scripts/langevin_oracle.py`, 120 dps, with the inverse from `findroot`, not
 //! from any formula the implementation uses).
 //!
-//! What is checked, per the handoff: both precisions, every policy tier at its own
+//! What is checked: both precisions, every policy tier at its own
 //! target, both round trips (the vMF convolution composes them), the crossover at
 //! `x = 2` and the seed crossover at `y = 0.85` (dense oracle points on both sides), the
 //! pole sweep `y = 1 - 2^-k`, and the composites (`Dual` derivatives, `Compensated`
@@ -408,7 +408,7 @@ fn compensated_double_double() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Complement pair (handoff section 12)
+// Complement pair
 
 #[test]
 fn langevin_1m_matches_oracle_into_the_tail() {

@@ -19,6 +19,9 @@ use thermite::math::policy::policies::{Performance, Precision, UltraPerformance}
 use thermite::prelude::*;
 use thermite_special::{SpecialMath, SpecialMathWithPolicy};
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -156,19 +159,18 @@ fn far_tails_underflow_to_zero_rather_than_misbehaving() {
 fn amplitude_width_and_argument_can_all_vary_per_lane() {
     // Three vector arguments in one call, where a transposition between them would still give
     // plausible values in any test that splats them together.
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
+    // Lane `i` takes case `i % 4`.
     let xs = [0.5, -1.25, 2.0, 0.0];
     let as_ = [1.0, 2.5, -0.75, 4.0];
     let cs = [1.0, 0.5, 3.0, 0.25];
 
-    let got = D4::new(xs).gaussian(D4::new(as_), D4::new(cs));
-    for lane in 0..4 {
+    let got = spread::<W>(&xs).gaussian(spread::<W>(&as_), spread::<W>(&cs));
+    for lane in 0..W::LANES {
+        let k = lane % 4;
         close(
             &format!("lane {lane}"),
             got.as_slice()[lane],
-            want(xs[lane], as_[lane], cs[lane]),
+            want(xs[k], as_[k], cs[k]),
             1e-14,
         );
     }

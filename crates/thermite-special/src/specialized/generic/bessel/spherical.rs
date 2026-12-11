@@ -10,11 +10,11 @@
 //! `spherical_yn` / `spherical_in` / `spherical_kn`. Boost has no modified spherical pair.
 //! SciPy has no oscillating primes as separate names. This module is the union.
 //!
-//! # The `sqrt` never gets formed, because it would only be cancelled
+//! # The `sqrt` is never formed
 //!
-//! Boost implements `sph_bessel` as literally `sqrt(pi/(2x)) * cyl_bessel_j(n + 1/2, x)`.
+//! Boost implements `sph_bessel` as `sqrt(pi/(2x)) * cyl_bessel_j(n + 1/2, x)`.
 //! That is two square roots that multiply to `$1/x$`: the cylindrical
-//! kernel builds its answer on `$\sqrt{2/\pi x}$` and the wrapper immediately multiplies by
+//! kernel builds its answer on `$\sqrt{2/\pi x}$` and the wrapper then multiplies by
 //! `$\sqrt{\pi/2x}$`.
 //!
 //! Here the recurrence is seeded in the **spherical** normalization directly:
@@ -25,20 +25,21 @@
 //! ```
 //!
 //! The scaling factor between the two conventions does not depend on the order, so the
-//! recurrence is unchanged and [`walk_jy`](super::half::walk_jy) is reused verbatim
-//! (seeds in one normalization, values out in the same one). Two `sqrt`s, two divisions and a
-//! rounding disappear, and `$j_0$` becomes exactly [`sinc`](thermite::math::TranscendentalMath::sinc),
-//! which is correct **at `$x = 0$`** where the cylindrical route is `$0 \cdot \infty$`.
+//! recurrence is unchanged and `half::walk_jy` is reused verbatim
+//! (seeds in one normalization, values out in the same one). This removes two `sqrt`s, two
+//! divisions and a rounding, and `$j_0$` becomes exactly
+//! [`sinc`](thermite::math::TranscendentalMath::sinc), which is correct **at `$x = 0$`** where
+//! the cylindrical route is `$0 \cdot \infty$`.
 //!
-//! Boost needs a small-`$z$` series below `$x = 1$` for that reason. This
-//! module needs none: the downward recurrence already covers small `$x$`, and is the arm
-//! that runs there anyway, since `$n < x$` is what selects the forward one.
+//! Boost needs a small-`$z$` series below `$x = 1$` for that reason. This module needs none:
+//! the downward recurrence covers small `$x$`, and is the arm that runs there, since the
+//! forward arm is selected only for `$n < x$`.
 //!
 //! # Order
 //!
 //! `$n \ge 0$`, matching both references (Boost takes `unsigned`, SciPy documents `n >= 0`),
-//! and spelled `usize` so the constraint is the type rather than an assertion. That is the one
-//! place this family deliberately diverges from the cylindrical entry points, whose `i32`
+//! and typed unsigned so the type enforces the constraint rather than an assertion. This is
+//! the one place this family deliberately diverges from the cylindrical entry points, whose `i32`
 //! exists because negative orders there are meaningful. A caller who wants one here can use
 //! `$j_{-n-1}(x) = (-1)^{n+1} y_n(x)$`.
 //!
@@ -85,13 +86,13 @@ where
     // Evaluated on `|x|` and signed at the end. See the module docs.
     let ax = x.abs();
 
-    // Only the cosine is taken from here: the sine appears solely as `sin x / x`, which is
-    // `sinc`: identical away from the origin, and exactly 1 at it.
+    // Only the cosine is taken here, because the sine appears only as `sin x / x`, which is
+    // `sinc`.
     let cos_x = ax.cos_p::<P>();
     let inv_x = V::ONE / ax;
 
     // `sinc` rather than `sin_x * inv_x`: identical away from the origin, and exactly 1 at it,
-    // which is the value `j_0(0)` actually has.
+    // which is the value of `j_0(0)`.
     let j_lo = cos_x * inv_x; // j_{-1}
     let j_hi = ax.sinc_p::<P>(); // j_0
     let y_lo = j_hi; // y_{-1} =  j_0
@@ -100,9 +101,10 @@ where
     // Order zero is the seeds, taken directly: the walk would route `n = 0` through its
     // downward arm for `x < 1/2` and rebuild `j_0` as `j_{-1} r_{1/2}`, 1 ulp off at
     // `x = 10^{-300}` where `j_0` should be `sinc` to the bit.
-    let (j_prev, j_n, y_prev, y_n) = match const { N == 0 } {
-        true => (j_lo, j_hi, y_lo, y_hi),
-        false => walk_jy::<P, E, V>(ax, a, j_lo, j_hi, y_lo, y_hi),
+    let (j_prev, j_n, y_prev, y_n) = if const { N == 0 } {
+        (j_lo, j_hi, y_lo, y_hi)
+    } else {
+        walk_jy::<P, E, V>(ax, a, j_lo, j_hi, y_lo, y_hi)
     };
 
     // `x = 0`: `j_0` is 1 and every higher order is 0, while every `y_n` is `-inf`. The
@@ -136,9 +138,10 @@ where
     // The parity fold. Orders `n` and `n - 1` have opposite parity, and `y` has the opposite
     // of `j` at each.
     let neg = x.is_negative();
-    match const { N % 2 == 1 } {
-        true => (j_prev, j_n.neg_c(neg), y_prev.neg_c(neg), y_n),
-        false => (j_prev.neg_c(neg), j_n, y_prev, y_n.neg_c(neg)),
+    if const { N % 2 == 1 } {
+        (j_prev, j_n.neg_c(neg), y_prev.neg_c(neg), y_n)
+    } else {
+        (j_prev.neg_c(neg), j_n, y_prev, y_n.neg_c(neg))
     }
 }
 
@@ -154,7 +157,7 @@ where
 /// square root is formed only to be cancelled.
 ///
 /// `far_threshold` is where the unscaled `$i$` halves its exponential. See
-/// [`unscale_i_pair`].
+/// `unscale_i_pair`.
 #[inline(always)]
 pub fn sph_ik_impl_n<P, E, V, const N: usize, const SCALED: bool>(x: V, far_threshold: E) -> (V, V, V, V)
 where
@@ -178,12 +181,13 @@ where
     let i_hi = -e2m1 * half_inv_x; //          e^{-x} i_0
     let k_seed = V::FRAC_PI_2 * inv_x; //      e^{ x} k_0 = e^{x} k_{-1}
 
-    // Order zero is the seeds: cheaper and exacter, for the reason given in `sph_jy_impl_n`.
-    let (i_prev, i_n, k_prev, k_n) = match const { N == 0 } {
-        true => (i_lo, i_hi, k_seed, k_seed),
+    // Order zero is the seeds: cheaper and more exact, for the reason given in `sph_jy_impl_n`.
+    let (i_prev, i_n, k_prev, k_n) = if const { N == 0 } {
+        (i_lo, i_hi, k_seed, k_seed)
+    } else {
         // The large-`x` asymptotic arm inside the walk produces a CYLINDRICAL value and is
         // handed the factor that brings it back to this normalization.
-        false => walk_ik::<P, E, V>(ax, a, i_lo, i_hi, k_seed, (V::FRAC_PI_2 * inv_x).sqrt()),
+        walk_ik::<P, E, V>(ax, a, i_lo, i_hi, k_seed, (V::FRAC_PI_2 * inv_x).sqrt())
     };
 
     // The origin, as for the oscillating pair: `i_0(0) = 1`, higher orders zero, every `k_n`
@@ -203,20 +207,20 @@ where
 
     // The parity fold for `i`, as for `j`. `k` has none and is undefined there.
     let neg = x.is_negative();
-    let (i_prev, i_n) = match const { N % 2 == 1 } {
-        true => (i_prev, i_n.neg_c(neg)),
-        false => (i_prev.neg_c(neg), i_n),
+    let (i_prev, i_n) = if const { N % 2 == 1 } {
+        (i_prev, i_n.neg_c(neg))
+    } else {
+        (i_prev.neg_c(neg), i_n)
     };
     let bad = x.cmp_lt(V::ZERO);
     let (k_prev, k_n) = (bad.select(V::NAN, k_prev), bad.select(V::NAN, k_n));
 
-    match const { SCALED } {
-        true => (i_prev, i_n, k_prev, k_n),
-        false => {
-            let (i_prev, i_n) = unscale_i_pair::<P, E, V>(i_prev, i_n, ax, far_threshold);
-            let em = (-ax).exp_p::<P>();
-            (i_prev, i_n, k_prev * em, k_n * em)
-        }
+    if const { SCALED } {
+        (i_prev, i_n, k_prev, k_n)
+    } else {
+        let (i_prev, i_n) = unscale_i_pair::<P, E, V>(i_prev, i_n, ax, far_threshold);
+        let em = (-ax).exp_p::<P>();
+        (i_prev, i_n, k_prev * em, k_n * em)
     }
 }
 
@@ -231,9 +235,8 @@ where
 /// Not a separate identity: the cylindrical one plus the derivative of the
 /// normalization. With `$f_n = \sqrt{\pi/2x}\,F_{n+1/2}$` and
 /// `$F_\nu' = F_{\nu-1} - \frac{\nu}{x}F_\nu$`, the extra `$-\frac{1}{2x}$` from
-/// differentiating `$\sqrt{\pi/2x}$` turns `$\frac{n+1/2}{x}$` into `$\frac{n+1}{x}$`. That is
-/// the whole difference. It is why the coefficient is `$n+1$` rather than the `$n$` a
-/// half-remembered version of this formula would use.
+/// differentiating `$\sqrt{\pi/2x}$` turns `$\frac{n+1/2}{x}$` into `$\frac{n+1}{x}$`, which
+/// is why the coefficient is `$n+1$` rather than `$n$`.
 #[inline(always)]
 pub fn sph_deriv_n<E, V, const N: usize, const MINUS: bool>(x: V, prev: V, cur: V) -> V
 where
@@ -241,10 +244,7 @@ where
     V: FloatVector<Element = E>,
 {
     let coeff = V::splat(E::from_int(N as i64 + 1)) / x;
-    let p = match const { MINUS } {
-        true => -prev,
-        false => prev,
-    };
+    let p = if const { MINUS } { -prev } else { prev };
     let d = coeff.nmul_adde(cur, p);
 
     // The origin, where `(n+1)/x` is infinite and the identity reads `inf * 0` or
@@ -361,13 +361,12 @@ where
     let bad = x.cmp_lt(V::ZERO);
     let (k_prev, k_n) = (bad.select(V::NAN, k_prev), bad.select(V::NAN, k_n));
 
-    match const { SCALED } {
-        true => (i_prev, i_n, k_prev, k_n),
-        false => {
-            let (i_prev, i_n) = unscale_i_pair::<P, E, V>(i_prev, i_n, ax, far_threshold);
-            let em = (-ax).exp_p::<P>();
-            (i_prev, i_n, k_prev * em, k_n * em)
-        }
+    if const { SCALED } {
+        (i_prev, i_n, k_prev, k_n)
+    } else {
+        let (i_prev, i_n) = unscale_i_pair::<P, E, V>(i_prev, i_n, ax, far_threshold);
+        let em = (-ax).exp_p::<P>();
+        (i_prev, i_n, k_prev * em, k_n * em)
     }
 }
 
@@ -379,10 +378,7 @@ where
     V: FloatVector<Element = E>,
 {
     let coeff = V::splat(E::from_int(n as i64 + 1)) / x;
-    let p = match const { MINUS } {
-        true => -prev,
-        false => prev,
-    };
+    let p = if const { MINUS } { -prev } else { prev };
     let d = coeff.nmul_adde(cur, p);
 
     let finite_limit = if n == 1 { V::splat(E::from_ratio(1, 3)) } else { V::ZERO };

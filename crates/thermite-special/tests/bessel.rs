@@ -16,6 +16,7 @@
 #![allow(clippy::excessive_precision)]
 
 use thermite::Vector;
+use thermite::math::policy::Policy;
 use thermite::math::policy::policies::{Performance, Precision};
 use thermite::prelude::*;
 use thermite_special::bessel::{I, J, K, Scaled, Y};
@@ -685,6 +686,66 @@ fn bessel_jy_matches_mpmath_f64() {
     assert!(bad == 0, "{bad} entries over the gate");
 }
 
+include!("bessel_ref/table_jy_dense.rs");
+
+/// `[J0, J1, Y0, Y1]` at `x` for one policy.
+fn jy_all<P: Policy, W: SpecialMathWithPolicy + FloatVector>(x: W) -> [W; 4] {
+    [
+        jy::<P, W>('J', 0, x),
+        jy::<P, W>('J', 1, x),
+        jy::<P, W>('Y', 0, x),
+        jy::<P, W>('Y', 1, x),
+    ]
+}
+
+#[test]
+fn bessel_jy_sub8_regions_hold_4_eps_of_envelope() {
+    // Dense over (0, 8], where the root-factored rationals live. Their evaluation error
+    // varies across each region, so the sparse table above cannot see the worst point:
+    // `Y_0` read 5.3 eps near x = 7.9 until the rationals moved to a shifted argument.
+    // The contract is 4 eps of the envelope (`env_rel`) at both tiers and both widths.
+    let names = ["J0", "J1", "Y0", "Y1"];
+    let mut failures = 0;
+    for (width, table, eps) in [
+        ("f64", &BESSEL_JY_DENSE_F64, f64::EPSILON),
+        ("f32", &BESSEL_JY_DENSE_F32, f32::EPSILON as f64),
+    ] {
+        for tier in ["Performance", "Precision"] {
+            let mut worst = [0.0f64; 4];
+            for &(x, j0, j1, y0, y1) in table.iter() {
+                let got: [f64; 4] = match (width, tier) {
+                    ("f64", "Performance") => jy_all::<Performance, V>(V::splat(x)).map(|v| v.extract::<0>()),
+                    ("f64", _) => jy_all::<Precision, V>(V::splat(x)).map(|v| v.extract::<0>()),
+                    (_, "Performance") => {
+                        jy_all::<Performance, Vf>(Vf::splat(x as f32)).map(|v| v.extract::<0>() as f64)
+                    }
+                    _ => jy_all::<Precision, Vf>(Vf::splat(x as f32)).map(|v| v.extract::<0>() as f64),
+                };
+                for (k, want) in [j0, j1, y0, y1].into_iter().enumerate() {
+                    let e = env_rel(got[k], want, x) / eps;
+                    if e > 4.0 {
+                        failures += 1;
+                        std::println!(
+                            "{} {width} {tier} at {x}: got {}, want {want}, {e:.2} eps",
+                            names[k],
+                            got[k]
+                        );
+                    }
+                    worst[k] = worst[k].max(e);
+                }
+            }
+            std::println!(
+                "{width} {tier} worst envelope eps: J0 {:.2}, J1 {:.2}, Y0 {:.2}, Y1 {:.2}",
+                worst[0],
+                worst[1],
+                worst[2],
+                worst[3]
+            );
+        }
+    }
+    assert!(failures == 0, "{failures} points over 4 eps of envelope");
+}
+
 #[test]
 fn bessel_j_keeps_relative_accuracy_at_the_first_zeros() {
     // The stronger sub-8 guarantee, and the reason the fits are root-factored. Right beside a
@@ -711,6 +772,112 @@ fn bessel_j_keeps_relative_accuracy_at_the_first_zeros() {
         };
         let slope = near / h;
         assert!(slope.abs() > 0.1, "J_{n} flat beside its zero: slope {slope}");
+    }
+}
+
+/// `J_n`/`Y_n` at order 0 or 1, by marker, at policy `P`.
+fn jy<P: Policy, W: SpecialMathWithPolicy>(kind: char, n: i32, v: W) -> W {
+    match (kind, n) {
+        ('J', 0) => v.bessel_n_p::<P, J, 0>(),
+        ('J', 1) => v.bessel_n_p::<P, J, 1>(),
+        ('Y', 0) => v.bessel_n_p::<P, Y, 0>(),
+        _ => v.bessel_n_p::<P, Y, 1>(),
+    }
+}
+
+#[test]
+fn bessel_jy_keep_relative_accuracy_at_the_sub8_zeros() {
+    // The floats beside every zero the sub-8 regions factor: the nearest one and both
+    // neighbours, values by mpmath at the exact binary x. Right there the value is ~1e-16
+    // while the rational's coefficients are not, so only the three-word root split
+    // (`root_factor`) and, for `Y`, the `two_quot`-corrected `ln(x / root)` keep the digits.
+    // With both, nothing is left but rounding, so the bound is plain relative error.
+    #[rustfmt::skip]
+    const F64: &[(char, i32, f64, f64)] = &[
+        ('J', 0, 2.4048255576957724, 1.6946014926954953e-16),
+        ('J', 0, 2.404825557695773, -6.10876525973673e-17),
+        ('J', 0, 2.4048255576957733, -2.916354544642841e-16),
+        ('J', 0, 5.52007811028631, -3.297385076012021e-16),
+        ('J', 0, 5.520078110286311, -2.7522649432621832e-17),
+        ('J', 0, 5.5200781102863115, 2.7469320873595837e-16),
+        ('J', 1, 3.831705970207512, 1.1736302822728639e-16),
+        ('J', 1, 3.8317059702075125, -6.149807356994906e-17),
+        ('J', 1, 3.831705970207513, -2.403591753671845e-16),
+        ('J', 1, 7.015586669815618, -2.38302940710985e-16),
+        ('J', 1, 7.015586669815619, 2.825339409478929e-17),
+        ('J', 1, 7.01558666981562, 2.9480972890056357e-16),
+        ('Y', 0, 0.8935769662791674, -1.2102460161073392e-16),
+        ('Y', 0, 0.8935769662791675, -2.3389279284062102e-17),
+        ('Y', 0, 0.8935769662791676, 7.42460430426097e-17),
+        ('Y', 0, 3.9576784193148575, 1.3543379239656842e-16),
+        ('Y', 0, 3.957678419314858, -4.3331064642935194e-17),
+        ('Y', 0, 3.9576784193148584, -2.220959216824388e-16),
+        ('Y', 0, 7.086051060301772, -2.400257436414576e-16),
+        ('Y', 0, 7.086051060301773, 2.651448172550504e-17),
+        ('Y', 0, 7.086051060301774, 2.930547070924676e-16),
+        ('Y', 1, 2.1971413260310166, -2.0614255959515063e-16),
+        ('Y', 1, 2.197141326031017, 2.513306678922122e-17),
+        ('Y', 1, 2.1971413260310175, 2.5640869317359304e-16),
+        ('Y', 1, 5.429681040794134, 4.439210076704817e-16),
+        ('Y', 1, 5.429681040794135, 1.4165786380203692e-16),
+        ('Y', 1, 5.429681040794136, -1.6060528006640779e-16),
+    ];
+    #[rustfmt::skip]
+    const F32: &[(char, i32, f64, f64)] = &[
+        ('J', 0, 2.404825210571289, 1.802088199700468e-07),
+        ('J', 0, 2.404825448989868, 5.6434399591553125e-08),
+        ('J', 0, 2.4048256874084473, -6.734000851573297e-08),
+        ('J', 0, 5.520077705383301, -1.3777424938068679e-07),
+        ('J', 0, 5.520078182220459, 2.4476658908592183e-08),
+        ('J', 0, 5.520078659057617, 1.8672755318225634e-07),
+        ('J', 1, 3.8317058086395264, 6.507302575740365e-08),
+        ('J', 1, 3.8317060470581055, -3.0952298147342295e-08),
+        ('J', 1, 3.8317062854766846, -1.2697761607714482e-07),
+        ('J', 1, 7.0155863761901855, -8.812161969171799e-08),
+        ('J', 1, 7.015586853027344, 5.498472400096225e-08),
+        ('J', 1, 7.015587329864502, 1.980910579669429e-07),
+        ('Y', 0, 0.8935769200325012, -4.06702814435773e-08),
+        ('Y', 0, 0.893576979637146, 1.1747284061988444e-08),
+        ('Y', 0, 0.8935770392417908, 6.416484607112312e-08),
+        ('Y', 0, 3.9576780796051025, 1.367476784072094e-07),
+        ('Y', 0, 3.9576783180236816, 4.077402122773018e-08),
+        ('Y', 0, 3.9576785564422607, -5.5199630170103505e-08),
+        ('Y', 0, 7.086050510406494, -1.650222679485487e-07),
+        ('Y', 0, 7.086050987243652, -2.1924567781062488e-08),
+        ('Y', 0, 7.0860514640808105, 1.211731227570458e-07),
+        ('Y', 1, 2.197141170501709, -8.099755322996127e-08),
+        ('Y', 1, 2.197141408920288, 4.31676052829095e-08),
+        ('Y', 1, 2.197141647338867, 1.673327503222354e-07),
+        ('Y', 1, 5.429680347442627, 2.3596004519005056e-07),
+        ('Y', 1, 5.429680824279785, 7.368374188089669e-08),
+        ('Y', 1, 5.429681301116943, -8.859254717709168e-08),
+    ];
+    for &(kind, n, x, want) in F64 {
+        for (tier, got) in [
+            ("Performance", jy::<Performance, V>(kind, n, V::splat(x))),
+            ("Precision", jy::<Precision, V>(kind, n, V::splat(x))),
+        ] {
+            let got = got.extract::<0>();
+            let err = ((got - want) / want).abs();
+            assert!(
+                err <= 16.0 * f64::EPSILON,
+                "{kind}_{n}({x}) beside its zero at {tier}: got {got}, want {want}, relative {err:e}"
+            );
+        }
+    }
+    for &(kind, n, x, want) in F32 {
+        let x = x as f32;
+        for (tier, got) in [
+            ("Performance", jy::<Performance, Vf>(kind, n, Vf::splat(x))),
+            ("Precision", jy::<Precision, Vf>(kind, n, Vf::splat(x))),
+        ] {
+            let got = got.extract::<0>() as f64;
+            let err = ((got - want) / want).abs();
+            assert!(
+                err <= 16.0 * f32::EPSILON as f64,
+                "{kind}_{n}({x}) f32 beside its zero at {tier}: got {got}, want {want}, relative {err:e}"
+            );
+        }
     }
 }
 
@@ -988,6 +1155,38 @@ macro_rules! const_order {
             _ => unreachable!(),
         }
     };
+}
+
+include!("bessel_ref/table_jyn_high.rs");
+
+/// Runtime integer order through order 110, at one policy: `(worst J envelope-relative,
+/// worst J relative, worst Y relative, rows over the gates)`, printing each such row.
+fn jyn_high_errors<P: Policy>(name: &str) -> (f64, f64, f64, usize) {
+    type S = <V as GenericVector>::Signed;
+    let (mut j_env, mut j_rel, mut y_rel, mut bad) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    for &(n, x, jw, yw) in BESSEL_JYN_HIGH.iter() {
+        let order = BesselOrder::Integer(S::splat(n as i64));
+        let j = V::splat(x).bessel_p::<P, J>(order).extract::<0>();
+        let y = V::splat(x).bessel_p::<P, Y>(order).extract::<0>();
+        let (je, jr, yr) = (env_rel(j, jw, x), rel(j, jw), rel(y, yw));
+        if je > 1e-13 || yr > 5e-13 {
+            bad += 1;
+            std::println!("{name}: n = {n}, x = {x}: J {j} want {jw} (env {je:e}), Y {y} want {yw} (rel {yr:e})");
+        }
+        (j_env, j_rel, y_rel) = (j_env.max(je), j_rel.max(jr), y_rel.max(yr));
+    }
+    std::println!("{name}: J envelope-rel {j_env:e}, J rel {j_rel:e}, Y rel {y_rel:e}");
+    (j_env, j_rel, y_rel, bad)
+}
+
+#[test]
+fn bessel_runtime_order_high_orders_match_mpmath() {
+    // Orders past the const-order grid, up to where a cylinder scattering series
+    // (ceil(1.1 x + 9.7) terms, plus one for the derivative) stops, on both sides of
+    // the n = x turning point. J is envelope-gated as everywhere, Y is relative.
+    let (.., bad_default) = jyn_high_errors::<thermite::math::policy::DefaultPolicy>("default");
+    let (.., bad_precision) = jyn_high_errors::<Precision>("precision");
+    assert!(bad_default == 0 && bad_precision == 0, "rows over the gate");
 }
 
 #[test]

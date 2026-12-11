@@ -5,8 +5,8 @@
 //! ```
 //!
 //! These are exact constants, **not** a fit. `$\zeta(k)/k$` is computed to 60 digits and
-//! rounded once, so nothing here needed the parked minimax tooling, which is the whole reason
-//! this route was taken over a rational approximation.
+//! rounded once, with no minimax fit involved, which is the reason this route is taken over a
+//! rational approximation.
 //!
 //! # Split by parity, because both signs are always wanted
 //!
@@ -27,18 +27,10 @@
 //! until that falls under the format's epsilon: **k = 50** for binary64 (7.4e-17 at k = 48) and
 //! **k = 22** for binary32. Split by parity that is 25 + 25 and 11 + 11.
 //!
-//! Long for a polynomial, but every coefficient is exact and the alternative was a fitted
+//! Long for a polynomial, but every coefficient is exact, where the alternative is a fitted
 //! rational. This only runs on the small-`x` arm.
 
 #![allow(clippy::excessive_precision)]
-
-/// The parity-split series for `$\ln\Gamma(1\pm v)$`. See the [module docs](self).
-pub struct LogGamma1p<E, const NE: usize, const NO: usize> {
-    /// `$\zeta(k)/k$` for even `k`, starting at `k = 2`. Multiplies `$w^{1..}$`.
-    pub even: [E; NE],
-    /// `$-\gamma$` then `$-\zeta(k)/k$` for odd `k`. Multiplies `$v\,w^{0..}$`.
-    pub odd: [E; NO],
-}
 
 pub const LGAMMA1P_F64: LogGamma1p<f64, 25, 25> = LogGamma1p {
     even: [
@@ -125,3 +117,10 @@ pub const LGAMMA1P_F32: LogGamma1p<f32, 11, 11> = LogGamma1p {
         -0.047619070330142226,
     ],
 };
+/// The parity-split series for `$\ln\Gamma(1\pm v)$`. See the [module docs](self).
+pub struct LogGamma1p<E, const NE: usize, const NO: usize> {
+    /// `$\zeta(k)/k$` for even `k`, starting at `k = 2`. Multiplies `$w^{1..}$`.
+    pub even: [E; NE],
+    /// `$-\gamma$` then `$-\zeta(k)/k$` for odd `k`. Multiplies `$v\,w^{0..}$`.
+    pub odd: [E; NO],
+}

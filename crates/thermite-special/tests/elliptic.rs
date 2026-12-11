@@ -887,7 +887,7 @@ macro_rules! elliptic_tests {
             }
 
             // The degenerate and singular points of every kind, against exact closed forms
-            // rather than table entries. Each of these used to return a capped finite number
+            // rather than table entries. Unguarded, each of these returns a capped finite number
             // (the duplication loop's iteration limit leaking out as the answer), a 0/0 NaN,
             // or an inf*0 NaN. The infinities are genuine divergences, and a large finite
             // number is the worse answer there because it survives an `is_finite` check;
@@ -1063,6 +1063,63 @@ macro_rules! elliptic_tests {
                 assert!(close(rf, 0.5, 1.0e-14), "unchecked R_F: got {rf}");
                 assert!(close(rg, 2.0, 1.0e-14), "unchecked R_G: got {rg}");
                 assert!(close(rj, 0.125, 1.0e-13), "unchecked R_J: got {rj}");
+            }
+
+            // A small middle argument, as the complete third kind produces from R(0, 1 - k^2, 1)
+            // near k = 1. Recovering it as (x + y + z) - (lo + hi) would round it at ulp(1), about
+            // 1e-2 of R_J here. References from mpmath at 50 digits, at the
+            // exact binary inputs (2^-46, and k = 1 - 2^-46).
+            #[test]
+            fn carlson_small_middle_argument() {
+                let w = 2.0f64.powi(-46);
+                let rj = car(CarlsonRj {
+                    x: v(0.0),
+                    y: v(w),
+                    z: v(1.0),
+                    p: v(0.5),
+                });
+                let want = 96.4933742023107069393526;
+                assert!(
+                    close(rj, want, 1.0e-13),
+                    "R_J(0, 2^-46, 1, 0.5): got {rj}, want {want}"
+                );
+                let rg = car(CarlsonRg {
+                    x: v(0.0),
+                    y: v(w),
+                    z: v(1.0),
+                });
+                let want = 0.5000000000000597874799055;
+                assert!(
+                    close(rg, want, 1.0e-14),
+                    "R_G(0, 2^-46, 1): got {rg}, want {want}"
+                );
+
+                let k = 1.0 - 2.0f64.powi(-46);
+                for &(n, want) in &[
+                    (0.5, 32.71776136715752638284101),
+                    (-2.0, 6.11104254714356912300408),
+                ] {
+                    let got = ell(EllintPi { n: v(n), k: v(k) });
+                    assert!(
+                        close(got, want, 1.0e-13),
+                        "Pi({n}, 1 - 2^-46): got {got}, want {want}"
+                    );
+                }
+            }
+
+            // D(k) = (K - E) / k^2 at small k, where K - E ~ pi k^2 / 4 and subtracting the
+            // two leaves E's rounding: relative error ~ 2 eps / k^2. mpmath at 50 digits.
+            #[test]
+            fn ellint_d_complete_small_k() {
+                for &(e, want) in &[
+                    (10, 0.7853984442778869467146443),
+                    (13, 0.7853981677862025882905993),
+                    (20, 0.7853981633977161779163081),
+                ] {
+                    let k = 2.0f64.powi(-e);
+                    let got = ell(EllintD { k: v(k) });
+                    assert!(close(got, want, 1.0e-15), "D(2^-{e}): got {got}, want {want}");
+                }
             }
 
             #[test]

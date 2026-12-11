@@ -29,6 +29,9 @@
 use thermite::prelude::*;
 use thermite_special::SpecialMath;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -182,13 +185,12 @@ fn orders_above_the_degree_vanish() {
 
 #[test]
 fn lanes_carrying_different_arguments_stay_independent() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
-    let xs = [XS[0], XS[3], XS[6], XS[8]];
+    // Lane `i` takes case `i % 4`.
+    let cases = [XS[0], XS[3], XS[6], XS[8]];
     for &(a, b, n, m, ..) in JACOBI.iter().take(40) {
-        let got = D4::new(xs).jacobi(D4::splat(a), D4::splat(b), n, m);
-        for (lane, &x) in xs.iter().enumerate() {
+        let got = spread::<W>(&cases).jacobi(W::splat(a), W::splat(b), n, m);
+        for lane in 0..W::LANES {
+            let x = cases[lane % 4];
             let want = D::splat(x).jacobi(D::splat(a), D::splat(b), n, m).extract::<0>();
             assert_eq!(got.as_slice()[lane], want, "P_{n}^({a},{b}) d{m} lane {lane}");
         }
@@ -199,18 +201,17 @@ fn lanes_carrying_different_arguments_stay_independent() {
 fn weights_can_vary_per_lane() {
     // alpha and beta are vectors, not scalars, so unlike n and m they can differ across
     // lanes. Nothing else here exercises that.
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
+    // Lane `i` takes case `i % 4`.
     let alphas = [0.0, 0.5, 1.0, 2.0];
     let betas = [0.0, -0.5, 2.0, 1.5];
 
     for n in 0..7u32 {
         for &x in &XS {
-            let got = D4::splat(x).jacobi(D4::new(alphas), D4::new(betas), n, 0);
-            for lane in 0..4 {
+            let got = W::splat(x).jacobi(spread::<W>(&alphas), spread::<W>(&betas), n, 0);
+            for lane in 0..W::LANES {
+                let k = lane % 4;
                 let want = D::splat(x)
-                    .jacobi(D::splat(alphas[lane]), D::splat(betas[lane]), n, 0)
+                    .jacobi(D::splat(alphas[k]), D::splat(betas[k]), n, 0)
                     .extract::<0>();
                 assert_eq!(got.as_slice()[lane], want, "n={n} x={x} lane={lane}");
             }

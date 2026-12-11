@@ -121,3 +121,79 @@ fn f32_scalar_lowering() {
     });
     let _ = (def, best);
 }
+
+/// The fast float32 tiers must not return a **constant** down the tail. The input clamp
+/// guarding the rational form's `t^n` from overflow is easy to size for `erf` (which
+/// saturates to 1 by x = 3.81, so any clamp past that is free) and wrong for `erfc` (which
+/// keeps falling): a clamp at 4.5 flattens `erfc` from there out. It sits at 11.2, where
+/// `erfc` underflows float32.
+///
+/// This asserts the shape, not the accuracy. Both fast arms are A&S rational forms with an
+/// **absolute** error bound, which is already larger than `erfc` itself past x ~ 2, so the tail
+/// is not accurate at these tiers and cannot be without an `exp`. What it must not be is flat:
+/// a constant makes `erfc` unusable as a monotone tail weight, which is how `gelu` consumes it.
+#[test]
+fn the_fast_f32_tiers_keep_decaying_down_the_tail() {
+    use thermite::Vector;
+    use thermite::math::policy::policies::{HighPerformance, UltraPerformance};
+
+    type W = Vector<f32>;
+
+    // The two arms decay at very different rates. Worst is `1/t^4` with `t ~ x^4`, so it
+    // falls as `x^-16`, while Medium is `1/t^16` with `t ~ x^6`. The floor asserted below is
+    // each arm's own reach, not a shared accuracy claim.
+    macro_rules! tier {
+        ($p:ty, $floor:expr) => {{
+            let xs = [4.0f32, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0];
+            let mut prev = W::splat(3.5).erfc_p::<$p>().extract::<0>();
+
+            for &x in &xs {
+                let got = W::splat(x).erfc_p::<$p>().extract::<0>();
+
+                assert!(
+                    got < prev,
+                    "{}: erfc({x}) = {got:e} did not fall below erfc of the previous point \
+                     ({prev:e}) - a flat tail is the input clamp biting",
+                    stringify!($p)
+                );
+                assert!(got >= 0.0, "{}: erfc({x}) = {got:e}", stringify!($p));
+
+                prev = got;
+            }
+
+            // And it must have travelled a long way, not merely drifted: a clamp at 4.5 pins
+            // Medium at 2.86e-10 for every one of these.
+            assert!(
+                prev < $floor,
+                "{}: erfc(11) = {prev:e}, above this arm's floor of {:e} - the clamp is back",
+                stringify!($p),
+                $floor as f32
+            );
+        }};
+    }
+
+    tier!(UltraPerformance, 1e-11);
+    tier!(HighPerformance, 1e-20);
+}
+
+/// The clamp at 11.2 must not move `erf`, which saturates long before it.
+#[test]
+fn erf_is_unchanged_by_the_clamp_move() {
+    use thermite::Vector;
+    use thermite::math::policy::policies::{HighPerformance, UltraPerformance};
+
+    type W = Vector<f32>;
+
+    for &x in &[0.5f32, 1.0, 2.0, 3.81, 4.5, 6.0, 20.0, 1e8] {
+        for (name, got) in [
+            ("ultra", W::splat(x).erf_p::<UltraPerformance>().extract::<0>()),
+            ("high", W::splat(x).erf_p::<HighPerformance>().extract::<0>()),
+        ] {
+            assert!(got.is_finite(), "{name}: erf({x}) = {got}");
+            assert!((0.0..=1.0).contains(&got), "{name}: erf({x}) = {got}, outside [0, 1]");
+            if x >= 4.5 {
+                assert!(got > 0.999_99, "{name}: erf({x}) = {got}, should be 1 to float32");
+            }
+        }
+    }
+}

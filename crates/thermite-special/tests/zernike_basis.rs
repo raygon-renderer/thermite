@@ -270,8 +270,8 @@ fn the_batch_form_works_on_composite_types() {
 
     // The kernel is a default method over vector arithmetic, so every composite gets it
     // without an implementation. "Gets it" is checked here rather than assumed: a default
-    // method is only monomorphized where it is called, so nothing before this test had
-    // ever instantiated the ladder for anything but a plain vector.
+    // method is only monomorphized where it is called, so without this test nothing
+    // instantiates the ladder for anything but a plain vector.
     const L: usize = 3;
     const N: usize = 10;
 

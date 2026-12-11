@@ -29,6 +29,9 @@ use thermite::math::policy::policies::{Performance, Precision, Reference};
 use thermite::prelude::*;
 use thermite_special::{SpecialMath, SpecialMathWithPolicy};
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -115,9 +118,9 @@ fn it_matches_the_reference_at_every_order() {
 
 #[test]
 fn the_branch_seam_at_one_is_smooth_and_accurate() {
-    // The regression. `x = 1` is where the two rational fits meet, and the dropped sign made
-    // the small-x branch degrade monotonically toward it while staying clean on both far
-    // sides, so this samples densely on the approach rather than at the endpoints.
+    // `x = 1` is where the two rational fits meet. A dropped sign in the small-x branch
+    // degrades it monotonically toward the seam while staying clean on both far sides, so
+    // this samples densely on the approach rather than at the endpoints.
     //
     // The reference here is the series E_1(x) = -gamma - ln x + sum_{k>=1} (-1)^{k+1} x^k/(k k!),
     // which converges fast on [0.5, 1.5] and shares nothing with the rational fit under test.
@@ -147,15 +150,15 @@ fn the_branch_seam_at_one_is_smooth_and_accurate() {
         worst = worst.max(rel);
     }
 
-    // The bug measured 3.9e-7 here. Anything above ~1e-13 means the fit has moved.
+    // A dropped sign measures 3.9e-7 here. Anything above ~1e-13 means the fit has moved.
     assert!(worst < 1e-14, "worst deviation across the seam was {worst:e}");
 }
 
 #[test]
 fn the_policy_tiers_agree_with_each_other() {
-    // The other half of why the bug hid: it was tier-independent, so no tier comparison would
-    // have caught it either. This does not re-find that bug. It guards the opposite failure,
-    // a future fix that lands on one tier and not the others.
+    // A defect shared by every tier is invisible to a tier comparison, so this cannot find
+    // the dropped-sign failure above. It guards the opposite one: a fix that lands on one
+    // tier and not the others.
     for &(x, ..) in REF.iter() {
         let v = D::splat(x);
         let r = v.expint_n_p::<Reference, 1>().extract::<0>();
@@ -228,17 +231,18 @@ fn f32_tracks_the_f64_kernel() {
 
 #[test]
 fn lanes_stay_independent_across_the_seam() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
+    // Two lanes either side of x = 1, so both rational branches run in one packet (lane `i`
+    // takes case `i % 4`).
+    let cases = [0.25, 0.99, 1.01, 8.0];
+    let got = spread::<W>(&cases).expint_n_p::<Reference, 3>().into_array();
 
-    // Two lanes either side of x = 1, so both rational branches run in one packet.
-    let xs = [0.25, 0.99, 1.01, 8.0];
-    let got = D4::new(xs).expint_n_p::<Reference, 3>().into_array();
-
-    for (lane, &x) in xs.iter().enumerate() {
+    for lane in 0..W::LANES {
+        let x = cases[lane % 4];
+        // Against the same backend alone: the native one fuses multiply-adds, the scalar
+        // one does not, which moves the last bit.
         assert_eq!(
             got.as_slice()[lane],
-            D::splat(x).expint_n_p::<Reference, 3>().extract::<0>(),
+            W::splat(x).expint_n_p::<Reference, 3>().extract::<0>(),
             "lane {lane} (x = {x})"
         );
     }

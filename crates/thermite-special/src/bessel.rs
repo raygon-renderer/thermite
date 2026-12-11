@@ -14,7 +14,7 @@
 //! `$J_\nu$` at whole-number `$\nu$` is a table lookup plus a recurrence. At half-integer
 //! `$\nu$` it is elementary: sines and cosines. At arbitrary real `$\nu$` it is Steed's
 //! method: two continued fractions and a Temme series, one of which needs `$O(x)$`
-//! iterations. Those are three genuinely different algorithms with costs an order of
+//! iterations. Those are three different algorithms with costs an order of
 //! magnitude apart, and **under SIMD the whole packet pays for whichever is selected**. A
 //! per-lane choice would make every lane pay every arm.
 //!
@@ -24,10 +24,10 @@
 //! # Exact by construction
 //!
 //! Each variant stores a **numerator**, not a rounded `$\nu$`: `HalfInteger(k)` means
-//! `$\nu = k/2$` and `Thirds(k)` means `$\nu = k/3$`. This is not decoration. `1/3` is not
-//! representable in binary, so a design that stored `$\nu$` as a float and tagged it
-//! separately could not distinguish `Thirds(1)` from a nearby real order, and the tag would
-//! be a promise the caller could break. Here the tag cannot disagree with the payload.
+//! `$\nu = k/2$` and `Thirds(k)` means `$\nu = k/3$`. `1/3` is not representable in binary.
+//! A design that stored `$\nu$` as a float and tagged it separately could not distinguish
+//! `Thirds(1)` from a nearby real order, and a caller could pass a tag that does not match
+//! the value. Storing the numerator means the tag cannot disagree with the payload.
 //!
 //! # Downgrading
 //!
@@ -39,7 +39,7 @@
 //! The checks run in cost order and cost proportionally to how general the claim was, so
 //! [`Integer`](BesselOrder::Integer) checks nothing at all. Downgrading requires the
 //! condition to hold in **every** lane. One odd lane keeps the whole packet on the general
-//! path. A caller with a genuinely mixed packet can recover the fast path with
+//! path. A caller with a mixed packet can recover the fast path with
 //! [`group_by_value`](thermite::vector::PartialOrdVector::group_by_value), which turns a
 //! divergent packet into uniform sub-packets.
 //!
@@ -50,9 +50,9 @@
 //!
 //! `Real -> Thirds` would not be. `fl(1.0/3.0)` is not `$1/3$`, so snapping it to
 //! `Thirds(1)` would silently evaluate a _different_ function than the caller asked for.
-//! Close, but wrong, and wrong in a way no test of `Thirds` itself would catch. A caller who
-//! wants an exact third writes `Thirds(1)`, which is the whole reason the variant carries a
-//! numerator.
+//! The result would be close to the requested one, and no test of `Thirds` itself would
+//! catch the difference. A caller who wants an exact third writes `Thirds(1)`, and that is
+//! why the variant carries a numerator.
 
 use thermite::math::policy::Policy;
 use thermite::math::scalar::Unwrap;
@@ -328,7 +328,7 @@ impl_airy_fn! {
 /// `BesselOrder<V, V::Signed>`, which is what every entry point asks for and what inference
 /// produces from a plain `BesselOrder::Integer(k)`. They are separate parameters rather than
 /// one because the scalar surface unwraps each payload independently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Unwrap)]
 pub enum BesselOrder<V, S> {
     /// `$\nu = k$`, a whole number. Fitted minimax rationals at the low orders plus a
     /// recurrence. The cheapest class, and the only one reaching a coefficient table.
@@ -354,32 +354,6 @@ pub enum BesselOrder<V, S> {
     Real(V),
 }
 
-/// Lets the generated scalar surface (`scalar_bessel_jv` and friends) carry an order: each
-/// payload unwraps on its own, which is the reason `V` and `S` are separate parameters.
-impl<V: Unwrap, S: Unwrap> Unwrap for BesselOrder<V, S> {
-    type Unwrapped = BesselOrder<V::Unwrapped, S::Unwrapped>;
-
-    #[inline(always)]
-    fn wrap(value: Self::Unwrapped) -> Self {
-        match value {
-            BesselOrder::Integer(k) => Self::Integer(Unwrap::wrap(k)),
-            BesselOrder::HalfInteger(k) => Self::HalfInteger(Unwrap::wrap(k)),
-            BesselOrder::Thirds(k) => Self::Thirds(Unwrap::wrap(k)),
-            BesselOrder::Real(v) => Self::Real(Unwrap::wrap(v)),
-        }
-    }
-
-    #[inline(always)]
-    fn unwrap(self) -> Self::Unwrapped {
-        match self {
-            Self::Integer(k) => BesselOrder::Integer(k.unwrap()),
-            Self::HalfInteger(k) => BesselOrder::HalfInteger(k.unwrap()),
-            Self::Thirds(k) => BesselOrder::Thirds(k.unwrap()),
-            Self::Real(v) => BesselOrder::Real(v.unwrap()),
-        }
-    }
-}
-
 impl<V: FloatVector> BesselOrder<V, V::Signed> {
     /// The order as a float vector.
     ///
@@ -400,7 +374,7 @@ impl<V: FloatVector> BesselOrder<V, V::Signed> {
     /// The whole-number order, if [`simplify`](Self::simplify) reduces this to
     /// [`Integer`](Self::Integer).
     ///
-    /// `None` says the order genuinely is not whole, which is the question every entry point
+    /// `None` says the order is not whole, which is the question every entry point
     /// asks last, after it has checked for the cheaper classes it can serve directly.
     #[inline(always)]
     pub fn as_integer(self) -> Option<V::Signed> {

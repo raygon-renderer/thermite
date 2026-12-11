@@ -15,6 +15,60 @@ use crate::RealSpecialMathWithPolicy as _;
 
 use super::*;
 
+/// Minimax fit of `L(x)/x` as a polynomial in `x^2` on `[0, 2]`, relative error
+/// `6.5e-17` after rounding (`crates/thermite-special/scripts/langevin_coeffs.py`).
+const LANGEVIN_SMALL_F64: [f64; 16] = [
+    0.3333333333333333,
+    -0.022222222222221866,
+    0.002116402116394456,
+    -0.0002116402115749962,
+    2.1377798863187195e-05,
+    -2.1644034853512783e-06,
+    2.1925805178692086e-07,
+    -2.2212830510921946e-08,
+    2.2491902490670497e-09,
+    -2.2699964972216279e-10,
+    2.258858881319397e-11,
+    -2.149441406576282e-12,
+    1.8363701272379474e-13,
+    -1.27083611669092e-14,
+    6.073730625469803e-16,
+    -1.4527886936695518e-17,
+];
+
+/// Minimax fit of `L^-1(y) (1 - y^2) / y` as a polynomial in `y^2` on `[0, 0.85^2]`,
+/// relative error `1.1e-6`. The inverse's Halley seed below the `1/(1-y)` tail. Deg 8
+/// rather than f32's deg 4 so that one cubic step (constant < 0.07) lands under f64's u.
+const LANGEVIN_SEED_F64: [f64; 9] = [
+    3.0000033409892763,
+    -1.200575454653041,
+    -0.08655290656271598,
+    -0.11229572780500324,
+    0.9977556478992905,
+    -2.159977066903404,
+    2.891255158804264,
+    -0.7894725857798888,
+    -0.6113193395162252,
+];
+
+/// The `Worst`/`Medium` forward table: same fit as [`LANGEVIN_SMALL_F64`] at degree 10,
+/// relative error `1.9e-12` (the Medium tier's tolerance is 1e4 eps), five FMAs cheaper.
+/// The inverse keeps the full table at every tier, since its step is dominated by the
+/// exp and the division and its Medium tier is documented as full precision.
+const LANGEVIN_SMALL_F64_LO: [f64; 11] = [
+    0.3333333333327056,
+    -0.02222222218374748,
+    0.002116401724776868,
+    -0.00021163864787629512,
+    2.1374572036431745e-05,
+    -2.160476424670753e-06,
+    2.162294603438737e-07,
+    -2.0672900635769838e-08,
+    1.7227111614831327e-09,
+    -1.0503475016377067e-10,
+    3.3022089667780975e-12,
+];
+
 impl<V: FloatVectorWithBits<Element = f64>> SpecializedSpecialMath<f64> for V
 where
     V: TranscendentalMathWithPolicy<Element = f64>,
@@ -40,7 +94,7 @@ where
             x = new_x[0];
         }
 
-        generic::hermite::hermite_function_n::<P, _, _, N, true>(x)
+        generic::hermite::hermite_function_n::<P, _, _, N, false>(x)
     }
 
     #[inline(always)]
@@ -50,17 +104,17 @@ where
             x = new_x[0];
         }
 
-        generic::hermite::hermite_function::<P, _, _, true>(x, n)
+        generic::hermite::hermite_function::<P, _, _, false>(x, n)
     }
 
     #[inline(always)]
     fn hermite_function_series_n<P: Policy, const N: usize>(self, coeffs: &[Self::Element; N]) -> Self {
-        generic::hermite::hermite_function_series::<P, _, _, N, true>(self, coeffs)
+        generic::hermite::hermite_function_series::<P, _, _, N, false>(self, coeffs)
     }
 
     #[inline(always)]
     fn hermite_function_series<P: Policy>(self, coeffs: &[Self::Element]) -> Self {
-        generic::hermite::hermite_function_series_slice::<P, _, _, true>(self, coeffs)
+        generic::hermite::hermite_function_series_slice::<P, _, _, false>(self, coeffs)
     }
 
     #[inline(always)]
@@ -110,28 +164,24 @@ where
         // of this crate, libm actually has these (the C/POSIX XSI set) at every order, so the
         // arm exists. `I`/`K` have no libm counterpart and therefore no reference arm.
         if const { is_reference::<P>() } {
-            let v = if const { N == 0 } {
-                map1(self, libm::j0)
-            } else if const { N.unsigned_abs() == 1 } {
-                map1(self, libm::j1)
-            } else {
-                map1(self, |v| libm::jn(N.abs(), v))
+            let v = thermite::const_match! { N.unsigned_abs();
+                0 => map1(self, libm::j0),
+                1 => map1(self, libm::j1),
+                _ => map1(self, |v| libm::jn(N.abs(), v)),
             };
             // A sign flip is exact, so reflecting libm's own value keeps the tier's
             // bit-identity promise rather than trading it for a second algorithm.
             return if const { bessel_reflect_negates(N) } { -v } else { v };
         }
-        let v = if const { N == 0 } {
-            generic::bessel::jy::bessel_j0_impl::<P, f64, _, _, _, _>(self, &BESSEL_J0_F64)
-        } else if const { N.unsigned_abs() == 1 } {
-            generic::bessel::jy::bessel_j1_impl::<P, f64, _, _, _, _>(self, &BESSEL_J1_F64)
-        } else {
-            generic::bessel::jy::bessel_jn_pair_impl::<P, f64, _, _, _, _, _, _, _, N>(
+        let v = thermite::const_match! { N.unsigned_abs();
+            0 => generic::bessel::jy::bessel_j0_impl::<P, f64, _, _, _, _>(self, &BESSEL_J0_F64),
+            1 => generic::bessel::jy::bessel_j1_impl::<P, f64, _, _, _, _>(self, &BESSEL_J1_F64),
+            _ => generic::bessel::jy::bessel_jn_pair_impl::<P, f64, _, _, _, _, _, _, _, N>(
                 self,
                 &BESSEL_J0_F64,
                 &BESSEL_J1_F64,
             )
-            .1
+            .1,
         };
         // `J_{-n} = (-1)^n J_n`. Every arm above evaluated at `|N|`.
         if const { bessel_reflect_negates(N) } { -v } else { v }
@@ -141,41 +191,39 @@ where
     fn bessel_y<P: Policy, const N: i32>(self) -> Self {
         use crate::tables::bessel::jy::{BESSEL_J0_F64, BESSEL_J1_F64, BESSEL_Y0_F64, BESSEL_Y1_F64};
         if const { is_reference::<P>() } {
-            let v = if const { N == 0 } {
-                map1(self, libm::y0)
-            } else if const { N.unsigned_abs() == 1 } {
-                map1(self, libm::y1)
-            } else {
-                map1(self, |v| libm::yn(N.abs(), v))
+            let v = thermite::const_match! { N.unsigned_abs();
+                0 => map1(self, libm::y0),
+                1 => map1(self, libm::y1),
+                _ => map1(self, |v| libm::yn(N.abs(), v)),
             };
             return if const { bessel_reflect_negates(N) } { -v } else { v };
         }
-        let v = if const { N.unsigned_abs() >= 2 } {
-            // Y is the dominant solution, so upward recurrence is stable and costs exactly
-            // |N|-1 steps. No trip count question at all, unlike J.
-            let y0 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, false>(
+        let v = thermite::const_match! { N.unsigned_abs();
+            0 => generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, false>(
                 self,
                 &BESSEL_Y0_F64,
                 &BESSEL_J0_F64,
-            );
-            let y1 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, true>(
+            ),
+            1 => generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, true>(
                 self,
                 &BESSEL_Y1_F64,
                 &BESSEL_J1_F64,
-            );
-            generic::bessel::jy::bessel_yn_recur::<f64, _, N>(self, y0, y1).1
-        } else if const { N == 0 } {
-            generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, false>(
-                self,
-                &BESSEL_Y0_F64,
-                &BESSEL_J0_F64,
-            )
-        } else {
-            generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, true>(
-                self,
-                &BESSEL_Y1_F64,
-                &BESSEL_J1_F64,
-            )
+            ),
+            _ => {
+                // Y is the dominant solution, so upward recurrence is stable and costs exactly
+                // |N|-1 steps. No trip count question at all, unlike J.
+                let y0 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, false>(
+                    self,
+                    &BESSEL_Y0_F64,
+                    &BESSEL_J0_F64,
+                );
+                let y1 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, true>(
+                    self,
+                    &BESSEL_Y1_F64,
+                    &BESSEL_J1_F64,
+                );
+                generic::bessel::jy::bessel_yn_recur::<f64, _, N>(self, y0, y1).1
+            },
         };
         // `Y_{-n} = (-1)^n Y_n`, the same reflection `J` gets.
         if const { bessel_reflect_negates(N) } { -v } else { v }
@@ -224,7 +272,7 @@ where
         );
         // Orders 0 and 1 have closed forms, and the ratio ladder is measurably worse at them:
         // it reaches order 1 as `I_0 * r_1`, paying the continued fraction for a value the
-        // table gives directly. Measured 5.49 ULP against 3.04 before this select was added.
+        // table gives directly. Measured 3.04 ULP with this select, 5.49 through the ladder.
         let i1 =
             generic::bessel::ik::bessel_i1_impl::<P, _, _, _, _, SCALED>(self, &crate::tables::bessel::BESSEL_I1_F64);
         nf.cmp_le(Self::ONE).select(
@@ -279,7 +327,7 @@ where
     fn bessel_jv<P: Policy>(self, order: crate::BesselOrder<Self, Self::Signed>) -> Self {
         // Half-integer order is elementary (see `generic::bessel_half`). `simplify` has
         // already turned an even numerator into `Integer`, so anything still tagged
-        // `HalfInteger` here is a genuine half-odd order.
+        // `HalfInteger` here is a half-odd order.
         let order = order.simplify();
         if let crate::BesselOrder::HalfInteger(k) = order {
             return generic::bessel::half::bessel_jy_half::<P, f64, _>(Self::from_signed_integer(k) * Self::HALF, self)
@@ -382,17 +430,15 @@ where
     fn bessel_j_with_deriv<P: Policy, const N: i32>(self) -> (Self, Self) {
         // Order N-1 comes from the recurrence, which walks through it either way: forward
         // passes it on the last step, downward keeps the shorter product.
-        let (prev, v) = if const { N == 0 } {
+        let (prev, v) = thermite::const_match! { N.unsigned_abs();
             // J_{-1} = -J_1, so the identity still holds and the N/x term simply vanishes.
-            (-Self::bessel_j::<P, 1>(self), Self::bessel_j::<P, 0>(self))
-        } else if const { N.unsigned_abs() == 1 } {
-            (Self::bessel_j::<P, 0>(self), Self::bessel_j::<P, 1>(self))
-        } else {
-            generic::bessel::jy::bessel_jn_pair_impl::<P, f64, _, _, _, _, _, _, _, N>(
+            0 => (-Self::bessel_j::<P, 1>(self), Self::bessel_j::<P, 0>(self)),
+            1 => (Self::bessel_j::<P, 0>(self), Self::bessel_j::<P, 1>(self)),
+            _ => generic::bessel::jy::bessel_jn_pair_impl::<P, f64, _, _, _, _, _, _, _, N>(
                 self,
                 &crate::tables::bessel::jy::BESSEL_J0_F64,
                 &crate::tables::bessel::jy::BESSEL_J1_F64,
-            )
+            ),
         };
         let d = if const { N == 0 } {
             prev
@@ -410,22 +456,22 @@ where
 
     #[inline(always)]
     fn bessel_y_with_deriv<P: Policy, const N: i32>(self) -> (Self, Self) {
-        let (prev, v) = if const { N == 0 } {
-            (-Self::bessel_y::<P, 1>(self), Self::bessel_y::<P, 0>(self))
-        } else if const { N.unsigned_abs() == 1 } {
-            (Self::bessel_y::<P, 0>(self), Self::bessel_y::<P, 1>(self))
-        } else {
-            let y0 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, false>(
-                self,
-                &crate::tables::bessel::jy::BESSEL_Y0_F64,
-                &crate::tables::bessel::jy::BESSEL_J0_F64,
-            );
-            let y1 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, true>(
-                self,
-                &crate::tables::bessel::jy::BESSEL_Y1_F64,
-                &crate::tables::bessel::jy::BESSEL_J1_F64,
-            );
-            generic::bessel::jy::bessel_yn_recur::<f64, _, N>(self, y0, y1)
+        let (prev, v) = thermite::const_match! { N.unsigned_abs();
+            0 => (-Self::bessel_y::<P, 1>(self), Self::bessel_y::<P, 0>(self)),
+            1 => (Self::bessel_y::<P, 0>(self), Self::bessel_y::<P, 1>(self)),
+            _ => {
+                let y0 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, false>(
+                    self,
+                    &crate::tables::bessel::jy::BESSEL_Y0_F64,
+                    &crate::tables::bessel::jy::BESSEL_J0_F64,
+                );
+                let y1 = generic::bessel::jy::bessel_y_impl::<P, f64, _, _, _, _, _, _, _, _, true>(
+                    self,
+                    &crate::tables::bessel::jy::BESSEL_Y1_F64,
+                    &crate::tables::bessel::jy::BESSEL_J1_F64,
+                );
+                generic::bessel::jy::bessel_yn_recur::<f64, _, N>(self, y0, y1)
+            },
         };
         let d = if const { N == 0 } {
             prev
@@ -462,11 +508,6 @@ where
         // Reinsch available here too, on the same terms. See `chebyshev_n`.
         generic::chebyshev::chebyshev_series::<P, _, _, K, 0, true>(self, coeffs)
     }
-
-    // TEMP(bessel_j): disabled until orders beyond J_0 exist. See thermite-special/src/lib.rs.
-    //fn bessel_j<P: Policy, const N: i32>(self) -> Self {
-    //    todo!()
-    //}
 
     #[inline(always)]
     fn lambert_w<P: Policy>(self) -> (Self, Self) {
@@ -531,7 +572,7 @@ where
         let w0_asymptotic = (lnx - l2) + (l2 / lnx);
 
         // W_{-1} asymptotic (x near 0^-): L_1 - L_2 where L_1 = ln(-x), L_2 = ln(-L_1)
-        // lnx = ln(|x|) = ln(-x) since x < 0; this is negative for small |x|.
+        // lnx = ln(|x|) = ln(-x) since x < 0, which is negative for small |x|.
         // -lnx is positive, so (-lnx).ln() = ln(-ln(-x)) = L_2.
         let wm1_asymptotic = lnx - (-lnx).ln_p::<Approx<P>>();
 
@@ -558,9 +599,12 @@ where
 
             let wp1 = w + W::ONE;
             let q = wp1.mul_adde(wp1, W::ONE); // (w+1)^2 + 1 = w^2 + 2w + 2
-            let wp2h_x = wp1.mul_adde(x, x); // (w+2)*x - no exp dependency
-            let g = x.nmul_adde(enw, w); // w - x*e^{-w}
-            let d = wp2h_x.mul_adde(enw, q); // (w+2)*x*e^{-w} + (w^2+2w+2)
+            // `x * e^{-w}` first, never `(w+2) * x`: the latter overflows above
+            // MAX/(w+2), an infinite `d` makes every step a no-op, and the seed comes
+            // back unrefined. In f32 that affects the whole top decade (see the f32 kernel).
+            let xe = x * enw;
+            let g = x.nmul_adde(enw, w); // w - x*e^{-w}, one rounding, and not a bare `-`
+            let d = wp1.mul_adde(xe, xe) + q; // (w+2)*x*e^{-w} + (w^2+2w+2)
             (wp1 + wp1).nmul_adde(g / d, w)
         }
 
@@ -634,7 +678,7 @@ where
     #[inline(always)]
     fn erfcx<P: Policy>(self) -> Self {
         // No libm counterpart at any tier. `erfcx` is not in the C library, and
-        // `exp(x*x) * erfc(x)` is exactly the overflowing form this replaces.
+        // `exp(x*x) * erfc(x)` is exactly the form that overflows.
         super::generic::erfcx::erfcx_internal::<Self, f64, P>(self)
     }
 
@@ -871,8 +915,10 @@ where
         // residual erf(x) - |y| is evaluated as q - erfc(x): in the tail both
         // terms are tiny, so their difference keeps full relative precision (the
         // direct form erf(x) - |y| would cancel two ~1 values down to noise).
+        // Near the origin it is the other way round, see the residual below.
         // Halley is cubic, so the ~1% Winitzki seed reaches full f64 in 2 steps.
         const ALPHA: f64 = 0.147;
+        const SMALL_X: f64 = 0.84375; // erf's own small-argument cutover
         const RCP_PI_ALPHA_2: f64 = 4.330746750799873; // 2 / (pi * ALPHA)
         const RCP_ALPHA: f64 = 1.0 / ALPHA;
         const SQRT_PI_2: f64 = 0.8862269254527580136490837416706; // sqrt(pi) / 2 = 1 / erf'(0)
@@ -896,10 +942,27 @@ where
         };
         let mut i = 0;
         while i < steps {
-            // erfc(x) already computes exp(-x^2); reuse it so exp(x^2) is just a reciprocal.
+            // erfc(x) already computes exp(-x^2). Reuse it so exp(x^2) is just a reciprocal.
             let mut exp_neg = Self::EMPTY;
             let erfc = erf_d_internal::<Self, P, true, true>(x, &mut exp_neg);
-            let u = (q - erfc) * Self::splat(SQRT_PI_2) / exp_neg;
+            // Below |x| ~ 0.84 both `q` and `erfc(x)` are ~1, so `q - erfc` carries
+            // an absolute error of an ulp of 1, which is most of the answer when |y| is
+            // small: 8 correct digits at y = 1e-8, half a digit lost per decade
+            // below 0.05. fdlibm's small-x erf is exact at zero and keeps every
+            // digit of y, so at `Best` and above the residual is formed from it
+            // there. (For |y| below ~1e-8 the seed collapses to exactly 0, and the
+            // first step from 0 is `y * sqrt(pi)/2`, correct to O(y^3).) Same tier
+            // boundary as erf's own small-x arm.
+            let resid = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+                let small = x.cmp_lt(Self::splat(SMALL_X));
+                // `two_diff(..).0`: a strict subtraction. Under `algebraic-scalar` a bare
+                // `-` here could be re-bracketed with the `* SQRT_PI_2` that follows,
+                // which is the cancellation this arm exists to avoid.
+                small.select(erf_small_d::<Self, P>(x, x * x).two_diff(a).0, q - erfc)
+            } else {
+                q - erfc
+            };
+            let u = resid * Self::splat(SQRT_PI_2) / exp_neg;
             x -= u / x.mul_adde(u, Self::ONE);
             i += 1;
         }
@@ -917,7 +980,7 @@ where
     #[inline(always)]
     fn lgamma_r<P: Policy>(self) -> (Self, Self) {
         if const { is_reference::<P>() } {
-            // libm hands the sign back as an `i32`; this trait carries it as a float.
+            // libm returns the sign as an `i32`, and this trait carries it as a float.
             return map1x2(self, |x| {
                 let (v, s) = libm::lgamma_r(x);
                 (v, s as f64)
@@ -964,7 +1027,11 @@ where
         ];
 
         // f64: refine the Acklam estimate with one Halley step (REFINE = true).
-        generic::probit::probit_acklam::<P, _, _, true>(self, &A, &B, &C, &D)
+        // Acklam's own 5/5 and 5/4, kept: they are a seed for the Halley step below
+        // (`REFINE = true`), which is exactly what he published them for. f32 has no
+        // such step and carries its own fit at different degrees, hence the const
+        // lengths.
+        generic::probit::probit_acklam::<P, _, _, true, 6, 6, 6, 5>(self, &A, &B, &C, &D)
     }
 
     #[inline(always)]
@@ -1052,7 +1119,7 @@ where
         let half_c = c * Self::HALF; // 0.5 * (1 + erf(ax/sqrt(2)))
 
         let y = x * half_c;
-        let dy = if matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) {
+        let dy = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
             (alpha_x * Self::FRAC_1_SQRT_TAU).mul_add(exp_neg_ax2, half_c)
         } else {
             half_c + alpha_x * Self::FRAC_1_SQRT_TAU * exp_neg_ax2
@@ -1060,6 +1127,36 @@ where
 
         (y, dy)
     }
+}
+
+/// Every default applies: `expint` on the real line is what they were written for.
+impl<V: FloatVectorWithBits<Element = f64>> super::ExpIntDetails<f64, V> for V {}
+
+/// fdlibm's `erf(x) = x + x R(x^2)/S(x^2)` for `|x| < 0.84375` (libm `s_erf.c`
+/// coefficients, 2^-59 relative). Exact at zero and odd by construction, which is
+/// what makes it usable both as erf's small-argument arm and as the residual in
+/// `erfinv`'s Halley step, where `1 - erfc(x)` would have thrown y's digits away.
+/// `x2` is `x * x`, passed in because every caller already has it.
+#[inline(always)]
+fn erf_small_d<V: FloatVectorWithBits<Element = f64>, P: Policy>(x: V, x2: V) -> V {
+    let rs = x2.poly_rational_n_p::<P, _, _>(
+        &[
+            1.28379167095512558561e-01,
+            -3.25042107247001499370e-01,
+            -2.84817495755985104766e-02,
+            -5.77027029648944159157e-03,
+            -2.37630166566501626084e-05,
+        ],
+        &[
+            1.0,
+            3.97917223959155352819e-01,
+            6.50222499887672944485e-02,
+            5.08130628187576562776e-03,
+            1.32494738004321644526e-04,
+            -3.96022827877536812320e-06,
+        ],
+    );
+    x.mul_adde(rs, x)
 }
 
 #[rustfmt::skip]
@@ -1103,8 +1200,8 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
     // Without one, `Best` takes fdlibm's split instead: `z` is `x` with its low 27 mantissa
     // bits cleared, so `z * z` is exact, and `e^{-x^2} = e^{-z^2} e^{-t}` with
     // `t = (x - z)(x + z)`, both factors exact by Sterbenz, `t < x^2 2^-25 < 2e-5` over the
-    // whole range, so four Taylor terms of `e^{-t}` are 1e-20. No division and no FMA. It
-    // replaced six independent divisions that measured no gain in any band.
+    // whole range, so four Taylor terms of `e^{-t}` are 1e-20. No division and no FMA. Six
+    // independent divisions instead measured no gain in any band.
     let e = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
         let lo = x.mul_sub(x, x2);
         lo.nmul_add(e, e)
@@ -1112,7 +1209,7 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
         let z = V::from_bits(x.into_bits::<V::Bits>() & thermite::const_splat!(u64: 0xffff_ffff_f800_0000));
         let t = (x - z) * (x + z);
         let e = (-(z * z)).exp_p::<P>();
-        e * t.poly_n_p::<P, _>(&[1.0, -1.0, 0.5, -1.0 / 6.0])
+        e * t.poly_p::<P, _>(&[1.0, -1.0, 0.5, -1.0 / 6.0])
     } else {
         e
     };
@@ -1135,51 +1232,33 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
     let f0 = x2 + x.mul_adde(thermite::const_splat!(f64: 5.95908795446633271), thermite::const_splat!(f64: 9.19435612886969243));
     let f1 = x2 + x.mul_adde(thermite::const_splat!(f64: 4.11240942957450885), thermite::const_splat!(f64: 4.48640329523408675));
 
-    // One division at every tier. The six independent divisions `Best` used to take here
-    // measured identical to this in every band on both lowerings (`tests/erfc_tail.rs`,
-    // 2026-09-01): the product's rounding is not where erfc's error was.
+    // One division at every tier. Six independent divisions at `Best` measure identical to
+    // this in every band on both lowerings (`tests/erfc_tail.rs`): the product's rounding
+    // is not where erfc's error is.
     let m = {
         let n = (a0 * b0) * (c0 * d0) * (e0 * f0);
         let d = (a1 * b1) * (c1 * d1) * (e1 * f1);
         n / d
     };
 
-    if O {
+    if const { O } {
         // write this right before we use e normally, so LLVM can interleave exp with the above
         *out_exp_neg_x2 = e;
     }
 
-    if !C {
+    if const { !C } {
         let y = e.nmul_adde(m, V::ONE) ^ sign;
 
         // `1 - m e^{-x^2}` carries a fixed absolute error of about an ulp of 1, so below
-        // |x| ~ 1e-3 it has no relative accuracy left (erf(0) itself came out 2.2e-16). At
+        // |x| ~ 1e-3 it has no relative accuracy left (erf(0) itself comes out 2.2e-16). At
         // `Best` and above, small arguments take fdlibm's erf(x) = x + x R(x^2)/S(x^2) on
         // |x| < 0.84375 (libm s_erf.c coefficients, 2^-59 relative), which is exact at zero
-        // and odd by construction. The f32 kernel has carried the same arm from `Average`.
+        // and odd by construction. The f32 kernel takes the same arm from `Average` up.
         if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
             let small = x.cmp_lt(thermite::const_splat!(f64: 0.84375));
 
             if const { P::POLICY.avoid_branching } || small.any() {
-                let rs = x2.poly_rational_n_p::<P, _, _>(
-                    &[
-                        1.28379167095512558561e-01,
-                        -3.25042107247001499370e-01,
-                        -2.84817495755985104766e-02,
-                        -5.77027029648944159157e-03,
-                        -2.37630166566501626084e-05,
-                    ],
-                    &[
-                        1.0,
-                        3.97917223959155352819e-01,
-                        6.50222499887672944485e-02,
-                        5.08130628187576562776e-03,
-                        1.32494738004321644526e-04,
-                        -3.96022827877536812320e-06,
-                    ],
-                );
-
-                return small.select(x0.mul_adde(rs, x0), y);
+                return small.select(erf_small_d::<V, P>(x0, x2), y);
             }
         }
 
@@ -1194,63 +1273,6 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
     }
 }
 
-/// Every default applies: `expint` on the real line is what they were written for.
-impl<V: FloatVectorWithBits<Element = f64>> super::ExpIntDetails<f64, V> for V {}
-
-/// Minimax fit of `L(x)/x` as a polynomial in `x^2` on `[0, 2]`, relative error
-/// `6.5e-17` after rounding (`crates/thermite-special/scripts/langevin_coeffs.py`).
-const LANGEVIN_SMALL_F64: [f64; 16] = [
-    0.3333333333333333,
-    -0.022222222222221866,
-    0.002116402116394456,
-    -0.0002116402115749962,
-    2.1377798863187195e-05,
-    -2.1644034853512783e-06,
-    2.1925805178692086e-07,
-    -2.2212830510921946e-08,
-    2.2491902490670497e-09,
-    -2.2699964972216279e-10,
-    2.258858881319397e-11,
-    -2.149441406576282e-12,
-    1.8363701272379474e-13,
-    -1.27083611669092e-14,
-    6.073730625469803e-16,
-    -1.4527886936695518e-17,
-];
-
-/// Minimax fit of `L^-1(y) (1 - y^2) / y` as a polynomial in `y^2` on `[0, 0.85^2]`,
-/// relative error `1.1e-6`. The inverse's Halley seed below the `1/(1-y)` tail. Deg 8
-/// rather than f32's deg 4 so that one cubic step (constant < 0.07) lands under f64's u.
-const LANGEVIN_SEED_F64: [f64; 9] = [
-    3.0000033409892763,
-    -1.200575454653041,
-    -0.08655290656271598,
-    -0.11229572780500324,
-    0.9977556478992905,
-    -2.159977066903404,
-    2.891255158804264,
-    -0.7894725857798888,
-    -0.6113193395162252,
-];
-
-/// The `Worst`/`Medium` forward table: same fit as [`LANGEVIN_SMALL_F64`] at degree 10,
-/// relative error `1.9e-12` (the Medium tier's tolerance is 1e4 eps), five FMAs cheaper.
-/// The inverse keeps the full table at every tier, since its step is dominated by the
-/// exp and the division and its Medium tier is documented as full precision.
-const LANGEVIN_SMALL_F64_LO: [f64; 11] = [
-    0.3333333333327056,
-    -0.02222222218374748,
-    0.002116401724776868,
-    -0.00021163864787629512,
-    2.1374572036431745e-05,
-    -2.160476424670753e-06,
-    2.162294603438737e-07,
-    -2.0672900635769838e-08,
-    1.7227111614831327e-09,
-    -1.0503475016377067e-10,
-    3.3022089667780975e-12,
-];
-
 /// Order dispatch for the modified Bessel entry points. `N` is a const parameter, so the
 /// `if const` collapses to one arm and the unused table is never built.
 ///
@@ -1262,13 +1284,11 @@ fn bessel_i_dispatch<P: Policy, V, const N: i32, const SCALED: bool>(x: V) -> V
 where
     V: thermite::vector::FloatVector<Element = f64> + thermite::math::TranscendentalMathWithPolicy,
 {
-    if const { N == 0 } {
-        generic::bessel::ik::bessel_i0_impl::<P, _, _, _, _, SCALED>(x, &crate::tables::bessel::BESSEL_I0_F64)
-    } else if const { N.unsigned_abs() == 1 } {
-        generic::bessel::ik::bessel_i1_impl::<P, _, _, _, _, SCALED>(x, &crate::tables::bessel::BESSEL_I1_F64)
-    } else {
+    thermite::const_match! { N.unsigned_abs();
+        0 => generic::bessel::ik::bessel_i0_impl::<P, _, _, _, _, SCALED>(x, &crate::tables::bessel::BESSEL_I0_F64),
+        1 => generic::bessel::ik::bessel_i1_impl::<P, _, _, _, _, SCALED>(x, &crate::tables::bessel::BESSEL_I1_F64),
         // Orders past 1 seed from the order-0 closed form and walk the ratio recurrence down.
-        generic::bessel::ik::bessel_in_impl::<P, f64, _, _, _, _, N, SCALED>(x, &crate::tables::bessel::BESSEL_I0_F64)
+        _ => generic::bessel::ik::bessel_in_impl::<P, f64, _, _, _, _, N, SCALED>(x, &crate::tables::bessel::BESSEL_I0_F64),
     }
 }
 
@@ -1284,24 +1304,24 @@ where
     V: thermite::vector::FloatVector<Element = f64> + thermite::math::TranscendentalMathWithPolicy,
 {
     use crate::tables::bessel::{BESSEL_I0_F64, BESSEL_I1_F64, BESSEL_K0_F64, BESSEL_K1_F64};
-    if const { N == 0 } {
-        generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K0_F64, &BESSEL_I0_F64)
-    } else if const { N.unsigned_abs() == 1 } {
-        generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K1_F64, &BESSEL_I1_F64)
-    } else {
-        // The recurrence takes the two seeds, not the tables. Each closed form infers its
-        // own array lengths here, at the one place that already names them concretely.
-        let k0 = generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-            x,
-            &BESSEL_K0_F64,
-            &BESSEL_I0_F64,
-        );
-        let k1 = generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-            x,
-            &BESSEL_K1_F64,
-            &BESSEL_I1_F64,
-        );
-        generic::bessel::ik::bessel_kn_recur::<f64, _, N>(x, k0, k1).1
+    thermite::const_match! { N.unsigned_abs();
+        0 => generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K0_F64, &BESSEL_I0_F64),
+        1 => generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K1_F64, &BESSEL_I1_F64),
+        _ => {
+            // The recurrence takes the two seeds, not the tables. Each closed form infers its
+            // own array lengths here, at the one place that already names them concretely.
+            let k0 = generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
+                x,
+                &BESSEL_K0_F64,
+                &BESSEL_I0_F64,
+            );
+            let k1 = generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
+                x,
+                &BESSEL_K1_F64,
+                &BESSEL_I1_F64,
+            );
+            generic::bessel::ik::bessel_kn_recur::<f64, _, N>(x, k0, k1).1
+        },
     }
 }
 
@@ -1317,21 +1337,19 @@ fn bessel_i_deriv_dispatch<P: Policy, V, const N: i32, const SCALED: bool>(x: V)
 where
     V: thermite::vector::FloatVector<Element = f64> + thermite::math::TranscendentalMathWithPolicy,
 {
-    let (prev, v) = if const { N == 0 } {
-        (
+    let (prev, v) = thermite::const_match! { N.unsigned_abs();
+        0 => (
             bessel_i_dispatch::<P, V, 1, SCALED>(x),
             bessel_i_dispatch::<P, V, 0, SCALED>(x),
-        )
-    } else if const { N.unsigned_abs() == 1 } {
-        (
+        ),
+        1 => (
             bessel_i_dispatch::<P, V, 0, SCALED>(x),
             bessel_i_dispatch::<P, V, 1, SCALED>(x),
-        )
-    } else {
-        generic::bessel::ik::bessel_in_pair_impl::<P, f64, _, _, _, _, N, SCALED>(
+        ),
+        _ => generic::bessel::ik::bessel_in_pair_impl::<P, f64, _, _, _, _, N, SCALED>(
             x,
             &crate::tables::bessel::BESSEL_I0_F64,
-        )
+        ),
     };
 
     let mut d = if const { N == 0 } {
@@ -1341,6 +1359,8 @@ where
     };
     if const { SCALED } {
         d -= v.copysign(x);
+        let n = V::splat(N.unsigned_abs() as f64);
+        d = generic::bessel::ik::scaled_i_deriv_far::<f64, V>(x, v, d, n, n);
     }
     (v, d)
 }
@@ -1354,30 +1374,30 @@ fn bessel_k_deriv_dispatch<P: Policy, V, const N: i32, const SCALED: bool>(x: V)
 where
     V: thermite::vector::FloatVector<Element = f64> + thermite::math::TranscendentalMathWithPolicy,
 {
-    let (prev, v) = if const { N == 0 } {
-        (
+    let (prev, v) = thermite::const_match! { N.unsigned_abs();
+        0 => (
             bessel_k_dispatch::<P, V, 1, SCALED>(x),
             bessel_k_dispatch::<P, V, 0, SCALED>(x),
-        )
-    } else if const { N.unsigned_abs() == 1 } {
-        (
+        ),
+        1 => (
             bessel_k_dispatch::<P, V, 0, SCALED>(x),
             bessel_k_dispatch::<P, V, 1, SCALED>(x),
-        )
-    } else {
-        // The upward recurrence walks THROUGH order N-1 on its way to N, so the pair costs
-        // nothing beyond returning it.
-        let k0 = generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-            x,
-            &crate::tables::bessel::BESSEL_K0_F64,
-            &crate::tables::bessel::BESSEL_I0_F64,
-        );
-        let k1 = generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-            x,
-            &crate::tables::bessel::BESSEL_K1_F64,
-            &crate::tables::bessel::BESSEL_I1_F64,
-        );
-        generic::bessel::ik::bessel_kn_recur::<f64, _, N>(x, k0, k1)
+        ),
+        _ => {
+            // The upward recurrence walks THROUGH order N-1 on its way to N, so the pair costs
+            // nothing beyond returning it.
+            let k0 = generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
+                x,
+                &crate::tables::bessel::BESSEL_K0_F64,
+                &crate::tables::bessel::BESSEL_I0_F64,
+            );
+            let k1 = generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
+                x,
+                &crate::tables::bessel::BESSEL_K1_F64,
+                &crate::tables::bessel::BESSEL_I1_F64,
+            );
+            generic::bessel::ik::bessel_kn_recur::<f64, _, N>(x, k0, k1)
+        },
     };
 
     let mut d = if const { N == 0 } {
@@ -1387,6 +1407,8 @@ where
     };
     if const { SCALED } {
         d += v;
+        let n = V::splat(N.unsigned_abs() as f64);
+        d = generic::bessel::ik::scaled_k_deriv_far::<f64, V>(x, v, d, n, n);
     }
     (v, d)
 }

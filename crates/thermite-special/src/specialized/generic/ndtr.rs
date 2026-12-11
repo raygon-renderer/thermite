@@ -7,7 +7,7 @@
 //! underflows to zero near `x = -38.6` (binary64) and `-14.4` (binary32), and `erfc`
 //! near `27` / `9.3`, so `ln(ndtr(x))` and `ln(erfc(x))` return `-inf` exactly where a
 //! log-likelihood, a censored-data model or a Bayesian-optimization acquisition
-//! function needs them most. Both logs are perfectly ordinary numbers there
+//! function needs them most. Both logs are ordinary finite numbers there
 //! (`log_ndtr(-100) = -5004.6`). These kernels carry them.
 //!
 //! # Algorithm
@@ -26,7 +26,7 @@
 //! log turns relative error into absolute, so `ln(erfcx(u)/2)` at `x = -1` would be
 //! 1e6 ulp off the `ln(ndtr(x))` a caller could write by hand. `erfc` is a rational-times-
 //! exp fit that holds a few ulp at every tier, and its one weakness (the `x^2` under the
-//! exp amplifies the argument's rounding by `x^2`) is exactly what the log absorbs: an
+//! exp amplifies the argument's rounding by `x^2`) is what the log absorbs: an
 //! error of `c x^2 epsilon` relative to `erfc` is `c x^2 epsilon` absolute in the log,
 //! against a result of `-x^2/2`.
 //!
@@ -194,7 +194,7 @@ where
     let active = y.cmp_lt(V::ZERO) & y.is_finite();
 
     // Three seeds. On the right (x > 0, y > -ln 2) it is the complement that carries the
-    // information: e^y rounds to 1 for |y| under an ulp and probit(1) is nothing, while
+    // information: e^y rounds to 1 for |y| under an ulp and probit(1) is no usable seed, while
     // -expm1(y) is 1 - e^y to full precision, so x0 = -probit(1 - e^y). In the middle it
     // is probit(e^y), which wants e^y as a normal number. The seam is y < -708 in f64 and
     // y < -87 in f32, and is read off e^y rather than spelled per format.
@@ -208,7 +208,7 @@ where
     }
     if const { P::POLICY.avoid_branching } || right.any() {
         // `exp_m1` at the caller's tier, not one down: below `Average` it is `exp(y) - 1`,
-        // which is exactly zero for |y| under an ulp, and probit(0) seeds nothing.
+        // which is exactly zero for |y| under an ulp, and probit(0) is no usable seed.
         let q = -y.exp_m1_p::<P>();
         x0 = right.select(-<V as SpecializedRealSpecialMath<E>>::probit::<LessPrecision<P>>(q), x0);
     }
@@ -235,7 +235,7 @@ where
 /// `scale`, which the caller sets to the size of the quantity the residual is measured in.
 ///
 /// The floor is the forward kernel's own rounding (a few ulp), below which the residual
-/// is noise and the loop would run to its cap for nothing.
+/// is noise and the loop would run to its cap without improving.
 #[inline(always)]
 pub fn residual_tolerance<P, E, V>(scale: V) -> V
 where

@@ -12,96 +12,24 @@ use thermite::{
 /// fraction takes over, in ulps of the seed.
 ///
 /// The resulting worst-case relative error on the recurrence path is `AMP_CAP * eps`, i.e.
-/// about 1.4e-14 in binary64 and 7.6e-6 in binary32 - proportional in either format, which is
-/// why this is a pure count and not a function of the mantissa width.
+/// about 1.4e-14 in binary64 and 7.6e-6 in binary32. That is proportional in either format,
+/// which is why this is a pure count and not a function of the mantissa width.
 const AMP_CAP: f64 = 64.0;
-
-// Computes the largest x for which the forward recurrence E_1 -> E_N holds full precision.
-//
-// The recurrence E_{n+1}(x) = (e^{-x} - x*E_n(x)) / n has a homogeneous growing solution:
-// any error δ in E_1 is amplified after N-1 steps to δ * x^(N-1) / (N-1)!
-//
-// Requiring that amplification to stay under AMP_CAP gives
-//
-//   x_cf = (AMP_CAP * (N-1)!)^(1/(N-1))
-//
-// which is 64 at N = 2, 11.3 at N = 3, and settles into the 6-to-17 range for everything
-// above that (it grows like (N-1)/e). Past it, `expint_fraction_n` runs instead.
-//
-// The cap has to be a fixed number of ulp, not the whole mantissa. Solving
-// x^(N-1)/(N-1)! = 2^mantissa_bits instead runs the recurrence until the amplification has
-// consumed every bit, which leaves the answer with no correct digits at all just below the
-// threshold for any N >= 6 (8.2e-3 relative at N = 12, x = 90; 24% at N = 20, x = 51). The
-// asymptotic series on the far side needs x of 45 to 110 to converge, so that rule also
-// leaves a band for every N >= 4 where neither method works. Boost.Math avoids the question
-// entirely: it takes a continued fraction for essentially all x >= 1 and has no forward
-// recurrence.
-const fn recurrence_threshold(n: usize) -> f64 {
-    if n <= 1 {
-        return f64::MAX;
-    }
-
-    // Binary exponentiation, used for bisection below.
-    const fn const_powi_f64(mut x: f64, mut n: u32) -> f64 {
-        let mut r = 1.0f64;
-        while n > 0 {
-            if n & 1 == 1 {
-                r *= x;
-            }
-            n >>= 1;
-            if n > 0 {
-                x *= x;
-            }
-        }
-        r
-    }
-
-    let k = (n - 1) as u32;
-
-    // target = AMP_CAP * (n-1)!
-    let target: f64 = {
-        let mut f = AMP_CAP;
-        let mut i = 2usize;
-        while i < n {
-            f *= i as f64;
-            i += 1;
-        }
-        f
-    };
-
-    // Bisect for the k-th root of target. The largest value it can take is at k = 1
-    // (target itself, AMP_CAP); above that the root pulls it into the single digits, so a
-    // ceiling of AMP_CAP bounds every case.
-    let mut lo = 0.0f64;
-    let mut hi = if k == 1 { target } else { AMP_CAP };
-
-    let mut i = 0;
-    while i < 64 {
-        let mid = (lo + hi) * 0.5;
-        if const_powi_f64(mid, k) < target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-        i += 1;
-    }
-
-    // No lower clamp is needed: the continued fraction converges for every x > 0 (more
-    // slowly as x falls, but it converges), unlike the asymptotic series this replaced,
-    // which diverged outright below x = N and forced a clamp there.
-    (lo + hi) * 0.5
-}
 
 /// Iteration cap for [`expint_fraction_n`].
 ///
 /// The fraction is only entered above [`recurrence_threshold`], and the slowest case at any
-/// threshold needs 26 iterations (N = 5..10, where the threshold bottoms out near x = 6);
-/// it falls to 8 by x = 60 and 6 by x = 90. Lanes freeze as they converge and the loop
+/// threshold needs 26 iterations (N = 5..10, where the threshold bottoms out near x = 6).
+/// It falls to 8 by x = 60 and 6 by x = 90. Lanes freeze as they converge and the loop
 /// exits once all of them have, so this bound is a backstop rather than a trip count.
 const CF_MAX_ITER: u32 = 48;
 
-// NOTE: When const-generics are more mature, we can have these polynomials by dynamic in size based on the
-// type of `Self`. For now, it's only the double-precision (f64) polynomials.
+/// How many orders the runtime-order `expint` has precomputed constants for. Past this the
+/// per-step scale is a division and the threshold a bisection, per call.
+pub const EXPINT_TABLE_ORDERS: usize = 33;
+
+// NOTE: When const generics are more mature, these polynomials can be sized by the type of
+// `Self`. For now they are the double-precision (f64) polynomials only.
 pub trait ExpIntConsts<const N: usize>: FloatConsts + Sized {
     // polynomial coefficients
     const SMALL_N: [Self; 6];
@@ -125,10 +53,6 @@ pub trait ExpIntConsts<const N: usize>: FloatConsts + Sized {
     /// a table lookup, falling back to the bisection only past the table.
     fn recurrence_threshold_dyn(n: u32) -> Self;
 }
-
-/// How many orders the runtime-order `expint` has precomputed constants for. Past this the
-/// per-step scale is a division and the threshold a bisection, per call.
-pub const EXPINT_TABLE_ORDERS: usize = 33;
 
 macro_rules! impl_expint_consts {
     (
@@ -263,6 +187,82 @@ impl_expint_consts! {
     ]
 }
 
+// Computes the largest x for which the forward recurrence E_1 -> E_N holds full precision.
+//
+// The recurrence E_{n+1}(x) = (e^{-x} - x*E_n(x)) / n has a homogeneous growing solution:
+// any error δ in E_1 is amplified after N-1 steps to δ * x^(N-1) / (N-1)!
+//
+// Requiring that amplification to stay under AMP_CAP gives
+//
+//   x_cf = (AMP_CAP * (N-1)!)^(1/(N-1))
+//
+// which is 64 at N = 2, 11.3 at N = 3, and settles into the 6-to-17 range for everything
+// above that (it grows like (N-1)/e). Past it, `expint_fraction_n` runs instead.
+//
+// The cap has to be a fixed number of ulp, not the whole mantissa. Solving
+// x^(N-1)/(N-1)! = 2^mantissa_bits instead runs the recurrence until the amplification has
+// consumed every bit, which leaves the answer with no correct digits at all just below the
+// threshold for any N >= 6 (8.2e-3 relative at N = 12, x = 90, and 24% at N = 20, x = 51). The
+// asymptotic series on the far side needs x of 45 to 110 to converge, so that rule also
+// leaves a band for every N >= 4 where neither method works. Boost.Math avoids the question
+// entirely: it takes a continued fraction for essentially all x >= 1 and has no forward
+// recurrence.
+const fn recurrence_threshold(n: usize) -> f64 {
+    if n <= 1 {
+        return f64::MAX;
+    }
+
+    // Binary exponentiation, used for bisection below.
+    const fn const_powi_f64(mut x: f64, mut n: u32) -> f64 {
+        let mut r = 1.0f64;
+        while n > 0 {
+            if n & 1 == 1 {
+                r *= x;
+            }
+            n >>= 1;
+            if n > 0 {
+                x *= x;
+            }
+        }
+        r
+    }
+
+    let k = (n - 1) as u32;
+
+    // target = AMP_CAP * (n-1)!
+    let target: f64 = {
+        let mut f = AMP_CAP;
+        let mut i = 2usize;
+        while i < n {
+            f *= i as f64;
+            i += 1;
+        }
+        f
+    };
+
+    // Bisect for the k-th root of target. The largest value it can take is at k = 1
+    // (target itself, AMP_CAP). Above that the root pulls it into the single digits, so a
+    // ceiling of AMP_CAP bounds every case.
+    let mut lo = 0.0f64;
+    let mut hi = if k == 1 { target } else { AMP_CAP };
+
+    let mut i = 0;
+    while i < 64 {
+        let mid = (lo + hi) * 0.5;
+        if const_powi_f64(mid, k) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        i += 1;
+    }
+
+    // No lower clamp is needed: the continued fraction converges for every x > 0 (more
+    // slowly as x falls, but it converges), unlike the asymptotic series, which diverges
+    // outright below x = N.
+    (lo + hi) * 0.5
+}
+
 /// `$E_N(x)$` by its continued fraction, evaluated in modified Lentz form.
 ///
 /// ```text
@@ -270,20 +270,20 @@ impl_expint_consts! {
 /// ```
 ///
 /// This is what Boost.Math uses for `$E_n$` at essentially all `$x \ge 1$`, and what this
-/// kernel now uses above [`recurrence_threshold`]. It replaced an asymptotic series that
-/// could not converge in the range it was being asked to cover: measured against a 45-digit
-/// reference, the fraction holds **~1e-16 for every order from 1 to 20 at every `$x \ge 2$`**,
-/// where the series it replaced left an unreachable band for every `$N \ge 4$`.
+/// kernel uses above [`recurrence_threshold`]. The asymptotic series cannot converge over
+/// that range: measured against a 45-digit reference, the fraction holds **~1e-16 for every
+/// order from 1 to 20 at every `$x \ge 2$`**, where the series leaves an unreachable band for
+/// every `$N \ge 4$`.
 ///
-/// Lentz's formulation is the one to use here because it never forms the convergents
-/// directly. It carries the *ratios* `c` and `d`, so nothing overflows even where the
-/// numerator and denominator separately would. The two `is_zero` guards are Lentz's own: a
-/// vanishing denominator is substituted with a tiny value, which perturbs the result by less
-/// than an ulp and keeps the recurrence going.
+/// Lentz's formulation suits this because it never forms the convergents directly. It
+/// carries the _ratios_ `c` and `d`, so nothing overflows even where the numerator and
+/// denominator separately would. The two `is_zero` guards are Lentz's own: a vanishing
+/// denominator is substituted with a tiny value, which perturbs the result by less than an
+/// ulp and keeps the recurrence going.
 ///
 /// Divisions here are exact rather than `approx_div` at every tier. The policy enters through
-/// the *convergence tolerance* instead, which is the knob that actually pays: iterations, not
-/// the cost of each one.
+/// the _convergence tolerance_ instead, which sets the iteration count rather than the cost of
+/// each iteration.
 ///
 /// # The tolerance is where the policy lives
 ///
@@ -297,20 +297,20 @@ impl_expint_consts! {
 /// | `Medium` | `eps^(3/4)`, three quarters | 4.4e-13 | 5.4e-07 |
 /// | `Worst` | `sqrt(eps)`, half | 1.1e-09 | 6.8e-05 |
 ///
-/// Those savings land exactly where the cost is. The fraction is dearest near the threshold
-/// and converges in 6 to 8 iterations by `$x = 60$` whatever the tier, so the tiers collapse
-/// on their own where the function is easy.
+/// The savings fall where the cost is. The fraction is most expensive near the threshold and
+/// converges in 6 to 8 iterations by `$x = 60$` whatever the tier, so the tiers cost the same
+/// where the function is easy.
 ///
 /// **`Average` and above are untouched**, matching `poisson`'s `stirlerr_terms`: only the two
 /// tiers that exist to trade accuracy for speed do so, and the default policy keeps full
 /// precision. The tolerance is also floored at the format's `EPSILON`, so asking binary32 for
 /// `1e-8` does not spin the loop chasing digits it cannot represent.
 ///
-/// An asymptotic series was considered for the low tiers and rejected. It is *anti-correlated
-/// with need*: at `N = 8, x = 6.1` - the same worst case above - the best it can reach is
-/// 100% relative error, because its terms grow rather than shrink until `$x > N$`. By the
-/// time it is accurate (`$x \approx 90$`) the fraction already converges in 7 iterations. It
-/// can only help where help is least needed.
+/// An asymptotic series was considered for the low tiers and rejected, because it is accurate
+/// only where it is least needed. At `N = 8, x = 6.1` the best
+/// it can reach is 100% relative error, because its terms grow rather than shrink until
+/// `$x > N$`. By the time it is accurate (`$x \approx 90$`) the fraction already converges in
+/// 7 iterations.
 #[inline(always)]
 fn expint_fraction_n<P, E, V, const N: usize>(x: V, exp_neg_x: V) -> V
 where
@@ -321,8 +321,8 @@ where
     // Stated as a fraction of the format's mantissa rather than as an absolute figure, so
     // the tiers mean the same thing in binary32 and binary64. An absolute constant does not
     // survive the format change: 1e-8 is a real relaxation against a binary64 epsilon of
-    // 2.2e-16 and is *below* a binary32 one of 1.2e-7, so binary32 would clamp straight back
-    // to full precision and the tier would buy nothing at all.
+    // 2.2e-16 and is _below_ a binary32 one of 1.2e-7, so binary32 would clamp straight back
+    // to full precision and the tier would have no effect.
     let tol = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
         // Half the mantissa: 1.5e-8 in binary64, 3.4e-4 in binary32.
         <V as FloatConsts>::SQRT_EPSILON
@@ -384,8 +384,8 @@ where
     h * exp_neg_x
 }
 
-#[inline(always)]
 /// `$E_N(x)$` only. See [`expint_double_primal_n`] for the shape of the computation.
+#[inline(always)]
 pub fn expint_double_n<P: Policy, E, V, const N: usize>(x: V) -> V
 where
     E: FloatElementWithBits + ExpIntConsts<N>,
@@ -491,12 +491,12 @@ where
     let inv_x = x.approx_reciprocal_p::<P>();
 
     let mut e_n = x
-        .poly_rev_n_p::<P, _>(&<E as ExpIntConsts<1>>::SMALL_N)
-        .approx_div_p::<P>(x.poly_rev_n_p::<P, _>(&<E as ExpIntConsts<1>>::SMALL_D));
+        .poly_rev_p::<P, _>(&<E as ExpIntConsts<1>>::SMALL_N)
+        .approx_div_p::<P>(x.poly_rev_p::<P, _>(&<E as ExpIntConsts<1>>::SMALL_D));
 
     let large_e1 = inv_x
-        .poly_rev_n_p::<P, _>(&<E as ExpIntConsts<1>>::LARGE_N)
-        .approx_div_p::<P>(inv_x.poly_rev_n_p::<P, _>(&<E as ExpIntConsts<1>>::LARGE_D));
+        .poly_rev_p::<P, _>(&<E as ExpIntConsts<1>>::LARGE_N)
+        .approx_div_p::<P>(inv_x.poly_rev_p::<P, _>(&<E as ExpIntConsts<1>>::LARGE_D));
 
     e_n += x - x.ln_p::<P>() - V::splat(<E as ExpIntConsts<1>>::ASYMPTOTIC_CONST);
 
@@ -576,8 +576,8 @@ where
 /// The lower order comes from whichever direction is stable in the regime the value
 /// itself was computed in: below [`ExpIntConsts::RECURRENCE_THRESHOLD`] the forward
 /// recurrence is running anyway, so `E_{N-1}` is just its previous iterate. Above it,
-/// where the asymptotic series takes over, the recurrence is inverted instead --
-/// `$E_{N-1}(x) = (e^{-x} - (N-1) E_N(x)) / x$`. Inverting is the *stable* direction
+/// where the continued fraction takes over, the recurrence is inverted instead:
+/// `$E_{N-1}(x) = (e^{-x} - (N-1) E_N(x)) / x$`. Inverting is the _stable_ direction
 /// (it damps by `1/x` where the forward one amplifies by `x`) and its only weakness,
 /// the cancellation as `x -> 0`, is unreachable here because that branch only runs for
 /// very large `x`.
@@ -613,20 +613,20 @@ where
 
     // Coefficients from Boost.Math expint_1_rational<double> (John Maddock, BSL-1.0)
     let mut e_n = x
-        .poly_rev_n_p::<P, _>(&E::SMALL_N)
-        .approx_div_p::<P>(x.poly_rev_n_p::<P, _>(&E::SMALL_D));
+        .poly_rev_p::<P, _>(&E::SMALL_N)
+        .approx_div_p::<P>(x.poly_rev_p::<P, _>(&E::SMALL_D));
 
     // Coefficients from Boost.Math expint_1_rational<double> (John Maddock, BSL-1.0)
     let large_e1 = inv_x
-        .poly_rev_n_p::<P, _>(&E::LARGE_N)
-        .approx_div_p::<P>(inv_x.poly_rev_n_p::<P, _>(&E::LARGE_D));
+        .poly_rev_p::<P, _>(&E::LARGE_N)
+        .approx_div_p::<P>(inv_x.poly_rev_p::<P, _>(&E::LARGE_D));
 
     // Equation and constant from Boost.Math expint_1_rational<double> (John Maddock, BSL-1.0)
     e_n += x - x.ln_p::<P>() - V::splat(E::ASYMPTOTIC_CONST);
 
     e_n = is_large.select((V::ONE + large_e1) * x_ex, e_n);
 
-    // --- Recurrence E_1 -> E_N for x < 2.5*N ---
+    // --- Recurrence E_1 -> E_N, used below `RECURRENCE_THRESHOLD` ---
     // E_{n+1}(x) = (e^{-x} - x*E_n(x)) / n
     //
     // The n=1 step has no division (divides by 1), so it is peeled out to avoid a
@@ -678,7 +678,6 @@ where
 
     // Past the point where the forward recurrence still holds its digits, take the
     // continued fraction instead. See [`expint_fraction_n`] and [`recurrence_threshold`].
-    // This replaced an asymptotic series that left an unreachable band for every N >= 4.
     if const { N > 1 } && thermite::unlikely(is_very_large.any()) {
         e_n = is_very_large.select(expint_fraction_n::<P, E, V, N>(x, exp_neg_x), e_n);
 

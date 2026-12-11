@@ -1,8 +1,8 @@
 //! `erf`/`erfc` at arguments whose square overflows, and at the infinities.
 //!
-//! Regression for a NaN found while building `ndtr`: `x * x` inside the kernels overflowed
-//! past `|x| = 1.34e154` (f64) / `1.8e19` (f32), and the rational then evaluated `inf/inf`.
-//! Under `check_overflow` the argument is now clamped where the result has long saturated.
+//! `x * x` inside the kernels overflows past `|x| = 1.34e154` (f64) / `1.8e19` (f32), and
+//! the rational then evaluates `inf/inf` into NaN. Under `check_overflow` the argument is
+//! clamped where the result has long saturated.
 #![cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",

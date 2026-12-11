@@ -3,23 +3,23 @@
 //! # Two regions, not four
 //!
 //! `$I_0$` and `$I_1$` split at `x = 7.75` and nowhere else: an ascending series in
-//! `$a = x^2/4$` below, and `$e^{x} P(1/x)/\sqrt{x}$` above. That is the whole shape.
+//! `$a = x^2/4$` below, and `$e^{x} P(1/x)/\sqrt{x}$` above.
 //!
-//! The obvious reference for a SIMD Bessel is fdlibm, and fdlibm is the wrong model. Its
-//! `j0f` splits the _asymptotic envelope alone_ into four sub-intervals with a rational
-//! apiece, which is optimal when a branch picks one and skips the rest, and pathological
-//! here. A vector unit evaluates all four and discards three.
+//! fdlibm is the usual reference for Bessel functions, but its structure does not suit SIMD.
+//! Its `j0f` splits the _asymptotic envelope alone_ into four sub-intervals with a rational
+//! apiece. That is optimal when a branch picks one and skips the rest, but a vector unit
+//! evaluates all four and discards three.
 //! The tables underneath this kernel take Boost's route instead: fewer regions, higher
-//! degree in each. Same trade the Faddeeva kernel makes for the same reason.
+//! degree in each. The Faddeeva kernel makes the same trade for the same reason.
 //!
 //! The scalar sources carry a third region near the top of the range. It is not an accuracy
 //! region. It exists so `$e^x$` cannot overflow before `$/\sqrt{x}$` brings the product back
 //! down, and is reached here only under [`thermite::unlikely`], so the common path pays one
 //! compare.
 //!
-//! f32 `$I_0$` is the one exception, and there the far fit is genuine: its `large` minimax
-//! is fitted over `[7.75, 50]` and its constant term is wrong in the seventh digit, so
-//! extending it to infinity costs about 16 ulp. See [`crate::tables::bessel`].
+//! f32 `$I_0$` is the one exception, where the far region does affect accuracy: its `large`
+//! minimax is fitted over `[7.75, 50]` and its constant term is wrong in the seventh digit,
+//! so extending it to infinity costs about 16 ulp. See [`crate::tables::bessel`].
 //!
 //! # The scaled forms are the cheaper ones
 //!
@@ -28,7 +28,7 @@
 //! entirely and the unscaled ones pay for it. Below 7.75 the relationship inverts. Each form
 //! therefore costs one transcendental in exactly one of its two arms, and neither is built
 //! from the other. That is the relationship `zetac` has to `zeta`, for the same reason
-//! (`$I_0(800)$` overflows f64 while `$e^{-800}I_0(800)$` is a perfectly ordinary `0.0141`).
+//! (`$I_0(800)$` overflows f64 while `$e^{-800}I_0(800)$` is an ordinary `0.0141`).
 
 use thermite::{
     math::{
@@ -38,10 +38,26 @@ use thermite::{
     prelude::*,
 };
 
-use thermite::element::FloatElement;
+use thermite::element::{FloatElement, FloatElementWithBits};
 
 use crate::specialized::BesselDetails;
+use crate::strict::times_twice;
 use crate::tables::bessel::{BesselI, BesselK};
+
+/// The flat part of the trip count, on top of `N` and the `x`-scaled part.
+///
+/// 24 is the knee: a margin of 16 loses about two and a half orders of magnitude of accuracy
+/// at the top tier (5.19e-15 to 2.08e-12, see [`recurrence_x_coeff`]), and 8 loses five.
+pub(super) const RECURRENCE_MARGIN: usize = 24;
+
+/// Terms in the asymptotic series.
+///
+/// The series is divergent, so this is a truncation and not a convergence count. 24 was the
+/// best of 1..24 at every measured crossover point, so the optimal truncation lies beyond
+/// 24 there. Past the crossover the terms shrink fast, so 24 is safe everywhere the arm
+/// runs. It is a plausible future tier knob, but not one today, because
+/// the arm is already cheap next to the hundreds of divides the recurrence takes there.
+const ASYMPTOTIC_TERMS: usize = 24;
 
 /// `$I_0(x)$`, or `$e^{-|x|} I_0(x)$` when `SCALED`.
 ///
@@ -62,21 +78,21 @@ where
     // anywhere in this arm, at any x it is used for.
     let h = ax * V::HALF;
     let a = h * h;
-    let mut lo = a.mul_adde(a.poly_n_p::<P, NS>(&t.small), V::ONE);
+    let mut lo = a.mul_adde(a.poly_p::<P, _>(&t.small), V::ONE);
     if const { SCALED } {
         lo *= (-ax).exp_p::<P>();
     }
 
     // Asymptotic envelope. The tables give the _scaled_ value directly.
     let inv = V::ONE / ax;
-    let mut hi = inv.poly_n_p::<P, NL>(&t.large) / ax.sqrt();
+    let mut hi = inv.poly_p::<P, _>(&t.large) / ax.sqrt();
 
     // One mask, one reduction, reused for both the polynomial swap and the exponential
     // assembly below. The two are the same region and must not test it twice.
     let far = ax.cmp_ge(V::splat(t.far_threshold));
     let any_far = thermite::unlikely(far.any());
     if any_far {
-        hi = far.select(inv.poly_n_p::<P, NF>(&t.far) / ax.sqrt(), hi);
+        hi = far.select(inv.poly_p::<P, _>(&t.far) / ax.sqrt(), hi);
     }
 
     if const { !SCALED } {
@@ -86,7 +102,7 @@ where
         let full = ax.exp_p::<P>();
         hi = if any_far {
             let half = (ax * V::HALF).exp_p::<P>();
-            far.select((hi * half) * half, hi * full)
+            far.select(times_twice(hi, half), hi * full)
         } else {
             hi * full
         };
@@ -115,28 +131,28 @@ where
     // what makes `I_1(x) ~ x/2` exact as `x -> 0` rather than a subtraction of near-equals.
     let h = ax * V::HALF;
     let a = h * h;
-    let inner = a.mul_adde(a.poly_n_p::<P, NS>(&t.small), V::HALF);
+    let inner = a.mul_adde(a.poly_p::<P, _>(&t.small), V::HALF);
     let mut lo = h * a.mul_adde(inner, V::ONE);
     if const { SCALED } {
         lo *= (-ax).exp_p::<P>();
     }
 
     let inv = V::ONE / ax;
-    let mut hi = inv.poly_n_p::<P, NL>(&t.large) / ax.sqrt();
+    let mut hi = inv.poly_p::<P, _>(&t.large) / ax.sqrt();
 
     // One mask, one reduction, reused for both the polynomial swap and the exponential
     // assembly below. The two are the same region and must not test it twice.
     let far = ax.cmp_ge(V::splat(t.far_threshold));
     let any_far = thermite::unlikely(far.any());
     if any_far {
-        hi = far.select(inv.poly_n_p::<P, NF>(&t.far) / ax.sqrt(), hi);
+        hi = far.select(inv.poly_p::<P, _>(&t.far) / ax.sqrt(), hi);
     }
 
     if const { !SCALED } {
         let full = ax.exp_p::<P>();
         hi = if any_far {
             let half = (ax * V::HALF).exp_p::<P>();
-            far.select((hi * half) * half, hi * full)
+            far.select(times_twice(hi, half), hi * full)
         } else {
             hi * full
         };
@@ -147,10 +163,10 @@ where
 
 /// The `x`-coefficient of the downward recurrence's trip count, by precision tier.
 ///
-/// The continued fraction below needs `O(x)` iterations, a property of the method rather than
-/// of this implementation, and Boost says so in its own `CF1_ik`: "|x| <= |v|, CF1_ik
-/// converges rapidly; |x| > |v|, CF1_ik needs O(|x|) iterations to converge". So the _only_
-/// knob is how far to run it, which makes the trip count itself the precision tier.
+/// The continued fraction below needs `O(x)` iterations. That is a property of the method,
+/// and Boost's `CF1_ik` says so: "|x| <= |v|, CF1_ik converges rapidly; |x| > |v|, CF1_ik
+/// needs O(|x|) iterations to converge". The only knob is how far to run it, so the trip
+/// count is the precision tier.
 ///
 /// Measured against mpmath over `N` in 2..80 and `x` in 0.01..700, holding the flat margin at
 /// [`RECURRENCE_MARGIN`]:
@@ -163,10 +179,10 @@ where
 /// | `Worst` | 0.10 | 2.84e-05 | 174 |
 ///
 /// Monotone in precision, as the policy ladder requires. `Medium`'s 4.3e-08 is about f32
-/// epsilon, which is why it sits there. Note 0.35 is not a rounded-up 0.5: 0.5 measured
-/// _identically_ at 5.19e-15 while costing 454 trips instead of 349, so the extra was pure
-/// waste. The margin and the coefficient interact (dropping the margin to 16 pushes even the
-/// 0.35 rung to 2.08e-12), so neither is tunable alone.
+/// epsilon, which is why it sits there. A coefficient of 0.5 measured the same 5.19e-15 at
+/// 454 trips instead of 349, so 0.35 gives equal accuracy for less work. The margin and the
+/// coefficient interact (dropping the margin to 16 pushes even the 0.35 rung to 2.08e-12),
+/// so neither is tunable alone.
 #[inline(always)]
 pub(super) const fn recurrence_x_coeff(p: PrecisionPolicy) -> (i64, i64) {
     match p {
@@ -176,11 +192,6 @@ pub(super) const fn recurrence_x_coeff(p: PrecisionPolicy) -> (i64, i64) {
         _ => (10, 100),
     }
 }
-
-/// The flat part of the trip count, on top of `N` and the `x`-scaled part.
-///
-/// 24 is the knee: 16 costs an order of magnitude at the top tier and 8 costs five.
-pub(super) const RECURRENCE_MARGIN: usize = 24;
 
 /// `I_N(x)` for `N >= 2`, or `e^{-|x|} I_N(x)` when `SCALED`, by downward recurrence on the
 /// **ratios** rather than on the values.
@@ -198,8 +209,8 @@ pub(super) const RECURRENCE_MARGIN: usize = 24;
 /// point for a vector unit is that **every `r_k` lies in `(0, 1)`**, so nothing can overflow
 /// and no rescaling is needed anywhere. The textbook alternative, Miller's linear downward
 /// pass on the values themselves, has intermediates growing like `2^M M!/x^M`, which leaves
-/// f64 range around order 50 and f32 range around order 8, and needs a per-lane rescale
-/// _select_ inside the loop to survive. That is three selects per iteration to buy nothing.
+/// f64 range around order 50 and f32 range around order 8. Surviving that needs per-lane
+/// rescale _selects_ inside the loop, three per iteration, which the ratio form avoids.
 ///
 /// Seeding is from `I_0`, which the closed form already provides, and `I_N = I_0 \prod r_k`.
 /// The scaled and unscaled forms differ **only in that seed**. A ratio is scale-free, so
@@ -210,17 +221,15 @@ pub(super) const RECURRENCE_MARGIN: usize = 24;
 /// The textbook rule is "forward when `N < x`, downward otherwise", which would bound both
 /// trip counts by `N` alone. Measured, it does not work: forward recurrence's amplification
 /// grows with `N` faster than it decays with `x`, giving 2.1e-06 at `N = 50, x = 100`, and
-/// `N = 80` never reaches 1e-13 for any `x` up to 700. No crossover rescues it: the best
-/// fitted rule still left 1.4e-03. So there is one path here, and therefore no select between
-/// paths at all.
+/// `N = 80` never reaches 1e-13 for any `x` up to 700. No crossover rule fixes it: the best
+/// fitted rule still left 1.4e-03. So there is one path, with no select between paths.
 ///
 /// # Trip count
 ///
-/// `N + 24 + coeff * x`, with the per-lane start following that lane's own `x`. Lanes are
-/// free to start _higher_ than they need, because the recurrence is self-correcting downward
-/// from a zero seed. No lane is ever cut short, and the loop simply runs until every lane has
-/// walked down to `k = 1`. The packet therefore pays its worst lane, which is the standing
-/// trade for a data-dependent trip count here.
+/// `N + 24 + coeff * x`, with the per-lane start following that lane's own `x`. A lane may
+/// start _higher_ than it needs, because the recurrence is self-correcting downward from a
+/// zero seed. No lane is cut short: the loop runs until every lane has reached `k = 1`, so
+/// the packet pays for its worst lane, the usual cost of a data-dependent trip count.
 #[inline(always)]
 pub fn bessel_in_pair_impl<
     P,
@@ -273,8 +282,8 @@ where
     if any_rec {
         let i0 = bessel_i0_impl::<P, V, NS, NL, NF, SCALED>(ax, t);
 
-        // 2/x. Infinite at x = 0, which is exactly right: it drives every ratio to zero, and
-        // `I_N(0) = 0` for N >= 1 falls out of the product with no special case.
+        // 2/x. Infinite at x = 0, which drives every ratio to zero, so `I_N(0) = 0` for
+        // N >= 1 comes out of the product with no special case.
         let two_over_x = V::TWO / ax;
 
         let (cn, cd) = const { recurrence_x_coeff(P::POLICY.precision) };
@@ -282,15 +291,15 @@ where
         let start_f = V::splat(E::from_int((m + RECURRENCE_MARGIN) as _));
         let n_f = V::splat(E::from_int(m as _));
 
-        // Each lane starts at its own `N + 24 + coeff*x`, and the asymptotic lanes start at
-        // zero so they cannot drag the packet's trip count, which is the whole point of the
-        // arm, since a single large `x` would otherwise cost every lane hundreds of divides.
+        // Each lane starts at its own `N + 24 + coeff*x`. Lanes on the asymptotic arm start at
+        // zero so they do not raise the loop's trip count. Otherwise one large `x` in the
+        // packet would cost every lane hundreds of divides.
         let mut k = need_rec.select(ax.mul_adde(coeff, start_f).ceil(), V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
-        // `I_{N-1}` for free: the same ladder, stopped one rung short. Having it is what lets
-        // `Dual` differentiate without a second pass, since every derivative identity in this
-        // family reaches DOWN one order and never up.
+        // `I_{N-1}` from the same ladder, stopped one rung short. It lets `Dual` differentiate
+        // without a second pass, since every derivative identity in this family uses the order
+        // one BELOW, never above.
         let mut prod_prev = V::ONE;
         let nm1_f = V::splat(E::from_int((m as i64) - 1));
 
@@ -343,24 +352,15 @@ const fn asymptotic_threshold(n: usize) -> usize {
     if t > 40 { t } else { 40 }
 }
 
-/// Terms in the asymptotic series.
-///
-/// The series is divergent, so this is a truncation and not a convergence count. 24 was the
-/// best of 1..24 at every measured crossover point, so the optimal truncation is still
-/// further out there. Past the crossover the terms shrink fast, and 24 is comfortably safe
-/// everywhere the arm runs. It is a plausible future tier knob, but not one today, because
-/// the arm is already cheap next to the hundreds of divides it replaces.
-const ASYMPTOTIC_TERMS: usize = 24;
-
 /// `(a e^{x}, b e^{x})` for two scaled `I` values, with the exponential halved past
 /// `far_threshold`.
 ///
-/// Every unscaled `I` arm in the family ends this way, and the halving is not decoration:
+/// Every unscaled `I` arm in the family ends this way. The halving is needed because
 /// `$I_\nu(x) \sim e^x/\sqrt{2\pi x}$` is representable to about `x = 714`, while a single
 /// `$e^x$` overflows at 709.78, so between the two a direct product returns `inf` for a finite
-/// answer. `far_threshold` comes from the `BesselI` table so every arm turns the corner at
-/// the same place. The pair form exists because the neighbouring order rides along for free
-/// in every kernel that returns one, and should not cost a second exponential.
+/// answer. `far_threshold` comes from the `BesselI` table so every arm switches at the same
+/// place. The pair form exists because kernels that return the neighbouring order get it at no
+/// extra cost, and it should not need a second exponential.
 #[inline(always)]
 pub(super) fn unscale_i_pair<P, E, V>(a: V, b: V, ax: V, far_threshold: E) -> (V, V)
 where
@@ -383,8 +383,8 @@ where
     if thermite::unlikely(far.any()) {
         let half = (z * V::HALF).exp_p::<P>();
         (
-            far.select((a * half) * half, a * full),
-            far.select((b * half) * half, b * full),
+            far.select(times_twice(a, half), a * full),
+            far.select(times_twice(b, half), b * full),
         )
     } else {
         (a * full, b * full)
@@ -416,7 +416,7 @@ where
 /// longer Horner for one fewer table and a slightly better factor.
 ///
 /// `$K$` has no reflection: it is undefined for `x < 0`, and NaN there rather than a mirrored
-/// value. At `x = 0` it is `$+\infty$`, which falls out of `$-\ln(0)$` without a special case.
+/// value. At `x = 0` it is `$+\infty$`, which comes from `$-\ln(0)$` with no special case.
 #[inline(always)]
 pub fn bessel_k0_impl<
     P,
@@ -464,7 +464,7 @@ where
             let tiny = x.cmp_ge(V::splat(t.exp_split_threshold));
             hi = if thermite::unlikely(tiny.any()) {
                 let half = (-x * V::HALF).exp_p::<P>();
-                tiny.select((hi * half) * half, hi * (-x).exp_p::<P>())
+                tiny.select(times_twice(hi, half), hi * (-x).exp_p::<P>())
             } else {
                 hi * (-x).exp_p::<P>()
             };
@@ -532,7 +532,7 @@ where
             let tiny = x.cmp_ge(V::splat(t.exp_split_threshold));
             hi = if thermite::unlikely(tiny.any()) {
                 let half = (-x * V::HALF).exp_p::<P>();
-                tiny.select((hi * half) * half, hi * (-x).exp_p::<P>())
+                tiny.select(times_twice(hi, half), hi * (-x).exp_p::<P>())
             } else {
                 hi * (-x).exp_p::<P>()
             };
@@ -550,10 +550,10 @@ where
 /// ```
 ///
 /// Takes the two seeds rather than the coefficient tables that produce them. The recurrence
-/// has nothing to do with any table, and threading four of them through so it could call the
-/// order-0 and order-1 kernels itself cost **fourteen** const-generic array lengths on a
-/// function whose arithmetic needs none. The one place that already names the tables
-/// concretely, the per-element dispatch, builds the seeds instead.
+/// uses no table. Threading four tables through so it could call the order-0 and order-1
+/// kernels itself would add **fourteen** const-generic array lengths to a function whose
+/// arithmetic needs none. The per-element dispatch, which already names the tables
+/// concretely, builds the seeds instead.
 ///
 /// Scaled and unscaled both work with no flag: `$e^{x}$` is a common factor of every term and
 /// passes straight through, so whichever form the seeds are in is the form that comes out.
@@ -561,13 +561,13 @@ where
 /// # Why upward, when `I` needs downward
 ///
 /// `$K_\nu$` is the **dominant** solution of the modified Bessel equation and `$I_\nu$` the
-/// minimal one, so the stability argument inverts exactly. Recurring `$K$` upward amplifies
-/// what is already growing, which is harmless. Recurring the _minimal_ solution upward
-/// destroys it, which is what forces `$I$` onto a downward continued fraction with an
-/// `$O(x)$` trip count. Here the cost is `N - 1` steps: no continued fraction, no dependence
-/// on `x`, and no precision tier to measure. That is why this is the one kernel in the file
-/// with no `P: Policy` parameter at all. Every operation in it is exact-by-construction
-/// arithmetic, so there is no approximation to pick a tier for.
+/// minimal one, so the stability argument is reversed. Recurring `$K$` upward amplifies the
+/// growing solution, which is harmless. Recurring the _minimal_ solution upward swamps it
+/// with the growing one, which is why `$I$` uses a downward continued fraction with an
+/// `$O(x)$` trip count. Here the cost is `N - 1` steps, with no continued fraction, no
+/// dependence on `x`, and no precision tier to measure. That is why this is the one kernel in
+/// the file with no `P: Policy` parameter: it is plain arithmetic with no approximation to
+/// pick a tier for.
 ///
 /// # Overflow
 ///
@@ -586,7 +586,7 @@ where
 
     let two_over_x = V::TWO / x;
 
-    // `K_{-n} = K_n` for integer `n`, so a negative order is genuinely the same walk. Unlike
+    // `K_{-n} = K_n` for integer `n`, so a negative order is the same walk. Unlike
     // `J`/`Y`, the caller has no sign to apply afterwards. The absolute value is taken here
     // rather than in a const-generic argument because `foo::<{ N.unsigned_abs() }>` needs
     // `generic_const_exprs`. A `const` block folds the same way, so this still unrolls.
@@ -602,8 +602,8 @@ where
     }
 
     // `(K_{N-1}, K_N)`. The upward walk passes through order `N-1` anyway, so returning both
-    // is free, and is what lets `Dual` use `K_N' = -K_{N-1} - (N/x)K_N` without a second
-    // pass over the recurrence.
+    // costs nothing and lets `Dual` use `K_N' = -K_{N-1} - (N/x)K_N` without a second pass
+    // over the recurrence.
     (prev, cur)
 }
 
@@ -672,12 +672,11 @@ where
 /// (24 terms, so about 48 extra ops). The denominator `8(k+1)` is still a compile-time
 /// constant and still folds.
 ///
-/// This exists because leaving it out was measurably expensive. Without an asymptotic arm
-/// the runtime-order path falls back to the recurrence at large `x`, and the recurrence's
-/// trip count IS the precision tier, which put `bessel_i_scaled` at 698 to 2634 ULP on the
-/// `performance` and `size` tiers over `[-400, 400]`, against 3-6 ULP at `precision`. The
-/// const path never showed that, because its asymptotic arm took over exactly where the
-/// recurrence starts to degrade.
+/// Without an asymptotic arm the runtime-order path falls back to the recurrence at large
+/// `x`, where the precision tier sets the trip count. That measured 698 to 2634 ULP for
+/// `bessel_i_scaled` on the `performance` and `size` tiers over `[-400, 400]`, against 3-6
+/// ULP at `precision`. The const path does not show this, because its asymptotic arm takes
+/// over where the recurrence starts to degrade.
 #[inline(always)]
 pub(super) fn asymptotic_series_v<P, E, V, const SCALED: bool>(ax: V, nu: V, far_threshold: E) -> V
 where
@@ -784,18 +783,18 @@ where
 /// case `hermitev` exists for: an order that arrives as data. Every lane may ask for a
 /// different one.
 ///
-/// # What changes, and what does not
+/// # Differences from the const form
 ///
-/// Almost nothing. The ratio recurrence already accumulates its product under a mask
-/// (`k <= N`), so making `N` a vector rather than a splat is a one-word change. The trip-count
-/// start `N + 24 + c*x` was already per-lane in `x` and simply becomes per-lane in `n` too.
-/// The loop still ends when the last lane reaches `k = 1`, so the packet pays for its widest
-/// (order, argument) pair, the standing trade.
+/// Few. The ratio recurrence already accumulates its product under a mask (`k <= N`), so
+/// making `N` a vector rather than a splat is a one-word change. The trip-count start
+/// `N + 24 + c*x` is per-lane in `x` in both forms, and here is per-lane in `n` too. The loop
+/// still ends when the last lane reaches `k = 1`, so the packet pays for its widest
+/// (order, argument) pair.
 ///
-/// The asymptotic arm generalises too, via [`asymptotic_series_v`]: `4 nu^2` no longer folds,
-/// which costs one vector subtract and one multiply per term. Without the arm the lower tiers
-/// reached 698 to 2634 ULP on `bessel_i_scaled` past `x ~ 40`, because the recurrence's trip
-/// count is the tier and its low rungs are far too short there.
+/// The asymptotic arm generalises too, via `asymptotic_series_v`: `4 nu^2` does not fold for
+/// a vector order, which costs one vector subtract and one multiply per term. Without the arm
+/// the lower tiers reach 698 to 2634 ULP on `bessel_i_scaled` past `x ~ 40`, because the
+/// tier sets the recurrence's trip count and its low rungs are far too short there.
 #[inline(always)]
 pub fn bessel_iv_impl<P, E, V, const NS: usize, const NL: usize, const NF: usize, const SCALED: bool>(
     x: V,
@@ -826,7 +825,7 @@ where
         let coeff = V::splat(E::from_ratio(cn, cd));
         let margin = V::splat(E::from_int(RECURRENCE_MARGIN as _));
 
-        // Asymptotic lanes start at zero so they cannot drag the packet's trip count.
+        // Asymptotic lanes start at zero so they do not raise the loop's trip count.
         let mut k = need_rec.select(ax.mul_adde(coeff, n + margin).ceil(), V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
@@ -916,4 +915,108 @@ where
 
     // Order 0 never entered the loop, so pick it out directly.
     n.cmp_le(V::ZERO).select(k0, cur)
+}
+
+/// Where [`hankel_neighbour_ratio`] is accurate: `|x| >= max(T, nu^2)`.
+///
+/// The Hankel series is asymptotic. Its smallest term, near `k = 2x`, is about `e^{-2x}`,
+/// which is below an ulp once `2x > (p + 1) ln 2` for a `p`-bit mantissa: `T` is that plus a
+/// margin, 20 for f64 and 10 for f32. `nu^2` keeps the early terms, which grow while
+/// `(2k - 1)^2 < 4 nu^2`, from outweighing the rest.
+#[inline(always)]
+pub fn hankel_neighbour_min_x<E, V>(nu: V) -> V
+where
+    E: FloatElementWithBits,
+    V: FloatVector<Element = E>,
+{
+    let t = V::splat(E::from_int((((E::MANTISSA_BITS + 1) * 7) / 20 + 2) as i64));
+    t.max(nu * nu)
+}
+
+/// `(F_{nu-1} - F_nu) / F_nu` for the scaled `F = e^{-|x|} I_nu` (`I`) or `e^{x} K_nu`, at
+/// `|x| >= hankel_neighbour_min_x(nu)`. Takes `|x|`.
+///
+/// Both share one Hankel series, `sum a_k(nu) (-+1/x)^k` with
+/// `a_k = a_{k-1} (4 nu^2 - (2k - 1)^2) / (8k)`, alternating for `I`. Neighbouring orders
+/// therefore agree to leading order, and `F_{nu-1} - F_nu` formed from the two values
+/// cancels by about a factor of `x`. Differenced term by term, the leading terms vanish
+/// exactly and the rest carries full precision. At half-integer order the `K` series
+/// terminates, so the spherical `k_n` case is exact.
+#[inline(always)]
+pub fn hankel_neighbour_ratio<E, V, const I: bool>(ax: V, nu: V) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E>,
+{
+    let four = V::splat(E::from_int(4));
+    let four_nu2 = four * nu * nu;
+    let nm1 = nu - V::ONE;
+    let four_nm2 = four * nm1 * nm1;
+    let step = if const { I } { -(V::ONE / ax) } else { V::ONE / ax };
+    // Stop once a term cannot move the difference, which is of order `sum / x`.
+    let tol = <V as FloatVector>::EPSILON / ax;
+
+    // `a` walks order `nu`, `b` order `nu - 1`, both with the powers of `step` folded in.
+    let mut a = V::ONE;
+    let mut b = V::ONE;
+    let mut sum = V::ONE;
+    let mut diff = V::ZERO;
+    let mut k = 1i64;
+    while k <= 64 {
+        let odd = V::splat(E::from_int((2 * k - 1) * (2 * k - 1)));
+        let scale = step * V::splat(E::ONE / E::from_int(8 * k));
+        a *= (four_nu2 - odd) * scale;
+        b *= (four_nm2 - odd) * scale;
+        sum += a;
+        diff += b - a;
+        if (a.abs() + b.abs()).cmp_le(tol * sum.abs()).all() {
+            break;
+        }
+        k += 1;
+    }
+
+    diff / sum
+}
+
+/// The scaled `I`-family derivative `d`, with its far lanes replaced by the cancellation-free
+/// form `sgn(x) v (rho - m / |x|)`.
+///
+/// `d` from the recurrence is `F_{nu-1} - F_nu - (m/x) F_nu`, whose first difference loses
+/// about `log2 |x|` bits. `nu` is the order (`n + 1/2` for the spherical `i_n`) and `m` the
+/// recurrence's coefficient (`n`, or `n + 1` for `i_n`). The sign carries the parity: the
+/// scaled derivative of an order-`n` function is `-(-1)^n` times its value at `|x|`.
+#[inline(always)]
+pub fn scaled_i_deriv_far<E, V>(x: V, v: V, d: V, nu: V, m: V) -> V
+where
+    E: FloatElementWithBits,
+    V: FloatVector<Element = E>,
+{
+    let ax = x.abs();
+    let min_x = hankel_neighbour_min_x::<E, V>(nu);
+    let far = ax.cmp_ge(min_x);
+    if !far.any() {
+        return d;
+    }
+    // Near lanes run the series at its own threshold, where it converges, and are discarded.
+    let rho = hankel_neighbour_ratio::<E, V, true>(far.select(ax, min_x), nu);
+    let t = (rho - m / ax) * v;
+    far.select(x.is_negative().select(-t, t), d)
+}
+
+/// The scaled `K`-family derivative `d`, with its far lanes replaced by `-v (rho + m / x)`.
+///
+/// As [`scaled_i_deriv_far`], for `e^{x} K_nu` and `e^{x} k_n`, which are NaN for `x < 0`.
+#[inline(always)]
+pub fn scaled_k_deriv_far<E, V>(x: V, v: V, d: V, nu: V, m: V) -> V
+where
+    E: FloatElementWithBits,
+    V: FloatVector<Element = E>,
+{
+    let min_x = hankel_neighbour_min_x::<E, V>(nu);
+    let far = x.cmp_ge(min_x);
+    if !far.any() {
+        return d;
+    }
+    let rho = hankel_neighbour_ratio::<E, V, false>(far.select(x, min_x), nu);
+    far.select(-v * (rho + m / x), d)
 }

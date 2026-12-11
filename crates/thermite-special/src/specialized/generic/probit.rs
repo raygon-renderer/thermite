@@ -15,11 +15,24 @@ use crate::specialized::SpecializedSpecialMath;
 /// (a central region plus a `q = sqrt(-2 ln p)` tail branch):
 /// <https://web.archive.org/web/20151030215612/http://home.online.no/~pjacklam/notes/invnorm/>
 ///
-/// `REFINE` enables a single Halley step that polishes Acklam's ~1.15e-9 fit up to
-/// full double precision (used by f64; f32 is already at its precision limit without
-/// it). The step only runs when the policy precision is `Best` or higher.
+/// `REFINE` enables a single Halley step that polishes the seed up to full double
+/// precision (used by f64). The step only runs when the policy precision is `Best`
+/// or higher.
+///
+/// The four table lengths are const parameters because the two precisions do not
+/// want the same degrees. f64 carries Acklam's published 5/5 and 5/4, which he
+/// chose as a seed for the refinement `REFINE` performs. f32 has no refinement
+/// step, so its tables _are_ the answer and were fitted for that, at 4/3 and 4/3,
+/// which is both shorter and far more accurate here. Raising f32's degree makes it
+/// worse rather than better. See the note in `ps.rs` before changing these numbers.
 #[inline(always)]
-pub fn probit_acklam<P, E, V, const REFINE: bool>(p_in: V, a: &[E; 6], b: &[E; 6], c: &[E; 6], d: &[E; 5]) -> V
+pub fn probit_acklam<P, E, V, const REFINE: bool, const NA: usize, const NB: usize, const NC: usize, const ND: usize>(
+    p_in: V,
+    a: &[E; NA],
+    b: &[E; NB],
+    c: &[E; NC],
+    d: &[E; ND],
+) -> V
 where
     P: Policy,
     E: FloatElementWithBits,
@@ -49,18 +62,18 @@ where
     //   Phi(x) = 0.5*erfc(-x/sqrt2),  1/phi(x) = sqrt(2pi)*exp(x^2/2)
     //   x <- x - u / (1 + x*u/2)
     //
-    // The closed form `sqrt(2) * erfinv(2p - 1)` is the other way to "use the real
-    // formula" and it is measurably worse: `2p - 1` rounds to exactly -1 once
-    // p < 2^-54, so it returns -inf below p = 1e-17 and is already 4.4e-07 relative
-    // at p = 1e-12, where this path is machine-precision. Acklam's `sqrt(-2 ln p)`
-    // tail branch is what makes the far tail work at all, so it stays as the seed.
+    // The closed form `sqrt(2) * erfinv(2p - 1)` is the other exact route, and it is
+    // measurably worse: `2p - 1` rounds to exactly -1 once p < 2^-54, so it returns
+    // -inf below p = 1e-17 and is already 4.4e-07 relative at p = 1e-12, where this
+    // path is machine-precision. Acklam's `sqrt(-2 ln p)` tail branch is what keeps the
+    // far tail accurate, so it stays as the seed.
     if const { REFINE && P::POLICY.precision.ge(PrecisionPolicy::Average) } {
         // Halley is cubic, so one step takes Acklam's ~1e-9 past full precision and
         // a second has nothing left to converge on. `Reference` runs three anyway,
-        // being the tier where cost is not a consideration and the extra steps are
-        // free insurance if a future seed change makes the first step insufficient.
+        // since cost is not a concern at that tier, and the extra steps guard against a
+        // future seed change that leaves one step short.
         //
-        // They do NOT buy accuracy here. The step converges to the root of the
+        // They do NOT add accuracy here. The step converges to the root of the
         // COMPUTED Phi(x) - p, so once the residual is dominated by `erfc`'s own
         // error rather than by the seed, iterating cannot move it. At p ~ 0.45 and
         // one step, 44 ulp at `Precision` against 6 ulp at `Reference` on the same
@@ -76,7 +89,31 @@ where
 
         let mut i = 0;
         while i < steps {
-            let e = <V as SpecializedSpecialMath<E>>::erfc::<P>(x * -V::FRAC_1_SQRT_2).mul_sube(V::HALF, p_in);
+            // The residual Phi(x) - p. As `0.5 erfc(-x/sqrt2) - p` both terms are ~0.5
+            // near the median, so it carries an absolute error of an ulp of 0.5, which swamps
+            // the answer once `p - 0.5` is small: 1.2e10 ulp at p = 0.5 - 1e-10
+            // (`tests/audit_ulps.rs`), the same problem as forming `1 - |y|` in `erfinv`. There
+            // Phi(x) - p = 0.5 erf(x/sqrt2) - (p - 0.5), with `p - 0.5` exact by Sterbenz
+            // and erf's small-argument arm exact at zero, so at `Best` and above lanes
+            // inside that arm's cutover (|x/sqrt2| < 0.84375) form it that way.
+            let t = x * V::FRAC_1_SQRT_2;
+            let e = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+                let small = t
+                    .abs()
+                    .cmp_lt(V::splat(<E as FloatElement>::ConstRatio::<27, 32>::VALUE));
+                if const { !P::POLICY.avoid_branching } && small.all() {
+                    <V as SpecializedSpecialMath<E>>::erf::<P>(t).mul_sube(V::HALF, p_in.two_diff(V::HALF).0)
+                } else if const { !P::POLICY.avoid_branching } && small.none() {
+                    <V as SpecializedSpecialMath<E>>::erfc::<P>(-t).mul_sube(V::HALF, p_in)
+                } else {
+                    small.select(
+                        <V as SpecializedSpecialMath<E>>::erf::<P>(t).mul_sube(V::HALF, p_in.two_diff(V::HALF).0),
+                        <V as SpecializedSpecialMath<E>>::erfc::<P>(-t).mul_sube(V::HALF, p_in),
+                    )
+                }
+            } else {
+                <V as SpecializedSpecialMath<E>>::erfc::<P>(-t).mul_sube(V::HALF, p_in)
+            };
             let u = e * V::SQRT_TAU * (x * x * V::HALF).exp_p::<P>();
             x -= u / x.mul_adde(u * V::HALF, V::ONE);
             i += 1;

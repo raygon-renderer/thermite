@@ -2,14 +2,13 @@
 //!
 //! # What "accuracy" means for a function with zeros
 //!
-//! This is the one decision to make before any tolerance is written, and getting it wrong
-//! produces a test that is either impossible to pass or meaningless.
+//! This has to be decided before any tolerance is written. The wrong choice gives a test that
+//! is either impossible to pass or meaningless.
 //!
 //! `$J_\nu$` and `$Y_\nu$` oscillate through zero forever. At a zero the _relative_ error of
 //! any implementation is unbounded (the true value is 0 and the computed one is not), so a
-//! relative-error contract is not merely hard to meet, it is not a statement about anything.
-//! What every implementation actually delivers, and what this kernel promises, is accuracy
-//! **relative to the envelope**:
+//! relative-error contract says nothing there. What implementations deliver in practice, and
+//! what this kernel promises, is accuracy **relative to the envelope**:
 //!
 //! ```math
 //! \left|\,\hat{f}(x) - f(x)\,\right| \;\lesssim\; C\,\varepsilon\,\sqrt{\frac{2}{\pi x}}
@@ -18,30 +17,32 @@
 //! since `$\sqrt{2/\pi x}$` is the amplitude the oscillation rides on. Equivalently: absolute
 //! error scaled by `$\sqrt{x}$` is bounded. Tests here compare on that basis.
 //!
-//! Below `x = 8` there is a stronger guarantee. It is why the fits are shaped the way they
-//! are. Each sub-8 region carries one zero of the function, factored out as
-//! `$(x + x_k)\left((x - x_{k1}/256) - x_{k2}\right)$`: `$x_{k1}/256$` is a power-of-two-scaled
-//! integer and therefore exact, so the subtraction near the root loses nothing and full
-//! _relative_ accuracy survives at the first two or three zeros. Nobody does this above 8
-//! (Boost included) because the number of zeros to factor grows without bound.
+//! Below `x = 8` there is a stronger guarantee, which sets the shape of the fits. Each
+//! sub-8 region carries one zero of the function, factored out as
+//! `$(x + x_k)\left(((x - x_{k1}/256) - x_{k2}) - x_{k3}\right)$`: `$x_{k1}/256$` is a
+//! power-of-two-scaled integer and therefore exact, so the subtraction near the root is exact
+//! and full _relative_ accuracy holds at the first two or three zeros. Boost splits the root
+//! in two words. The third (`root_lo2`, from mpmath) carries the rounding of the second, which
+//! otherwise costs a few parts in 1e3 at the float nearest the zero. Implementations (Boost
+//! included) stop doing this above 8, because the number of zeros to factor grows without
+//! bound.
 //!
 //! # Regions
 //!
 //! `$J$` splits at 4 and 8, `$Y_0$` at 3, 5.5 and 8, `$Y_1$` at 4 and 8. Above 8 all four
 //! share the Hankel form: one amplitude pair in `$(8/x)^2$` against `sin x` and `cos x`.
 //!
-//! That last point is the whole reason this file exists rather than a port of fdlibm, whose
-//! `j0f` splits the asymptotic envelope alone into **four** sub-intervals with a rational
-//! apiece. A branch picks one and skips three. A vector unit evaluates all four and discards
-//! three. Boost's single Hankel region is higher degree and strictly cheaper here.
+//! That shared form is the main reason this file is not a port of fdlibm, whose `j0f`
+//! splits the asymptotic envelope alone into **four** sub-intervals with a rational apiece.
+//! A branch picks one and skips three, but a vector unit evaluates all four and discards
+//! three. Boost's single Hankel region is higher degree and cheaper here.
 //!
 //! # `Y` calls `J`
 //!
 //! `$Y_\nu$` is singular at the origin, and the singularity is carried by a
 //! `$\frac{2}{\pi}\ln(x/x_k)\,J_\nu(x)$` term rather than by the rational, so these kernels
-//! call the `$J$` kernels, exactly as `$K$` calls `$I$`. The log is taken about the region's
-//! own root, not as a bare `$\ln x$`, which is what stops that term from swamping the rational
-//! near the zero.
+//! call the `$J$` kernels, as `$K$` calls `$I$`. The log is taken about the region's own root
+//! rather than as a bare `$\ln x$`, so that term does not swamp the rational near the zero.
 
 use thermite::{
     math::{
@@ -51,22 +52,25 @@ use thermite::{
     prelude::*,
 };
 
+use thermite::element::FloatElement;
+
+use crate::tables::bessel::{BesselJ, BesselY};
+
 /// Compensated Horner for the rationals in this file, at `Best` and above only.
 ///
-/// No standard policy sets `use_compensation`, so something has to turn it on. This is that
-/// something, **tier-gated** rather than unconditional. Both halves of that matter.
+/// No standard policy sets `use_compensation`, so this wrapper turns it on, **gated by tier**
+/// rather than unconditionally.
 ///
-/// It is on at all because these fits were ill-conditioned in a way the measurement made
-/// specific: `J_1`/`Y_1` region 2 evaluated at `y = x^2` up to 64 against coefficients reaching
-/// 1.7e18, and real Boost (compiled and graded) measures 35-37 ULP there against a fit whose
-/// exact-arithmetic error is 0.002 ULP.
+/// It is on because these fits are ill-conditioned, as measured: `J_1`/`Y_1` region 2
+/// evaluated at `y = x^2` up to 64 against coefficients reaching 1.7e18, and Boost (compiled
+/// and graded) measures 35-37 ULP there against a fit whose exact-arithmetic error is
+/// 0.002 ULP.
 ///
-/// It is off below `Best` because it is **not cheap and no longer load-bearing**. Measured
-/// against the pre-compensation baseline it cost about **4x on f64x4** and, before the non-FMA
-/// arm existed, 27x on the 1-lane seed, against a tier spread of only 23-43%. Meanwhile the
-/// bounded-variable substitution in the tables now attacks the same conditioning from the other
-/// side, so the default tier does not need both. A caller who wants the old behavior asks for
-/// `Precision`.
+/// It is off below `Best` because it is **expensive and not needed there**. Against the
+/// uncompensated form it costs **several times more**, far beyond the spread between the
+/// other tiers. The tables' shifted arguments (`x^2 - shift`) attack the same conditioning from
+/// the other side, so the default tier does not need both. A caller who wants compensation
+/// asks for `Precision`.
 ///
 /// Spelled as a `Policy` impl rather than `UseCompensation<P, true>` because the flag has to be
 /// _computed_ from `P`, and a const-generic bool in a type alias cannot depend on `P` on stable.
@@ -80,22 +84,115 @@ impl<P: Policy> Policy for Comp<P> {
     };
 }
 
-use thermite::element::FloatElement;
+/// A sub-8 region's argument `x^2 - shift`, carrying the rounding of `x^2` at `Best`.
+///
+/// Near the top of a region the rational is sensitive enough to its argument that the half-ulp
+/// of `x*x` shows in the result. `two_square` gives that half-ulp back for one extra FMA. The
+/// add is strict, since `yh - shift` then `+ yl` is a bracket-sensitive pair. Composites have
+/// no `two_square` and keep `y - shift`.
+#[inline(always)]
+fn shifted_arg<P, E, V>(ax: V, y: V, shift: E) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E>,
+    P: Policy,
+{
+    let s = V::splat(shift);
 
-use crate::tables::bessel::{BesselJ, BesselY};
+    if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        let exact: Option<[V; 1]> = thermite::with_bits!([ax, s]: [V; 2] as fn(v: [W; _]) -> [V; 1] {
+            let [ax, s] = v;
+            let (yh, yl) = ax.two_square();
+            [W::cast_into((yh - s).two_sum(yl).0)]
+        });
 
-/// `(x + root) * ((x - root_hi/256) - root_lo)`, the exactly-split root factor.
+        if let Some([t]) = exact {
+            return t;
+        }
+    }
+
+    y - s
+}
+
+/// A sub-8 region's rational at its shifted argument `t = x^2 - shift`.
+///
+/// Direct Horner (compensated at `Best`), never `poly_rational_n`'s `t > 1` switch to the
+/// reversed polynomials in `1/t`. That switch suits a raw `x^2` running to 64. The shift keeps
+/// `t` small and the evaluation well conditioned, and inverting would only add the rounding of
+/// `1/t` across half the region.
+#[inline(always)]
+fn shifted_rational<P, E, V, const N: usize>(t: V, p: &[E; N], q: &[E; N]) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
+    P: Policy,
+{
+    t.poly_p::<Comp<P>, _>(p).approx_div_p::<P>(t.poly_p::<Comp<P>, _>(q))
+}
+
+/// `(x + root) * (((x - root_hi/256) - root_lo) - root_lo2)`, the exactly-split root factor.
 ///
 /// `root_hi/256` is exact by construction, so the inner subtraction is exact whenever `x` is
-/// near the root, which is the entire point. Writing this as `x*x - root*root`, or even as
-/// `(x + root) * (x - root)`, throws that away and costs every digit at the zero.
+/// near the root. Writing this as `x*x - root*root`, or even as `(x + root) * (x - root)`,
+/// loses that exactness and with it every digit at the zero.
+///
+/// The subtractions go through [`sub_thrice`](crate::strict::sub_thrice): bare,
+/// `algebraic-scalar` may rewrite them as `x - (a + lo + lo2)`, which rounds the split root
+/// back to one word.
+///
+/// Three words, not Boost's two: `root_lo`'s own rounding (~1e-19 in f64) is a few parts in
+/// 1e3 of `x - root` at the double nearest the root, and `root_lo2` carries it.
 #[inline(always)]
-fn root_factor<E, V>(x: V, root: V, hi: V, lo: V) -> V
+fn root_factor<E, V>(x: V, root: V, hi: V, lo: V, lo2: V) -> V
 where
     E: FloatElement,
     V: FloatVector<Element = E>,
 {
-    (x + root) * ((x - hi * V::splat(E::from_ratio(1, 256))) - lo)
+    let a = hi * V::splat(E::from_ratio(1, 256)); // exact
+
+    (x + root) * crate::strict::sub_thrice(x, a, lo, lo2)
+}
+
+/// `$\ln(x / x_k)$` about the exactly-split root, for `Y`'s log term at `Average` and above.
+///
+/// Near the root `x / root` rounds to within an ulp of 1, and that ulp is as large as the
+/// log itself. Two things are lost: the quotient's rounding, and `root`'s own distance from
+/// the split root `$x_k$`. With `$x = q\,\mathrm{root} + r$` exactly (from `two_quot`) and
+/// `$\delta = x_k - \mathrm{root}$`,
+///
+/// ```math
+/// \ln\frac{x}{x_k} = \ln q + \ln\left(1 + \frac{r - q\delta}{q\,x_k}\right) \approx \ln q + \frac{r - q\delta}{x}
+/// ```
+///
+/// The dropped second-order term is about `$\varepsilon^2$`. Away from the root the
+/// correction is below an ulp of `$\ln q$`, so no select is needed, and it still removes the
+/// quotient's rounding there: the log term's worst error drops from hundreds of ulp to under 2.
+/// Composites have no `two_quot` and keep the bare quotient.
+#[inline(always)]
+fn ln_about_root<P, E, V>(x: V, root: V, hi: V, lo: V, lo2: V) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
+    P: Policy,
+{
+    // `((a - root) + lo) + lo2`: the first two are exact (Sterbenz), so only `lo2` rounds.
+    let a = hi * V::splat(E::from_ratio(1, 256));
+    let delta = crate::strict::sub_thrice(a, root, -lo, -lo2);
+
+    // `r - q*delta` strict: `r` is itself a strict difference, and an algebraic subtract
+    // consuming it would be re-bracketed with `r`'s own terms, cancelling the remainder.
+    let split: Option<[V; 2]> = thermite::with_bits!([x, root, delta]: [V; 3] as fn(v: [W; _]) -> [V; 2] {
+        let [x, root, delta] = v;
+        let (q, r) = x.two_quot(root);
+        [W::cast_into(q), W::cast_into(r.two_diff(q * delta).0)]
+    });
+
+    let Some([q, e]) = split else {
+        return (x / root).ln_p::<P>();
+    };
+
+    // At `x = 0` the correction is `0/0`, so keep the log's `-inf` there.
+    q.ln_p::<P>().add_c(x.cmp_ne(V::ZERO), e / x)
 }
 
 /// `$J_0(x)$`. Even in `x`.
@@ -117,22 +214,32 @@ where
 
     if r2.any() {
         let y = ax * ax;
-        // Region 1 is a rational in x^2, region 2 in `1 - x^2/64`, which is the same
-        // interval mapped to [0, 1] so the fit does not have to span two decades.
-        // Each region's rational is skipped when no lane wants it, the way the `x > 8` branch
-        // already guards itself. A packet spanning both still pays for both (that is the
-        // standing trade), but a packet inside one region now pays for one.
+        // Each region's rational is in `x^2 - shift`, re-centred so the evaluation is well
+        // conditioned across the region (exact algebra on Boost's fit, see the table script).
+        // Each region's rational is skipped when no lane wants it, as the `x > 8` branch is.
+        // A packet spanning both regions still pays for both, but a packet inside one region
+        // pays for one.
         let lo = if r1.none() {
             V::ZERO
         } else {
-            root_factor::<E, V>(ax, V::splat(t.root1), V::splat(t.root1_hi), V::splat(t.root1_lo))
-                * y.poly_rational_n_p::<Comp<P>, N1, N1>(&t.p1, &t.q1)
+            root_factor::<E, V>(
+                ax,
+                V::splat(t.root1),
+                V::splat(t.root1_hi),
+                V::splat(t.root1_lo),
+                V::splat(t.root1_lo2),
+            ) * shifted_rational::<P, E, V, N1>(shifted_arg::<P, E, V>(ax, y, t.shift1), &t.p1, &t.q1)
         };
         let mid = if r1.all() {
             V::ZERO
         } else {
-            root_factor::<E, V>(ax, V::splat(t.root2), V::splat(t.root2_hi), V::splat(t.root2_lo))
-                * (V::ONE - y * V::splat(E::from_ratio(1, 64))).poly_rational_n_p::<Comp<P>, N2, N2>(&t.p2, &t.q2)
+            root_factor::<E, V>(
+                ax,
+                V::splat(t.root2),
+                V::splat(t.root2_hi),
+                V::splat(t.root2_lo),
+                V::splat(t.root2_lo2),
+            ) * shifted_rational::<P, E, V, N2>(shifted_arg::<P, E, V>(ax, y, t.shift2), &t.p2, &t.q2)
         };
         value = r1.select(lo, mid);
     }
@@ -169,19 +276,27 @@ where
         let lo = if r1.none() {
             V::ZERO
         } else {
-            ax * root_factor::<E, V>(ax, V::splat(t.root1), V::splat(t.root1_hi), V::splat(t.root1_lo))
-                * y.poly_rational_n_p::<Comp<P>, N1, N1>(&t.p1, &t.q1)
+            ax * root_factor::<E, V>(
+                ax,
+                V::splat(t.root1),
+                V::splat(t.root1_hi),
+                V::splat(t.root1_lo),
+                V::splat(t.root1_lo2),
+            ) * shifted_rational::<P, E, V, N1>(shifted_arg::<P, E, V>(ax, y, t.shift1), &t.p1, &t.q1)
         };
-        // Region 2 in `1 - x^2/64`, as `J_0` does. Boost leaves `J_1` on the raw `x^2`, which
-        // runs to 64 against coefficients reaching 1.7e18. Compiled and graded, that costs real
-        // Boost 35.60 eps here against 3.20 for `j0`. The table carries the same rational
-        // re-expressed by exact algebra (see `scripts/bessel_jy_tables.py`), coefficients
-        // topping out near 7.4e5.
+        // Region 2 shifted as `J_0`'s is. Boost leaves `J_1` on the raw `x^2`, which runs to
+        // 64 against coefficients reaching 1.7e18: Boost, compiled and graded, measures 35.60
+        // eps here.
         let mid = if r1.all() {
             V::ZERO
         } else {
-            ax * root_factor::<E, V>(ax, V::splat(t.root2), V::splat(t.root2_hi), V::splat(t.root2_lo))
-                * (V::ONE - y * V::splat(E::from_ratio(1, 64))).poly_rational_n_p::<Comp<P>, N2, N2>(&t.p2, &t.q2)
+            ax * root_factor::<E, V>(
+                ax,
+                V::splat(t.root2),
+                V::splat(t.root2_hi),
+                V::splat(t.root2_lo),
+                V::splat(t.root2_lo2),
+            ) * shifted_rational::<P, E, V, N2>(shifted_arg::<P, E, V>(ax, y, t.shift2), &t.p2, &t.q2)
         };
         value = r1.select(lo, mid);
     }
@@ -212,15 +327,12 @@ where
 /// `sin x * cos x < 0` is exactly the condition for `sin x + cos x` being the small one, which
 /// is why the sign of the product picks the branch.
 ///
-/// fdlibm does this and Boost does not. Boost writes the addition formulae out flat. It is the
-/// larger part of libm's remaining accuracy advantage in the asymptotic region, and the trick
-/// was already in this crate, in the dormant fdlibm `bessel_j0` port at
-/// `crates/thermite-special/src/specialized/ps.rs`. It did not survive the move to the
-/// Boost-shaped kernel.
+/// fdlibm does this. Boost does not, and writes the addition formulae out directly. This
+/// repair accounts for most of libm's remaining accuracy advantage in the asymptotic region.
 ///
 /// Gated at `Average` and above, which includes the default policy. Below that the pair is
 /// returned unrepaired. See the comment in the body for why that beats the cheap algebraic
-/// `-cos 2x` it replaced.
+/// `-cos 2x`.
 #[inline(always)]
 fn sum_diff_repaired<P, E, V>(ax: V, sx: V, cx: V) -> (V, V)
 where
@@ -263,9 +375,9 @@ where
 /// \qquad z = x - \left(\tfrac{\nu}{2} + \tfrac14\right)\pi
 /// ```
 ///
-/// Written out through the sin/cos addition formulae instead of forming `z`. Two reasons, and
-/// the second is the important one: it saves a subtraction, and more to the point `x - z_0`
-/// for a large `x` and an irrational `z_0` loses exactly the low bits that set the phase. The
+/// Written out through the sin/cos addition formulae instead of forming `z`. This saves a
+/// subtraction and, more importantly, avoids `x - z_0`, which for a large `x` and an
+/// irrational `z_0` loses the low bits that set the phase. The
 /// `$\sin(\pi/4) = \cos(\pi/4) = 1/\sqrt2$` factors then cancel against the `$1/\sqrt{\pi x}$`
 /// out front, which is why no `$1/\sqrt2$` appears anywhere below.
 #[inline(always)]
@@ -340,47 +452,49 @@ where
         let two_over_pi = V::FRAC_2_PI;
 
         // Every region shares the shape. Only the rational, the root and the log's base move.
-        // The three are evaluated and selected rather than branched, which is the standing
-        // trade here, but the `$\ln$` and the `$J$` are computed once for all of them.
-        // `Y_1`'s upper region spans (4, 8], so its argument runs to 64 against coefficients
-        // reaching 1.15e19, the same defect `J_1` had, and Boost has it in both. The table
-        // carries that rational re-expressed in `1 - x^2/64` (exact algebra, see
-        // `scripts/bessel_jy_tables.py`), so the argument here must match.
-        //
-        // `Y_0` stays on `x^2`: it bounds its argument the other way, by splitting (0, 8] into
-        // three narrow regions, and measures 4.43 against Boost's 37.49 for `Y_1`.
-        //
-        // Region 3 is `Y_1`'s duplicate of region 2 and is unreachable for it (`threshold2` is
-        // 8.0, so `in2` is always true below 8), but it shares the argument anyway rather than
-        // evaluating a `u`-basis rational at a `y`-basis point.
-        let arg2 = if const { ORDER_ONE } {
-            V::ONE - y * V::splat(E::from_ratio(1, 64))
-        } else {
-            y
-        };
+        // The three are evaluated and selected rather than branched, but the `$\ln$` and the
+        // `$J$` are computed once for all of them.
+        // Each region's rational is in `x^2 - shift`, re-centred for conditioning as `J`'s
+        // are. `Y_1`'s region 3 is a copy of region 2, shift included, and unreachable
+        // (`threshold2` is 8.0).
 
         let in1 = x.cmp_le(V::splat(t.threshold1));
         let in2 = x.cmp_le(V::splat(t.threshold2));
 
-        let a = root_factor::<E, V>(x, V::splat(t.root1), V::splat(t.root1_hi), V::splat(t.root1_lo))
-            * y.poly_rational_n_p::<Comp<P>, N1, N1>(&t.p1, &t.q1);
-        let b = root_factor::<E, V>(x, V::splat(t.root2), V::splat(t.root2_hi), V::splat(t.root2_lo))
-            * arg2.poly_rational_n_p::<Comp<P>, N2, N2>(&t.p2, &t.q2);
+        let a = root_factor::<E, V>(
+            x,
+            V::splat(t.root1),
+            V::splat(t.root1_hi),
+            V::splat(t.root1_lo),
+            V::splat(t.root1_lo2),
+        ) * shifted_rational::<P, E, V, N1>(shifted_arg::<P, E, V>(x, y, t.shift1), &t.p1, &t.q1);
+        let b = root_factor::<E, V>(
+            x,
+            V::splat(t.root2),
+            V::splat(t.root2_hi),
+            V::splat(t.root2_lo),
+            V::splat(t.root2_lo2),
+        ) * shifted_rational::<P, E, V, N2>(shifted_arg::<P, E, V>(x, y, t.shift2), &t.p2, &t.q2);
 
         let mut rat = if const { ORDER_ONE } {
             // `Y_1` has only TWO regions. It fills the third slot with a copy of the second so
             // the table keeps one shape. `threshold2` is 8.0, so `in2` is true across this
-            // whole branch and region 3 is unreachable. Evaluating it anyway cost a full
-            // degree-9/9 rational per call, discarded.
+            // whole branch and region 3 is unreachable. Skipping it saves a full degree-9/9
+            // rational per call.
             b
         } else {
-            // `Y_0` genuinely has three. Skip region 3's rational when no lane is in it. The
+            // `Y_0` has three. Skip region 3's rational when no lane is in it. The
             // `x > 8` branch already guards itself this way.
             let c = if in2.all() {
                 V::ZERO
             } else {
-                root_factor::<E, V>(x, V::splat(t.root3), V::splat(t.root3_hi), V::splat(t.root3_lo))
-                    * arg2.poly_rational_n_p::<Comp<P>, N3, N3>(&t.p3, &t.q3)
+                root_factor::<E, V>(
+                    x,
+                    V::splat(t.root3),
+                    V::splat(t.root3_hi),
+                    V::splat(t.root3_lo),
+                    V::splat(t.root3_lo2),
+                ) * shifted_rational::<P, E, V, N3>(shifted_arg::<P, E, V>(x, y, t.shift3), &t.p3, &t.q3)
             };
             in2.select(b, c)
         };
@@ -390,14 +504,36 @@ where
         // `ln(x / x_k)`, about the region's own root: a bare `ln x` would make this term
         // dominate the rational near the zero and take the accuracy with it.
         //
-        // Not `ln_1p(delta / x_k)` off the exactly-split delta (LOG 2026-08-30): near the root
+        // Not `ln_1p(delta / x_k)` off the exactly-split delta: near the root
         // the quotient's rounding vanishes with the term (under 0.4 eps envelope-relative),
         // and at the far end of region 1 (`x ~ 1e-3`) `delta / x_k` approaches -1 and cancels
         // INSIDE `ln_1p`, 142x worse at `x = 0.00114` and `Y_0` at 10.85 eps against libm's 0.13.
-        let z = two_over_pi * (x / root).ln_p::<P>() * j;
+        //
+        // The bare quotient is only envelope-accurate at the zero itself, since it rounds to
+        // within an ulp of 1 there. `ln_about_root` restores the relative accuracy. It is
+        // cheap with a native FMA and costs Dekker's product without one, which is accepted
+        // at `Average`: non-FMA targets are rare for this kind of work.
+        let ln = if const { P::POLICY.precision.ge(PrecisionPolicy::Average) } {
+            let hi = in1.select(
+                V::splat(t.root1_hi),
+                in2.select(V::splat(t.root2_hi), V::splat(t.root3_hi)),
+            );
+            let lo = in1.select(
+                V::splat(t.root1_lo),
+                in2.select(V::splat(t.root2_lo), V::splat(t.root3_lo)),
+            );
+            let lo2 = in1.select(
+                V::splat(t.root1_lo2),
+                in2.select(V::splat(t.root2_lo2), V::splat(t.root3_lo2)),
+            );
+            ln_about_root::<P, E, V>(x, root, hi, lo, lo2)
+        } else {
+            (x / root).ln_p::<P>()
+        };
+        let z = two_over_pi * ln * j;
 
         // `J_1`'s factored form carries an extra `1/x` on the Y side. Folding the addend into
-        // an FMA measured zero change on all three compensation arms (LOG 2026-08-31): the
+        // an FMA measures zero change on all three compensation arms: the
         // 1.58 of 2.20 eps here is the `ln` and the rounded `2/pi`.
         value = if const { ORDER_ONE } { z + rat / x } else { z + rat };
     }
@@ -471,15 +607,15 @@ where
 
 /// `(J_{N-1}, J_N)` for `N >= 2`.
 ///
-/// # Two arms, and why `J` gets a crossover that `I` did not
+/// # Two arms, and why `J` gets a crossover that `I` does not
 ///
-/// `$J_\nu$` is the minimal solution, so upward recurrence is unstable _in general_, and yet
-/// measured against mpmath it is **exact whenever `N < x`**: worst 3.08e-16 envelope-relative
+/// `$J_\nu$` is the minimal solution, so upward recurrence is unstable _in general_. Measured
+/// against mpmath, though, it is **exact whenever `N < x`**: worst 3.08e-16 envelope-relative
 /// over orders 2..50 and `x` to 300.
 ///
-/// That is the reverse of what happened for `$I_\nu$`, where forward recurrence failed even
-/// far into the region the textbook rule blesses, and the reason is worth writing down because
-/// the two look like the same recurrence. `I` accumulates **cancellation**:
+/// This is the reverse of `$I_\nu$`, where forward recurrence fails even far into the region
+/// the textbook rule allows. The two look like the same recurrence, so the reason is worth
+/// stating. `I` accumulates **cancellation**:
 /// `I_{k+1} = I_{k-1} - (2k/x)I_k` subtracts two nearly equal numbers for `k << x`, losing bits
 /// every step regardless of which solution dominates. `J` oscillates, so its terms are not
 /// systematically close and there is nothing to cancel. What is left is dominant-solution
@@ -487,7 +623,7 @@ where
 ///
 /// So the split is on `N < x`, and **both arms are bounded by `N` alone**: forward costs
 /// `N - 1` steps, and the downward arm is only reached where `x <= N`, which caps its
-/// `x`-scaled trip count at `0.35N`. No `O(x)` tail, and therefore no asymptotic arm needed.
+/// `x`-scaled trip count at `0.35N`. There is no `O(x)` tail, so no asymptotic arm is needed.
 ///
 /// # The normalization, and the trap in it
 ///
@@ -553,7 +689,7 @@ where
     }
 
     if !use_fwd.all() {
-        // Downward ratio recurrence, `r_k = 1/(2k/x - r_{k+1})`. The minus is the whole
+        // Downward ratio recurrence, `r_k = 1/(2k/x - r_{k+1})`. The minus is the only
         // difference from the `I` version. The ratios are no longer confined to (0,1), but
         // they still cannot overflow, because a near-pole in one is followed by a near-zero
         // in the next and the running product telescopes.
@@ -564,8 +700,8 @@ where
 
         let mut k = (!use_fwd).select(ax.mul_adde(coeff, start_f).ceil(), V::ZERO);
         let mut r = V::ZERO;
-        // Both products EXCLUDE `r_1`, and `r_1` is carried separately. Folding it in and
-        // dividing it back out looks equivalent and is not: at a zero of `J_0`, `r_1 = J_1/J_0`
+        // Both products EXCLUDE `r_1`, which is carried separately. Folding it in and
+        // dividing it back out is not equivalent: at a zero of `J_0`, `r_1 = J_1/J_0`
         // overflows to infinity, and then `(j1 / inf) * inf` is NaN rather than the right
         // answer. Keeping `r_1` out of the product means the `J_1` seed never has to undo it.
         let mut prod = V::ONE;
@@ -588,7 +724,7 @@ where
         }
 
         // Seed from whichever closed form is further from its own zeros. `J_0` and `J_1` have
-        // no common zero, so one of them is always healthy, and `J_0` vanishes at 2.405,
+        // no common zero, so one of them is always away from zero, and `J_0` vanishes at 2.405,
         // 5.520, ... where Boost's unconditional `J_0` normalization has nothing to divide by.
         // The unused arm may evaluate to NaN. `select` is bitwise, so it does not propagate.
         let use_j0 = j0.abs().cmp_ge(j1.abs());
@@ -671,10 +807,10 @@ where
 /// `J_n(x)` with a **per-lane** order.
 ///
 /// Both arms, selected per lane as in the const form: forward where `n < x`, downward ratio
-/// otherwise. The forward arm freezes each lane at its own order. The downward arm was already
-/// masked on `k <= N`, so a vector `n` slots straight in.
+/// otherwise. The forward arm freezes each lane at its own order. The downward arm already
+/// masks on `k <= N`, so a vector `n` works there unchanged.
 ///
-/// The `J_0`-zero guard carries over unchanged and matters just as much: `r_1` is kept out of
+/// The `J_0`-zero guard applies here too: `r_1` is kept out of
 /// the running product and folded into the `J_0` seed, so a lane sitting on a zero of `J_0`
 /// takes the `J_1` seed without ever forming `inf * 0`.
 #[inline(always)]

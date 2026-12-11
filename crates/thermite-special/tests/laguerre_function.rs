@@ -20,6 +20,9 @@
 use thermite::prelude::*;
 use thermite_special::SpecialMath;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -457,16 +460,16 @@ fn integer_weight_f32_tracks_the_reference() {
 fn integer_weight_lanes_stay_independent() {
     // The weight is scalar here, so unlike the float form it is uniform by construction -
     // but x is still a vector and must not be reduced across.
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
-    let xs = [LF_XS[1], LF_XS[3], LF_XS[5], LF_XS[7]];
+    // Lane `i` takes case `i % 4`.
+    let cases = [LF_XS[1], LF_XS[3], LF_XS[5], LF_XS[7]];
     for a in 0..=4i32 {
-        let got = D4::new(xs).laguerre_function_i_n::<6>(a);
-        for (lane, &x) in xs.iter().enumerate() {
+        let got = spread::<W>(&cases).laguerre_function_i_n::<6>(a);
+        for lane in 0..W::LANES {
+            let x = cases[lane % 4];
             assert_eq!(
                 got.as_slice()[lane],
-                D::splat(x).laguerre_function_i_n::<6>(a).extract::<0>(),
+                // The same backend alone (native fuses multiply-adds, scalar does not).
+                W::splat(x).laguerre_function_i_n::<6>(a).extract::<0>(),
                 "a={a} lane={lane}"
             );
         }
@@ -513,14 +516,14 @@ fn integer_weight_product_seed_matches_the_log_seed_across_the_cap() {
 
 #[test]
 fn weights_can_vary_per_lane() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
+    // Lane `i` takes case `i % 4`.
     let alphas = [0.0, 0.5, 1.0, 2.0];
     for &x in &LF_XS[1..] {
-        let got = D4::splat(x).laguerre_function_n::<6>(D4::new(alphas));
-        for (lane, &alpha) in alphas.iter().enumerate() {
-            let want = D::splat(x).laguerre_function_n::<6>(D::splat(alpha)).extract::<0>();
+        let got = W::splat(x).laguerre_function_n::<6>(spread::<W>(&alphas));
+        for lane in 0..W::LANES {
+            let alpha = alphas[lane % 4];
+            // The same backend alone (native fuses multiply-adds, scalar does not).
+            let want = W::splat(x).laguerre_function_n::<6>(W::splat(alpha)).extract::<0>();
             assert_eq!(got.as_slice()[lane], want, "x={x} lane={lane}");
         }
     }

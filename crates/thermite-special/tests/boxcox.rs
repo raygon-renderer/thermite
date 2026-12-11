@@ -14,6 +14,9 @@
 use thermite::prelude::*;
 use thermite_special::RealSpecialMath;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -136,16 +139,14 @@ fn f32_tracks_the_reference() {
 
 #[test]
 fn lanes_stay_independent_across_the_seam() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
     // A mixed vector is the case the blend exists for: one lane exactly at the seam, the
-    // others away from it on both sides.
+    // others away from it on both sides (lane `i` takes case `i % 4`).
     let xs = [2.0, 0.5, 10.0, 0.0];
     let ls = [0.0, 1e-12, -1.5, 2.0];
 
-    let got = D4::new(xs).boxcox(D4::new(ls));
-    for lane in 0..4 {
-        assert_eq!(got.as_slice()[lane], boxcox(xs[lane], ls[lane]), "lane {lane}");
+    let got = spread::<W>(&xs).boxcox(spread::<W>(&ls));
+    for lane in 0..W::LANES {
+        let k = lane % 4;
+        assert_eq!(got.as_slice()[lane], boxcox(xs[k], ls[k]), "lane {lane}");
     }
 }

@@ -36,6 +36,9 @@
 use thermite::prelude::*;
 use thermite_special::SpecialMath;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
 
@@ -276,14 +279,15 @@ fn odd_degrees_vanish_at_the_origin() {
 fn lanes_carrying_different_arguments_stay_independent() {
     // The degree is scalar but x is not, so a kernel that accidentally reduced across
     // lanes (or reused lane 0) would pass every one-lane test above.
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
-    let xs = [XS[0], XS[3], XS[6], XS[8]];
+    // Lane `i` takes case `i % 4`.
+    let cases = [XS[0], XS[3], XS[6], XS[8]];
     for n in 0..14u32 {
-        let got = D4::new(xs).legendre(n, 0);
-        for (lane, &x) in xs.iter().enumerate() {
-            let want = D::splat(x).legendre(n, 0).extract::<0>();
+        let got = spread::<W>(&cases).legendre(n, 0);
+        for lane in 0..W::LANES {
+            let x = cases[lane % 4];
+            // The same backend alone: native fuses multiply-adds, scalar does not, and P_12
+            // amplifies that past 1e-14 at some of these points.
+            let want = W::splat(x).legendre(n, 0).extract::<0>();
             close(&format!("P_{n} lane {lane}"), got.as_slice()[lane], want, 1e-14);
         }
     }
@@ -332,6 +336,27 @@ fn orders_above_the_degree_vanish() {
                 assert_eq!(got, 0.0, "P_{n}^{m}({x}) should be exactly zero, got {got}");
             }
         }
+    }
+}
+
+/// Near `|x| = 1` the factor `(1 - x^2)^{m/2}` must come from `(1 - x)(1 + x)`. At
+/// `x = 1 - 2^-30`, `1 - RN(x^2)` is `2^-29` against a true `2^-29 - 2^-60`, a relative
+/// error of `2^-31` raised to the `m/2`: 4.7e-10 at `m = 2`. Only the unfused lowering (the
+/// x86 test binaries, which carry no `+fma`) showed it. References are mpmath `legenp` at
+/// 50 digits. Even `m`, so the Condon-Shortley sign does not enter.
+#[test]
+fn associated_values_near_one_keep_relative_accuracy() {
+    let x = 1.0 - 2.0f64.powi(-30);
+    for &(n, m, want) in &[
+        (5, 2, 0.0000001955777398495936469848469),
+        (6, 4, 1.639313679912547216375616e-14),
+    ] {
+        let got = D::splat(x).legendre(n, m).extract::<0>();
+        let rel = ((got - want) / want).abs();
+        assert!(
+            rel <= 1e-14,
+            "P_{n}^{m}(1 - 2^-30) = {got:e}, want {want:e} (rel {rel:e})"
+        );
     }
 }
 
@@ -527,15 +552,16 @@ fn henyey_greenstein_moments_reproduce_the_closed_form() {
 
 #[test]
 fn series_lanes_stay_independent() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
     let c = decaying();
-    let xs = [-0.9375, -0.25, 0.5, 0.99];
-    let got = D4::new(xs).legendre_series_n::<SN>(&c);
-    for (lane, &x) in xs.iter().enumerate() {
+    // Lane `i` takes case `i % 4`.
+    let cases = [-0.9375, -0.25, 0.5, 0.99];
+    let got = spread::<W>(&cases).legendre_series_n::<SN>(&c);
+    for lane in 0..W::LANES {
+        let x = cases[lane % 4];
         assert_eq!(
             got.as_slice()[lane],
-            D::splat(x).legendre_series_n::<SN>(&c).extract::<0>(),
+            // The same backend alone (native fuses multiply-adds, scalar does not).
+            W::splat(x).legendre_series_n::<SN>(&c).extract::<0>(),
             "lane {lane}"
         );
     }

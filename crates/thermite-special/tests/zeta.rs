@@ -85,6 +85,34 @@ fn zeta_matches_reference() {
     }
 }
 
+// (s, zeta(s), zeta'(s)) from mpmath at 40 digits, at exactly representable s. Covers the
+// functional-equation side, the critical strip, just past the pole, and the flat tail.
+const ZETA_D: &[(f64, f64, f64)] = &[
+    (-3.5, 4.4410113354794319585e-3, 9.1542136299415124612e-3),
+    (-1.25, -4.8908867626854812508e-2, -1.1314260570124076885e-1),
+    (0.25, -8.1327840526189165652e-1, -1.6984451503896340338),
+    (0.5, -1.4603545088095868129, -3.9226461392091517275),
+    (0.75, -3.4412853869452228944, -1.5924831928690486363e+1),
+    (1.0009765625, 1.0245772867695045941e+3, -1.0485759271936187406e+6),
+    (1.5, 2.6123753486854883433, -3.9322397374311015107),
+    (2.0, 1.6449340668482264365, -9.375482543158437537e-1),
+    (3.0, 1.2020569031595942854, -1.9812624288563685333e-1),
+    (10.0, 1.0009945751278180853, -6.9703300817139369368e-4),
+    (40.0, 1.0000000000009094948, -6.3041377863301422179e-13),
+];
+
+#[test]
+fn zeta_d_matches_reference() {
+    use thermite_special::RealPrimalMathWithPolicy;
+
+    for &(s, want_v, want_d) in ZETA_D {
+        let (v, d) = V::zeta_d_p::<Precision>(V::splat(s));
+        let (v, d) = (v.extract::<0>(), d.extract::<0>());
+        assert!(rel(v, want_v) < 1e-14, "zeta_d({s}).0: got {v}, want {want_v}");
+        assert!(rel(d, want_d) < 1e-14, "zeta_d({s}).1: got {d}, want {want_d}");
+    }
+}
+
 #[test]
 fn zetac_matches_reference() {
     for &(s, want) in ZETAC {

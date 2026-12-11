@@ -34,15 +34,18 @@
 //!
 //! # Negative arguments
 //!
-//! `erfcx(-x) = 2 e^{x^2} - erfcx(x)`, which genuinely overflows for `x` below about
+//! `erfcx(-x) = 2 e^{x^2} - erfcx(x)`, which overflows for `x` below about
 //! -26.6 (binary64). `erfcx` grows like `e^{x^2}` to the left, so the infinity is the
 //! correct answer rather than a failure. This is the only branch, and it is the only
-//! place an `exp` appears.
+//! place an `exp` appears. The `x^2` it is fed is formed as an exact two-word
+//! square, because a plain `x * x` costs `x^2` ulps through the exponential (see the
+//! reflection in [`erfcx_with`]).
 
 use thermite::{
-    element::FloatElement,
+    element::FloatElementWithBits,
     math::{
-        CoreMathWithPolicy as _, TranscendentalMathWithPolicy as _, policy::Policy,
+        CoreMathWithPolicy as _, TranscendentalMathWithPolicy as _,
+        policy::{Policy, PrecisionPolicy},
         specialized::SpecializedTranscendentalMath,
     },
     prelude::*,
@@ -58,8 +61,8 @@ use crate::tables::weideman::{Weideman, WeidemanTables, weideman_n};
 #[inline(always)]
 pub fn erfcx_with<V, E, P, const N: usize>(x: V, l: E, a: &[E; N]) -> V
 where
-    E: FloatElement,
-    V: FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
+    E: FloatElementWithBits,
+    V: FloatVectorWithBits<Element = E> + SpecializedTranscendentalMath<E>,
     P: Policy,
 {
     let l = V::splat(l);
@@ -69,7 +72,7 @@ where
     let r = (l + ax).approx_reciprocal_p::<P>();
     let z = (l - ax) * r;
 
-    let p = z.poly_rev_n_p::<P, _>(a);
+    let p = z.poly_rev_p::<P, _>(a);
 
     // w = r/sqrt(pi) + 2 P r^2, grouped so the second `r` multiplies once.
     let mut y = r * (p + p).mul_adde(r, V::FRAC_1_SQRT_PI);
@@ -78,12 +81,31 @@ where
     // binary64, which is the true behaviour of the function and not a guard failure.
     let neg = x.cmp_lt(V::ZERO);
     if const { P::POLICY.avoid_branching } || thermite::unlikely(neg.any()) {
-        let refl = (ax * ax).exp_p::<P>();
+        // `x * x` rounds once and the exp turns that relative `eps` into `x^2 eps` on the
+        // result: 180 ulp at x = -25, 700 at the overflow edge (`tests/erfcx.rs`,
+        // `f64_negative_side_in_ulps`), all of the negative side's error. The
+        // exact square is `x2 + lo`, and `e^{x2 + lo} = e^{x2}(1 + lo)` to first order,
+        // `lo` being below `eps * x2 < 1e-13` wherever the result is finite. One fma with
+        // a hardware FMA, at every tier, and Dekker's split without one, at `Best` and up
+        // (the same rule `erfc`'s tail uses).
+        let refl = if const {
+            matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) || P::POLICY.precision.ge(PrecisionPolicy::Best)
+        } {
+            let (x2, lo) = ax.two_square();
+            let e = x2.exp_p::<P>();
+            // `e * (1 + lo)`, not `e + lo * e`: past the overflow `e` is +inf and the fma
+            // form is `inf - inf` whenever `lo` is negative. `1 + lo` is exact to an ulp
+            // and the infinity survives the multiply (`thermite-dual`'s `logerfc'` test
+            // exercises this at x = -500).
+            e * (V::ONE + lo)
+        } else {
+            (ax * ax).exp_p::<P>()
+        };
         y = neg.select(refl + refl - y, y);
     }
 
     if const { P::POLICY.check_overflow } {
-        // Both infinities need saying. At +inf the reciprocal is 0 but `Z` is
+        // Both infinities need explicit values. At +inf the reciprocal is 0 but `Z` is
         // `(L - inf) * 0`, i.e. NaN, which the Horner then spreads, and the limit is 0. At
         // -inf the reflection is `inf - NaN` for the same reason, and the limit is +inf.
         y = x.cmp_eq(V::INFINITY).select(V::ZERO, y);
@@ -97,8 +119,8 @@ where
 #[inline(always)]
 pub fn erfcx_internal<V, E, P>(x: V) -> V
 where
-    E: FloatElement + WeidemanTables,
-    V: FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
+    E: FloatElementWithBits + WeidemanTables,
+    V: FloatVectorWithBits<Element = E> + SpecializedTranscendentalMath<E>,
     P: Policy,
 {
     macro_rules! tier {

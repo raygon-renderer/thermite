@@ -7,7 +7,7 @@
 use thermite::{
     element::{Element, ElementExt, FloatElementWithBits},
     math::{
-        PrimalMathWithPolicy, PrimalProjection, TranscendentalMathWithPolicy,
+        PrimalFloatProjection, PrimalMathWithPolicy, PrimalProjection, TranscendentalMathWithPolicy,
         policy::{DefaultPolicy, Policy},
         scalar::Unwrap,
     },
@@ -22,6 +22,10 @@ pub mod specialized;
 // to its own submodules.
 #[doc(hidden)]
 pub mod tables;
+
+// Strict-bracketing helpers, shared with the sibling crates. See the module's own docs.
+#[doc(hidden)]
+pub mod strict;
 
 pub use tables::bernoulli::BernoulliNumbers;
 pub use tables::cot_pi::CotPiDerivatives;
@@ -48,7 +52,7 @@ pub use crate::polylog::PolylogOrder;
 // generic, so a caller has to be able to name them without reaching into the module.
 pub use crate::zernike::{ZERNIKE_ORTHONORMAL, ZERNIKE_UNIT_PEAK};
 
-use crate::specialized::{CarlsonKind, EllipticKind, WrapTo};
+use crate::specialized::{CarlsonKind, EllipticKind};
 
 // Spherical-harmonic support: `ShTable` appears in the public signatures below, and
 // `MAX_SH_DEGREE` is the documented degree at which they leave the unrolled path.
@@ -100,10 +104,10 @@ thermite::math_traits! {
     pub trait SpecialMath: TranscendentalMathWithPolicy {
         /// Computes the error function.
         ///
-        /// For f32 vectors, this is still decently accurate even with the `Medium` and `Worst` precision policies,
-        /// thanks to good approximations that don't rely on the precision of `exp`. Subsequently, performance
-        /// of the lower precision policies is excellent. Furthermore, if using on a GPU with native `exp` support,
-        /// all precision policies will have good performance and accuracy.
+        /// For f32 vectors, this is still decently accurate with the `Medium` and `Worst` precision policies,
+        /// because the approximations do not depend on the precision of `exp`. The lower precision policies
+        /// are therefore fast. On a GPU with native `exp` support, all precision policies have good
+        /// performance and accuracy.
         ///
         /// Below `Best`, the f64 kernel forms `erf` as `$1 - m\,e^{-x^2}$`, whose error is a fixed
         /// absolute ulp of 1: `erf(0)` comes out `2.2e-16` and `erf(1e-8)` is only 2e-8 relative.
@@ -115,11 +119,12 @@ thermite::math_traits! {
         /// Computes the complementary error function.
         ///
         /// The f64 kernel is one product of six rationals times `$e^{-x^2}$` over the whole
-        /// line, within about 3 ulp everywhere on hardware with a fused multiply-add: the one
-        /// error that grows, the rounding of `$x^2$` under the exponential amplified by `$x^2$`,
-        /// is removed with the exact residual of the product at every tier. Without a native
-        /// FMA that residual is unavailable, so `Best` removes the growth with a bit-split of `x`
-        /// instead, and the lower tiers keep it (47 ulp at `x = 14`, 237 at `x = 24`).
+        /// line, within about 3 ulp everywhere on hardware with a fused multiply-add. The only
+        /// error that grows with `x` is the rounding of `$x^2$` under the exponential, which is
+        /// amplified by `$x^2$`. Every tier removes it with the exact residual of the product.
+        /// Without a native FMA that residual is unavailable. `Best` then removes the growth with
+        /// a bit-split of `x` instead, and the lower tiers keep it (47 ulp at `x = 14`, 237 at
+        /// `x = 24`).
         fn erfc(self) -> Self;
 
         /// Computes the scaled complementary error function,
@@ -134,13 +139,13 @@ thermite::math_traits! {
         ///
         /// Computed on the real backends as the Faddeeva function restricted to the imaginary
         /// axis, `$w(ix) = \operatorname{erfcx}(x)$`, where Weideman's rational approximation
-        /// degenerates to real arithmetic: one reciprocal and one Horner, no transcendental at
-        /// all for `x >= 0`. That makes it cheaper than the `erfc` it complements, and
-        /// measures 1.22 ulp worst over `$x \in [0, 10^{15}]$` at the `Best` tier and above.
+        /// degenerates to real arithmetic: one reciprocal and one Horner, with no transcendental
+        /// for `x >= 0`. That is cheaper than `erfc`. The worst error measured over
+        /// `$x \in [0, 10^{15}]$` is 1.22 ulp at the `Best` tier and above.
         ///
-        /// Negative arguments use `$\operatorname{erfcx}(-x) = 2e^{x^2} - \operatorname{erfcx}(x)$`
-        /// and legitimately overflow below about `-26.6` (`f64`), the function itself growing
-        /// like `$e^{x^2}$` in that direction.
+        /// Negative arguments use `$\operatorname{erfcx}(-x) = 2e^{x^2} - \operatorname{erfcx}(x)$`.
+        /// The function grows like `$e^{x^2}$` in that direction, so the result overflows below
+        /// about `-26.6` (`f64`).
         ///
         /// The two are related by `$\operatorname{erfc}(x) = e^{-x^2}\operatorname{erfcx}(x)$`,
         /// which is the numerically sound way to recover a tail value that `erfc` alone cannot
@@ -149,8 +154,8 @@ thermite::math_traits! {
 
         /// Computes the Logistic sigmoid function, defined as `$\sigma(x) = \frac{1}{1 + e^{-x}}$`.
         ///
-        /// It's worth mentioning that the derivative of the logistic sigmoid can be computed very cheaply
-        /// from the output of the logistic sigmoid itself, in the form of:
+        /// The derivative of the logistic sigmoid can be computed cheaply from the sigmoid's own
+        /// output:
         ///
         /// ```rust,ignore
         /// let s = x.logistic_sigmoid();
@@ -180,9 +185,9 @@ thermite::math_traits! {
         /// The companion entry point to [`logit`](SpecialMath::logit), in the same relationship as
         /// [`langevin_1m`](RealSpecialMath::langevin_1m) has to
         /// [`langevin`](RealSpecialMath::langevin). The logit diverges as its argument approaches 1,
-        /// and near that end `$1 - p$` cannot be formed from `p` without losing every digit that
-        /// matters. Working in `q` throughout sidesteps that: evaluated as
-        /// `$\ln_{1p}(-q) - \ln(q)$`, accurate to a few ulp however small `q` is.
+        /// and near that end forming `$1 - p$` from `p` loses the low digits of the result. This
+        /// function works in `q` throughout and is evaluated as `$\ln_{1p}(-q) - \ln(q)$`,
+        /// accurate to a few ulp however small `q` is.
         ///
         /// Note the sign convention follows the substitution, so `logit_1m(q) == -logit(q)` as
         /// functions of the same number. The two differ in _which_ probability the argument names.
@@ -225,8 +230,8 @@ thermite::math_traits! {
         /// The Poisson probability mass `$P(k; \lambda) = e^{-\lambda}\lambda^k / k!$` at `k = self`,
         /// for real `$k \ge 0$` and mean `$\lambda \ge 0$`.
         ///
-        /// Not `exp(k ln lambda - lambda - lgamma(k+1))`: that forms an `$O(1)$` answer as the
-        /// exponential of a difference of large numbers, and half an ulp of
+        /// The direct form `exp(k ln lambda - lambda - lgamma(k+1))` is not used. It forms an
+        /// `$O(1)$` answer as the exponential of a difference of large numbers, so half an ulp of
         /// `$\ln\Gamma(k+1) = O(k \ln k)$` becomes that many ulp of the mass. For `$k \ge 9$` this
         /// uses Loader's saddle-point form (the one R's `dpois` uses),
         ///
@@ -236,16 +241,15 @@ thermite::math_traits! {
         ///
         /// with `stirlerr` the Stirling remainder (a short `$1/k^2$` series) and `bd0` the
         /// deviance `$k \ln(k/\lambda) + \lambda - k$` (a series in `$(k-\lambda)/(k+\lambda)$` near
-        /// the peak, where the direct form cancels): both are small where the mass is not
-        /// negligible, so the exponential amplifies nothing, and there is no `lgamma` and no
-        /// `ln` at all near the peak. Below `$k = 9$` the same machinery is used after shifting
-        /// `k` up by an integer, with the exact product `$(k+1)\cdots(k+m)$` taken back out, so
-        /// there is no `lgamma` anywhere, and mixed vectors share one `ln`, one `stirlerr` and
-        /// one `exp`. Real `k` is allowed because
-        /// the Gamma density is the same function: `$f(x; a) = P(a-1; x)$` for shape `$a \ge 1$`
-        /// (unit scale).
+        /// the peak, where the direct form cancels). Both are small wherever the mass is not
+        /// negligible, so the exponential does not amplify their error. Near the peak there is no
+        /// `lgamma` and no `ln`. Below `$k = 9$` the same machinery is used after shifting `k` up
+        /// by an integer and dividing the exact product `$(k+1)\cdots(k+m)$` back out. No arm
+        /// calls `lgamma`, and mixed vectors share one `ln`, one `stirlerr` and one `exp`. Real
+        /// `k` is allowed because the Gamma density is the same function:
+        /// `$f(x; a) = P(a-1; x)$` for shape `$a \ge 1$` (unit scale).
         ///
-        /// Edges: `$\lambda = 0$` gives `1` at `$k = 0$` and `0` above; `$k = 0$` is `$e^{-\lambda}$`.
+        /// Edges: `$\lambda = 0$` gives `1` at `$k = 0$` and `0` above, and `$k = 0$` is `$e^{-\lambda}$`.
         fn poisson_pmf(self, lambda: Self) -> Self;
 
         /// `$\ln P(k; \lambda)$`, the log of [`poisson_pmf`](SpecialMath::poisson_pmf), formed
@@ -288,12 +292,11 @@ thermite::math_traits! {
         /// the n-th derivative of [`digamma`](SpecialMath::digamma) (`n = 0` **is** digamma,
         /// `n = 1` is [`trigamma`](SpecialMath::trigamma)).
         ///
-        /// The order `n` is a runtime scalar shared by every lane. That is a deliberate design
-        /// choice: it closes the Gamma family under differentiation, since
-        /// `$\psi_n'(x) = \psi_{n+1}(x)$` is reachable by passing `n + 1`, which is what lets
-        /// forward-mode AD (`Dual`) differentiate through any member of the family to any depth.
-        /// All order-dependent coefficients are scalar work splatted once, so uniform `n`
-        /// costs a vector nothing.
+        /// The order `n` is a runtime scalar shared by every lane. A runtime order closes the
+        /// Gamma family under differentiation: `$\psi_n'(x) = \psi_{n+1}(x)$` is reached by
+        /// passing `n + 1`. Forward-mode AD (`Dual`) relies on this to differentiate through any
+        /// member of the family to any depth. All order-dependent coefficients are computed as
+        /// scalars and splatted once, so a uniform `n` adds no per-lane vector work.
         ///
         /// For `n >= 2`, real vectors run a masked recurrence up to the transition point
         /// `$N = 0.4\,d_{10} + 4n$` and then the Bernoulli asymptotic series on the positive
@@ -306,8 +309,8 @@ thermite::math_traits! {
         /// Complex vectors run the same recurrence-plus-series in complex arithmetic, gated
         /// on `$\operatorname{Re} z$`, reflecting the half-plane `$\operatorname{Re} z < 1/2$`
         /// through the same tabulated `$\cot$` derivative (so the `n <= 20` reflection reach
-        /// applies there too). Only `psi_n` of a _real_ variable is real, so this is the
-        /// family member that makes `polygamma` complex-capable at all orders.
+        /// applies there too). `psi_n` is real only for a _real_ argument, and this path is what
+        /// gives complex vectors `polygamma` at every order.
         ///
         /// Orders where `$n!$` overflows the element type (`n >= 171` for f64, `n >= 35` for
         /// f32) return the signed infinity carried by the leading term on the real positive
@@ -331,6 +334,9 @@ thermite::math_traits! {
         /// `$\zeta(s, q)$` is **not** provided: it generalizes the same expansion but loses the
         /// prime factorization that makes this one cheap, so it is a separate and materially
         /// more expensive function rather than a special case of this one.
+        ///
+        /// To also obtain the derivative `$\zeta'(s)$`, use
+        /// [`zeta_d`](crate::RealPrimalMath::zeta_d).
         #[doc(alias = "riemann_zeta")]
         fn zeta(self) -> Self;
 
@@ -342,9 +348,9 @@ thermite::math_traits! {
         /// `s = 40` it is off by `9e-8` relative, at `s = 80` by **100%**, and past `s = 200` it
         /// returns a flat zero.
         ///
-        /// This is not a wrapper around that subtraction. The Euler-Maclaurin sum underneath
+        /// This function does not perform that subtraction. The Euler-Maclaurin sum underneath
         /// opens with the `$n = 1$` term, which _is_ the 1, so the complement is obtained by
-        /// **omitting** it, with no cancellation anywhere and still full relative accuracy
+        /// **omitting** that term. Nothing cancels, and the result keeps full relative accuracy
         /// at `s = 700`, where the value is around `1e-211`. `$\zeta$` is the derived form here,
         /// the same way `exp` relates to [`exp_m1`](thermite::math::TranscendentalMath::exp_m1).
         ///
@@ -415,8 +421,8 @@ thermite::math_traits! {
         /// let ke = x.bessel_n::<Scaled<K>, 0>();         // e^x K_0(x)
         /// ```
         ///
-        /// The marker only selects: each spelling is a one-line route into the kernel for that
-        /// family, scaling and order form, with nothing evaluated that was not asked for. `Scaled<J>` and
+        /// The marker selects the kernel at compile time. Each spelling routes directly to the
+        /// kernel for that family, scaling and order form, and evaluates nothing else. `Scaled<J>` and
         /// `Scaled<Y>` are the SciPy `jve`/`yve` scalings by `$e^{-|\mathrm{Im}\,z|}$`, which
         /// is 1 on the real axis, so on a real vector they are `J` and `Y` unchanged. On a
         /// complex vector they are the scaled values.
@@ -494,7 +500,7 @@ thermite::math_traits! {
 
         /// Computes the m-th derivative of the n-th degree Jacobi polynomial
         ///
-        /// A the special case where α and β are both zero, the Jacobi polynomial reduces to a
+        /// In the special case where α and β are both zero, the Jacobi polynomial reduces to a
         /// Legendre polynomial.
         ///
         /// **NOTE**: Given constant α, β or `n`, LLVM will happily optimize those away and unroll loops.
@@ -566,10 +572,10 @@ thermite::math_traits! {
         ///
         /// The only quantity that can leave the exponent range is the Gaussian seed, which is
         /// carried as `$e^{-x^2/4}$` in two halves to double the reach. Full accuracy at every
-        /// degree holds for `$|x|$` under about 18.7 (binary32) or 53 (binary64), which covers
-        /// every degree up to about 175 / 1400 everywhere on the line, since past the turning
-        /// point `$\sqrt{2n+1}$` the true value decays faster than the seed. Beyond that the result
-        /// is still correct wherever `$e^{-x^2/4}$` is representable, and zero past it.
+        /// degree holds for `$|x|$` under about 18.7 (binary32) or 53 (binary64). Past the turning
+        /// point `$\sqrt{2n+1}$` the true value decays faster than the seed, so that bound covers
+        /// every degree up to about 175 / 1400 everywhere on the line. Beyond it the result is
+        /// still correct wherever `$e^{-x^2/4}$` is representable, and zero past that.
         ///
         /// Under a `Best`-or-better precision policy on true-FMA hardware, the rounding of `$x^2$`
         /// (which is the entire error budget of a Gaussian at large `x`) is recovered exactly and
@@ -590,7 +596,7 @@ thermite::math_traits! {
         /// with `$\psi_k$` as in [`hermite_function`](SpecialMath::hermite_function). Evaluated by
         /// Clenshaw's backward recurrence, which is more stable than summing the functions one at
         /// a time and never forms them individually. `N` is the *length* of the coefficient array,
-        /// so the highest function is `$\psi_{N-1}$`; `N = 0` is rejected.
+        /// so the highest function is `$\psi_{N-1}$`. `N = 0` is rejected.
         ///
         /// Same range as [`hermite_function`](SpecialMath::hermite_function): the coefficients are
         /// pre-scaled by half of the Gaussian and the outer factor carries the other half, so the
@@ -600,8 +606,8 @@ thermite::math_traits! {
         /// [`hermite_function_series_n`](SpecialMath::hermite_function_series_n) over a
         /// runtime-length coefficient slice.
         ///
-        /// Same recurrence, same pre-scaling, same range. The length is the only difference,
-        /// and it costs real work rather than only unrolling: the recurrence coefficients
+        /// Same recurrence, same pre-scaling, same range. Only the length differs, and a runtime
+        /// length costs more than the lost unrolling: the recurrence coefficients
         /// `$\sqrt{2/(k+1)}$` and `$\sqrt{k/(k+1)}$` fold to literals when `N` is a constant
         /// and become per-step square roots when it is not. Prefer the const form when the
         /// degree is known.
@@ -613,7 +619,7 @@ thermite::math_traits! {
         /// Computes the generalized (associated) [Laguerre polynomial](https://en.wikipedia.org/wiki/Laguerre_polynomials)
         /// `$L_N^{(\alpha)}(x)$`, where `x` is `self` and `N` is the polynomial degree.
         ///
-        /// Passing `alpha = Self::ZERO` gives the ordinary Laguerre polynomial `$L_N(x)$`; because
+        /// Passing `alpha = Self::ZERO` gives the ordinary Laguerre polynomial `$L_N(x)$`. Because
         /// `alpha` is an ordinary argument rather than a const generic, that case folds away
         /// completely when the zero is visible at the call site.
         ///
@@ -673,10 +679,10 @@ thermite::math_traits! {
         ///
         /// which keeps every intermediate `$O(1)$`, so unlike [`laguerre`](SpecialMath::laguerre)
         /// it does not overflow at high degree or large `x`. `alpha` is a runtime vector, so each
-        /// step also carries a `sqrt` and a reciprocal, beside the recurrence rather than on its
-        /// critical path, and folded to literals when `alpha` is a visible constant. The seed
-        /// is skipped outright by a uniform branch when every lane has `alpha = 0`, which is the
-        /// ordinary Laguerre function and by far the common case.
+        /// step also carries a `sqrt` and a reciprocal. These sit beside the recurrence, off its
+        /// critical path, and fold to literals when `alpha` is a visible constant. When every lane
+        /// has `alpha = 0` (the ordinary Laguerre function, and the most common case), a uniform
+        /// branch skips the seed's `alpha` factor entirely.
         ///
         /// # Range
         ///
@@ -688,12 +694,13 @@ thermite::math_traits! {
         ///
         /// `alpha` is unrestricted over the same `x` range. The seed's whole parameter
         /// dependence, `$x^{\alpha/2}/\sqrt{\Gamma(\alpha+1)}$`, is the square root of the Poisson
-        /// mass `$P(\alpha; x)$` and is evaluated as [`poisson_pmf`](SpecialMath::poisson_pmf)
+        /// mass `$P(\alpha; x)$`. It is evaluated the way [`poisson_pmf`](SpecialMath::poisson_pmf)
         /// is (Loader's saddle-point form, one exponential of a small exponent), so neither
-        /// factor materializes (separately `$x^{\alpha/2}$` overflows binary64 near
-        /// `$\alpha = 250$` and `$1/\sqrt{\Gamma(\alpha+1)}$` underflows near `$\alpha = 320$`,
-        /// and their overlap would be `inf * 0`) and nothing large is exponentiated: 0-3 ulp
-        /// at the peak `x ~ alpha` out to `$\alpha = 1400$`, against a 50-digit oracle.
+        /// factor is formed on its own and nothing large is exponentiated. Formed separately,
+        /// `$x^{\alpha/2}$` overflows binary64 near `$\alpha = 250$` and
+        /// `$1/\sqrt{\Gamma(\alpha+1)}$` underflows near `$\alpha = 320$`, and their product
+        /// would be `inf * 0`. Against a 50-digit oracle the error is 0-3 ulp at the peak
+        /// `x ~ alpha` out to `$\alpha = 1400$`.
         fn laguerre_function_n<const N: usize>(self, alpha: Self) -> Self;
 
         /// `$\ell_n^{(\alpha)}(x)$` for a degree known only at runtime. The runtime twin of
@@ -712,11 +719,11 @@ thermite::math_traits! {
         ///
         /// The seed changes too. Up to `$\alpha = 170$` (binary64) / `29` (binary32) the
         /// normalization `$x^{\alpha/2}/\sqrt{\alpha!}$` is a scalar factorial, a `powi` and at
-        /// most one `sqrt`, with no `ln`, `lgamma` or second `exp` at all, and a few ulp *more*
+        /// most one `sqrt`, with no `ln`, `lgamma` or second `exp`. It is also a few ulp _more_
         /// accurate than the log form, whose `lgamma` error is amplified by the exponential.
         /// `$\alpha = 0$` is a scalar test that skips even that. Beyond the cap it takes
-        /// the vector form's saddle-point seed. Measured on AVX2 f64x4 at degree 4:
-        /// about 5x faster than the vector form at a literal small weight, 2x at a runtime one.
+        /// the vector form's saddle-point seed. It is several times faster than the vector
+        /// form at a literal small weight, and still faster at a runtime one.
         ///
         /// Prefer this whenever the weight is a non-negative integer, which every classical
         /// application has: the hydrogen radial functions use `$\alpha = 2\ell+1$` and the
@@ -741,7 +748,7 @@ thermite::math_traits! {
         /// ```
         ///
         /// with `$l_k^{(\alpha)}$` as in [`laguerre_function`](SpecialMath::laguerre_function).
-        /// Clenshaw's backward recurrence, same range as the single function; `N` is the
+        /// Clenshaw's backward recurrence, same range as the single function. `N` is the
         /// coefficient count and `N = 0` is rejected.
         #[skip_dispatch] #[compose] fn laguerre_function_series_n<const N: usize>(self, alpha: Self, coeffs: &[Self::Element; N]) -> Self;
 
@@ -784,25 +791,25 @@ thermite::math_traits! {
         /// |-----|--------|------------|-------|
         /// | `1` | First  (`T_k`) | `x`        | Most common, the minimax/approximation basis on `[-1, 1]`. |
         /// | `2` | Second (`U_k`) | `2x`       | Related to `$\sin((k+1)\theta)/\sin(\theta)$` under `$x = \cos\theta$`. |
-        /// | `3` | Third  (`V_k`) | `2x - 1`   | "Airfoil" polynomials; `$\cos((k+\tfrac12)\theta)/\cos(\theta/2)$`. |
+        /// | `3` | Third  (`V_k`) | `2x - 1`   | "Airfoil" polynomials, `$\cos((k+\tfrac12)\theta)/\cos(\theta/2)$`. |
         /// | `4` | Fourth (`W_k`) | `2x + 1`   | `$\sin((k+\tfrac12)\theta)/\sin(\theta/2)$`. |
         ///
         /// Any other value of `K` is a compile-time error.
         ///
-        /// There is deliberately no single-polynomial `T_n(x)` entry point beside this, unlike
+        /// There is no single-polynomial `T_n(x)` entry point beside this, unlike
         /// [`legendre`](SpecialMath::legendre) or [`hermite`](SpecialMath::hermite). Chebyshev
-        /// polynomials are used almost exclusively as an approximation basis, i.e. as a series;
-        /// their quadrature nodes and weights are closed-form, so nothing needs to iterate on a
-        /// lone `$T_n$`; and the one genuine single-`$T_n$` application (Chebyshev filter response,
-        /// Dolph-Chebyshev windows) needs `$|x| > 1$`, where the right evaluation is
-        /// `$\cosh(n \cosh^{-1} x)$` and not this recurrence at all. A unit coefficient array
+        /// polynomials are used almost exclusively as an approximation basis, i.e. as a series.
+        /// Their quadrature nodes and weights are closed-form, so nothing needs to iterate on a
+        /// lone `$T_n$`. The one common single-`$T_n$` application (Chebyshev filter response,
+        /// Dolph-Chebyshev windows) needs `$|x| > 1$`, where `$T_n$` should be evaluated as
+        /// `$\cosh(n \cosh^{-1} x)$` instead of by this recurrence. A unit coefficient array
         /// recovers `$T_n$` if it is ever wanted.
         ///
         /// Evaluation is done via Clenshaw's backward recurrence with FMA, which is
         /// more numerically stable than a forward sum when the partial sums of
         /// `$\sum c_k P_k$` are much smaller than `$\max_k |c_k P_k|$` (e.g. fitted minimax series
         /// with alternating-sign coefficients). `N` is the *length* of the coefficient
-        /// slice, so the highest polynomial term is `P_{N-1}`; `N = 0` is rejected,
+        /// slice, so the highest polynomial term is `P_{N-1}`. `N = 0` is rejected, and
         /// `N = 1` evaluates to `coeffs[0]`.
         ///
         /// `coeffs[0]` multiplies `P_0 = 1`, `coeffs[1]` multiplies `P_1(x)` (which depends on `K`),
@@ -825,10 +832,10 @@ thermite::math_traits! {
         /// roughly 2x on the recurrence's dependency chain, which is why it is gated.
         ///
         /// binary32 gains the same way, 2.6x to 13.5x on its own grid. Measuring it needs an
-        /// f32-native one: `1 - 2^-j` rounds to exactly `1.0` for every `j >= 24`, so an f64
-        /// grid piles two thirds of its points onto the endpoint itself, where the endpoint
-        /// form degenerates into a plain running sum and the two policies agree, and never
-        /// samples the f32 neighbourhood where the cancellation actually bites.
+        /// f32-native grid. `1 - 2^-j` rounds to exactly `1.0` for every `j >= 24`, so an f64
+        /// grid puts two thirds of its points on the endpoint itself. There the endpoint form
+        /// reduces to a plain running sum and the two policies agree, and the f32 neighbourhood
+        /// where the cancellation happens is never sampled.
         ///
         /// Coefficients from a minimax or least-squares *fit* decay geometrically and barely
         /// notice either way (about 3 ulp to 1). The gap opens on slowly-decaying or
@@ -844,7 +851,7 @@ thermite::math_traits! {
         /// `K` stays a const generic, since it selects *which* Chebyshev kind, not how many
         /// coefficients, and there are exactly four. Only the length becomes dynamic.
         ///
-        /// Same recurrence and the same `Best`-precision Reinsch form near `$x = \pm 1$`; what
+        /// Same recurrence and the same `Best`-precision Reinsch form near `$x = \pm 1$`. What
         /// the runtime length costs is the unrolling and the folded `coeffs` indices. An empty
         /// coefficient slice is `0`.
         #[skip_dispatch] #[compose] fn chebyshev<const K: usize>(self, coeffs: &[Self::Element]) -> Self;
@@ -858,13 +865,13 @@ thermite::math_traits! {
         /// vanishes like `$x^2$`.
         ///
         /// The dimensionless kernel of Planck's law: substituting `$x = h\nu/kT$` recovers the
-        /// spectral radiance up to a scale factor, so this is the part worth computing carefully and
-        /// the constants are left to the caller. Radiative transfer, climate radiation budgets, and
+        /// spectral radiance up to a scale factor. This function computes that shape and leaves
+        /// the constants to the caller. Used in radiative transfer, climate radiation budgets, and
         /// stellar atmospheres.
         ///
         /// The denominator cancels for small `x` and the quotient is `$0/0$` at the origin.
         /// Evaluated here as `$x^2/\varphi_1(x)$` using `phi_n::<1>`, which is finite and equal
-        /// to 1 there, so the singularity never forms rather than being patched after the fact.
+        /// to 1 there, so no special case is needed at the origin.
         fn planck(self) -> Self;
 
         /// Computes the m-th associated n-th degree Legendre polynomial,
@@ -893,7 +900,7 @@ thermite::math_traits! {
         /// summing, and does `$O(N)$` work rather than `$O(N^2)$`. The recurrence ratios
         /// `$(2k+1)/(k+1)$` and `$k/(k+1)$` are literals under the unrolled loop, so the per-step
         /// cost matches [`chebyshev`](SpecialMath::chebyshev): one FMA on the critical path. `N`
-        /// is the coefficient count; `N = 0` is rejected, `N = 1` evaluates to `coeffs[0]`.
+        /// is the coefficient count. `N = 0` is rejected, and `N = 1` evaluates to `coeffs[0]`.
         ///
         /// Plain Clenshaw at every policy: the endpoint cancellation that `chebyshev` treats
         /// under `Best` precision exists here too (`$P_n(1) = 1$` for every `n`), but its
@@ -974,22 +981,22 @@ thermite::math_traits! {
         /// [`ZERNIKE_UNIT_PEAK`] or [`ZERNIKE_ORTHONORMAL`] as on
         /// [`zernike`](SpecialMath::zernike).
         ///
-        /// This is the entry point a wavefront fit or reconstruction wants. It is not merely
-        /// a loop over [`zernike`](SpecialMath::zernike). Substituting `$s = x^2+y^2$`
+        /// This is the entry point for a wavefront fit or reconstruction, and it does less work
+        /// than a loop over [`zernike`](SpecialMath::zernike). Substituting `$s = x^2+y^2$`
         /// splits every mode into a polynomial in `s` times `$\operatorname{Re}$` or
-        /// `$\operatorname{Im}$` of `$(x+iy)^{|m|}$`, which is where the `$\rho^{|m|}$` and the
-        /// `$\cos m\theta$` both come from at once. Evaluation is then **pure polynomial
+        /// `$\operatorname{Im}$` of `$(x+iy)^{|m|}$`, and that power supplies both the
+        /// `$\rho^{|m|}$` and the `$\cos m\theta$`. Evaluation is then **pure polynomial
         /// arithmetic**: no `atan2`, no `sqrt`, no trigonometry, no division, `$O(L^2)$` FMAs
         /// for the entire basis, and no singularity at the pupil centre. Calling the
         /// single-mode form per mode instead costs a `sin_cos` and a `powi` each and restarts
         /// the radial recurrence every time, for `$O(L^3)$` work.
         ///
-        /// Cartesian input is part of that, not a convenience: pupil samples arrive as
-        /// `(x, y)`, and a polar entry point would charge an `atan2` per sample for an angle
-        /// this kernel immediately dissolves.
+        /// The input is Cartesian for the same reason. Pupil samples arrive as `(x, y)`, and a
+        /// polar entry point would charge an `atan2` per sample for an angle this kernel never
+        /// uses.
         ///
         /// Fully unrolled at compile time for each `L` up to
-        /// [`MAX_ZERNIKE_DEGREE`](specialized::MAX_ZERNIKE_DEGREE); above that it takes a
+        /// [`MAX_ZERNIKE_DEGREE`](specialized::MAX_ZERNIKE_DEGREE). Above that it takes a
         /// rolled path that is correct at any degree and substantially slower.
         ///
         /// Nothing normalizes `(x, y)` onto the unit disc. Outside it the polynomials still
@@ -1020,15 +1027,9 @@ thermite::math_traits! {
 
         /// Computes both branches of the Lambert W function simultaneously: (`$W_0(x)$`, `$W_{-1}(x)$`).
         ///
-        /// The `$W_0$` result is valid for `x >= -1/e`; the `$W_{-1}$` result is valid for `-1/e <= x < 0`.
+        /// The `$W_0$` result is valid for `x >= -1/e`, and the `$W_{-1}$` result is valid for `-1/e <= x < 0`.
         /// Outside these domains, the respective result is NaN (when overflow checking is enabled).
         fn lambert_w(self) -> (Self, Self);
-
-        // TEMP(bessel_j): disabled until orders beyond J_0 exist. Only f32 `J_0` was
-        // ever implemented, so every composite type (Dual, Complex, Compensated) could
-        // do nothing but `todo!()`. Re-enable this line and the ones marked
-        // TEMP(bessel_j) elsewhere together.
-        //fn bessel_j<const N: i32>(self) -> Self;
 
         /// Computes the generalized exponential integral `E_n(x)` for integer order `n`.
         #[doc(alias = "expn")]
@@ -1049,19 +1050,19 @@ thermite::math_traits! {
         /// \varphi_k(0) = \frac{1}{k!}
         /// ```
         ///
-        /// `phi_n::<0>` is `exp`. `phi_n::<1>` is `$(e^x - 1)/x$`, which written out
-        /// directly is `$0/0$` at the origin and loses most of the mantissa near it, so it is
-        /// evaluated as `$\mathrm{expm1}(x)/x$` with the removable singularity filled in (the
-        /// value is 1), which is accurate across the whole line. Outside the
-        /// exponential-integrator literature `phi_n::<1>` goes by **`exprel`**, which is the name
-        /// SciPy, Boost and the statistics literature use for it. There is no separate
-        /// `exprel` here because this is it. Beyond that the recurrence is
-        /// the wrong way to compute them: each step subtracts `1/k!` from a value that is barely
-        /// larger while `|x|` is small, so `$\varphi_2 = (\mathrm{expm1}(x) - x)/x^2$` loses twice the bits
-        /// `phi_n::<1>` would have, and gets worse with `N`. Below `|x| = N` this sums the series
-        /// instead (its terms are monotone there, so nothing cancels), and above it runs the
-        /// recurrence upward from `expm1`, where the amplification per step is bounded. Measured
-        /// against mpmath, both arms sit within a few ulp for `N <= 8`.
+        /// `phi_n::<0>` is `exp`. `phi_n::<1>` is `$(e^x - 1)/x$`. Written out directly that is
+        /// `$0/0$` at the origin and loses most of the mantissa near it, so it is evaluated as
+        /// `$\mathrm{expm1}(x)/x$` with the removable singularity filled in (the value is 1),
+        /// which is accurate across the whole line. Outside the exponential-integrator
+        /// literature `phi_n::<1>` is called **`exprel`**, the name SciPy, Boost and the
+        /// statistics literature use. This crate has no separate `exprel` function.
+        ///
+        /// For `N >= 2` the recurrence is inaccurate for small `|x|`: each step subtracts `1/k!`
+        /// from a value only slightly larger, so `$\varphi_2 = (\mathrm{expm1}(x) - x)/x^2$` loses
+        /// twice the bits `phi_n::<1>` would have, and the loss grows with `N`. Below `|x| = N`
+        /// this sums the series instead (its terms are monotone there, so nothing cancels), and
+        /// above it runs the recurrence upward from `expm1`, where the amplification per step is
+        /// bounded. Measured against mpmath, both arms are within a few ulp for `N <= 8`.
         ///
         /// The series arm's length is bounded by the policy's `max_iterations`. The primitive
         /// float types know their precision statically and use a fixed count instead. Nothing
@@ -1131,7 +1132,7 @@ thermite::math_traits! {
         message = "`{Self}` does not provide real-valued special math (`erfinv`, `probit`, `lgamma_r`, ...)",
         note = "`RealSpecialMath` is only meaningful for real-valued float vectors. Complex number types deliberately do not implement it. A bare `f32`/`f64` does not qualify either. Wrap it in `Vector::<f32>::splat(x)`, or use `ScalarSpecialMath`."
     )]
-    pub trait RealSpecialMath: SpecialMathWithPolicy {
+    pub trait RealSpecialMath: SpecialMathWithPolicy + thermite::math::RealMathWithPolicy + PrimalFloatProjection {
         /// Computes the inverse error function.
         fn erfinv(self) -> Self;
 
@@ -1199,12 +1200,12 @@ thermite::math_traits! {
         /// `1e15`: 2.80 ulp (`C`) and 2.64 (`S`) in `f64`, 2.14 and 3.40 in `f32` out to
         /// `1e7`.
         ///
-        /// The phase `$\pi x^2/2$` is carried in two words and reduced exactly, which is
-        /// not a refinement but the whole of the large-argument accuracy: computed the
-        /// obvious way as `x*x*0.5`, the phase is already 5.3e-6 wrong at `x = 98765` and
-        /// returns the wrong _sign_ by `$x \approx 10^9$`, and since `C` and `S` are
-        /// `1/2` plus a term of size `$1/(\pi x)$` that error lands straight on the
-        /// result. Below `Average` the residual is dropped and that behaviour returns.
+        /// The phase `$\pi x^2/2$` is carried in two words and reduced exactly. All of the
+        /// large-argument accuracy depends on this. Computed directly as `x*x*0.5`, the phase is
+        /// already 5.3e-6 wrong at `x = 98765` and gives the wrong _sign_ by
+        /// `$x \approx 10^9$`. `C` and `S` are `1/2` plus a term of size `$1/(\pi x)$`, so that
+        /// phase error goes directly into the result. Below `Average` the residual is dropped
+        /// and that error returns.
         ///
         /// Above `x = 1.147e16` (`f64`) / `2.136e7` (`f32`) the oscillating correction is
         /// under half an ulp of `1/2`, and both are exactly `1/2`.
@@ -1214,10 +1215,10 @@ thermite::math_traits! {
 
         /// `$C(x)$` alone. See [`fresnel`](RealSpecialMath::fresnel).
         ///
-        /// Unlike `airy::<Ai>` this is not a cheaper evaluation by
-        /// much: `C` and `S` share the argument reduction, the phase and both
-        /// auxiliaries, so asking for one drops a single Chebyshev series and one
-        /// reconstruction: roughly a third, not three quarters.
+        /// Unlike `airy::<Ai>`, this saves little over the pair. `C` and `S` share the
+        /// argument reduction, the phase and both auxiliaries, so asking for one drops only
+        /// a single Chebyshev series and one reconstruction, roughly a third of the cost
+        /// rather than three quarters.
         fn fresnel_c(self) -> Self;
 
         /// `$S(x)$` alone. See [`fresnel_c`](RealSpecialMath::fresnel_c).
@@ -1414,9 +1415,9 @@ thermite::math_traits! {
         ///
         /// # Accuracy
         ///
-        /// The obvious spelling `exp(lgamma(z+m) - lgamma(z))` cancels catastrophically
+        /// The direct form `exp(lgamma(z+m) - lgamma(z))` cancels catastrophically
         /// whenever `m` is small beside `z`: at `z = 1e8, m = 1e-4` it has **no correct
-        /// digits**. This does not use it.
+        /// digits**. This function does not use it.
         ///
         /// At `Average` precision and above (which includes the default policy), integer `m`
         /// up to 20 in absolute value takes an exact product, 0.00 ulp median and 4.2 worst.
@@ -1475,8 +1476,8 @@ thermite::math_traits! {
         ///
         /// so they are one object the way `$(\sin, \cos)$` are, and
         /// [`Dual`](https://docs.rs/thermite-dual) differentiates them without touching the
-        /// iteration underneath. It also costs nothing to return all three: they share the
-        /// entire computation, and only the last few operations differ.
+        /// iteration underneath. Returning all three costs almost nothing extra, since they
+        /// share the entire computation and only the last few operations differ.
         ///
         /// The other nine Jacobi functions in Glaisher's notation (`ns`, `nc`, `nd`, `sc`,
         /// `sd`, `cs`, `cd`, `ds`, `dc`) are reciprocals and ratios of these three, so this
@@ -1506,8 +1507,8 @@ thermite::math_traits! {
         /// sequences to a common limit, quadratically: the pair closes to within a factor of
         /// a few in a handful of passes from any starting ratio, and the correct digits then
         /// double per pass. The loop is branchless and costs one `sqrt` per iteration, with no
-        /// transcendentals anywhere, which is why it is also the engine behind the complete
-        /// elliptic integrals, `$K(k) = \pi / (2\,\mathrm{AGM}(1, k'))$`, reached through
+        /// transcendentals. The complete elliptic integrals use the same iteration,
+        /// `$K(k) = \pi / (2\,\mathrm{AGM}(1, k'))$`, and are reached through
         /// [`ellint`](SpecialMath::ellint) rather than by calling this directly.
         ///
         /// Symmetric in its arguments and homogeneous, `$\mathrm{AGM}(ca, cb) =
@@ -1586,8 +1587,8 @@ thermite::math_traits! {
         /// where `alpha` helps control the shape of the curve. The standard GELU function
         /// is recovered when `alpha` is 1.
         ///
-        /// For f32 vectors, this remains decently accurate even with the `Medium` and `Worst` precision policies,
-        /// thanks to good `erf` implementations at the various precision levels. See `erf` for more details.
+        /// For f32 vectors, this remains decently accurate with the `Medium` and `Worst` precision policies,
+        /// because `erf` is accurate at each precision level. See `erf` for more details.
         ///
         /// To also obtain the derivative with respect to `x` (which shares most of the computation), use
         /// [`gelu_d`](crate::RealPrimalMath::gelu_d).
@@ -1595,8 +1596,8 @@ thermite::math_traits! {
 
         /// Swish activation function, defined as `$x\,\sigma(\beta x) = \frac{x}{1 + e^{-\beta x}}$`,
         /// where `beta` controls the sharpness of the gate. The standard Swish/SiLU function
-        /// is recovered when `beta` is 1. As `beta -> 0`, the output approaches `x/2` (half-identity);
-        /// as `beta -> inf`, Swish approaches ReLU.
+        /// is recovered when `beta` is 1. As `beta -> 0`, the output approaches `x/2` (half-identity).
+        /// As `beta -> inf`, Swish approaches ReLU.
         ///
         /// To also obtain the derivative with respect to `x`, use
         /// [`swish_d`](crate::RealPrimalMath::swish_d).
@@ -1625,7 +1626,7 @@ thermite::math_traits! {
         ///
         /// Like standard Swish/SiLU, this is smooth and non-monotonic (it dips slightly below zero
         /// for moderately negative `x` before rising) and shares the same asymptotes (`f(x) -> x` as
-        /// `x -> ∞`, `f(x) -> 0` as `x -> -∞`). Unlike Swish, it requires no `exp` or `log`, which
+        /// `x -> ∞`, `f(x) -> 0` as `x -> -∞`). Unlike Swish, it requires no `exp` or `log`, so it
         /// is substantially cheaper on hardware without fast transcendentals.
         ///
         /// To also obtain the derivative with respect to `x` (which shares most of the underlying
@@ -1634,14 +1635,12 @@ thermite::math_traits! {
         ///
         /// # Historical note
         ///
-        /// Algebraic gating functions of this form are effectively unknown in modern deep learning,
+        /// Algebraic gating functions of this form are rarely used in modern deep learning,
         /// which standardized on `exp`-based activations (sigmoid, Swish/SiLU, GELU) once GPUs made
-        /// `exp` essentially free, a single-cycle special-function-unit op on most modern hardware.
-        /// On CPUs the calculus is different: a vectorized `exp` still costs ~20+ cycles even with
-        /// good polynomial approximations, while `sqrt`/`rsqrt` are cheap hardware ops (often
-        /// approximated in 4-7 cycles). For CPU-side inference, training on CPU, or embedded targets
-        /// without a transcendental SFU, this remains a competitive Swish-shaped activation at a
-        /// fraction of the cost.
+        /// `exp` cheap (a single-cycle special-function-unit op on most modern hardware).
+        /// CPUs differ. A vectorized `exp` is still a long polynomial chain, while
+        /// `sqrt`/`rsqrt` are cheap hardware ops. For CPU-side inference, training on CPU, or embedded targets without a
+        /// transcendental SFU, this is a Swish-shaped activation at a fraction of the cost.
         fn algebraic_swish(self) -> Self;
 
         /// Computes the natural log of the Gamma function (`$\ln|\Gamma(x)|$`) for any real input, for each value in a vector,
@@ -1668,13 +1667,12 @@ thermite::math_traits! {
         /// `$-1$` a reciprocal. A fixture of statistical software since Box and Cox introduced
         /// it in 1964.
         ///
-        /// The two cases are one function: `$\ln x$` is the limit as `$\lambda \to 0$`, not a
-        /// separate rule. Written out, `$(x^\lambda - 1)/\lambda$` is `$0/0$` there, and the
-        /// trouble is not confined to the point. Computing `$x^\lambda$` and subtracting one
-        /// cancels, so the naive form is already wrong in the fifth digit at
-        /// `$\lambda = 10^{-12}$` and returns a flat zero by `$10^{-300}$`. That matters because
-        /// a fitting routine searches `$\lambda$` near zero, which is the usual answer for
-        /// right-skewed data.
+        /// The two cases are one function, since `$\ln x$` is the limit as `$\lambda \to 0$`.
+        /// Written out, `$(x^\lambda - 1)/\lambda$` is `$0/0$` there, and the error extends
+        /// beyond the point itself. Computing `$x^\lambda$` and subtracting one cancels, so the
+        /// naive form is already wrong in the fifth digit at `$\lambda = 10^{-12}$` and returns
+        /// a flat zero by `$10^{-300}$`. A fitting routine searches `$\lambda$` near zero, which
+        /// is the usual answer for right-skewed data, so this range matters.
         ///
         /// Evaluated as [`powf_m1`](thermite::math::TranscendentalMath::powf_m1)`(x, lambda)/lambda`,
         /// which forms `$x^\lambda - 1$` without ever forming `$x^\lambda$`, so there is nothing to
@@ -1695,8 +1693,8 @@ thermite::math_traits! {
         /// ```
         ///
         /// The shifted form exists for the same reason [`ln_1p`](thermite::math::TranscendentalMath::ln_1p)
-        /// does: when `x` is small, `$1 + x$` rounds it away, and every digit of the answer
-        /// with it. Calling [`boxcox`](crate::RealSpecialMath::boxcox)`(1 + x, lambda)` loses `x` entirely once
+        /// does: when `x` is small, forming `$1 + x$` rounds away the low digits of `x`, which
+        /// are the digits the answer depends on. Calling [`boxcox`](crate::RealSpecialMath::boxcox)`(1 + x, lambda)` loses `x` entirely once
         /// `$|x| < \varepsilon$`, where this returns `$\lambda x$` to full precision. Built on
         /// [`compound_m1`](thermite::math::TranscendentalMath::compound_m1), which forms
         /// `$(1 + x)^\lambda - 1$` without forming either `$1 + x$` or `$(1+x)^\lambda$`.
@@ -1704,7 +1702,7 @@ thermite::math_traits! {
         /// This is also the kernel underneath [`yeo_johnson`](crate::RealSpecialMath::yeo_johnson), whose
         /// argument is data centered near zero by construction.
         ///
-        /// Domain is `$x > -1$`; below that the result is NaN. At `$x = -1$` the limits are
+        /// Domain is `$x > -1$`, and below that the result is NaN. At `$x = -1$` the limits are
         /// `$-1/\lambda$` for `$\lambda > 0$` and `$-\infty$` otherwise.
         fn boxcox_1p(self, lambda: Self) -> Self;
 
@@ -1719,13 +1717,13 @@ thermite::math_traits! {
         /// data predicts in transformed units, and the prediction has to come back.
         ///
         /// Evaluated as `$\exp\!\left(\ln(1 + \lambda y)/\lambda\right)$` rather than as a
-        /// literal power, which is not merely a rearrangement. The whole
-        /// point of [`boxcox`](crate::RealSpecialMath::boxcox) is that it stays accurate as `$\lambda \to 0$`,
+        /// literal power, and the difference affects accuracy.
+        /// [`boxcox`](crate::RealSpecialMath::boxcox) stays accurate as `$\lambda \to 0$`,
         /// and `$\lambda$` fitted near zero is the common case. There `$\lambda y$` is tiny,
-        /// so forming `$\lambda y + 1$` and raising it to the power `$1/\lambda$` throws away
-        /// exactly the digits the forward transform took care to keep. Through `ln_1p` the
-        /// exponent tends smoothly to `y`, so the `$\lambda = 0$` case is the limit rather
-        /// than a discontinuity, and only the exact zero is selected apart.
+        /// so forming `$\lambda y + 1$` and raising it to the power `$1/\lambda$` loses the
+        /// digits the forward transform kept. Through `ln_1p` the exponent tends smoothly to
+        /// `y`, so the `$\lambda = 0$` case is the limit rather than a discontinuity, and only
+        /// the exact zero is selected apart.
         ///
         /// The range of the forward transform is `$\lambda y + 1 > 0$`. Outside it the result
         /// is NaN, and on the boundary it is `$0$` for `$\lambda > 0$` and `$+\infty$` below.
@@ -1738,9 +1736,9 @@ thermite::math_traits! {
         /// ```
         ///
         /// The same exponent as [`inv_boxcox`](crate::RealSpecialMath::inv_boxcox) with `expm1` outside it
-        /// instead of `exp`, so a result near zero keeps its relative accuracy, which, this
-        /// being the inverse of a transform applied to data centered near zero, is the
-        /// ordinary case rather than an edge one. Also the kernel underneath
+        /// instead of `exp`, so a result near zero keeps its relative accuracy. The transform
+        /// is applied to data centered near zero, so results near zero are the ordinary case
+        /// here. Also the kernel underneath
         /// [`inv_yeo_johnson`](crate::RealSpecialMath::inv_yeo_johnson).
         fn inv_boxcox_1p(self, lambda: Self) -> Self;
 
@@ -1772,14 +1770,15 @@ thermite::math_traits! {
         /// the single seam that [`boxcox_1p`](crate::RealSpecialMath::boxcox_1p) already handles, and the whole
         /// transform is `$\pm\,\mathrm{boxcox1p}(|y|, \lambda\ \mathrm{or}\ 2 - \lambda)$`.
         ///
-        /// That the kernel is the `1p` form and not [`boxcox`](crate::RealSpecialMath::boxcox) applied to
-        /// `$1 + |y|$` matters here more than anywhere else. `$\psi(y, \lambda) \approx y$`
-        /// near the origin for every `$\lambda$`, and the origin is where the data is: the
-        /// transform's reason for existing is samples that straddle zero. Forming `$1 + |y|$`
-        /// would round away everything below `$\varepsilon$` and return a flat zero there.
+        /// The kernel is the `1p` form rather than [`boxcox`](crate::RealSpecialMath::boxcox)
+        /// applied to `$1 + |y|$`. `$\psi(y, \lambda) \approx y$` near the origin for every
+        /// `$\lambda$`, and Yeo-Johnson exists for samples that straddle zero, so most of the
+        /// data sits there. Forming `$1 + |y|$` would round away everything below
+        /// `$\varepsilon$` and return a flat zero.
         ///
-        /// The value is finite for every finite `y`, so there is nothing to guard: the two
-        /// domain edges of the kernel are at `$|y| = -1$`, which the fold never reaches.
+        /// The value is finite for every finite `y`, so no input needs a guard. Both
+        /// branches' kernel domain edges are at an argument of `-1`, and the folded argument
+        /// `$|y|$` never reaches it.
         fn yeo_johnson(self, lambda: Self) -> Self;
 
         /// The inverse [Yeo-Johnson transform](https://en.wikipedia.org/wiki/Power_transform),
@@ -1811,10 +1810,10 @@ thermite::math_traits! {
         /// no trigonometry, no division, `O(L^2)` FMAs total, exact zeros for every
         /// `m != 0` harmonic at the poles, fully unrolled at compile time for each
         /// `L` up to [`MAX_SH_DEGREE`] (above that it takes the rolled general path,
-        /// which is correct at any degree but roughly 10x slower).
+        /// which is correct at any degree but much slower).
         ///
         /// `CS` picks the phase convention. `false` gives the standard real-SH
-        /// tables (`$Y_{11} = \sqrt{3/4\pi}\,x$`); `true` applies the Condon-Shortley
+        /// tables (`$Y_{11} = \sqrt{3/4\pi}\,x$`). `true` applies the Condon-Shortley
         /// `$(-1)^{|m|}$` phase, negating every odd-`|m|` harmonic to match Sloan's
         /// `SHEval` and the physics convention (`$Y_{11} = -\sqrt{3/4\pi}\,x$`). The
         /// choice is baked into a constant table, so neither costs an instruction,
@@ -1922,9 +1921,9 @@ thermite::math_traits! {
         /// between the value and all three gradients, whereas dual arithmetic carries a
         /// derivative through every operation and costs roughly twice as much.
         ///
-        /// `Dual` earns its keep on the _value_ form instead, where `(x, y, z)` are
-        /// themselves functions of upstream parameters and the chain rule has real work
-        /// to do. Even there, going the other way (contracting these three gradients
+        /// `Dual` belongs on the _value_ form instead, where `(x, y, z)` are themselves
+        /// functions of upstream parameters and the chain rule has to propagate through
+        /// them. Even there, going the other way (contracting these three gradients
         /// against an upstream Jacobian) loses: spherical harmonics cost about two
         /// operations per harmonic to evaluate but three per harmonic per parameter to
         /// contract, because one recurrence produces the whole basis.
@@ -1949,10 +1948,9 @@ thermite::math_traits! {
         /// ladder, where this differentiates only the two factors that depend on the point
         /// and shares the radial recurrence between the value and both gradients.
         ///
-        /// The gradient is finite everywhere, including the pupil centre. That is the
-        /// practical dividend of the Cartesian formulation: the polar
-        /// `$\partial_\theta Z/\rho$` is singular there, and hand-rolled polar
-        /// implementations guard the origin with a special case.
+        /// The gradient is finite everywhere, including the pupil centre, because the
+        /// formulation is Cartesian. The polar `$\partial_\theta Z/\rho$` is singular there,
+        /// and hand-rolled polar implementations guard the origin with a special case.
         ///
         /// `N` must equal `(L+1)(L+2)/2`, and `NORM` is as on
         /// [`zernike_basis`](SpecialMath::zernike_basis). All three output buffers are
@@ -1989,5 +1987,13 @@ thermite::math_traits! {
         /// The derivative shares every intermediate with the value, so this costs a
         /// handful of arithmetic ops over `langevin` alone.
         fn langevin_d(self) -> (Self, Self);
+
+        /// [`zeta`](SpecialMath::zeta) together with its derivative
+        /// `$\zeta'(s) = -\sum_{n \ge 1} \ln(n)\, n^{-s}$`.
+        ///
+        /// `$\zeta'$` has no expression in terms of `$\zeta$`, so it is a second sum rather
+        /// than a chain rule. It shares every transcendental with the value, which makes
+        /// this far cheaper than computing the two apart.
+        fn zeta_d(self) -> (Self, Self);
     }
 }

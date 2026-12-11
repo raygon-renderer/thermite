@@ -28,7 +28,7 @@
 //! contribution and the total wavefront RMS is the root-sum-square of them. Both the
 //! ANSI and Noll standards specify the orthonormal form, while unit-peak is what most
 //! hand-rolled shader and interferometer code produces. There is no safe default, so
-//! the choice is a required const generic rather than a flag with an opinion.
+//! the choice is a required const generic rather than a flag with a default value.
 //!
 //! All conversions here are `const fn` over plain integers. They are configuration,
 //! evaluated once per mode and not per sample, and never belong in a vector loop.
@@ -93,9 +93,8 @@ pub const fn ansi_to_nm(j: u32) -> (u32, i32) {
 /// The Noll single index of mode `(n, m)`, from 1.
 ///
 /// `$j = n(n+1)/2 + |m| + c$`, where the parity correction `c` alternates which of the
-/// `$\pm m$` pair comes first with `n mod 4`. That alternation is the whole reason Noll
-/// indexing cannot be computed from `|m|` alone, and the usual place conversions go
-/// wrong.
+/// `$\pm m$` pair comes first with `n mod 4`. Because of that alternation, Noll indexing
+/// cannot be computed from `|m|` alone, and it is where conversions usually go wrong.
 #[inline]
 pub const fn noll_index(n: u32, m: i32) -> u32 {
     let am = m.unsigned_abs();
@@ -180,7 +179,7 @@ pub const fn fringe_to_nm(j: u32) -> (u32, i32) {
     assert!(j > 0, "Fringe indices are one-based; there is no mode 0");
 
     // Frequency group q = (n + |m|)/2 owns exactly j in [q^2 + 1, (q+1)^2], so the group
-    // falls straight out of an integer square root and the rest is arithmetic.
+    // is an integer square root of j and the rest is arithmetic.
     let mut q = 0;
     while (q + 1) * (q + 1) < j {
         q += 1;
@@ -198,10 +197,10 @@ pub const fn fringe_to_nm(j: u32) -> (u32, i32) {
 
 /// The ANSI index of the mode carrying Fringe index `j`.
 ///
-/// The Fringe counterpart of [`noll_to_ansi`], and the more valuable of the two: Fringe
+/// The Fringe counterpart of [`noll_to_ansi`], and the more important of the two. Fringe
 /// orders by spatial frequency rather than radial degree, so the mapping reorders modes
-/// rather than merely renumbering them, and no amount of staring at a coefficient vector
-/// reveals a missing conversion.
+/// instead of only renumbering them, and a missing conversion is not visible from the
+/// coefficient values.
 ///
 /// Note that a Fringe index can name a mode of higher radial degree than an ANSI
 /// truncation of the same length contains (Fringe 9 is `(4, 0)`, ANSI index 12), so

@@ -1,10 +1,9 @@
 //! The Airy functions `$\mathrm{Ai}$`, `$\mathrm{Bi}$` and their derivatives.
 //!
 //! Airy is Bessel at order `$\pm 1/3$` and `$\pm 2/3$`, with
-//! `$\zeta = \tfrac{2}{3}\lvert x\rvert^{3/2}$`. That is not a shortcut anyone invented here.
-//! It is how Boost.Math's Airy functions are written, and the reason the fractional-order machinery in
-//! [`bessel_nu`](super::jy_real) and [`bessel_ik_nu`](super::ik_real) had to exist
-//! first.
+//! `$\zeta = \tfrac{2}{3}\lvert x\rvert^{3/2}$`. Boost.Math's Airy functions are written this
+//! way, and this is why the fractional-order machinery in
+//! [`bessel_nu`](super::jy_real) and [`bessel_ik_nu`](super::ik_real) was built first.
 //!
 //! ```math
 //! \begin{aligned}
@@ -20,7 +19,7 @@
 //! "the accuracy is horrible as we're subtracting two very large values". `$\mathrm{Bi}$` uses
 //! the `$I$` **sum**, which has no such problem.
 //!
-//! # Order `1/3` is where the rotation stops costing anything
+//! # At order `1/3` the rotation needs no transcendental
 //!
 //! Both branches need the negative order as well as the positive one, and a second Bessel
 //! evaluation is the expensive way to get it. One pass suffices:
@@ -29,15 +28,15 @@
 //!
 //! At thirds those trigonometric factors are **exact**: `$\cos(\pi/3) = 1/2$`,
 //! `$\cos(2\pi/3) = -1/2$`, and `$\sin(\pi/3) = \sin(2\pi/3) = \sqrt3/2$`. So the rotation
-//! costs two multiplies and no transcendental at all. This is the whole of what a `Thirds`
-//! specialisation can buy (there is no cheaper _algorithm_ for a third-order Bessel function
-//! in any library), and it is bought here rather than in the order dispatch.
+//! costs two multiplies and no transcendental. This is all a `Thirds` specialisation could
+//! gain (no library has a cheaper _algorithm_ for a third-order Bessel function), and it is
+//! done here rather than in the order dispatch.
 //!
 //! # Accuracy is set by `zeta`, which is why the scaled form exists
 //!
-//! Measured against mpmath (`notes/special/tools/model_airy.py`), the error of the unscaled
-//! functions grows **linearly in `$\zeta$`** on both sides of the origin, and for two different
-//! reasons that arrive at the same number:
+//! Measured against mpmath (`python/bessel/model_airy.py`), the error of the unscaled
+//! functions grows **linearly in `$\zeta$`** on both sides of the origin, for two different
+//! reasons:
 //!
 //! | `x` | mechanism | measured |
 //! |---|---|---|
@@ -54,7 +53,7 @@
 //! exponential, also has no range limit. `$\zeta$` passes 710 at `$x \approx 104$`, where the
 //! unscaled `$\mathrm{Ai}$` goes subnormal (zero by 108) and `$\mathrm{Bi}$` overflows.
 //!
-//! Boost ships no scaled Airy. SciPy does, as `airye`, and for exactly this reason.
+//! Boost ships no scaled Airy. SciPy does, as `airye`, for this reason.
 
 use thermite::{
     LargeInt,
@@ -86,8 +85,8 @@ use crate::tables::lgamma1p::LogGamma1p;
 ///
 /// The four outputs split across **two independent Bessel evaluations**: `$\mathrm{Ai}$` and
 /// `$\mathrm{Bi}$` come from order `$1/3$`, the two derivatives from order `$2/3$`. Nothing is
-/// shared between them, so a caller who wants one value should not pay for both passes, which
-/// is the whole reason `airy_ai` is its own entry point rather than `airy(x).0`.
+/// shared between them, so a caller who wants one value should not pay for both passes. That
+/// is why `airy_ai` is its own entry point rather than `airy(x).0`.
 ///
 /// Each pass is behind a `const` test on the flags, and on the positive axis `WANT_BI` /
 /// `WANT_BIP` additionally decide `bessel_ik_real`'s `NEED_I`: `$\mathrm{Ai}$` is `$K_{1/3}$`
@@ -97,7 +96,7 @@ use crate::tables::lgamma1p::LogGamma1p;
 /// They are four separate `bool` parameters rather than one bitmask because a **derived**
 /// const cannot be a const-generic argument on stable (`generic_const_exprs`), and
 /// `NEED_I` has to be passed on. A standalone const parameter can be forwarded. `WANT & BI`
-/// cannot. Same wall the Bessel order parameter hit, recorded in the landmines.
+/// cannot. The Bessel order parameter has the same limitation.
 ///
 /// Slots the flags exclude come back as zero. That is why the public entry points take one
 /// field each and the tuple ones set all four: the impl is the same function.
@@ -156,7 +155,7 @@ where
 
     // The origin, and everything that rounds to it. `zeta` is subnormal for
     // `3e-216 < |x| < 8e-206` and zero below, and a subnormal `zeta` carries only a few bits,
-    // which `Ai ~ zeta^{-1/3}` hands straight back (2.2e-2 relative at `x = 1e-215` with the
+    // which `Ai ~ zeta^{-1/3}` passes on to the result (2.2e-2 relative at `x = 1e-215` with the
     // guard at `zeta == 0`). Every Airy value rounds to its value at the origin there, so the
     // substitution is exact. The same compare catches a denormal-flushing policy's zero, and
     // the Bessel passes get a harmless `zeta` on those lanes so a NaN cannot hold a series
@@ -167,17 +166,17 @@ where
     //
     // The error of everything downstream is `zeta`'s rounding: on the negative axis it is a
     // phase (measured 21 eps at x = -10, 3.7e3 at -300), and on the positive axis it is the
-    // exponent of `e^{-zeta}` (684 eps at x = 100). Neither is in the Bessel kernels, which
-    // hold a few eps. It is `zeta` itself, one rounded number, being handed to a sine or an
-    // exponential of it. So carry the rounding: `zeta = hi + lo` with `lo` from three exact
-    // residuals (the square root's, the product's, the constant's), and let the two
+    // exponent of `e^{-zeta}` (684 eps at x = 100). Neither comes from the Bessel kernels,
+    // which hold a few eps. It comes from `zeta` itself, one rounded number passed to a sine
+    // or an exponential. So the rounding is carried: `zeta = hi + lo` with `lo` from three
+    // exact residuals (the square root's, the product's, the constant's), and the two
     // consumers that are sensitive to it (the Hankel arm's phase and the unscaled
     // exponentials) apply it to first order. Every other consumer is insensitive: the
     // scaled `K`/`I` see `lo / (2 zeta)`, and the small-`zeta` arms see `lo` against their
     // own several eps.
     //
-    // Correctly-rounded FMAs (`mul_add`), since the residuals are only exact when fused;
-    // `Best` pays the emulation where there is no hardware FMA, the lower tiers pay nothing.
+    // Correctly-rounded FMAs (`mul_add`), since the residuals are only exact when fused.
+    // `Best` pays the emulation where there is no hardware FMA, and the lower tiers pay nothing.
     let zeta_lo = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
         // sqrt(ax) = root + r / (2 root), r = ax - root^2 exactly.
         let r = root.nmul_add(root, ax);
@@ -244,26 +243,38 @@ where
     // ---- x > 0: the exponential branch ---------------------------------------------------
     if pos.any() {
         // The exponentials the unscaled form pays for, hoisted so the two orders share them.
-        // Each costs `zeta eps / 2` relative (684 eps at x = 100), which is the whole
-        // argument for the scaled twin.
+        // Each costs `zeta eps / 2` relative (684 eps at x = 100), which is the main argument
+        // for the scaled form.
         //
         // `e^{-(hi + lo)} = e^{-hi} (1 - lo)` to first order: the second word of `zeta`
         // is what turns the `zeta eps / 2` of the unscaled forms into a few eps at `Best`.
-        let (em, ep) = match const { SCALED } {
-            true => (V::ONE, V::ONE),
-            false => (
+        //
+        // The growing exponential is carried **halved**, and applied twice at the use site.
+        // `Bi ~ e^{zeta} / (sqrt(pi) x^{1/4})` has a prefactor of about 0.18 near the top of
+        // the range, so `e^{zeta}` alone reaches DBL_MAX at x = 104.263 while `Bi` itself does
+        // not until x = 104.436, so forming it whole would return `inf` over that strip. The
+        // halved factor is `sqrt` of it, and applying it on either side of the prefactor keeps
+        // every intermediate inside the format. Cost is one multiply and the squaring of the
+        // half's rounding (~1 ulp), against the `zeta eps / 2` the unscaled form already
+        // carries. Halving the second word with it: `e^{(hi+lo)/2} = e^{hi/2} (1 + lo/2)`,
+        // which squares back to `e^{hi} (1 + lo)`.
+        let (em, ep_half) = if const { SCALED } {
+            (V::ONE, V::ONE)
+        } else {
+            (
                 (-zeta).exp_p::<P>() * (V::ONE - zeta_lo),
-                zeta.exp_p::<P>() * (V::ONE + zeta_lo),
-            ),
+                (zeta * V::HALF).exp_p::<P>() * (V::ONE + zeta_lo * V::HALF),
+            )
         };
 
         // `e^{-2 zeta}`, the factor the scaled reflection needs, and only `Bi`/`Bi'` need it.
-        // It must be its own exponential. Reconstructing it from an `expm1` in hand loses
-        // everything past zeta ~ 8, measured on `bessel_ik_half`. `sqrt(3)/pi` is
+        // It must be its own exponential. Reconstructing it from an `expm1` in hand loses all
+        // accuracy past zeta ~ 8, as measured on `bessel_ik_half`. `sqrt(3)/pi` is
         // `(2/pi) sin(nu pi)` at both thirds.
-        let refl = match const { WANT_BI || WANT_BIP } {
-            false => V::ZERO,
-            true => V::SQRT_3 * V::FRAC_1_PI * (-(zeta + zeta)).exp_p::<P>() * (V::ONE - (zeta_lo + zeta_lo)),
+        let refl = if const { WANT_BI || WANT_BIP } {
+            V::SQRT_3 * V::FRAC_1_PI * (-(zeta + zeta)).exp_p::<P>() * (V::ONE - (zeta_lo + zeta_lo))
+        } else {
+            V::ZERO
         };
 
         if values {
@@ -273,7 +284,7 @@ where
                 super::ik_real::bessel_ik_real::<P, E, V, V, NE, NO, true, WANT_BI>(third, zeta, t, far_threshold);
 
             ai = pos.select(root_third * V::FRAC_1_PI * k1 * em, ai);
-            bi = pos.select(root_third * refl.mul_adde(k1, i1 + i1) * ep, bi);
+            bi = pos.select(root_third * refl.mul_adde(k1, i1 + i1) * ep_half * ep_half, bi);
         }
 
         if derivs {
@@ -281,7 +292,10 @@ where
                 super::ik_real::bessel_ik_real::<P, E, V, V, NE, NO, true, WANT_BIP>(two_third, zeta, t, far_threshold);
 
             aip = pos.select(-(ax * V::FRAC_1_SQRT_3 * V::FRAC_1_PI) * k2 * em, aip);
-            bip = pos.select((ax * V::FRAC_1_SQRT_3) * refl.mul_adde(k2, i2 + i2) * ep, bip);
+            bip = pos.select(
+                (ax * V::FRAC_1_SQRT_3) * refl.mul_adde(k2, i2 + i2) * ep_half * ep_half,
+                bip,
+            );
         }
     }
 

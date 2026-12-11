@@ -324,9 +324,25 @@ fn origin_and_infinities() {
     assert_eq!(D::splat(f64::NEG_INFINITY).phi_n::<5>().extract::<0>(), 0.0);
     assert!(D::splat(f64::NAN).phi_n::<3>().extract::<0>().is_nan());
 
-    // Large finite arguments: expm1 overflows and the recurrence keeps the inf.
+    // Large finite arguments. `expm1` overflows well before `phi_N` does, because the
+    // recurrence then divides by `z^N`, so the two cases below are NOT the same case. Assert
+    // the true behaviour, not the intermediate's overflow.
+    //
+    // phi_3(800) = e^800/800^3 = 5.3e338, which really is past f64. Still infinity.
     assert_eq!(D::splat(800.0).phi_n::<3>().extract::<0>(), f64::INFINITY);
-    assert_eq!(F::splat(100.0).phi_n::<3>().extract::<0>(), f32::INFINITY);
+    // phi_3(100) in f32 = e^100/1e6 = 2.688e37, which is inside f32's 3.4e38, so an
+    // `assert_eq!(.., f32::INFINITY)` here would record the overflow of the intermediate.
+    let f32_phi3 = F::splat(100.0).phi_n::<3>().extract::<0>();
+    assert!(
+        f32_phi3.is_finite(),
+        "phi_3(100) f32 = {f32_phi3}, but 2.688e37 is inside f32"
+    );
+    assert!(
+        ((f32_phi3 - 2.688117e37) / 2.688117e37).abs() < 1e-5,
+        "phi_3(100) f32 = {f32_phi3:e}, want 2.688117e37"
+    );
+    // And f32 does give up eventually: phi_3 passes 3.4e38 just past x = 102.
+    assert_eq!(F::splat(110.0).phi_n::<3>().extract::<0>(), f32::INFINITY);
 }
 
 /// The reason the series arm exists: run the recurrence where the kernel refuses to.
@@ -401,5 +417,91 @@ fn wide_backend_agrees_with_scalar() {
         let d = D::splat(z);
         close("wide phi_2", p2.as_slice()[i], d.phi_n::<2>().extract::<0>(), 1e-15);
         close("wide phi_4", p4.as_slice()[i], d.phi_n::<4>().extract::<0>(), 1e-15);
+    }
+}
+
+/// The recurrence arm builds on `expm1(z)`, which leaves float64 at 709.78, but `phi_N`
+/// divides by `z^N`, so it survives to 716.4 at `N = 1` and 723.0 at `N = 2`. Built on the
+/// whole `expm1`, every result in that strip comes back `inf`, and the strip widens with the
+/// order.
+///
+/// Out there the subtracted polynomial is negligible against `e^z`, so `phi_N(z) = e^z/z^N` to
+/// far inside a ulp, and that is the reference here. The same shape as `airy_bi` and
+/// `sinhc`.
+#[test]
+fn the_phi_functions_survive_past_their_numerators_overflow() {
+    type V = Vector<f64>;
+
+    // (z, N)
+    let cases: [(f64, u32); 8] = [
+        (709.8, 1),
+        (710.0, 1),
+        (712.0, 1),
+        (714.0, 1),
+        (716.0, 1),
+        (710.0, 2),
+        (715.0, 2),
+        (720.0, 2),
+    ];
+
+    for &(z, n) in &cases {
+        let got = V::splat(z).phi_p::<BestPrecision<DefaultPolicy>>(n).extract::<0>();
+        let want = (z - (n as f64) * z.ln()).exp();
+        let err = ((got - want) / want).abs();
+
+        assert!(
+            got.is_finite(),
+            "phi_{n}({z}) = {got}, but the true value {want:e} is inside f64"
+        );
+        assert!(err < 1e-12, "phi_{n}({z}) = {got:e}, want {want:e} (rel {err:.3e})");
+    }
+
+    // The const-order path is a separate monomorph and carries the same guard.
+    for &z in &[710.0f64, 714.0, 716.0] {
+        let got = V::splat(z).phi_n_p::<BestPrecision<DefaultPolicy>, 1>().extract::<0>();
+        let want = (z - z.ln()).exp();
+        let err = ((got - want) / want).abs();
+        assert!(
+            got.is_finite(),
+            "phi_n::<1>({z}) = {got}, true value {want:e} is inside f64"
+        );
+        assert!(err < 1e-12, "phi_n::<1>({z}) = {got:e}, want {want:e} (rel {err:.3e})");
+    }
+
+    // Each order must still overflow where it actually does.
+    assert!(
+        V::splat(717.0)
+            .phi_p::<BestPrecision<DefaultPolicy>>(1)
+            .extract::<0>()
+            .is_infinite(),
+        "phi_1(717) should overflow"
+    );
+    assert!(
+        V::splat(724.0)
+            .phi_p::<BestPrecision<DefaultPolicy>>(2)
+            .extract::<0>()
+            .is_infinite(),
+        "phi_2(724) should overflow"
+    );
+
+    // And the guard must not disturb the origin, the negative axis, or infinity.
+    assert_eq!(
+        V::splat(0.0).phi_p::<BestPrecision<DefaultPolicy>>(1).extract::<0>(),
+        1.0
+    );
+    assert_eq!(
+        V::splat(f64::INFINITY)
+            .phi_p::<BestPrecision<DefaultPolicy>>(1)
+            .extract::<0>(),
+        f64::INFINITY
+    );
+
+    for &z in &[-1.0f64, -40.0, -800.0] {
+        let got = V::splat(z).phi_p::<BestPrecision<DefaultPolicy>>(1).extract::<0>();
+        let want = z.exp_m1() / z;
+        assert!(
+            ((got - want) / want).abs() < 1e-14,
+            "phi_1({z}) = {got:e}, want {want:e}"
+        );
     }
 }

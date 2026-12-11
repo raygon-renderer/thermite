@@ -53,7 +53,7 @@ where
         refl_pole = reflect & rem.is_zero(); // reflected negative integer is a pole
     }
 
-    // Large lanes (x >= 10) use the asymptotic expansion directly; smaller lanes are
+    // Large lanes (x >= 10) use the asymptotic expansion directly. Smaller lanes are
     // reduced into [1, 2] via the recurrence psi(x) = psi(x+1) - 1/x.
     let large = x.cmp_ge(V::splat(E::from_int(10)));
 
@@ -79,21 +79,24 @@ where
     let xm1 = x - V::ONE;
 
     // --- Rational approximation on [1, 2] (small lanes) ---
-    // staged subtraction preserves bits: root = sum(roots)
+    // staged subtraction preserves bits: root = sum(roots). Each stage is strict: bare `-=`,
+    // under `algebraic-scalar`, may fold the constants into one rounded root, which is every
+    // digit near the zero. The chain ends in a multiply, which LLVM does not distribute, so
+    // the last strict subtract is not pulled apart either.
     let mut g = x;
     let mut i = 0;
     while i < NR {
-        g -= V::splat(t.roots[i]);
+        g = g.two_diff(V::splat(t.roots[i])).0;
         i += 1;
     }
-    let r = xm1.poly_n_p::<P, _>(&t.p_12) / xm1.poly_n_p::<P, _>(&t.q_12);
+    let r = xm1.poly_p::<P, _>(&t.p_12) / xm1.poly_p::<P, _>(&t.q_12);
     let rational = g * (V::splat(t.y) + r);
 
     // --- Asymptotic expansion for x >= 10 (large lanes) ---
     // ln(x-1) + 1/(2(x-1)) - z*P(z), with the trailing product fused into an FMA.
     let z = (xm1 * xm1).approx_reciprocal_p::<P>();
     let asymptotic = z.nmul_adde(
-        z.poly_n_p::<P, _>(&t.p_large),
+        z.poly_p::<P, _>(&t.p_large),
         xm1.ln_p::<P>() + (xm1 + xm1).approx_reciprocal_p::<P>(),
     );
 

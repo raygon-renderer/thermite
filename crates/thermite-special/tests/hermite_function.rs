@@ -23,6 +23,7 @@ use thermite::prelude::*;
 use thermite_special::{SpecialMath, SpecialMathWithPolicy};
 
 include!("common/wide.rs");
+include!("common/lanes.rs");
 
 type D = Vector<f64>;
 type F = Vector<f32>;
@@ -293,14 +294,15 @@ fn series_at_high_degree_stays_in_range() {
 
 #[test]
 fn lanes_stay_independent() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-    let xs = [HF_XS[0], HF_XS[3], HF_XS[6], HF_XS[9]];
-    let got = D4::new(xs).hermite_function_n::<7>();
-    for (lane, &x) in xs.iter().enumerate() {
+    // Lane `i` takes case `i % 4`.
+    let cases = [HF_XS[0], HF_XS[3], HF_XS[6], HF_XS[9]];
+    let got = spread::<W>(&cases).hermite_function_n::<7>();
+    for lane in 0..W::LANES {
+        let x = cases[lane % 4];
         assert_eq!(
             got.as_slice()[lane],
-            D::splat(x).hermite_function_n::<7>().extract::<0>(),
+            // The same backend alone (native fuses multiply-adds, scalar does not).
+            W::splat(x).hermite_function_n::<7>().extract::<0>(),
             "lane {lane}"
         );
     }

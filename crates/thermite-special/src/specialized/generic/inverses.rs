@@ -8,11 +8,11 @@
 //! there. The bracket handed to `newtons_method` only keeps a wild seed from crossing zero.
 //!
 //! Newton cannot beat the forward's rounding, and both functions have a region
-//! where that rounding is the whole error. `digamma(x) - y` for large `x` is `ln x - y`
+//! where that rounding dominates the error. `digamma(x) - y` for large `x` is `ln x - y`
 //! to a rounding of `eps * y`, which is `eps * y` _relative_ in `x`. `w + ln w - x` for
 //! very negative `x` is the difference of two numbers near `x` whose true difference is
 //! `e^x`. Each gets an analytic arm there instead: the Stirling fixed point in the
-//! exponent for `inv_digamma` above `y = 6`, and the Lagrange series `sum (-n)^{n-1}/n!
+//! exponent for `inv_digamma` above `y = 3`, and the Lagrange series `sum (-n)^{n-1}/n!
 //! e^{nx}` for `wright_omega` below `x = -7`.
 
 use thermite::{
@@ -95,7 +95,7 @@ where
             let r = xs.approx_reciprocal_p::<P>();
             let r2 = r * r;
             // 1/(2x) is the one odd power. The rest is a polynomial in 1/x^2.
-            let even = r2.poly_n_p::<P, _>(&[
+            let even = r2.poly_p::<P, _>(&[
                 <E as FloatElement>::ConstRatio::<1, 12>::VALUE,
                 <E as FloatElement>::ConstRatio::<-1, 120>::VALUE,
                 <E as FloatElement>::ConstRatio::<1, 252>::VALUE,
@@ -167,7 +167,7 @@ where
     if const { P::POLICY.avoid_branching } || series.any() {
         // (-n)^{n-1}/n!: 1, -1, 3/2, -8/3, 125/24, -54/5.
         let q = x.exp_p::<P>();
-        let p = q.poly_n_p::<P, _>(&[
+        let p = q.poly_p::<P, _>(&[
             E::ZERO,
             E::ONE,
             -E::ONE,
@@ -192,7 +192,7 @@ where
         if const { P::POLICY.avoid_branching } || !(left | right).all() {
             // omega about x = 1, where omega(1) = 1 exactly.
             let z = x - V::ONE;
-            let mid = z.poly_n_p::<LessPrecision<P>, _>(&[
+            let mid = z.poly_p::<LessPrecision<P>, _>(&[
                 E::ONE,
                 <E as FloatElement>::ConstRatio::<1, 2>::VALUE,
                 <E as FloatElement>::ConstRatio::<1, 16>::VALUE,

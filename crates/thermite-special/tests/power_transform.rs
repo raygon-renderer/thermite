@@ -10,7 +10,7 @@
 //! exactly what relates them.
 //!
 //! The `_1p` forms exist for small arguments, so the small-argument rows are the point, not
-//! filler. Each one is paired with a measurement of the spelling it replaces: the tests
+//! filler. Each one is paired with a measurement of the naive spelling: the tests
 //! evaluate the naive form here rather than asserting anything about another library.
 #![cfg(any(
     target_arch = "x86",
@@ -21,6 +21,9 @@
 
 use thermite::prelude::*;
 use thermite_special::RealSpecialMath;
+
+include!("common/wide.rs");
+include!("common/lanes.rs");
 
 type D = Vector<f64>;
 type F = Vector<f32>;
@@ -59,6 +62,18 @@ fn yeo_johnson(y: f64, lambda: f64) -> f64 {
 }
 fn inv_yeo_johnson(z: f64, lambda: f64) -> f64 {
     D::splat(z).inv_yeo_johnson(D::splat(lambda)).extract::<0>()
+}
+
+// The same three on the native backend, the reference for a native packet: native fuses
+// multiply-adds and scalar does not, which moves the last bit.
+fn yeo_johnson_w(y: f64, lambda: f64) -> f64 {
+    W::splat(y).yeo_johnson(W::splat(lambda)).extract::<0>()
+}
+fn inv_yeo_johnson_w(z: f64, lambda: f64) -> f64 {
+    W::splat(z).inv_yeo_johnson(W::splat(lambda)).extract::<0>()
+}
+fn boxcox_1p_w(x: f64, lambda: f64) -> f64 {
+    W::splat(x).boxcox_1p(W::splat(lambda)).extract::<0>()
 }
 
 #[rustfmt::skip]
@@ -438,27 +453,26 @@ fn f32_tracks_the_reference() {
 
 #[test]
 fn lanes_stay_independent_across_every_seam() {
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
+    // Lane `i` takes case `i % 4` throughout.
     // The case the blends exist for. Yeo-Johnson has two seams that the fold maps onto one,
     // so a vector with mixed signs at lambda = 0 has lanes on both sides of it.
     for &l in &[0.0_f64, 2.0, 0.5, 1e-12] {
         let ys = [2.0, -0.5, 1e-20, -7.0];
-        let ls = D4::splat(l);
+        let ls = W::splat(l);
 
-        let fwd = D4::new(ys).yeo_johnson(ls);
-        let inv = D4::new(ys).inv_yeo_johnson(ls);
-        for lane in 0..4 {
+        let fwd = spread::<W>(&ys).yeo_johnson(ls);
+        let inv = spread::<W>(&ys).inv_yeo_johnson(ls);
+        for lane in 0..W::LANES {
+            let k = lane % 4;
             same(
                 &format!("fwd lambda={l} lane {lane}"),
                 fwd.as_slice()[lane],
-                yeo_johnson(ys[lane], l),
+                yeo_johnson_w(ys[k], l),
             );
             same(
                 &format!("inv lambda={l} lane {lane}"),
                 inv.as_slice()[lane],
-                inv_yeo_johnson(ys[lane], l),
+                inv_yeo_johnson_w(ys[k], l),
             );
         }
     }
@@ -467,27 +481,29 @@ fn lanes_stay_independent_across_every_seam() {
     // realistic caller takes but every lane must still be right on.
     let ys = [2.0, -0.5, 0.25, -7.0];
     let ls = [0.0, 2.0, 1e-12, 0.5];
-    let got = D4::new(ys).yeo_johnson(D4::new(ls));
-    for lane in 0..4 {
+    let got = spread::<W>(&ys).yeo_johnson(spread::<W>(&ls));
+    for lane in 0..W::LANES {
+        let k = lane % 4;
         same(
             &format!("mixed lambda lane {lane}"),
             got.as_slice()[lane],
-            yeo_johnson(ys[lane], ls[lane]),
+            yeo_johnson_w(ys[k], ls[k]),
         );
     }
 
-    // The last lane here is out of `boxcox_1p`'s domain, which is the case worth having: a
-    // NaN lane must not disturb the ones beside it.
-    let bc = D4::new(ys).boxcox_1p(D4::new(ls));
-    for lane in 0..4 {
+    // Case 3 here is out of `boxcox_1p`'s domain, which is the case worth having: a NaN lane
+    // must not disturb the ones beside it.
+    let bc = spread::<W>(&ys).boxcox_1p(spread::<W>(&ls));
+    for lane in 0..W::LANES {
+        let k = lane % 4;
         same(
             &format!("boxcox_1p mixed lane {lane}"),
             bc.as_slice()[lane],
-            boxcox_1p(ys[lane], ls[lane]),
+            boxcox_1p_w(ys[k], ls[k]),
         );
     }
     assert!(
-        bc.as_slice()[3].is_nan(),
-        "precondition: that lane really is out of domain"
+        boxcox_1p_w(ys[3], ls[3]).is_nan(),
+        "precondition: case 3 really is out of domain"
     );
 }

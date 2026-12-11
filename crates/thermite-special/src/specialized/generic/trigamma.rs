@@ -11,13 +11,13 @@ use crate::tables::gamma::Trigamma;
 /// Shared trigamma (`psi_1`) implementation for all real element types.
 ///
 /// `psi_1(x) = d/dx psi(x)`, the second derivative of `ln Gamma`. Structurally much
-/// cheaper than `digamma`: the reduction to the fitted range is a *single* step
+/// cheaper than `digamma`: the reduction to the fitted range is a _single_ step
 /// rather than a masked walk, because the `[1, 2]` rational and the `x > 4` rational
 /// between them already cover everything from 1 upward.
 ///
 /// The poles at zero and the negative integers evaluate to `+inf`, which is the
 /// correct two-sided limit (`psi_1` has a double pole there, so unlike `psi` the two
-/// one-sided limits agree) and falls out of the reflection term for free.
+/// one-sided limits agree) and comes from the reflection term with no special case.
 #[inline(always)]
 pub fn trigamma_impl<P, E, V>(x_in: V, t: &Trigamma<E>) -> V
 where
@@ -33,12 +33,12 @@ where
     let mut x = x0;
 
     if const { P::POLICY.avoid_branching } || reflect.any() {
-        // Boost takes sin_pi of whichever of {x, 1 - x} is smaller in magnitude; on
+        // Boost takes sin_pi of whichever of {x, 1 - x} is smaller in magnitude. On
         // this path that is always x, since |x| < |1 - x| for every x <= 0.
         let s = x0.sin_pi_p::<P>();
 
         // sin_pi is exactly zero at the negative integers, so those lanes divide by
-        // zero and yield +inf - the intended pole value, no special case needed.
+        // zero and yield +inf, the intended pole value, with no special case.
         refl = (V::PI_SQUARED / (s * s)).zz(reflect);
         x = reflect.select(V::ONE - x0, x);
     }
@@ -60,7 +60,7 @@ where
     let large = !(small | mid);
 
     // A single reciprocal covers both uses: it is the trailing 1/x^2 (small) or 1/x
-    // (mid, large) scale factor, and on the x > 2 lanes it is *also* the polynomial
+    // (mid, large) scale factor, and on the x > 2 lanes it is _also_ the polynomial
     // argument y = 1/x. Note the small lanes take 1/(x*x) directly rather than
     // squaring a reciprocal, so they keep the accuracy of a single rounding.
     let y = small.select(x * x, x).approx_reciprocal_p::<P>();
@@ -70,23 +70,23 @@ where
     let mut base = V::ONE;
 
     if const { P::POLICY.avoid_branching } || small.any() {
-        num = x.poly_n_p::<P, _>(&t.p_1_2);
-        den = x.poly_n_p::<P, _>(&t.q_1_2);
+        num = x.poly_p::<P, _>(&t.p_1_2);
+        den = x.poly_p::<P, _>(&t.q_1_2);
         base = small.select(V::splat(t.offset), V::ONE);
     }
 
     if const { P::POLICY.avoid_branching } || mid.any() {
-        num = mid.select(y.poly_n_p::<P, _>(&t.p_2_4), num);
-        den = mid.select(y.poly_n_p::<P, _>(&t.q_2_4), den);
+        num = mid.select(y.poly_p::<P, _>(&t.p_2_4), num);
+        den = mid.select(y.poly_p::<P, _>(&t.q_2_4), den);
     }
 
     if const { P::POLICY.avoid_branching } || large.any() {
-        num = large.select(y.poly_n_p::<P, _>(&t.p_4_inf), num);
-        den = large.select(y.poly_n_p::<P, _>(&t.q_4_inf), den);
+        num = large.select(y.poly_p::<P, _>(&t.p_4_inf), num);
+        den = large.select(y.poly_p::<P, _>(&t.q_4_inf), den);
     }
 
     // Selecting the numerator and denominator before dividing keeps this to one
-    // division for all three regions - and means an unselected region's overflow can
+    // division for all three regions, and means an unselected region's overflow can
     // never turn into an inf/inf NaN in a lane that survives.
     let main = (base + num / den) * y;
 

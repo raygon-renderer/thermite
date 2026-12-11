@@ -12,7 +12,7 @@ use thermite::{
 /// `$P_{k+1}(x) = 2x P_k(x) - P_{k-1}(x)$` with `P_0 = 1`, differing only in `P_1`, so
 /// the `b_k` loop below is common to every kind.
 ///
-/// `REINSCH` says whether the *arithmetic* admits the endpoint form (see below): it needs
+/// `REINSCH` says whether the _arithmetic_ admits the endpoint form (see below): it needs
 /// a real `copysign` and a meaningful nearest endpoint, so real vectors pass `true` and
 /// `Complex` and the composites pass `false`. It is a capability, not a request: the
 /// form is taken only when the policy also asks for `Best` precision or better.
@@ -25,16 +25,15 @@ use thermite::{
 /// and the loop unrolls exactly as it did when the bound was the const generic itself. At
 /// `N = 0` every one of those becomes an ordinary runtime branch.
 ///
-/// This replaces a hand-ported `chebyshev_series_slice` that duplicated the whole
-/// recurrence, Reinsch arm included, under a doc comment reading "both forms must be edited
-/// together". A series is still not a reduction, since it carries `k`-dependent state and
-/// cannot be folded over chunks the way a norm can, so sharing the *body* is the only way
-/// to share anything here, and it is what removes the drift.
+/// One body serves both the const-length and the slice form, Reinsch arm included. A series
+/// is not a reduction, since it carries `k`-dependent state and cannot be folded over chunks
+/// the way a norm can, so sharing the _body_ is what keeps the two forms from drifting
+/// apart.
 ///
-/// Chebyshev is the merge's safe case on purpose: the only per-step quantity is
-/// `coeffs[k]`, so nothing here depends on `k` becoming a literal. The Legendre, Hermite
-/// and Laguerre series do (a division or a square root per step folds away only if the
-/// loop unrolls), which is why they have not been merged.
+/// Chebyshev is the safe case for this: the only per-step quantity is `coeffs[k]`, so
+/// nothing here depends on `k` becoming a literal. The Legendre, Hermite and Laguerre series
+/// do (a division or a square root per step folds away only if the loop unrolls), which is
+/// why they keep separate const and slice bodies.
 ///
 /// # Safety
 ///
@@ -43,7 +42,7 @@ use thermite::{
 ///
 /// The empty series is `0`. `N = 0` is therefore both "unknown length" and "empty", which
 /// agree: an empty slice returns `V::ZERO` down the runtime path. The rejection of an empty
-/// *const* count lives on the `chebyshev_n` entry point, where it is still a compile error.
+/// _const_ count lives on the `chebyshev_n` entry point, where it is still a compile error.
 #[inline(always)]
 pub fn chebyshev_series<P, E, V, const K: usize, const N: usize, const REINSCH: bool>(x: V, coeffs: &[E]) -> V
 where
@@ -68,7 +67,7 @@ where
         return V::ZERO;
     }
 
-    // S = Σ c_k P_0 = c_0 when n = 1; skip the whole recurrence.
+    // S = Σ c_k P_0 = c_0 when n = 1. Skip the whole recurrence.
     if n == 1 {
         return V::splat(coeffs[0]);
     }
@@ -76,16 +75,12 @@ where
     let x2 = x + x;
 
     // P_1: T_1 = x, U_1 = 2x, V_1 = 2x - 1, W_1 = 2x + 1.
-    let p1 = if const { K == 1 } {
-        x
-    } else if const { K == 2 } {
-        x2
-    } else if const { K == 3 } {
-        x2 - V::ONE
-    } else if const { K == 4 } {
-        x2 + V::ONE
-    } else {
-        unsafe { core::hint::unreachable_unchecked() }
+    let p1 = thermite::const_match! { K;
+        1 => x,
+        2 => x2,
+        3 => x2 - V::ONE,
+        4 => x2 + V::ONE,
+        _ => unsafe { core::hint::unreachable_unchecked() },
     };
 
     let cn1 = V::splat(coeffs[n - 1]);

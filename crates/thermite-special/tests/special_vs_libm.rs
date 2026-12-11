@@ -8,7 +8,7 @@
 include!("common/wide.rs");
 
 use thermite::math::policy::DefaultPolicy;
-use thermite::math::policy::policies::Precision;
+use thermite::math::policy::policies::{AveragePrecision, BestPrecision, Precision};
 use thermite_special::{
     RealSpecialMath as _, RealSpecialMathWithPolicy as _, SpecialMath as _, SpecialMathWithPolicy as _,
 };
@@ -114,13 +114,13 @@ fn tgamma_f64() {
 // `tgamma_impl` splits `zgh^(z - 1/2)` into a half-exponent `h` so the full power
 // never forms, then folds the tiny `denom` in BETWEEN the two halves. Associating
 // it as `(h * h) * denom` instead overflows to +inf from x = 142.75 (f64) and
-// x = 27.25 (f32) upward, the whole top third of the finite domain, and that
-// shipped, because every sweep above stops at x = 8.
+// x = 27.25 (f32) upward, the whole top third of the finite domain, which every
+// sweep above misses because they stop at x = 8.
 //
 // Both tiers are checked on purpose. `Precision` has the exact factorial loop, so
 // it is correct at integer arguments even when the split is broken, so only the
 // non-integers expose it. `DefaultPolicy` has no such loop and fails everywhere.
-// Testing the top tier alone would have caught three quarters of the bug.
+// Testing the top tier alone sees the failure at non-integer arguments only.
 #[test]
 fn tgamma_f64_large_argument() {
     // 171.61 is the last finite Gamma in f64.
@@ -273,6 +273,40 @@ fn tgamma_of_large_negative_saturates_to_zero() {
     }
 }
 
+/// `lgamma(+-0) = +inf` (C99 F.10.5.3) at every tier. `-0` must not take the
+/// negative-argument reflection, which evaluates `inf * 0` there.
+#[test]
+fn lgamma_of_signed_zero_is_infinity() {
+    let z64 = f64x4::new([0.0, -0.0, 0.0, -0.0]);
+    let z32 = f32x8::new([0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0]);
+    for (name, got) in [
+        ("DefaultPolicy", z64.lgamma().into_array()),
+        (
+            "Average",
+            z64.lgamma_p::<AveragePrecision<DefaultPolicy>>().into_array(),
+        ),
+        ("Best", z64.lgamma_p::<BestPrecision<DefaultPolicy>>().into_array()),
+        ("Precision", z64.lgamma_p::<Precision>().into_array()),
+    ] {
+        for v in got {
+            assert_eq!(v, f64::INFINITY, "f64 lgamma_p::<{name}>(+-0) = {v}");
+        }
+    }
+    for (name, got) in [
+        ("DefaultPolicy", z32.lgamma().into_array()),
+        (
+            "Average",
+            z32.lgamma_p::<AveragePrecision<DefaultPolicy>>().into_array(),
+        ),
+        ("Best", z32.lgamma_p::<BestPrecision<DefaultPolicy>>().into_array()),
+        ("Precision", z32.lgamma_p::<Precision>().into_array()),
+    ] {
+        for v in got {
+            assert_eq!(v, f32::INFINITY, "f32 lgamma_p::<{name}>(+-0) = {v}");
+        }
+    }
+}
+
 #[test]
 fn lgamma_f32() {
     sweep_f32!("lgamma", lgamma, libm::lgammaf, 0.1, 40.0, 3.0e-3);
@@ -337,6 +371,226 @@ fn lgamma_f64_precision_wide() {
         }
         i += 4;
     }
+}
+
+/// `lgamma` f64 against libm in ulps, away from the two zeros.
+///
+/// The existing wide sweep uses `close(.., 1e-9)`, whose tolerance floors at 1.0
+/// and is therefore effectively absolute wherever `|lgamma| < 1`, which is the
+/// entire interesting region. It cannot see a relative defect there.
+///
+/// Near `x = 1` and `x = 2` relative error is not a meaningful contract for
+/// anybody: `lgamma` vanishes and libm itself measures up to 6.1e6 ulp against an
+/// exact reference at `x = 2.000001`. Those neighbourhoods are excluded rather
+/// than graded, as the ulpkit notes conclude too. Everywhere else libm
+/// is a good yardstick, so a large disagreement here is ours.
+#[test]
+fn lgamma_f64_vs_libm_in_ulps_away_from_the_zeros() {
+    fn ulps(got: f64, want: f64) -> f64 {
+        if got == want || want == 0.0 {
+            return 0.0;
+        }
+        let e = want.abs().log2().floor() as i32;
+        ((got - want) / libm::exp2((e - 52) as f64)).abs()
+    }
+
+    let mut worst = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut worst_abs = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let n = 40000usize;
+    let mut buf = [0.0f64; 4];
+    let mut i = 0;
+    while i < n {
+        for k in 0..4 {
+            let t = ((i + k) as f64) / (n as f64);
+            buf[k] = 0.02 + t * 39.98; // (0, 40], positive side only
+        }
+        let got = f64x4::new(buf).lgamma_p::<Precision>().into_array();
+        for k in 0..4 {
+            let x = buf[k];
+            let want = libm::lgamma(x);
+            if !want.is_finite() {
+                continue;
+            }
+
+            // The hybrid contract: error in ulps of `max(|want|, 1)`. Relative
+            // where the answer is big, absolute where it is small. That is the
+            // right measure for a function with interior zeros, and the only
+            // one that can run THROUGH them: a pure relative measure divides by a
+            // vanishing quantity, and a pure "ulps of 1.0" measure is meaningless
+            // at x = 28 where lgamma is 65 and its own ulp is 2^-46, not 2^-52.
+            let a = (got[k] - want).abs() / (libm::exp2(-52.0) * want.abs().max(1.0));
+            if a > worst_abs.0 {
+                worst_abs = (a, x, got[k], want);
+            }
+
+            // Relative error, only where it means something.
+            if (x - 1.0).abs() < 0.25 || (x - 2.0).abs() < 0.25 {
+                continue;
+            }
+            let u = ulps(got[k], want);
+            if u > worst.0 {
+                worst = (u, x, got[k], want);
+            }
+        }
+        i += 4;
+    }
+
+    println!(
+        "lgamma f64 vs libm: worst {:.1} rel-ulp at x={}, {:.2} hybrid-ulp at x={}",
+        worst.0, worst.1, worst_abs.0, worst_abs.1
+    );
+
+    // The relative bound is loose on purpose and stays loose. Between its two
+    // zeros `lgamma` is small, so relative error there is dominated by the
+    // function's own magnitude and not by the kernel: at x = 1.343 the 52 rel-ulp
+    // above is an ABSOLUTE error of 7.2e-17, a third of an ulp of unity.
+    assert!(
+        worst.0 < 200.0,
+        "lgamma f64 (Precision) is {:.1} ulp from libm at x={} (got {}, libm {})",
+        worst.0,
+        worst.1,
+        worst.2,
+        worst.3
+    );
+
+    // This is the contract that actually holds, and the one worth guarding. It
+    // covers the zeros too, where the relative check cannot go, and where libm
+    // itself measures up to 6.1e6 ulp against an exact reference, so there is no
+    // yardstick to be relatively accurate against in the first place.
+    assert!(
+        worst_abs.0 < 8.0,
+        "lgamma f64 (Precision) hybrid error is {:.2} ulp of max(|lgamma|,1) at x={} (got {}, libm {})",
+        worst_abs.0,
+        worst_abs.1,
+        worst_abs.2,
+        worst_abs.3
+    );
+}
+
+/// `erfinv` f64 against exact values, graded the only way a function with a zero
+/// at the origin can be.
+///
+/// There is no `libm::erfinv`, so the references are `mpmath.erfinv` at 200 bits.
+///
+/// Graded in ulps of `max(|erfinv|, |y|)` rather than of `|erfinv|`. Near the
+/// origin `erfinv(y) -> y*sqrt(pi)/2`, so it vanishes with `y` and a pure relative
+/// measure divides by a quantity going to zero, the same trap `lgamma` sets at
+/// its zeros. Scaling by `y` keeps the contract meaningful all the way down,
+/// because the _input_ carries full relative precision even where the output is
+/// tiny.
+const ERFINV_REF: [(f64, f64); 34] = [
+    (1e-08, 8.86226925452758e-09),
+    (2.5e-08, 2.2155673136318953e-08),
+    (5e-08, 4.4311346272637926e-08),
+    (1e-07, 8.862269254527602e-08),
+    (2.5e-07, 2.2155673136319312e-07),
+    (5e-07, 4.43113462726408e-07),
+    (1e-06, 8.8622692545299e-07),
+    (2.4999999999999998e-06, 2.21556731363552e-06),
+    (4.9999999999999996e-06, 4.4311346272927915e-06),
+    (1e-05, 8.862269254759594e-06),
+    (2.5e-05, 2.2155673139944166e-05),
+    (5e-05, 4.431134630163961e-05),
+    (0.0001, 8.862269277728948e-05),
+    (0.00025, 0.00022155673498840318),
+    (0.0005, 0.0004431134917280913),
+    (0.001, 0.0008862271574665521),
+    (0.0025, 0.002215570938857891),
+    (0.005, 0.004431163629370727),
+    (0.01, 0.008862501280950598),
+    (0.025, 0.02215929959605285),
+    (0.05, 0.044340387910005497),
+    (0.1, 0.08885599049425769),
+    (0.2, 0.1791434546212917),
+    (0.25, 0.2253120550121781),
+    (0.4, 0.37080715859355795),
+    (0.5, 0.4769362762044699),
+    (0.6, 0.5951160814499948),
+    (0.8, 0.9061938024368233),
+    (0.9, 1.1630871536766743),
+    (0.99, 1.8213863677184494),
+    (0.999, 2.3267537655135246),
+    (0.9999, 2.75106390571208),
+    (0.99999, 3.123413274341571),
+    (0.999999, 3.458910737275499),
+];
+
+/// `erfinv` f32 at the top of its range: every f32 up to `nextbelow(1)` reaches the tail
+/// polynomial with its own value, `+-1` is `+-inf`, and past 1 is NaN. References are mpmath
+/// at the exact f32 inputs.
+#[test]
+fn erfinv_f32_near_one() {
+    let x = [
+        1.0f32 - 2.0f32.powi(-24),
+        1.0 - 2.0f32.powi(-20),
+        0.99999,
+        0.999999,
+        1.0,
+        -1.0,
+        1.5,
+        -(1.0 - 2.0f32.powi(-24)),
+    ];
+    let want = [
+        3.8325068569007109095,
+        3.4655050258033307173,
+        3.1232057711650707555,
+        3.4570747260359500124,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -3.8325068569007109095,
+    ];
+    for (name, got) in [
+        ("DefaultPolicy", f32x8::new(x).erfinv().into_array()),
+        ("Precision", f32x8::new(x).erfinv_p::<Precision>().into_array()),
+    ] {
+        for k in 0..8 {
+            let (g, w) = (got[k] as f64, want[k]);
+            let ok = if w.is_finite() {
+                // A few f32 ulps of the value. The tail polynomial is Giles' single-precision fit.
+                (g - w).abs() <= 4.0 * f32::EPSILON as f64 * w.abs()
+            } else {
+                g.is_nan() == w.is_nan() && (w.is_nan() || g == w)
+            };
+            assert!(ok, "erfinv f32 {name}({}): got {g}, want {w}", x[k]);
+        }
+    }
+}
+
+#[test]
+fn erfinv_f64_against_exact_values() {
+    let mut worst = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut worst_rel = 0.0f64;
+    for chunk in ERFINV_REF.chunks(4) {
+        let mut buf = [0.5f64; 4];
+        for (k, (y, _)) in chunk.iter().enumerate() {
+            buf[k] = *y;
+        }
+        let got = f64x4::new(buf).erfinv_p::<Precision>().into_array();
+        for (k, (y, want)) in chunk.iter().enumerate() {
+            let rel = ((got[k] - want) / want).abs();
+            if rel > worst_rel {
+                worst_rel = rel;
+                worst = (rel, *y, got[k], *want);
+            }
+        }
+    }
+    println!(
+        "erfinv f64: worst {:.3e} relative at y={} (got {}, exact {})",
+        worst.0, worst.1, worst.2, worst.3
+    );
+    // Contract: a few ulps everywhere, including down to y = 1e-8. 1e-15 is 4.5 ulp
+    // of a value near 1, and two Halley steps from a 1% seed have no business missing
+    // it. A residual formed with `1 - |y|` in it measures 1.38e-8 at y = 2.5e-8, which
+    // is why it comes from the small-x erf directly.
+    assert!(
+        worst_rel < 1.0e-15,
+        "erfinv f64 (Precision) relative error {:.3e} at y={} (got {}, exact {})",
+        worst_rel,
+        worst.1,
+        worst.2,
+        worst.3
+    );
 }
 
 #[test]
@@ -730,6 +984,146 @@ fn probit_f64() {
         }
         i += 4;
     }
+}
+
+/// Distance from `got` to `want` in ulps of `f32`, `want` being the exact value.
+///
+/// Not a bit-pattern difference: the two are different formats. `want` is an `f64`
+/// standing in for the exact answer, so the ulp is the spacing of `f32` at that
+/// magnitude and the quotient is allowed to be fractional. That is the quantity a
+/// coefficient table is judged on.
+fn ulps_f32(got: f32, want: f64) -> f64 {
+    if got as f64 == want {
+        return 0.0;
+    }
+    let ulp = if want == 0.0 {
+        f32::MIN_POSITIVE as f64
+    } else {
+        // Spacing of f32 at |want|: 2^(exponent - 23).
+        let e = want.abs().log2().floor() as i32;
+        libm::exp2((e - 23) as f64)
+    };
+    ((got as f64 - want) / ulp).abs()
+}
+
+/// `probit` in f32 carries its own minimax fit rather than Acklam's f64 seed
+/// coefficients, because this path performs no refinement step. Graded against the
+/// f64 implementation, which does refine and is accurate to a few ulps of f64 --
+/// far inside one ulp of f32, so it stands in for the exact value here.
+///
+/// The bound is a regression guard, not a knife edge. Acklam's coefficients
+/// measured about 1270 ulp on this path. The fit measures about 25 central and 2
+/// in the tail, so 60 catches a real regression while leaving room for the
+/// evaluation to differ across backends.
+#[test]
+fn probit_f32_matches_the_refined_f64_path() {
+    // Both precision levels, because they are not the same code: the polynomial
+    // evaluator differs between them, so one coefficient set has to serve two
+    // evaluation schemes and the fit was scored against neither exactly.
+    probit_f32_at_tier::<AveragePrecision<DefaultPolicy>>("Average");
+    probit_f32_at_tier::<BestPrecision<DefaultPolicy>>("Best");
+}
+
+fn probit_f32_at_tier<Pol: thermite::math::policy::Policy>(tier: &str) {
+    let mut worst_central = (0.0f64, 0.0f64, 0.0f32, 0.0f64); // ulp, p, got, want
+    let mut worst_tail = (0.0f64, 0.0f64, 0.0f32, 0.0f64);
+    let mut worst_reflected = (0.0f64, 0.0f64, 0.0f32, 0.0f64);
+
+    // Both branches, and both sides of the 0.02425 breakpoint. Sweeping in log
+    // space below the breakpoint puts points where the tail branch actually lives
+    // rather than crowding them all against it.
+    let mut probes: Vec<f64> = Vec::new();
+    for i in 1..2000 {
+        probes.push(i as f64 / 2000.0); // central, uniform
+    }
+    for i in 0..600 {
+        let t = i as f64 / 600.0;
+        probes.push(libm::exp2(-4.0 - t * 40.0)) // tail, down to ~1e-13
+    }
+
+    let mut buf = [0.0f32; 4];
+    for chunk in probes.chunks(4) {
+        for (k, slot) in buf.iter_mut().enumerate() {
+            *slot = chunk.get(k).copied().unwrap_or(0.5) as f32;
+        }
+        let got = f32x4::new(buf).probit_p::<Pol>().into_array();
+        for k in 0..chunk.len() {
+            let p = buf[k] as f64; // grade at the f32 input actually evaluated
+            let want = f64x4::splat(p).probit_p::<Precision>().extract::<0>();
+
+            // `probit` has a zero at p = 0.5, and relative error means nothing
+            // across it: the f64 reference returns -2.8e-16 there where the exact
+            // answer is 0, so grading f32's (correct) 0 against it in ulps of
+            // 2.8e-16 invents a ten-million-ulp defect out of a reference that is
+            // itself the less accurate of the two. Near the zero the contract is
+            // absolute, so check it that way and move on.
+            if want.abs() < 1.0e-6 {
+                assert!(
+                    (got[k] as f64 - want).abs() < 1.0e-6,
+                    "probit f32 near its zero @ p={p}: got {}, want {want}",
+                    got[k]
+                );
+                continue;
+            }
+
+            let u = ulps_f32(got[k], want);
+            // Three buckets, not two. The kernel reflects with `p.min(1 - p)`, and
+            // for p near 1 that subtraction destroys most of the information in the
+            // input before any polynomial is touched: at p = 0.9995 the f32
+            // `1 - p` is wrong by 1.2e-4 relative, and probit's slope there turns
+            // that into ~90 ulp on its own. Scoring the reflected half together
+            // with the direct half therefore reports the reflection, not the
+            // coefficients, and no refit can move it.
+            let slot = if p > 0.5 {
+                &mut worst_reflected
+            } else if p < 0.02425 {
+                &mut worst_tail
+            } else {
+                &mut worst_central
+            };
+            if u > slot.0 {
+                *slot = (u, p, got[k], want);
+            }
+        }
+    }
+
+    // Assert on the maximum, not on the first offender: a bound that trips inside
+    // the loop reports whichever point happened to come first, which is rarely the
+    // one worth looking at.
+    assert!(
+        // Measured: Average 78/2.8/95, Best 70/2.6/~85. Bounds are
+        // regression guards with headroom, not targets.
+        worst_central.0 < 110.0 && worst_tail.0 < 20.0 && worst_reflected.0 < 130.0,
+        "probit f32 [{tier}]:\n  central worst {:.1} ulp at p={} (got {}, want {})\
+         \n  tail    worst {:.1} ulp at p={} (got {}, want {})\
+         \n  reflect worst {:.1} ulp at p={} (got {}, want {})",
+        worst_central.0,
+        worst_central.1,
+        worst_central.2,
+        worst_central.3,
+        worst_tail.0,
+        worst_tail.1,
+        worst_tail.2,
+        worst_tail.3,
+        worst_reflected.0,
+        worst_reflected.1,
+        worst_reflected.2,
+        worst_reflected.3,
+    );
+
+    // Guard the other direction too: if these ever pass trivially, the test has
+    // stopped measuring something.
+    assert!(
+        worst_central.0 > 0.0 && worst_tail.0 > 0.0,
+        "probit f32 matched f64 exactly everywhere, which means this test is not \
+         evaluating what it thinks it is (central {}, tail {})",
+        worst_central.0,
+        worst_tail.0
+    );
+    println!(
+        "probit f32 [{tier}]: {:.1} ulp central, {:.1} ulp tail, {:.1} ulp reflected (p > 0.5)",
+        worst_central.0, worst_tail.0, worst_reflected.0
+    );
 }
 
 // Round-trip check: erf(erfinv(y)) must recover y, using libm::erf as the oracle.

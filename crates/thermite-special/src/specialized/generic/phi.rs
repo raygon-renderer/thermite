@@ -9,6 +9,10 @@ use thermite::{
     prelude::*,
 };
 
+/// How many orders the runtime-order `phi` has its series length precomputed for. See
+/// [`phi_terms_table`].
+pub const PHI_TABLE_ORDERS: usize = 33;
+
 /// Series terms `phi_N` needs on `|z| < N` to converge to a relative `eps`.
 ///
 /// The n-th term of `sum z^n/(n+N)!` relative to the leading `1/N!` is `z^n N!/(N+n)!`.
@@ -26,10 +30,6 @@ pub const fn phi_series_terms(n: usize, eps: f64) -> usize {
     k
 }
 
-/// How many orders the runtime-order `phi` has its series length precomputed for. See
-/// [`phi_terms_table`].
-pub const PHI_TABLE_ORDERS: usize = 33;
-
 /// [`phi_series_terms`] for every order below [`PHI_TABLE_ORDERS`], capped at
 /// `max_iterations`: the table the f32/f64 runtime-order entries build in a `const` block
 /// per policy, so the term count is an index per call rather than a search.
@@ -46,6 +46,36 @@ pub const fn phi_terms_table(eps: f64, max_iterations: usize) -> [usize; PHI_TAB
         n += 1;
     }
     t
+}
+
+/// `phi_n(x) = e^x / x^n` for the lanes where the direct form's numerator has already left
+/// the format but the quotient has not.
+///
+/// `e^x` overflows float64 at 709.78, while `phi_1` survives to 716.4 and `phi_2` to 723.0.
+/// Dividing by `z^n` keeps the quotient in range after the numerator has overflowed, so the
+/// direct form returns `inf` for every result in that strip. The subtracted polynomial (`1`,
+/// `1 + z`, ...) is negligible against `e^z` out there, so the asymptote is accurate to well
+/// within an ulp.
+///
+/// The exponential is carried **halved** and applied on either side of the division, so no
+/// intermediate leaves the format: `h = e^{z/2}`, then `h * z^-n * h`. Same shape as the
+/// `airy_bi` overflow fix, and the same reason.
+#[inline(always)]
+fn phi_overflow_tail<V, E, P>(z: V, n: usize) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
+    P: Policy,
+{
+    let h = V::exp::<P>(z * V::HALF);
+    let inv = V::ONE / z;
+
+    let mut y = h;
+    for _ in 0..n {
+        y = y * inv;
+    }
+
+    y * h
 }
 
 /// The runtime-order twin of [`phi_internal_n`]: the same two arms with `N` as a value. The
@@ -66,6 +96,16 @@ where
         let mut r = V::approx_div::<P>(V::exp_m1::<P>(z), z);
 
         if const { P::POLICY.check_overflow } {
+            // The quotient stays finite past its numerator: `exp_m1` overflows at 709.78 while
+            // `phi_1` is representable to 716.4. See `phi_overflow_tail`. Lanes are named by
+            // the symptom (an infinite result from a finite input) rather than by a
+            // per-element `ln(MAX)` constant.
+            let spent = r.is_infinite() & z.is_finite();
+
+            if thermite::unlikely(spent.any()) {
+                r = spent.select(phi_overflow_tail::<V, E, P>(z, 1), r);
+            }
+
             r = z.is_zero().select(V::ONE, r);
             r = z.cmp_eq(V::INFINITY).select(V::INFINITY, r);
         }
@@ -90,12 +130,16 @@ where
         let tol = <V as FloatConsts>::EPSILON * V::HALF;
         let mut term = V::splat(inv_fact);
         s = term;
+        let mut grace = composite_grace::<V>();
         let mut k = 1;
         while k <= terms {
             term *= z * V::splat(E::from_ratio(1, (n + k) as LargeInt));
             s += term;
             if const { ADAPTIVE } && term.abs().cmp_le(tol * s.abs()).all() {
-                break;
+                if grace == 0 {
+                    break;
+                }
+                grace -= 1;
             }
             k += 1;
         }
@@ -118,10 +162,30 @@ where
     let mut r = near.select(s, p);
 
     if const { P::POLICY.check_overflow } {
+        // See `phi_overflow_tail`. The strip widens with the order, since the divisor is
+        // `z^n`: `phi_2` is representable to 723.0 where its `exp_m1` numerator stopped at
+        // 709.78.
+        let spent = r.is_infinite() & z.is_finite();
+
+        if thermite::unlikely(spent.any()) {
+            r = spent.select(phi_overflow_tail::<V, E, P>(z, n), r);
+        }
+
         r = z.cmp_eq(V::INFINITY).select(V::INFINITY, r);
     }
 
     r
+}
+
+/// Extra series terms after the adaptive stop, for composite types.
+///
+/// The stop test reads the value only (a composite compares its primal), but a dual's
+/// derivative channels converge more slowly: each order multiplies the `k`-th term by about
+/// `k/z`. At small `z` the value stops after two or three terms, which leaves even the second
+/// derivative a term short. Four more cover the derivatives through about the fourth there.
+#[inline(always)]
+const fn composite_grace<V: FloatVector>() -> usize {
+    if V::IS_COMPOSITE { 4 } else { 0 }
 }
 
 /// `phi_N(z) = sum_{n>=0} z^n/(n+N)!`, the exponential-integrator functions.
@@ -161,8 +225,16 @@ where
 
         if const { P::POLICY.check_overflow } {
             // 0/0 at the origin, where the limit is 1, and inf/inf at +inf. -inf needs
-            // nothing: expm1 gives -1, and -1 / -inf = 0 is already the limit. A
-            // large finite z overflows expm1 to inf, and inf/z is likewise right.
+            // nothing: expm1 gives -1, and -1 / -inf = 0 is already the limit.
+            //
+            // A large FINITE z is the exception: `expm1` overflows at 709.78 and `inf / z` is
+            // `inf`, but `phi_1` itself is representable to 716.4. See `phi_overflow_tail`.
+            let spent = r.is_infinite() & z.is_finite();
+
+            if thermite::unlikely(spent.any()) {
+                r = spent.select(phi_overflow_tail::<V, E, P>(z, 1), r);
+            }
+
             r = z.is_zero().select(V::ONE, r);
             r = z.cmp_eq(V::INFINITY).select(V::INFINITY, r);
         }
@@ -189,12 +261,16 @@ where
         let tol = <V as FloatConsts>::EPSILON * V::HALF;
         let mut term = V::splat(inv_fact);
         s = term;
+        let mut grace = composite_grace::<V>();
         let mut k = 1;
         while k <= terms {
             term *= z * V::splat(E::from_ratio(1, (N + k) as LargeInt));
             s += term;
             if const { ADAPTIVE } && term.abs().cmp_le(tol * s.abs()).all() {
-                break;
+                if grace == 0 {
+                    break;
+                }
+                grace -= 1;
             }
             k += 1;
         }
@@ -217,6 +293,15 @@ where
     let mut r = near.select(s, p);
 
     if const { P::POLICY.check_overflow } {
+        // See `phi_overflow_tail`. The strip widens with the order, since the divisor is
+        // `z^n`: `phi_2` is representable to 723.0 where its `exp_m1` numerator stopped at
+        // 709.78.
+        let spent = r.is_infinite() & z.is_finite();
+
+        if thermite::unlikely(spent.any()) {
+            r = spent.select(phi_overflow_tail::<V, E, P>(z, N), r);
+        }
+
         r = z.cmp_eq(V::INFINITY).select(V::INFINITY, r);
     }
 

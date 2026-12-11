@@ -19,17 +19,16 @@
 #![allow(clippy::excessive_precision)]
 
 use thermite::Vector;
-use thermite::backend::scalar::Scalar;
 use thermite::prelude::*;
 use thermite_special::SpecialMath;
 
+// `W`/`WU` at the native width: `laguerrev` needs several lanes for its "some lanes still
+// running" path, which one lane cannot reach.
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type F = Vector<f32>;
-
-/// A real vector width, on the always-available scalar backend. Needed for
-/// `laguerrev`: with one lane the "some lanes still running" path is unreachable.
-type D4 = thermite::simd::f64x4<Scalar>;
-type U4 = thermite::simd::u64x4<Scalar>;
 
 #[track_caller]
 fn close(name: &str, got: f64, want: f64, tol: f64) {
@@ -42,6 +41,12 @@ fn close(name: &str, got: f64, want: f64, tol: f64) {
 
 fn lag<const N: usize>(x: f64, alpha: f64) -> f64 {
     D::splat(x).laguerre_n::<N>(D::splat(alpha)).extract::<0>()
+}
+
+/// [`lag`] on the native backend, the reference for a native packet: native fuses
+/// multiply-adds and scalar does not, which ill-conditioned degrees amplify past 1e-14.
+fn lag_w<const N: usize>(x: f64, alpha: f64) -> f64 {
+    W::splat(x).laguerre_n::<N>(W::splat(alpha)).extract::<0>()
 }
 
 // --- Values against the exact rational recurrence ---
@@ -205,17 +210,18 @@ fn laguerrev_matches_laguerre_lane_by_lane() {
     for ns in orders {
         for &x in &xs {
             for &alpha in &alphas {
-                let got = D4::splat(x).laguerrev(D4::splat(alpha), U4::new(ns));
+                // Lane `i` takes degree `ns[i % 4]`.
+                let got = W::splat(x).laguerrev(W::splat(alpha), spread::<WU>(&ns));
 
-                for lane in 0..4 {
-                    let want = match ns[lane] {
-                        0 => lag::<0>(x, alpha),
-                        1 => lag::<1>(x, alpha),
-                        2 => lag::<2>(x, alpha),
-                        3 => lag::<3>(x, alpha),
-                        5 => lag::<5>(x, alpha),
-                        8 => lag::<8>(x, alpha),
-                        12 => lag::<12>(x, alpha),
+                for lane in 0..W::LANES {
+                    let want = match ns[lane % 4] {
+                        0 => lag_w::<0>(x, alpha),
+                        1 => lag_w::<1>(x, alpha),
+                        2 => lag_w::<2>(x, alpha),
+                        3 => lag_w::<3>(x, alpha),
+                        5 => lag_w::<5>(x, alpha),
+                        8 => lag_w::<8>(x, alpha),
+                        12 => lag_w::<12>(x, alpha),
                         n => unreachable!("degree {n} has no const-generic counterpart here"),
                     };
 
@@ -240,10 +246,10 @@ fn hermitev_matches_hermite_lane_by_lane() {
 
     for ns in orders {
         for &x in &[0.5, 2.5, -1.5] {
-            let got = D4::splat(x).hermitev(U4::new(ns));
+            let got = W::splat(x).hermitev(spread::<WU>(&ns));
 
-            for lane in 0..4 {
-                let want = match ns[lane] {
+            for lane in 0..W::LANES {
+                let want = match ns[lane % 4] {
                     0 => D::splat(x).hermite_n::<0>(),
                     1 => D::splat(x).hermite_n::<1>(),
                     2 => D::splat(x).hermite_n::<2>(),

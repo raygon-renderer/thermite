@@ -1,34 +1,31 @@
 //! The Pochhammer symbol `$(z)_m = \Gamma(z+m)/\Gamma(z)$`.
 //!
-//! # Three paths, and why the obvious one is not enough
+//! # Three paths
 //!
-//! Written out, this is a ratio of two Gamma functions, and the obvious spelling
-//! `exp(lgamma(z+m) - lgamma(z))` is a disaster in exactly the region the function is most
-//! used. The two logarithms are large and nearly equal whenever `m` is small next to `z`,
-//! so the subtraction sheds the digits that carry the answer: measured against mpmath at
-//! `z = 1e8, m = 1e-4`, that form has **no correct digits at all** (2.8e-7 relative, where
-//! the true value is within 1e-3 of 1). Everything below exists to avoid forming that
-//! difference.
+//! Written out, this is a ratio of two Gamma functions, and the direct form
+//! `exp(lgamma(z+m) - lgamma(z))` fails in the region where the function is most used. The
+//! two logarithms are large and nearly equal whenever `m` is small next to `z`, so the
+//! subtraction cancels the digits that carry the answer. Measured against mpmath at
+//! `z = 1e8, m = 1e-4`, that form has **no correct digits** (2.8e-7 relative, where the true
+//! value is within 1e-3 of 1). Each path below avoids forming that difference.
 //!
-//! **Integer `m`, small (`|m| <= `[`PRODUCT_CAP`]).** The definition collapses to a plain
-//! product `z(z+1)...(z+m-1)`, which forms no logarithm at all and is therefore exact to
-//! within its own multiplications: measured worst 4.1 ulp across the sweep, and 0 to 0.2
-//! ulp on most of it. This is the dominant case, not a fast path bolted on. Hypergeometric
-//! series, binomial-style coefficients and Taylor coefficients of special functions all
-//! advance `m` by whole numbers. A negative integer `m` is the reciprocal
-//! of the same product started at `z + m`, which is why the sign of `m` only chooses a
-//! starting point and a final reciprocal. The product is also indifferent to the sign of
-//! `z`, so this path covers the negative half of the domain for free, poles included:
-//! `(-2)_3` contains a zero factor and correctly returns 0.
+//! **Integer `m`, small (`|m| <= `[`PRODUCT_CAP`]).** The definition reduces to a plain
+//! product `z(z+1)...(z+m-1)`, which forms no logarithm, so its error is only that of its own
+//! multiplications: measured worst 4.1 ulp across the sweep, and 0 to 0.2 ulp on most of it.
+//! This is the most common case in practice. Hypergeometric series, binomial-style
+//! coefficients and Taylor coefficients of special functions all advance `m` by whole
+//! numbers. A negative integer `m` is the reciprocal of the same product started at `z + m`,
+//! so the sign of `m` only chooses a starting point and a final reciprocal. The product does
+//! not care about the sign of `z` either, so this path also covers the negative half of the
+//! domain, poles included: `(-2)_3` contains a zero factor and correctly returns 0.
 //!
 //! It runs at `Average` and above, and within that is gated at runtime on any lane wanting
-//! it, returning early when every lane does. That is the shape [`gamma`](super::gamma)'s
-//! exact-integer branch uses, one tier lower. The tier differs because the trade does: for
-//! `gamma` the Lanczos path is fast and runs regardless, so its integer branch is pure
-//! accuracy spend, while here the product is _also the cheaper route_ for integer-heavy data
-//! (a handful of multiplies and an early return, against the full Stirling evaluation). With
-//! the runtime guard skipping it outright when no lane wants it, the only shape that pays for
-//! having it is a genuinely mixed vector.
+//! it, returning early when every lane does. [`gamma`](super::gamma)'s exact-integer branch
+//! has the same shape, one tier higher. The tiers differ because the costs do. For `gamma`
+//! the Lanczos path is fast and runs regardless, so its integer branch only adds accuracy.
+//! Here the product is _also the cheaper route_ for integer-heavy data (a handful of
+//! multiplies and an early return, against the full Stirling evaluation). Since the runtime
+//! guard skips it when no lane wants it, only a mixed vector pays for both paths.
 //!
 //! Below `Average` it is compiled out and integer `m` goes through the Stirling difference
 //! like anything else. Measured over 231 points with `m` in `0..20` and `z` across eleven
@@ -49,28 +46,27 @@
 //!   + \mathrm{stirlerr}(x+m) - \mathrm{stirlerr}(x)
 //! ```
 //!
-//! Every term is `O(m)` as `m -> 0`, which is what makes the small-`m` region well behaved.
-//! The `log1p` is doing the work the naive subtraction failed at. [`stirlerr`] is only valid
+//! Every term is `O(m)` as `m -> 0`, so the small-`m` region is well behaved. The `log1p`
+//! carries the small quantity that the direct subtraction loses. [`stirlerr`] is only valid
 //! at or above [`STIRLERR_MIN`], so an argument below it is first walked up by a whole number
-//! of steps and the exact product of those steps divided back out, the same shifted-product
-//! trick [`pmf_parts`](super::poisson::pmf_parts) uses, and for the same reason.
+//! of steps and the exact product of those steps divided back out. This is the same
+//! shifted-product method [`pmf_parts`](super::poisson::pmf_parts) uses, for the same reason.
 //!
-//! **Each argument is shifted independently**, which is what keeps every intermediate in
-//! range: a product is built only for an argument that is _below_ 9, so its factors are under
-//! 18 and it can never exceed `18^9`. Shifting both by a shared amount instead (the obvious
-//! spelling) walks an argument that was already fine and overflows it, and the resulting
-//! `inf * 0` is a NaN sitting exactly where the answer is a perfectly good infinity. The
-//! independent shift is also the more accurate of the two, because the product it skips is a
-//! string of roundings that never happens. See the comments on the shift for the numbers.
+//! **Each argument is shifted independently**, to keep every intermediate in range. A
+//! product is built only for an argument _below_ 9, so its factors are under 18 and the
+//! product is at most `18^9`. Shifting both arguments by the same amount would also shift
+//! one that was already large enough, which can overflow it, and `inf * 0` then gives NaN
+//! where the correct answer is infinity. Shifting independently is also more accurate: an
+//! argument that needs no shift picks up no rounding from a product. See the comments on the
+//! shift for the numbers.
 //!
-//! Its accuracy is the floor of anything that exponentiates a logarithm: the relative error
+//! Its accuracy is limited as for anything that exponentiates a logarithm: the relative error
 //! of the result is the _absolute_ error of the exponent, so it tracks
-//! `$|\ln (z)_m| \cdot \epsilon$` and is bounded below by nothing else. Measured against
-//! mpmath over 6924 points with `z` in `[0.1, 8.9]` and non-integer `m`, the median is 2.6
-//! ulp, the 99th percentile 25 ulp and the worst 51 ulp. Individual points scale with the
-//! result's own logarithm, reaching 259 ulp at `z = 3.7, m = 100` where the value is near
-//! `1e163` and `|ln| = 375`. It falls to **zero** error where the answer approaches 1, which
-//! is precisely where the naive form was worst.
+//! `$|\ln (z)_m| \cdot \epsilon$`. Measured against mpmath over 6924 points with `z` in
+//! `[0.1, 8.9]` and non-integer `m`, the median is 2.6 ulp, the 99th percentile 25 ulp and
+//! the worst 51 ulp. Individual points scale with the result's own logarithm, reaching 259
+//! ulp at `z = 3.7, m = 100` where the value is near `1e163` and `|ln| = 375`. The error falls
+//! to **zero** as the answer approaches 1, which is where the direct form was worst.
 //!
 //! **The residue.** A non-integer `m` (or one past the cap) with `z` or `z + m` non-positive
 //! reaches neither path above, and falls back to the logarithmic form with the sign taken
@@ -96,9 +92,9 @@ use super::poisson::{STIRLERR_MIN, stirlerr};
 
 /// Largest `|m|` taken by the exact product path.
 ///
-/// The product costs one multiply per step and buys two orders of magnitude of accuracy over
-/// the logarithmic route, so the cap is about where the multiplications stop being free
-/// rather than about where they stop being better. Integer `m` past this falls to the
+/// The product costs one multiply per step and gains two orders of magnitude of accuracy
+/// over the logarithmic route. The cap is set by where the multiplications stop being cheap,
+/// not by where they stop being more accurate. Integer `m` past this falls to the
 /// Stirling difference, which is continuous with it.
 pub const PRODUCT_CAP: usize = 20;
 
@@ -112,15 +108,15 @@ where
 {
     let zm = z + m;
 
-    // --- Path A: integer m within the cap, the case nearly every caller is in. -----------
+    // --- Path A: integer m within the cap, the most common case. -------------------------
     //
     // For m >= 0 the product runs up from z. For m < 0 it runs up from z + m and is
     // reciprocated, since (z)_{-n} = 1 / (z-n)_n.
     //
     // Compiled out below `Average`. The product is the _accurate_ route rather than the fast
     // one. The Stirling difference below is already inside the tolerance those tiers ask
-    // for, so at that point this is a second path earning nothing, and on a mixed vector it
-    // is paid for on every lane.
+    // for, so there this second path adds cost for no needed accuracy, and on a mixed vector
+    // every lane pays for it.
     let mut use_product = GenericMask::FALSY;
     let mut by_product = V::ONE;
 
@@ -163,16 +159,15 @@ where
     // Walk each argument up to STIRLERR_MIN with a whole number of unit steps and divide the
     // exact product of those steps back out.
     //
-    // **Each argument gets its own shift.** Walking both by the shared `9 - min(z, z+m)` is
-    // the obvious spelling and is wrong twice over: it walks an argument that is already
-    // above 9, and `(z+m)^9` then overflows for `z + m` past ~1e34, leaving `inf * 0`, a NaN
-    // where the answer is a perfectly good infinity. Shifting each only as far as it needs
-    // means a product is built _only_ for an argument below 9, so its factors are under 18
-    // and it is bounded by `18^9`, about 2e11 (nowhere near overflow, for any input at all).
-    // Everything stays in range, so nothing has to be repaired afterwards.
+    // **Each argument gets its own shift.** Shifting both by the shared `9 - min(z, z+m)`
+    // would also shift an argument already above 9, and `(z+m)^9` then overflows for `z + m`
+    // past ~1e34, giving `inf * 0` (NaN) where the answer is infinity. Shifting each only as
+    // far as it needs builds a product _only_ for an argument below 9, so its factors are
+    // under 18 and it is at most `18^9`, about 2e11, for any input. Everything stays in
+    // range, so nothing needs repair afterwards.
     //
-    // It is also more accurate, because the skipped product is a string of roundings that
-    // never happens. Measured against mpmath over 6924 points with `z` in `[0.1, 8.9]`, the
+    // It is also more accurate, since an argument that is not shifted picks up no rounding
+    // from a product. Measured against mpmath over 6924 points with `z` in `[0.1, 8.9]`, the
     // median goes 3.94 -> 2.57 ulp and the 99th percentile 31.9 -> 24.9, with individual
     // large-`m` points improving much more (118 -> 10.9 ulp at `z = 0.5, m = 50.5`).
     let nine: V = const_splat!(int <E>: 9);
@@ -180,8 +175,8 @@ where
     let s_zm = (nine - zm).ceil().max(V::ZERO);
 
     // The one place the shifts must agree: when _both_ arguments are below 9, an unequal pair
-    // makes the shifted difference `m + (s_zm - s_z)` instead of `m`, and everything staying
-    // `O(m)` as `m -> 0` is the whole point of this path. Measured, letting them differ there
+    // makes the shifted difference `m + (s_zm - s_z)` instead of `m`, and this path relies on
+    // every term staying `O(m)` as `m -> 0`. Measured, letting them differ there
     // costs the small-`m` region an order of magnitude (0.48 -> 9.52 ulp at `z = 3, m = 1e-6`).
     let both_shifted = s_z.cmp_gt(V::ZERO) & s_zm.cmp_gt(V::ZERO);
     let common = s_z.max(s_zm);

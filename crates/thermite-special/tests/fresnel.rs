@@ -116,7 +116,7 @@ fn fresnel_phase_is_exact_at_large_arguments() {
 fn fresnel_low_tier_stays_bounded() {
     for &(x, _, _) in REFS.iter() {
         let (gs, gc) = D::splat(x).fresnel_p::<WorstPrecision<DefaultPolicy>>();
-        let (s, c) =(gc.extract::<0>(), gs.extract::<0>());
+        let (s, c) = (gc.extract::<0>(), gs.extract::<0>());
         assert!(c.is_finite() && s.is_finite(), "x={x:e}: {c} {s}");
         assert!(
             (-0.01..=1.0).contains(&c) && (-0.01..=1.0).contains(&s),

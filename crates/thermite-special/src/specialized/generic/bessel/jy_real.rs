@@ -21,31 +21,31 @@
 //! grow forever after, and the least term (the floor on achievable accuracy) sits at
 //! `$k^{*} = x + \sqrt{x^2 + \nu^2}$` with magnitude around `$e^{-2x}$`.
 //!
-//! So there is nothing to converge to, and the stopping point is an index rather than a
-//! tolerance: the Counted discipline from
-//! [`iterate`](thermite::math::algorithms::iterate), not a convergence test.
+//! There is nothing to converge to, so the loop stops at a fixed index rather than at a
+//! tolerance. This is the Counted discipline from
+//! [`iterate`](thermite::math::algorithms::iterate).
 //!
-//! It does **not** use [`sum_counted`](thermite::math::algorithms::sum_counted), though, and
-//! the reason is worth recording. Producing `$Y_\nu$` as well as `$J_\nu$` needs `$P$` and
-//! `$Q$` kept apart, which is **two accumulators**, and every driver in `iterate` carries one.
-//! An earlier `$J$`-only version did fold the two into a single sum by rotating the trig
-//! factor through `$\cos, -\sin, -\cos, \sin$`, and that worked, but it cannot produce `$Y$`.
+//! It does **not** use [`sum_counted`](thermite::math::algorithms::sum_counted), though.
+//! Producing `$Y_\nu$` as well as `$J_\nu$` needs `$P$` and `$Q$` kept apart, which is **two
+//! accumulators**, and every driver in `iterate` carries one. Folding the two into a single
+//! sum by rotating the trig factor through `$\cos, -\sin, -\cos, \sin$` works for `$J$` alone,
+//! but cannot produce `$Y$`.
 //! Running the ratio chain twice to get both is worse than carrying one extra accumulator.
 //!
 //! That makes four places wanting a paired-accumulator driver: thermite-compensated's
 //! `sin_cos`, this, `cf2_pq` below, and `sum_counted`'s now-vacant slot.
 //!
-//! Boost instead _tries_ the series and returns a `bool` (`hankel_PQ`),
-//! bailing when consecutive terms stop halving, which happens at `$k \approx x$`, only
-//! halfway to the least term. Measured, that costs it about two units of `$x$` at small order
-//! and makes the arm unreachable entirely for `$\nu \ge 8$`, where its guard trips on the very
-//! first term. A try-and-fail arm is also the one shape a packet cannot do cheaply, since
-//! every lane would have to agree on whether the attempt worked.
+//! Boost instead _tries_ the series and returns a `bool` (`hankel_PQ`). It bails when
+//! consecutive terms stop halving, which happens at `$k \approx x$`, halfway to the least
+//! term. Measured, this raises its usable `$x$` by about 2 at small order, and for
+//! `$\nu \ge 8$` its guard trips on the first term, so the arm is never taken. A try-and-fail
+//! arm is also expensive in a packet, since every lane would have to agree on whether the
+//! attempt worked.
 //!
 //! # Where it is usable, measured rather than assumed
 //!
 //! Smallest `$x$` reaching 1 eps under optimal truncation, from
-//! `notes/special/tools/model_hankel_divergence.py`:
+//! `python/bessel/model_hankel_divergence.py`:
 //!
 //! | `$\nu$` | 0 | 1/3 | 1/2 | 1 | 3 | 5 | 8 | 12 |
 //! |---|---|---|---|---|---|---|---|---|
@@ -69,9 +69,9 @@
 //! | binary32 | **5** | 5 | 4 | 4 | 3 | 2 |
 //!
 //! `N` is a const generic so the loop unrolls, and the caller picks it from that table.
-//! Carrying the worst case everywhere costs terms at large `$x$` that are already below
-//! epsilon. Harmless numerically, and an open optimization rather than a correctness
-//! question.
+//! Using the worst-case count everywhere spends terms at large `$x$` that are already below
+//! epsilon. This is harmless numerically, and is an open optimization rather than a
+//! correctness issue.
 
 use thermite::{
     math::{
@@ -92,9 +92,9 @@ use crate::tables::lgamma1p::LogGamma1p;
 
 /// The smallest `x` at which the Hankel arm reaches full precision for order `nu`.
 ///
-/// Only ever used as a _gate_, so being slightly conservative is free and being optimistic is
-/// not. `nu` was swept to 12 when this was fitted. Past that the uniform Debye regime takes
-/// over and this form should not be trusted. See the table in the
+/// Only used as a _gate_, so a slightly conservative value is harmless and an optimistic one
+/// costs accuracy. `nu` was swept to 12 when this was fitted. Past that the uniform Debye
+/// regime takes over and this form should not be trusted. See the table in the
 /// [module documentation](self).
 ///
 /// `FLOOR_N / FLOOR_D` is the format's constant floor, which comes from `$e^{-2x} <
@@ -119,17 +119,17 @@ where
 /// [`hankel_usable_from`].
 ///
 /// `N` is the term count. See the [module documentation](self) for the measured table. The
-/// caller is responsible for the gate. This does not check it, and below the gate the answer
-/// is simply the best a divergent series can do, which is not enough.
+/// caller is responsible for the gate. This does not check it, and below the gate the result
+/// is whatever `N` terms of the divergent series give, which is short of full precision.
 ///
 /// # The phase is never formed directly
 ///
-/// `$\omega = x - (\nu/2 + 1/4)\pi$` cannot be computed that way: subtracting an irrational
-/// from a large `$x$` destroys exactly the low-order bits that set the phase. The addition
-/// formulae are used instead, with `$\sin$` and `$\cos$` of the `$\nu$`-dependent part taken
-/// once through [`sincos_pi`](thermite::math::RealMath::sincos_pi) so `$\pi$` never multiplies
-/// anything large. Boost's own comment says the same thing about the
-/// same expansion.
+/// `$\omega = x - (\nu/2 + 1/4)\pi$` cannot be computed that way: subtracting a rounded
+/// multiple of `$\pi$` from a large `$x$` loses the low-order bits that determine the phase.
+/// The addition formulae are used instead, with `$\sin$` and `$\cos$` of the `$\nu$`-dependent
+/// part taken once through [`sincos_pi`](thermite::math::TranscendentalMath::sincos_pi) so
+/// `$\pi$` never multiplies anything large. Boost's comment on the same expansion makes the
+/// same point.
 ///
 /// # `x_lo`: a second word of the argument, for the phase alone
 ///
@@ -194,7 +194,7 @@ where
         k += 1;
     }
 
-    // sqrt(2/(pi x)), the envelope both kinds ride on.
+    // sqrt(2/(pi x)), the amplitude envelope shared by J and Y.
     let amp = (V::FRAC_2_PI / x).sqrt();
 
     (amp * p.mul_sube(cos_w, q * sin_w), amp * p.mul_adde(sin_w, q * cos_w))
@@ -211,27 +211,25 @@ where
 ///
 /// # Domain: roughly `$x \lesssim 6$`, and the limit is cancellation not convergence
 ///
-/// The series converges everywhere, and Boost's own comment says so ("this series will
-/// actually converge rapidly for all small x - say up to x < 20") before adding "but the
-/// first few terms are large and divergent which leads to large errors :-(".
-/// That is the real bound.
+/// The series converges for every `x`. Boost's comment says so ("this series will actually
+/// converge rapidly for all small x - say up to x < 20") and then adds "but the first few
+/// terms are large and divergent which leads to large errors :-(". Cancellation is the real
+/// bound.
 ///
 /// The terms peak near `$k \approx x$` at a magnitude around `$e^{x}/(\pi x)$` while the
 /// answer is `$O(x^{-1/2})$`, so summing them loses about
 /// `$1.4427x - \log_2\sqrt{2\pi x}$` bits. Measured envelope-relative at `$\nu = 1/3$` in
 /// binary64: **0.00 eps at `x = 8`, 158 at `x = 10`, 6.1e3 at `x = 12`**. So it is usable to
-/// about 8 and comfortable to 6, and the `(6, 16)` hole between here and
-/// [`hankel_j_nu`] is a real gap that neither arm covers
-/// (`notes/special/tools/model_fractional_arms.py`).
+/// about 8 and accurate with margin to 6. Neither this arm nor [`hankel_jy_nu`] covers the
+/// `(6, 16)` interval between them (`python/bessel/model_fractional_arms.py`).
 ///
 /// Nothing here detects that. The caller gates on `x`.
 ///
 /// # The seed sets the accuracy floor
 ///
 /// Every term is proportional to `$t_0 = (x/2)^\nu / \Gamma(\nu+1)$`, so the seed's relative
-/// error passes straight through to the result and nothing later can recover it. That is one
-/// `powf` and one `tgamma`, so the floor is roughly their combined error (about 2 ulp), and
-/// no amount of extra terms improves it.
+/// error carries directly into the result. The seed is one `powf` and one `tgamma`, so the
+/// floor is roughly their combined error (about 2 ulp), and more terms do not improve it.
 ///
 /// `$\Gamma(\nu+1)$` has poles at negative integer `$\nu$`, where the seed becomes zero rather
 /// than infinite. Negative **integer** orders never arrive here: they reflect through
@@ -259,16 +257,16 @@ where
     let tol = <V as FloatConsts>::EPSILON.scale(E::from_int(const { P::POLICY.precision.tolerance() }));
 
     // `k` is carried as a vector and stepped by one rather than converted from the driver's
-    // runtime index, for the same reason as in `hankel_j_nu`.
+    // runtime index, for the same reason as in `hankel_jy_nu`.
     let mut kf = V::ONE;
 
-    // Additive discipline: the terms go to zero, so converged lanes freeze themselves and
-    // `sum_ratio` needs no per-lane select. Its tolerance is relative to the LARGEST term,
-    // which is what this series needs. The sum passes through zero at every root of
-    // `J_nu`, so a test relative to the running sum would be meaningless there.
-    // `needed` keeps lanes bound for another region from setting the trip count here: the
-    // terms of a large-`x` lane peak at `k ~ x`, so one stray lane can multiply the packet's
-    // work several times over for a value the region select then discards.
+    // Additive discipline: the terms go to zero, so a converged lane stops changing and
+    // `sum_ratio` needs no per-lane select. Its tolerance is relative to the LARGEST term. A
+    // test relative to the running sum would fail near every root of `J_nu`, where the sum
+    // passes through zero.
+    // `needed` keeps lanes bound for another region out of the trip count. The terms of a
+    // large-`x` lane peak at `k ~ x`, so one such lane could multiply the packet's work several
+    // times for a value the region select then discards.
     let sum = sum_ratio::<V, P, _>(tol, needed, seed, move |_k, term| {
         let next = term * neg_half_sq / (kf * (nu + kf));
         kf += V::ONE;
@@ -288,8 +286,8 @@ where
 /// even at `Average`, and that is the right knob when the loop's output _is_ the answer, as
 /// in `expint_fraction`. Here both fractions feed a Wronskian normalization that divides by
 /// `q + gamma(p - t)`, so slack in either one is amplified rather than passed through, and the
-/// modelled 7.6 eps result was measured at this tolerance. Tiering it is an open item, and one
-/// that has to be measured end to end rather than reasoned about.
+/// modelled 7.6 eps result was measured at this tolerance. Tiering it is an open item that
+/// needs an end-to-end measurement.
 #[inline(always)]
 fn cf_tolerance<E, V>() -> V
 where
@@ -306,29 +304,30 @@ where
 /// # Why the sign has to come from here
 ///
 /// Steed recovers `$\lvert J_\nu\rvert$` from a square root, so the sign has to arrive
-/// separately. This fraction is the only place it exists: it is the parity of the number
-/// of sign changes in the denominator chain. A magnitude-only Lentz (core's
-/// [`lentz`](thermite::math::algorithms::lentz) included) throws it away, which is why this
-/// is written out locally rather than delegating.
+/// separately. Only this fraction carries it, as the parity of the number of sign changes in
+/// the denominator chain. A magnitude-only Lentz (including core's
+/// [`lentz`](thermite::math::algorithms::lentz)) discards it, so this is written out locally
+/// rather than delegating.
 ///
-/// # Converged lanes are frozen, and counting instead would not work
+/// # Converged lanes are frozen rather than counted
 ///
 /// The running value is built by **multiplication** and the fraction runs at the noise
 /// floor, `$2\varepsilon$`, so the freeze rule in
-/// [`iterate`](thermite::math::algorithms::iterate) applies in its strict form: extra steps
-/// past convergence multiply by a `$\Delta$` that is only approximately one and walk the lane
-/// off its answer. Since the trip count varies from about 20 to 35 across this arm's range, a
+/// [`iterate`](thermite::math::algorithms::iterate) applies in its strict form. Each step past
+/// convergence multiplies by a `$\Delta$` that is only approximately one, so the lane drifts
+/// from its answer. The trip count varies from about 20 to 35 across this arm's range, so a
 /// _counted_ loop would give the early lanes 15 extra multiplies, worth roughly 15 eps of
-/// drift against a 7.6 eps target. So this converges and freezes. It does not count.
-/// # `needed` is not an optimization
+/// drift against a 7.6 eps target.
+///
+/// # `needed` keeps other regions out of the loop
 ///
 /// A packet spans regions, so this runs whenever **any** lane is in the Steed band, and the
-/// lanes that are not must not be allowed to hold the loop open. `needed` seeds the active
-/// mask, so an out-of-band lane never delays convergence and never contributes an iteration.
+/// lanes that are not must not hold the loop open. `needed` seeds the active mask, so an
+/// out-of-band lane never delays convergence and never contributes an iteration.
 ///
-/// This matters more here than almost anywhere else in the crate, because the trip count is
-/// not merely different out of band. It explodes. A lane at `x = 0.01` heading for Temme
-/// would drag CF2 to about **5400** iterations, for a value that is then discarded.
+/// The effect is larger here than almost anywhere else in the crate, because the out-of-band
+/// trip count is far larger. A lane at `x = 0.01` bound for Temme would hold CF2 open for
+/// about **5400** iterations, for a value that is then discarded.
 #[inline(always)]
 fn cf1_j_ratio<P, E, V>(nu: V, x: V, needed: V::Mask) -> (V, V::Mask)
 where
@@ -387,15 +386,14 @@ where
 
 /// `$(p, q)$` where `$p + iq$` is the logarithmic derivative of `$H^{(1)}_\nu(x) = J_\nu + iY_\nu$`.
 ///
-/// Boost's `CF2_jy`. This **is** complex arithmetic (a complex Lentz)
-/// written out into real components rather than carried in a complex type, which is what Boost
-/// does and for the reason its own comment gives: the `std::complex` version measured about
-/// ten times slower. Six accumulators (`cr, ci, dr, di, fr, fi`) instead of three, and no
-/// complex type anywhere.
+/// Boost's `CF2_jy`. This is a complex Lentz written out in real components rather than
+/// carried in a complex type. Boost does the same, and its comment gives the reason: the
+/// `std::complex` version measured about ten times slower. Six accumulators
+/// (`cr, ci, dr, di, fr, fi`) replace three complex ones.
 ///
 /// The first step is special because `$a_1$` is **purely imaginary**, `$i(1/4 - \nu^2)/x$`.
-/// Expanding `$i\alpha/(c_r + ic_i)$` with `$c_i = 1$` gives the two lines that look wrong
-/// next to the loop body and are not.
+/// Expanding `$i\alpha/(c_r + ic_i)$` with `$c_i = 1$` gives the two first-step lines, which
+/// differ from the loop body on purpose.
 ///
 /// Converged lanes are frozen for the same reason as in [`cf1_j_ratio`]: `fr`/`fi` accumulate
 /// by complex multiplication at the noise floor.
@@ -477,20 +475,20 @@ where
 /// `$(J_\nu, Y_u, Y_{u+1})$` by Steed's method at the **reduced order** `$u = \nu - n$`,
 /// `$\lvert u\rvert \le 1/2$`, for the band between the two other arms.
 ///
-/// # The order reduction is not optional
+/// # The order reduction is required
 ///
 /// Boost runs CF1 at `$\nu$`, recurs the `$J$` ratio **down** to `$u$`, runs CF2 and the
 /// Wronskian at `$u$`, and walks `$Y$` back up (its `x > 2` branch).
-/// Running everything at `$\nu$` directly is fine for `$\nu \in [-1/3, 2]$` and catastrophic
+/// Running everything at `$\nu$` directly is fine for `$\nu \in [-1/3, 2]$` and fails badly
 /// above: at `$\nu = 7.4$`, `$x = 2.07$`, `$Y$` measured 4.3 million ULP and `$J$` 678
 /// against mpmath.
 ///
-/// The reason is CF2. The Thompson-Barnett fraction for `$H'/H$` converges for every
-/// `$x > 0$`, but its accuracy collapses once `$\nu$` is well above `$x$`, the same fact
-/// that makes the modified twin reduce its order for _both_ `$K$` arms. CF1 has no such
-/// problem, so the ratio it delivers at `$\nu$` is walked down instead, and the walk is the
-/// stable direction for `$J$`. Below `$\lvert\nu\rvert \le 1/2$` the reduction is the
-/// identity and this is exactly the six-line arm.
+/// The cause is CF2. The Thompson-Barnett fraction for `$H'/H$` converges for every
+/// `$x > 0$`, but loses its accuracy once `$\nu$` is well above `$x$`. The same effect is why
+/// the modified-Bessel kernel reduces its order for _both_ `$K$` arms. CF1 does not have this
+/// problem, so its ratio at `$\nu$` is walked down to `$u$`, which is the stable direction
+/// for `$J$`. For `$\lvert\nu\rvert \le 1/2$` the reduction is the identity and this is plain
+/// Steed at `$\nu$`.
 ///
 /// # The pieces
 ///
@@ -504,11 +502,11 @@ where
 ///
 /// # Measured
 ///
-/// At small order the arithmetic is unchanged: `notes/special/tools/model_steed.py`,
+/// At small order the arithmetic is unchanged: `python/bessel/model_steed.py`,
 /// envelope-relative against mpmath at 60 digits, over `x` in `[4, 30]` and `nu` in
 /// `[-1/3, 2]`, **worst 7.62 eps for `J`, 5.74 for `Y`**. The iteration counts move in
-/// opposite directions: CF1 grows with `x` (20 to 35 across the gap), CF2 shrinks (16 to 8),
-/// so their sum is nearly flat over the region this covers.
+/// opposite directions: across the `(6, 16)` gap CF1 grows with `x` (20 to 35) and CF2 shrinks
+/// (16 to 8), so their sum is nearly flat over the region this covers.
 #[inline(always)]
 pub fn steed_jy_nu<P, E, V>(nu: V, n: V, u: V, x: V, needed: V::Mask) -> (V, V, V)
 where
@@ -516,9 +514,9 @@ where
     V: FloatVector<Element = E>,
     P: Policy,
 {
-    // Region skip: if no lane is in the Steed band, none of this runs at all. The two
-    // continued fractions are the most expensive thing in the file, so this is the difference
-    // between a packet of small `x` paying for Steed and not.
+    // Region skip: if no lane is in the Steed band, nothing below runs. The two continued
+    // fractions are the most expensive code in the file, and a packet of small `x` should not
+    // pay for them.
     if needed.none() {
         return (V::ZERO, V::ZERO, V::ZERO);
     }
@@ -545,7 +543,8 @@ where
         V::_loop_hint();
 
         let next = ((u + k) * two_over_x).mul_sube(cur, prev);
-        // Boost: an exact cancellation to zero breaks the ratio below, so pretend a bit survived.
+        // Boost: an exact cancellation to zero breaks the ratio below, so substitute a tiny
+        // nonzero value.
         let next = next.is_zero().select(prev * half_eps, next);
         prev = active.select(cur, prev);
         cur = active.select(next, cur);
@@ -565,15 +564,17 @@ where
     // t = J'_u / J_u, from J'_u = (u/x) J_u - J_{u+1}.
     let t = u / x - fu;
 
-    // Boost's guard: gamma cancelling exactly to zero breaks everything below it, so pretend
-    // one bit survived. Its only known trigger is v = 8.5, x = 4*pi.
+    // Boost's guard: gamma cancelling exactly to zero breaks everything below it, so it is
+    // replaced by `u * eps / x`. Its only known trigger is v = 8.5, x = 4*pi.
     let gamma = (p - t) / q;
     let gamma = gamma.is_zero().select(u * <V as FloatConsts>::EPSILON / x, gamma);
 
     // The Wronskian supplies the magnitude of `J_u`. The sign is `J_nu`'s times the walk's.
     let w = V::FRAC_2_PI / x;
     let magnitude = (w / gamma.mul_adde(p - t, q)).sqrt();
-    let j_u = magnitude.neg_c(negative ^ cur.is_negative());
+    // `< 0`, not the sign bit: an overflowed walk leaves `cur` NaN, whose sign bit
+    // is backend-dependent.
+    let j_u = magnitude.neg_c(negative ^ cur.cmp_lt(V::ZERO));
 
     let y_u = gamma * j_u;
     let y_u1 = y_u * (u / x - p - q / gamma);
@@ -586,31 +587,30 @@ where
 ///
 /// Temme, _Journal of Computational Physics_ vol 21, 343 (1976). Boost's `temme_jy`.
 ///
-/// # Why this arm exists at all
+/// # Why this arm exists
 ///
-/// Steed handles `$Y_\nu$` from about `x = 0.5` upward, so this is not filling a hole in
-/// accuracy so much as one in **cost**, and then a hole in accuracy underneath it. Measured,
-/// Steed's CF2 needs 22 iterations at `x = 4`, 150 at `0.5`, and **5392** at `0.01` (its trip
-/// count grows like `$1/x$`), and below `0.5` it stops being accurate at all (2400 eps at
-/// `x = 0.1`, 261000 at `0.01`).
+/// Steed handles `$Y_\nu$` from about `x = 0.5` upward, so this arm is mainly about **cost**
+/// down to `0.5`, and about accuracy below it. Measured, Steed's CF2 needs 22 iterations at
+/// `x = 4`, 150 at `0.5`, and **5392** at `0.01` (its trip count grows like `$1/x$`), and
+/// below `0.5` it loses accuracy entirely (2400 eps at `x = 0.1`, 261000 at `0.01`).
 ///
 /// Temme, over the same range, is **at most 12 terms and 2.19 eps**
-/// (`notes/special/tools/model_temme.py`). So it is both cheaper and better below `x = 2`,
-/// which is exactly where Boost switches.
+/// (`python/bessel/model_temme.py`). So it is both cheaper and more accurate below
+/// `x = 2`, which is where Boost switches.
 ///
 /// # `|nu| <= 1/2` is a precondition
 ///
-/// Not a suggestion: the series is built around `$\Gamma(1\pm\nu)$` near one. The caller
+/// The series is built around `$\Gamma(1\pm\nu)$` near one. The caller
 /// reduces the order and recurs `$Y$` upward, which is stable because `$Y$` is the dominant
 /// solution.
 ///
 /// # Four limits, and why the guards are wide
 ///
 /// `d`, `e`, `g1` and `vspv` are each `$0/0$` at `$\nu = 0$` with a finite limit. `d` is
-/// exactly [`sinhc`](thermite::math::RealMath::sinhc) and needs no guard. The other three
+/// exactly [`sinhc`](thermite::math::TranscendentalMath::sinhc) and needs no guard. The other three
 /// are `select`s on `$\lvert\nu\rvert < \varepsilon$`, wide rather than `== 0`, matching
-/// Boost. A wide guard costs nothing here: the substituted limit is correct to several
-/// digits well before `$\nu$` reaches `$\varepsilon$`.
+/// Boost. The wide guard loses no accuracy, because the substituted limit is already correct
+/// to several digits well before `$\nu$` reaches `$\varepsilon$`.
 #[inline(always)]
 pub fn temme_y_nu<P, E, V, const NE: usize, const NO: usize>(
     nu: V,
@@ -697,8 +697,7 @@ where
 
 /// `$(J_\nu(x), Y_\nu(x))$` at **arbitrary real order**, over the whole positive axis.
 ///
-/// The region select over the four arms. Everything above this line is a piece. This is the
-/// function.
+/// The region select over the four arms above.
 ///
 /// # Three regions, chosen to avoid overlap rather than to minimise cost
 ///
@@ -714,7 +713,7 @@ where
 /// where it stops being right. Boost splits at the same place for the same reason.
 ///
 /// **Every lane pays for every region any lane is in.** Each arm therefore receives the mask
-/// of lanes that actually want it, so a lane bound elsewhere cannot extend an iteration. See
+/// of lanes that actually want it, so a lane bound elsewhere cannot lengthen its loop. See
 /// [`iterate`](thermite::math::algorithms::iterate).
 ///
 /// # Negative order, and why it is a rotation rather than a sign
@@ -735,8 +734,8 @@ where
 /// [`temme_y_nu`] requires `$\lvert\nu\rvert \le 1/2$`. So in the small-`x` region the order is
 /// split as `$\nu = m + u$` with `$m$` whole and `$\lvert u\rvert \le 1/2$`, Temme evaluated at
 /// `$u$`, and `$Y$` walked up `$m$` steps by `$Y_{k+1} = (2k/x)Y_k - Y_{k-1}$`. That direction
-/// is stable because `$Y$` is the dominant solution, the mirror of `$J$`, where the same
-/// direction is the unstable one.
+/// is stable because `$Y$` is the dominant solution. For `$J$` the same direction is
+/// unstable.
 ///
 /// The other two regions need no reduction. Steed and the Hankel expansion take `$\nu$`
 /// directly.
@@ -821,7 +820,7 @@ where
         i += 1;
     }
     // After exactly `m` steps `y_prev` holds `Y_{u+m} = Y_a`, and at `m = 0` the loop never
-    // ran so it still holds the arm's own `Y_u`. Both cases are the same variable.
+    // ran so it still holds the arm's own `Y_u`. Both cases read `y_prev`.
     let y_low = y_prev;
 
     // ---- x >= gate: the Hankel expansion gives both ------------------------------------
@@ -838,7 +837,7 @@ where
 
     // ---- the reflection, as a rotation --------------------------------------------------
     let (sin_a, cos_a) = a.sincos_pi_p::<P>();
-    let reflected = nu.is_negative();
+    let reflected = nu.cmp_lt(V::ZERO); // order -0 is order 0, not a reflection
 
     let j = reflected.select(j_abs.mul_sube(cos_a, y_abs * sin_a), j_abs);
     let y = reflected.select(j_abs.mul_adde(sin_a, y_abs * cos_a), y_abs);
@@ -891,9 +890,9 @@ mod tests {
         (j, yp)
     }
 
-    /// One lane is enough here, deliberately. This kernel has no lane-divergent behaviour at
-    /// all: `N` is const, there are no masks, and no lane can take a different path, so a
-    /// wider register would exercise nothing a single lane does not.
+    /// One lane is enough here. This kernel has no lane-divergent behaviour: `N` is const,
+    /// there are no masks, and no lane can take a different path, so a wider register would
+    /// exercise nothing a single lane does not.
     fn j_nu(nu: f64, x: f64) -> f64 {
         hankel_jy_nu::<Precision, f64, V, N64>(V::splat(nu), V::splat(x), V::ZERO)
             .0
@@ -962,8 +961,8 @@ mod tests {
     ///
     /// `libm` has no fractional-order Bessel, so there is nothing to differentially test
     /// against. These are mpmath at 60 digits. **Both signs are included**, because
-    /// `$J_\nu$` and `$J_{-\nu}$` are linearly independent at non-integer order. They are
-    /// genuinely different functions, not a sign apart, and Airy needs both.
+    /// `$J_\nu$` and `$J_{-\nu}$` are linearly independent at non-integer order rather than a
+    /// sign apart, and Airy needs both.
     #[test]
     fn airy_orders_match_a_high_precision_reference() {
         // (nu, x, J_nu(x)) from mpmath, dps = 60.
@@ -1004,8 +1003,8 @@ mod tests {
     ///
     /// Its terms peak near `k ~ x` at about `e^x/(pi x)` while the answer rides an envelope of
     /// `sqrt(2/pi x)`, so the summation loses that ratio, in eps, to cancellation. **A flat
-    /// gate here would be wrong in both directions**: it fails at the top of the range, or it
-    /// gets loosened until it hides the growth and stops testing anything.
+    /// bound would not work**: it either fails at the top of the range, or is loose enough to
+    /// hide the growth and then tests nothing.
     ///
     /// The constant floor is the seed. Every term is proportional to
     /// `(x/2)^nu / Gamma(nu+1)`, so one `powf` and one `tgamma` set a floor no number of terms
@@ -1090,16 +1089,15 @@ mod tests {
         }
     }
 
-    /// The two arms do **not** overlap. This test pins that rather than pretending otherwise.
+    /// The series and Hankel arms do **not** overlap, and this test pins that.
     ///
-    /// The first attempt at this test compared them where both were "valid" and failed,
-    /// correctly: there is no such `x`. The series dies to cancellation around 8 and the
-    /// Hankel arm is not usable until 17, so `(6, 16)` is covered by **neither**. That is the
-    /// measured gap from `notes/special/tools/model_fractional_arms.py`, and the reason a third
-    /// arm is still owed.
+    /// There is no `x` where both are valid. The series fails to cancellation around 8 and
+    /// the Hankel arm is not usable until 17, so `(6, 16)` is covered by **neither**. That is
+    /// the measured gap from `python/bessel/model_fractional_arms.py`, and the reason
+    /// for the third (Steed) arm.
     ///
-    /// Locking it down matters because a later change that appears to extend either arm's
-    /// range is far more likely to be a broken test than a real result.
+    /// A later change that appears to extend either arm's range is far more likely to be a
+    /// broken test than a real improvement.
     #[test]
     fn neither_arm_covers_the_measured_gap() {
         const NU: f64 = 1.0 / 3.0;
@@ -1110,9 +1108,9 @@ mod tests {
         let series = series_j_nu::<Precision, f64, V>(V::splat(NU), V::splat(X), GenericMask::TRUTHY).extract::<0>();
         let hankel = j_nu(NU, X);
 
-        // Both are far outside their ranges here. "Far" means hundreds of eps or worse, so a
-        // gate at 1e-13 (roughly 450 eps) is generous to both and still fails loudly if
-        // either one ever genuinely reaches into the gap.
+        // Both are well outside their ranges here, with errors of hundreds of eps or worse. A
+        // threshold of 1e-13 (roughly 450 eps) allows for that and still fails if either one
+        // actually reaches into the gap.
         let s_err = env_rel(series, TRUE, X);
         let h_err = env_rel(hankel, TRUE, X);
 
@@ -1124,7 +1122,7 @@ mod tests {
         );
     }
 
-    /// `Y_nu` from the Hankel arm at large `x`, which now returns both kinds from one `P`/`Q`
+    /// `Y_nu` from the Hankel arm at large `x`, which returns both kinds from one `P`/`Q`
     /// pass. Same three references as its `J` half.
     #[test]
     fn hankel_y_matches_three_references() {
@@ -1183,8 +1181,8 @@ mod tests {
 
     /// Steed across the gap, `J` and `Y` together, checked the same three independent ways.
     ///
-    /// This is the arm that bridges `(6, 16)`, so the grid sits squarely inside it, exactly
-    /// where `neither_arm_covers_the_measured_gap` asserts the other two fail.
+    /// This is the arm that bridges `(6, 16)`, so the grid sits inside that interval, where
+    /// `neither_arm_covers_the_measured_gap` asserts the other two fail.
     #[test]
     fn steed_matches_three_references_across_the_gap() {
         let st = |nu: f64, x: f64| {
@@ -1362,10 +1360,9 @@ mod tests {
     fn temme_is_finite_at_and_around_zero_order() {
         use crate::tables::lgamma1p::LGAMMA1P_F64;
 
-        // Each order gets its OWN reference. `Y` is not flat near zero. It varies linearly in
-        // `nu` with slope about 13.6 at `x = 1`, so `Y_{1e-8}` differs from `Y_0` in the
-        // seventh digit. An earlier version of this test compared everything against the
-        // `nu = 0` value and failed the kernel for being correct.
+        // Each order gets its own reference, because `Y` varies linearly in `nu` near zero,
+        // with slope about 13.6 at `x = 1`. `Y_{1e-8}` differs from `Y_0` in the seventh
+        // digit, so a single `nu = 0` reference would fail a correct kernel.
         const ROWS: &[(f64, f64, f64)] = &[
             (0.0, 0.08825696421567696, -0.7812128213002887),
             (1e-300, 0.08825696421567696, -0.7812128213002887),
@@ -1394,7 +1391,7 @@ mod tests {
     /// End to end: `bessel_jy_real` across **all three regions**, both kinds, positive and
     /// negative order, whole and fractional, small and large `|nu|`.
     ///
-    /// This is the test that says the pieces compose. Each arm has its own check above, but
+    /// This checks that the pieces compose. Each arm has its own check above, but
     /// only this one exercises the region select, the order reduction and the negative-order
     /// rotation together.
     #[test]
@@ -1505,8 +1502,8 @@ mod tests {
     /// **What this cannot check is the saving.** A lane that is masked but still iterating
     /// produces the same answers (it is frozen once converged either way), so a missing mask
     /// costs time and changes nothing observable. Catching _that_ needs instrumentation or a
-    /// benchmark, not an assertion. What is checked here is the part that can be: masked lanes
-    /// do not corrupt, and a fully masked call short-circuits.
+    /// benchmark, not an assertion. This test checks the observable part: masked lanes do not
+    /// corrupt the in-band answers, and a fully masked call short-circuits.
     #[test]
     fn out_of_band_lanes_do_not_reach_the_answer() {
         type WS = Vector<<X86V2 as Simd>::f64x2>;

@@ -1,6 +1,6 @@
 //! The coefficient tables behind the Gamma family.
 //!
-//! Public so that other crates can build their own kernels on the same constants -
+//! Public so that other crates can build their own kernels on the same constants.
 //! `thermite-complex` needs them for the complex Gamma family, since the tables are
 //! element-specific but not real-specific. The shared real implementations that
 //! consume them are re-exported at the bottom.
@@ -9,36 +9,13 @@
 //! and none of this is stable surface. Coefficients, array orders and names follow
 //! whatever the current approximation needs.
 //!
-//! A warning about reuse. The *tables* generalize; the *implementations* do not.
+//! A warning about reuse. The _tables_ generalize, but the _implementations_ do not.
 //! Every `*_impl` below branches on real orderings (`cmp_lt`, `floor`, `signum`) and
 //! is bounded on `FloatVectorWithBits`, so none of them applies over C even where the
 //! coefficients do. And within a single table, parts differ: the Lanczos sums and
-//! `Digamma::p_large` are genuine analytic approximations valid off the real axis,
+//! `Digamma::p_large` are analytic approximations valid off the real axis,
 //! whereas `Digamma`'s `[1, 2]` rational and every `Trigamma` region are minimax
 //! fits to intervals of the real line and mean nothing away from it.
-
-/// The Lanczos approximation parameters for one element type.
-///
-/// All four coefficient arrays have the same length `N` (6 for f32 / `lanczos6m24`,
-/// 13 for f64 / `lanczos13m53`), but they come in two *different orders* because the
-/// two consumers want opposite conventions - mixing them up is silent and expensive:
-///
-/// * `p_rev` / `q_rev` are the unscaled Lanczos sum in **leading-term-first** order,
-///   for `tgamma`, which evaluates them with `poly_rev_n_p` (that often optimizes better
-///   than the rational form).
-/// * `p_expg_scaled` / `q` are the `exp(g)`-scaled sum in **constant-term-first**
-///   order, which is what `poly_rational_n_p` expects, for `lgamma_r` and `beta`.
-///
-/// The `q`/`q_rev` pair is the same polynomial `z(z+1)...(z+N-2)` written both ways.
-/// Coefficients from Boost.Math's Lanczos approximations (BSL-1.0). Boost lists both `num` and
-/// `denom` constant-term-first, so `p_rev`/`q_rev` are its arrays reversed.
-pub struct Lanczos<E, const N: usize> {
-    pub g: E,
-    pub p_rev: [E; N],
-    pub q_rev: [E; N],
-    pub p_expg_scaled: [E; N],
-    pub q: [E; N],
-}
 
 /// `ln(f32::MAX)`: the `tgamma` threshold past which the `pow` is split in two.
 pub const LN_MAX_F32: f32 = 88.722839053130621324601674778549183073943430402325230485234240247;
@@ -50,7 +27,7 @@ pub const LN_MAX_F64: f64 = 709.782712893383973096206318586483;
 pub const LANCZOS_F32: Lanczos<f32, 6> = Lanczos {
     g: 1.428456135094165802001953125,
 
-    // Boost's `num`, reversed into leading-term-first order for `poly_rev_n_p`.
+    // Boost's `num`, reversed into leading-term-first order for `poly_rev_p`.
     p_rev: [
         2.50662858515256974113978724717473206342,
         27.5192015197455403062503721613097825345,
@@ -149,28 +126,6 @@ pub const LANCZOS_F64: Lanczos<f64, 13> = Lanczos {
     ],
 };
 
-/// The digamma (`psi`) coefficients for one element type.
-///
-/// Two unrelated approximations, joined by a recurrence that moves an argument into
-/// whichever one applies:
-///
-/// * `y` / `roots` / `p_12` / `q_12` are the `[1, 2]` rational
-///   `psi(x) = (x - root)(Y + R(x - 1))`, where `root` is summed from `roots` by
-///   staged subtraction to preserve bits. Being a minimax fit on a real interval, it
-///   has no meaning off the real axis - a complex `digamma` can use `p_large` and
-///   must not touch this part.
-/// * `p_large` is the `x >= 10` asymptotic expansion in `1/(x-1)^2`, which is a
-///   genuine asymptotic series and does carry over to C.
-///
-/// Coefficients from Boost.Math `digamma_imp_1_2` / `digamma_imp_large` (BSL-1.0).
-pub struct Digamma<E, const NR: usize, const NL: usize, const NP: usize, const NQ: usize> {
-    pub y: E,
-    pub roots: [E; NR],
-    pub p_large: [E; NL],
-    pub p_12: [E; NP],
-    pub q_12: [E; NQ],
-}
-
 /// 9-digit precision (24-bit mantissa).
 pub const DIGAMMA_F32: Digamma<f32, 2, 3, 4, 4> = Digamma {
     y: 0.99558162689208984,
@@ -244,23 +199,6 @@ pub const DIGAMMA_F64: Digamma<f64, 3, 8, 6, 7> = Digamma {
     ],
 };
 
-/// Minimax rational coefficients for `trigamma`, in three regions of `x >= 1`.
-///
-/// Every array is constant-term-first, matching `poly_n_p`. Boost.Math fits these for
-/// 53-bit precision and uses the *same* set for `float`, since its tag dispatch is
-/// `precision <= 53 ? 53 : ...` and float is 24 bits - so unlike `digamma`, there is
-/// no separate f32 table to port, and `TRIGAMMA_F32` below is this one rounded down.
-pub struct Trigamma<E> {
-    /// Additive offset for the `x <= 2` region, which absorbs its leading digits.
-    pub offset: E,
-    pub p_1_2: [E; 6],
-    pub q_1_2: [E; 6],
-    pub p_2_4: [E; 6],
-    pub q_2_4: [E; 6],
-    pub p_4_inf: [E; 7],
-    pub q_4_inf: [E; 7],
-}
-
 /// Coefficients from Boost.Math `trigamma_prec` at the 53-bit tag (BSL-1.0).
 /// Max error in the interpolated forms: 3.736e-17, 1.159e-17, 6.896e-18.
 macro_rules! trigamma_coeffs {
@@ -327,3 +265,64 @@ pub const TRIGAMMA_F64: Trigamma<f64> = trigamma_coeffs!(f64);
 pub use crate::specialized::generic::digamma::digamma_impl;
 pub use crate::specialized::generic::gamma::{beta_impl, lgamma_r_impl, tgamma_impl};
 pub use crate::specialized::generic::trigamma::trigamma_impl;
+/// The Lanczos approximation parameters for one element type.
+///
+/// All four coefficient arrays have the same length `N` (6 for f32 / `lanczos6m24`,
+/// 13 for f64 / `lanczos13m53`), but they come in two _different orders_ because the
+/// two consumers want opposite conventions. Mixing them up is silent and expensive:
+///
+/// * `p_rev` / `q_rev` are the unscaled Lanczos sum in **leading-term-first** order,
+///   for `tgamma`, which evaluates them with `poly_rev_p` (that often optimizes better
+///   than the rational form).
+/// * `p_expg_scaled` / `q` are the `exp(g)`-scaled sum in **constant-term-first**
+///   order, the order `poly_rational_n_p` expects, for `lgamma_r` and `beta`.
+///
+/// The `q`/`q_rev` pair is the same polynomial `z(z+1)...(z+N-2)` written both ways.
+/// Coefficients from Boost.Math's Lanczos approximations (BSL-1.0). Boost lists both `num` and
+/// `denom` constant-term-first, so `p_rev`/`q_rev` are its arrays reversed.
+pub struct Lanczos<E, const N: usize> {
+    pub g: E,
+    pub p_rev: [E; N],
+    pub q_rev: [E; N],
+    pub p_expg_scaled: [E; N],
+    pub q: [E; N],
+}
+
+/// The digamma (`psi`) coefficients for one element type.
+///
+/// Two unrelated approximations, joined by a recurrence that moves an argument into
+/// whichever one applies:
+///
+/// * `y` / `roots` / `p_12` / `q_12` are the `[1, 2]` rational
+///   `psi(x) = (x - root)(Y + R(x - 1))`, where `root` is summed from `roots` by
+///   staged subtraction to preserve bits. Being a minimax fit on a real interval, it
+///   has no meaning off the real axis, so a complex `digamma` can use `p_large` and
+///   must not touch this part.
+/// * `p_large` is the `x >= 10` asymptotic expansion in `1/(x-1)^2`, which is an
+///   asymptotic series (not a fit) and does carry over to C.
+///
+/// Coefficients from Boost.Math `digamma_imp_1_2` / `digamma_imp_large` (BSL-1.0).
+pub struct Digamma<E, const NR: usize, const NL: usize, const NP: usize, const NQ: usize> {
+    pub y: E,
+    pub roots: [E; NR],
+    pub p_large: [E; NL],
+    pub p_12: [E; NP],
+    pub q_12: [E; NQ],
+}
+
+/// Minimax rational coefficients for `trigamma`, in three regions of `x >= 1`.
+///
+/// Every array is constant-term-first, matching `poly_p`. Boost.Math fits these for
+/// 53-bit precision and uses the _same_ set for `float`, since its tag dispatch is
+/// `precision <= 53 ? 53 : ...` and float is 24 bits. So unlike `digamma`, there is
+/// no separate f32 table to port, and `TRIGAMMA_F32` below is this one rounded down.
+pub struct Trigamma<E> {
+    /// Additive offset for the `x <= 2` region, which absorbs its leading digits.
+    pub offset: E,
+    pub p_1_2: [E; 6],
+    pub q_1_2: [E; 6],
+    pub p_2_4: [E; 6],
+    pub q_2_4: [E; 6],
+    pub p_4_inf: [E; 7],
+    pub q_4_inf: [E; 7],
+}

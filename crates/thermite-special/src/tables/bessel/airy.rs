@@ -20,23 +20,11 @@
 //! zero below that, and across that whole span `$\mathrm{Ai}(x)$` rounds to `$\mathrm{Ai}(0)$`
 //! anyway, so the substitution is exact rather than merely close. The subnormal span has to
 //! be inside the guard: a subnormal `$\zeta$` carries only a few bits, and the Bessel route
-//! returns them as a relative error of `$\zeta^{-1/3}$` (2.2e-2 at `$x = 10^{-215}$` when the
-//! guard was `$\zeta = 0$`). Boost instead guards `$\lvert x^3\rvert/6 < \varepsilon$`, i.e.
+//! returns them as a relative error of `$\zeta^{-1/3}$` (2.2e-2 at `$x = 10^{-215}$` with a
+//! `$\zeta = 0$` guard). Boost instead guards `$\lvert x^3\rvert/6 < \varepsilon$`, i.e.
 //! every `$\lvert x\rvert < 1.1\times 10^{-5}$`. Measured, the general route is 0.7 to 4.2 eps
-//! throughout that region, so the wider guard is not buying accuracy.
+//! throughout that region, so the wider guard gains no accuracy.
 #![allow(clippy::excessive_precision)]
-
-/// The four Airy values at the origin. See the [module documentation](self).
-pub struct AiryZero<E> {
-    /// `$\mathrm{Ai}(0)$`.
-    pub ai: E,
-    /// `$\mathrm{Ai}'(0)$`.
-    pub aip: E,
-    /// `$\mathrm{Bi}(0)$`.
-    pub bi: E,
-    /// `$\mathrm{Bi}'(0)$`.
-    pub bip: E,
-}
 
 pub const AIRY_ZERO_F64: AiryZero<f64> = AiryZero {
     ai: 0.3550280538878172392600632,
@@ -51,3 +39,14 @@ pub const AIRY_ZERO_F32: AiryZero<f32> = AiryZero {
     bi: 0.6149266274460007351509224,
     bip: 0.4482883573538263579148237,
 };
+/// The four Airy values at the origin. See the [module documentation](self).
+pub struct AiryZero<E> {
+    /// `$\mathrm{Ai}(0)$`.
+    pub ai: E,
+    /// `$\mathrm{Ai}'(0)$`.
+    pub aip: E,
+    /// `$\mathrm{Bi}(0)$`.
+    pub bi: E,
+    /// `$\mathrm{Bi}'(0)$`.
+    pub bip: E,
+}

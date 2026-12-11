@@ -13,8 +13,8 @@
 //! Q_{k,m}(s) = P_k^{(0,m)}(2s - 1), \qquad k = \tfrac{n - |m|}{2}
 //! ```
 //!
-//! so the `$\rho^{|m|}$` is the *only* place an odd power of `$\rho$` appears, and
-//! `$Q$` is an honest polynomial in `s`. Meanwhile
+//! so the `$\rho^{|m|}$` is the _only_ place an odd power of `$\rho$` appears, and
+//! `$Q$` is an ordinary polynomial in `s`. Meanwhile
 //!
 //! ```math
 //! (x + iy)^m = \rho^m\left(\cos m\theta + i \sin m\theta\right)
@@ -34,9 +34,9 @@
 //! `sqrt`, no trigonometry, no division, `$O(L^2)$` FMAs total, and no singularity at the
 //! pupil centre (which the polar form has, in `$\partial_\theta Z / \rho$`).
 //!
-//! Taking `(x, y)` rather than `$(\rho, \theta)$` is thus not a convenience: a polar entry
-//! point would make the caller pay an `atan2` per sample to build an angle this kernel
-//! immediately destroys. Pupil samples arrive as Cartesian coordinates anyway.
+//! The kernel takes `(x, y)` rather than `$(\rho, \theta)$` for this reason: a polar entry
+//! point would make the caller pay an `atan2` per sample to build an angle the kernel never
+//! uses. Pupil samples arrive as Cartesian coordinates anyway.
 //!
 //! # The recurrence
 //!
@@ -59,9 +59,8 @@
 //! C = \frac{2(k-1)(k+m-1)(2k+m)}{c}
 //! ```
 //!
-//! Every coefficient is a ratio of small integers - the largest through `L = 16` is 3360,
-//! comfortably exact in f32 - and at stamped literal `(k, m)` they fold to `.rodata`
-//! constants. Three operations per mode: one FMA for `As + B`, one multiply, one FMA.
+//! Every coefficient is a ratio of small integers (the largest through `L = 16` is 3360,
+//! exact in f32), and at stamped literal `(k, m)` they fold to `.rodata` constants. Three operations per mode: one FMA for `As + B`, one multiply, one FMA.
 //!
 //! Running the recurrence in `k` at fixed `m` is what makes this `$O(L^2)$` rather than
 //! the `$O(L^3)$` of calling the single-mode entry point per mode, which restarts the
@@ -71,13 +70,13 @@
 //!
 //! `out[j]` for the ANSI Z80.28 / OSA index `j = (n(n+2) + m)/2`, so `N` must be
 //! `(L+1)(L+2)/2`. ANSI is the layout rather than Noll or Fringe because it is the
-//! scheme whose index is a closed form *and* whose degree truncation is contiguous;
+//! scheme whose index is a closed form _and_ whose degree truncation is contiguous.
 //! [`noll_to_ansi`](crate::zernike::noll_to_ansi) and
 //! [`fringe_to_ansi`](crate::zernike::fringe_to_ansi) gather from it.
 //!
-//! Nothing normalizes `(x, y)` onto the unit disc, exactly as the spherical-harmonic
-//! kernels do not renormalize their direction. Outside it the polynomials are still
-//! evaluated correctly and simply are not orthogonal.
+//! Nothing normalizes `(x, y)` onto the unit disc, as the spherical-harmonic kernels do not
+//! renormalize their direction. Outside it the polynomials are still evaluated correctly
+//! but are not orthogonal.
 
 use thermite::{
     math::{CoreMath, policy::Policy},
@@ -129,7 +128,7 @@ fn q_coeffs<E: FloatElement>(k: thermite::LargeInt, m: thermite::LargeInt) -> (E
 ///
 /// The single-mode counterpart of one column of the batch ladder. Used by
 /// [`zernike_r`](crate::SpecialMath::zernike_r) in place of a general `jacobi` call: the
-/// general form carries runtime `alpha`/`beta` and divides *the vector* once per step,
+/// general form carries runtime `alpha`/`beta` and divides _the vector_ once per step,
 /// putting a full divide latency in the dependency chain, where this divides small
 /// integers in the element type instead.
 #[inline(always)]
@@ -199,7 +198,7 @@ fn norm<E: FloatElement, const NORM: u8>(n: usize, m: usize) -> E {
 
 /// Writes the one or two modes of degree `n` and azimuthal order `+-m`.
 ///
-/// `q` is the reduced radial polynomial `$Q_{k,m}(s)$`; `u` and `v` are the real and
+/// `q` is the reduced radial polynomial `$Q_{k,m}(s)$`. `u` and `v` are the real and
 /// imaginary parts of `$(x+iy)^m$`, which already carry the `$\rho^m$` the radial part
 /// omitted. `m = 0` has a single mode, and `v` is zero there anyway.
 #[inline(always)]
@@ -221,10 +220,10 @@ where
 /// [`emit`] plus the Cartesian gradient of the same one or two modes.
 ///
 /// `dq` is `$\partial Q_{k,m}/\partial s$`, and `up`/`vp` are the real and imaginary parts
-/// of `$(x+iy)^{m-1}$` - the previous rung of the same ladder `u`/`v` came from.
+/// of `$(x+iy)^{m-1}$`, the previous rung of the same ladder `u`/`v` came from.
 ///
 /// Both factors of the mode depend on the point, so both differentiate. The radial half
-/// goes through `s`, giving `$\partial s/\partial x = 2x$`; the azimuthal half is a
+/// goes through `s`, giving `$\partial s/\partial x = 2x$`. The azimuthal half is a
 /// complex power, so `$\partial_x (x+iy)^m = m(x+iy)^{m-1}$` and
 /// `$\partial_y (x+iy)^m = im(x+iy)^{m-1}$`, which is why the `y` derivative crosses the
 /// real and imaginary parts over and flips one sign.
@@ -349,6 +348,104 @@ macro_rules! zernike_columns {
     )* };
 }
 
+/// Every Zernike mode through degree `L` at the Cartesian point `(x, y)`.
+///
+/// `out[(n(n+2) + m)/2]` receives `$Z_n^m$` in the normalization named by `NORM`, and `N`
+/// must equal `(L+1)(L+2)/2` (compile-time checked). See the module docs for the
+/// algorithm and the domain note.
+///
+/// The policy parameter is unused: evaluation is pure polynomial arithmetic with one
+/// fixed FMA-preferring lowering. It is accepted so the signature matches its siblings.
+// The `unused_comparisons`/`unused_assignments` allows are ladder artifacts, as in `sh`: the `0 <= L` guard of the first stamped column, and the dead state hand-off
+// of the last stamped row.
+#[allow(
+    clippy::extra_unused_type_parameters,
+    clippy::int_plus_one,
+    unused_comparisons,
+    unused_assignments
+)]
+#[inline(always)]
+pub fn zernike_basis_impl<P, E, V, const L: usize, const NORM: u8, const N: usize>(x: V, y: V, out: &mut [V; N])
+where
+    P: Policy,
+    E: FloatElement,
+    V: FloatVector<Element = E> + CoreMath,
+{
+    const {
+        assert!(N == (L + 1) * (L + 2) / 2, "zernike_basis: N must equal (L+1)(L+2)/2");
+        assert!(
+            NORM == ZERNIKE_UNIT_PEAK || NORM == ZERNIKE_ORTHONORMAL,
+            "zernike_basis: NORM must be ZERNIKE_UNIT_PEAK or ZERNIKE_ORTHONORMAL"
+        );
+    }
+
+    let s = x.mul_adde(x, y * y);
+
+    // Above the stamped ladder there is no unrolled code to run, so this delegates to
+    // the rolled path rather than silently leaving the high degrees unwritten. As in
+    // `sh_impl`, the guard cannot live in the caller: rustc monomorphizes both arms of
+    // an `if const` over a generic const parameter.
+    if const { L > MAX_DEGREE } {
+        rolled::<E, V, L, NORM, N>(s, x, y, out);
+        return;
+    }
+
+    zernike_columns!(L, E, V, NORM, s, x, y, out);
+}
+
+/// The same recurrence with runtime coefficients and rolled loops, for `L > MAX_DEGREE`.
+///
+/// Correct at any degree and considerably slower: the coefficients are divisions rather
+/// than folded constants, and the index arithmetic survives to runtime.
+#[inline(always)]
+fn rolled<E, V, const L: usize, const NORM: u8, const N: usize>(s: V, x: V, y: V, out: &mut [V; N])
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + CoreMath,
+{
+    let mut u = V::ONE;
+    let mut v = V::ZERO;
+
+    let mut m = 0;
+    while m <= L {
+        emit::<E, V, N, NORM>(out, m, m, V::ONE, u, v);
+
+        if m + 2 <= L {
+            let mf = m as thermite::LargeInt;
+
+            let mut q_prev = V::ONE;
+            let mut q_cur = s.mul_sube(V::splat(E::from_int(mf + 2)), V::splat(E::from_int(mf + 1)));
+
+            emit::<E, V, N, NORM>(out, m + 2, m, q_cur, u, v);
+
+            let mut k = 2;
+            while m + 2 * k <= L {
+                let (a, b, c) = q_coeffs::<E>(k as thermite::LargeInt, mf);
+
+                let q_next = s
+                    .mul_adde(V::splat(a), V::splat(b))
+                    .mul_sube(q_cur, V::splat(c) * q_prev);
+
+                emit::<E, V, N, NORM>(out, m + 2 * k, m, q_next, u, v);
+
+                q_prev = q_cur;
+                q_cur = q_next;
+
+                k += 1;
+            }
+        }
+
+        if m < L {
+            let u_next = x.difference_of_products(u, y, v);
+            let v_next = x.sum_of_products(v, y, u);
+            u = u_next;
+            v = v_next;
+        }
+
+        m += 1;
+    }
+}
+
 /// The gradient ladder: the same columns carrying `(Q, dQ/ds)` and a one-rung window on
 /// the complex power ladder.
 ///
@@ -440,112 +537,13 @@ macro_rules! zernike_grad_columns {
     )* };
 }
 
-/// Every Zernike mode through degree `L` at the Cartesian point `(x, y)`.
-///
-/// `out[(n(n+2) + m)/2]` receives `$Z_n^m$` in the normalization named by `NORM`, and `N`
-/// must equal `(L+1)(L+2)/2` (compile-time checked). See the module docs for the
-/// algorithm and the domain note.
-///
-/// The policy parameter is unused: evaluation is pure polynomial arithmetic with one
-/// fixed FMA-preferring lowering. It is accepted so the signature matches its siblings.
-// The `unused_comparisons`/`unused_assignments` allows are ladder artifacts, exactly as
-// in `sh`: the `0 <= L` guard of the first stamped column, and the dead state hand-off
-// of the last stamped row.
-#[allow(
-    clippy::extra_unused_type_parameters,
-    clippy::int_plus_one,
-    unused_comparisons,
-    unused_assignments
-)]
-#[inline(always)]
-pub fn zernike_basis_impl<P, E, V, const L: usize, const NORM: u8, const N: usize>(x: V, y: V, out: &mut [V; N])
-where
-    P: Policy,
-    E: FloatElement,
-    V: FloatVector<Element = E> + CoreMath,
-{
-    const {
-        assert!(N == (L + 1) * (L + 2) / 2, "zernike_basis: N must equal (L+1)(L+2)/2");
-        assert!(
-            NORM == ZERNIKE_UNIT_PEAK || NORM == ZERNIKE_ORTHONORMAL,
-            "zernike_basis: NORM must be ZERNIKE_UNIT_PEAK or ZERNIKE_ORTHONORMAL"
-        );
-    }
-
-    let s = x.mul_adde(x, y * y);
-
-    // Above the stamped ladder there is no unrolled code to run, so this delegates to
-    // the rolled path rather than silently leaving the high degrees unwritten. As in
-    // `sh_impl`, the guard cannot live in the caller: rustc monomorphizes both arms of
-    // an `if const` over a generic const parameter.
-    if const { L > MAX_DEGREE } {
-        rolled::<E, V, L, NORM, N>(s, x, y, out);
-        return;
-    }
-
-    zernike_columns!(L, E, V, NORM, s, x, y, out);
-}
-
-/// The same recurrence with runtime coefficients and rolled loops, for `L > MAX_DEGREE`.
-///
-/// Correct at any degree and considerably slower: the coefficients are divisions rather
-/// than folded constants, and the index arithmetic survives to runtime.
-#[inline(always)]
-fn rolled<E, V, const L: usize, const NORM: u8, const N: usize>(s: V, x: V, y: V, out: &mut [V; N])
-where
-    E: FloatElement,
-    V: FloatVector<Element = E> + CoreMath,
-{
-    let mut u = V::ONE;
-    let mut v = V::ZERO;
-
-    let mut m = 0;
-    while m <= L {
-        emit::<E, V, N, NORM>(out, m, m, V::ONE, u, v);
-
-        if m + 2 <= L {
-            let mf = m as thermite::LargeInt;
-
-            let mut q_prev = V::ONE;
-            let mut q_cur = s.mul_sube(V::splat(E::from_int(mf + 2)), V::splat(E::from_int(mf + 1)));
-
-            emit::<E, V, N, NORM>(out, m + 2, m, q_cur, u, v);
-
-            let mut k = 2;
-            while m + 2 * k <= L {
-                let (a, b, c) = q_coeffs::<E>(k as thermite::LargeInt, mf);
-
-                let q_next = s
-                    .mul_adde(V::splat(a), V::splat(b))
-                    .mul_sube(q_cur, V::splat(c) * q_prev);
-
-                emit::<E, V, N, NORM>(out, m + 2 * k, m, q_next, u, v);
-
-                q_prev = q_cur;
-                q_cur = q_next;
-
-                k += 1;
-            }
-        }
-
-        if m < L {
-            let u_next = x.difference_of_products(u, y, v);
-            let v_next = x.sum_of_products(v, y, u);
-            u = u_next;
-            v = v_next;
-        }
-
-        m += 1;
-    }
-}
-
 /// [`zernike_basis_impl`] plus the Cartesian gradient of every mode.
 ///
 /// `out` receives the values exactly as [`zernike_basis_impl`] produces them, and
 /// `ddx`/`ddy` receive `$\partial Z_n^m/\partial\{x,y\}$` at the same point.
 ///
 /// This is what a Shack-Hartmann reconstruction integrates against: the sensor measures
-/// wavefront *slopes*, so the fit matrix is built from the gradient basis rather than the
+/// wavefront _slopes_, so the fit matrix is built from the gradient basis rather than the
 /// value basis. Prefer it over seeding a `Dual<V, 2>` and calling the value form, which
 /// carries two derivative components through every operation of the whole ladder, where
 /// this shares the `Q` recurrence between the value and both gradients and differentiates

@@ -6,27 +6,27 @@
 //! whole family obeys, so this arm needs **no continued fraction, no `$\Gamma$`, and no
 //! series**: one `sin_cos` (or one `exp_m1`), one `sqrt`, and a bounded walk.
 //!
-//! This is the spherical Bessel family wearing different clothes:
+//! This is the spherical Bessel family up to an order-independent factor:
 //! `$j_n(x) = \sqrt{\pi/2x}\,J_{n+1/2}(x)$` and `$y_n(x) = \sqrt{\pi/2x}\,Y_{n+1/2}(x)$`.
 //!
-//! # Boost does not do this, and that is not an oversight to copy
+//! # Boost does not do this
 //!
 //! Boost special-cases `$\nu = 1/2$` for `cyl_bessel_i` only. Its
 //! `cyl_bessel_j` runs the full Steed machinery at every half-integer order, and its spherical
 //! functions are thin wrappers that call straight back into it. So the
-//! elementary route below is _not_ a port. It is the identity Boost declines to exploit,
-//! presumably because a scalar library gains little from it. Under SIMD it is the difference
-//! between two continued fractions and a `sin_cos`.
+//! elementary route below is _not_ a port. Boost does not use the identity, presumably
+//! because a scalar library gains little from it. Under SIMD it replaces two continued
+//! fractions with a `sin_cos`.
 //!
-//! What Boost's caution _is_ about is real: **the unstable recurrence direction is still
-//! unstable at half-integer order.** `$J$` and `$I$` are the minimal solutions and `$Y$` and
-//! `$K$` the dominant ones, exactly as at whole order, so the two arms here reuse the two
-//! shapes the integer-order kernels measured, see
+//! One concern does carry over: **the unstable recurrence direction is still unstable at
+//! half-integer order.** `$J$` and `$I$` are the minimal solutions and `$Y$` and `$K$` the
+//! dominant ones, as at whole order, so the two arms here reuse the two shapes the
+//! integer-order kernels measured, see
 //! [`super::jy::bessel_jn_pair_impl`] and [`super::ik::bessel_in_pair_impl`].
 //!
 //! # Domain
 //!
-//! `$x > 0$`. At half-integer order these functions carry a `$\sqrt{x}$` and are genuinely
+//! `$x > 0$`. At half-integer order these functions carry a `$\sqrt{x}$` and are
 //! complex for negative `$x$`, so unlike the integer-order entry points there is no sign to
 //! fold. The caller gets a NaN out of the `sqrt`.
 
@@ -153,8 +153,8 @@ where
         // `J_{1/2}` vanishes at every multiple of pi and `J_{-1/2}` at every odd multiple of
         // pi/2, and they share no zero, so normalising by whichever is larger is always safe.
         // Seeding from `J_{-1/2}` multiplies by `r_{1/2} = J_{1/2}/J_{-1/2}`, which cancels
-        // the small value rather than dividing by it. Same trap, same fix, as the integer
-        // kernel's `J_0`/`J_1` choice.
+        // the small value rather than dividing by it. The integer kernel's `J_0`/`J_1` choice
+        // handles the same problem the same way.
         let use_lo = j_lo.abs().cmp_ge(j_hi.abs());
         let base = use_lo.select(j_lo * r_half, j_hi);
 
@@ -162,7 +162,7 @@ where
         // At `a = 1/2` there is no order below `1/2` on this grid except the seed itself, and
         // `prod_prev` is then the empty product, so this is `base`, which is `J_{1/2}` and not
         // `J_{-1/2}`. The `m = 0` case is therefore the caller's to handle, and both callers
-        // do: it is exactly where the derivative identity folds back onto a seed.
+        // do: it is where the derivative identity reduces to a seed.
         j_prev = use_fwd.select(j_prev, base * prod_prev);
     }
 
@@ -186,9 +186,9 @@ where
 /// J_{-(m+1/2)} = (-1)^{m+1}\,Y_{m+1/2}, \qquad Y_{-(m+1/2)} = (-1)^m\,J_{m+1/2}
 /// ```
 ///
-/// No trigonometry is evaluated for it, and no cancellation is possible in it, which is the
-/// second reason this order class is worth its own kernel, since the general path pays a
-/// `sincos_pi` and a pair of products to reach the same answer less exactly.
+/// No trigonometry is evaluated for it and no cancellation can occur. This is the second
+/// reason this order class has its own kernel: the general path pays a `sincos_pi` and a pair
+/// of products to reach the same answer less exactly.
 #[inline(always)]
 pub fn bessel_jy_half<P, E, V>(nu: V, x: V) -> (V, V)
 where
@@ -199,13 +199,12 @@ where
     let a = nu.abs();
     let m = a - V::HALF;
 
-    // sqrt(2/(pi x)), the envelope every order here rides on.
+    // sqrt(2/(pi x)), the amplitude envelope shared by every order here.
     let amp = (V::FRAC_2_PI / x).sqrt();
     let (sin_x, cos_x) = x.sin_cos_p::<P>();
 
-    // The four seeds. `J_{-1/2}` and `Y_{-1/2}` are not extra work. They are the second
-    // element each recurrence needs, and they cost a negation apiece from the pair already
-    // in hand.
+    // The four seeds. `J_{-1/2}` and `Y_{-1/2}` are the second element each recurrence
+    // needs, and come from the pair already computed at the cost of at most a negation.
     let j_lo = amp * cos_x; // J_{-1/2}
     let j_hi = amp * sin_x; // J_{+1/2}
     let y_lo = j_hi; // Y_{-1/2} =  J_{1/2}
@@ -215,7 +214,7 @@ where
 
     // The origin: `J_a(0) = 0` and `Y_a(0) = -inf` at every positive half-integer order, and
     // the exchange below turns those into the right signed infinities at negative order. The
-    // seeds are `inf * 0` there, so this is a select rather than something that falls out.
+    // seeds are `inf * 0` there, so these limits need an explicit select.
     let zero = x.is_zero();
     let j_a = zero.select(V::ZERO, j_a);
     let y_a = zero.select(V::NEG_INFINITY, y_a);
@@ -286,13 +285,14 @@ where
 
     // ---- I: the asymptotic series at large x, the ratio recurrence below -------------------
     //
-    // The handover is what makes the tiered trip count safe. The recurrence starts at
+    // The handover keeps the tiered trip count safe. The recurrence starts at
     // `a + 24 + c*x` with `c` the tier's coefficient (0.35 at `Best`, 0.25 at `Average`), so
     // below the top tier its accuracy decays with `x`, and past this threshold nothing calls
     // it. Without the arm, `sph_bessel_i_scaled(n = 2)` measured 14131 ULP at `Average`
-    // against 4.32 at `Best`. Low orders suffer most, since a larger `a` buys its own
-    // headroom. Threshold and series are the integer kernel's own (`asymptotic_series_v`
-    // takes a per-lane order): 0.99 eps for `nu = 1/3` at `x = 40`, where it takes over.
+    // against 4.32 at `Best`. Low orders suffer most, since a larger `a` raises the start
+    // point and with it the margin. Threshold and series are the integer kernel's own
+    // (`asymptotic_series_v` takes a per-lane order): 0.99 eps for `nu = 1/3` at `x = 40`,
+    // where it takes over.
     let thresh = (a * a * V::splat(E::from_ratio(1, 3))).max(V::splat(E::from_int(40)));
     let use_asym = x.cmp_ge(thresh);
 
@@ -300,7 +300,7 @@ where
     let coeff = V::splat(E::from_ratio(cn, cd));
     let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
 
-    // Asymptotic lanes start at zero so they cannot drag the packet's trip count, the same
+    // Asymptotic lanes start at zero so they do not raise the loop's trip count, the same
     // guard `bessel_iv_impl` uses.
     let mut k = (!use_asym).select(x.mul_adde(coeff, a + margin).ceil() + V::HALF, V::ZERO);
     let mut r = V::ZERO;
@@ -361,8 +361,8 @@ where
 /// integer-order entry points use, and the one this kernel works in **internally regardless**,
 /// because the seeds are otherwise unrepresentable: `$\sinh x$` overflows at `$x = 710$` while
 /// `$e^{-x}\sinh x$` is `$1/2$` forever. The unscaled form is the scaled one times an
-/// exponential, and pays that exponential's `$x\,\varepsilon/2$` relative error, which is the
-/// documented reason to prefer the scaled twin on accuracy grounds, not only on range.
+/// exponential, and pays that exponential's `$x\,\varepsilon/2$` relative error, so the scaled
+/// form is preferable for accuracy as well as range.
 ///
 /// # Seeds
 ///
@@ -382,7 +382,7 @@ where
 /// dependence. `$I$` is the minimal one and cannot: its upward recurrence subtracts nearly
 /// equal terms for `$k \ll x$` and loses bits every step whatever the order. So `$I$` takes the
 /// downward **ratio** recurrence `$r_h = 1/(2h/x + r_{h+1})$`, seeded at zero above the wanted
-/// order, exactly as the integer-order `$I$` kernel does and with the same two tier constants.
+/// order, as the integer-order `$I$` kernel does and with the same two tier constants.
 ///
 /// Unlike `$J$` there is no zero to trip over: `$I_{-1/2} = \sqrt{2/\pi x}\cosh x$` is positive
 /// everywhere, so the normalization needs no choice between two seeds.
@@ -396,14 +396,14 @@ where
 /// I_{-(m+1/2)}(x) = I_{m+1/2}(x) + \tfrac{2}{\pi}(-1)^m K_{m+1/2}(x)
 /// ```
 ///
-/// This is a genuine subtraction when `$m$` is odd, and `$I_{-(m+1/2)}$` really does have
+/// This is a subtraction when `$m$` is odd, and `$I_{-(m+1/2)}$` has real
 /// zeros: `$I_{-3/2}$` vanishes near `$x = 1.1997$`, where `$\tanh x = 1/x$`. The contract is
 /// absolute against the larger term, not relative, for the same reason it is for `$J$` at its
 /// zeros. Boost's `bessel_ik` carries the same formula with the same exposure.
 ///
 /// `far_threshold` is where the unscaled form halves its exponential, see
-/// [`unscale_i`](super::ik::unscale_i). It comes from the `BesselI` table so every `$I$`
-/// arm in the crate turns that corner at the same `x`.
+/// `ik::unscale_i`. It comes from the `BesselI` table so every `$I$`
+/// arm in the crate switches at the same `x`.
 #[inline(always)]
 pub fn bessel_ik_half<P, E, V, const SCALED: bool>(nu: V, x: V, far_threshold: E) -> (V, V)
 where
@@ -453,11 +453,12 @@ where
         }
     };
 
-    match const { SCALED } {
-        true => (i_out, k_a),
-        false => (
+    if const { SCALED } {
+        (i_out, k_a)
+    } else {
+        (
             super::ik::unscale_i::<P, E, V>(i_out, x, far_threshold),
             k_a * (-x).exp_p::<P>(),
-        ),
+        )
     }
 }

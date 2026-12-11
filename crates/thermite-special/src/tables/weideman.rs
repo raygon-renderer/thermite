@@ -52,8 +52,7 @@
 /// is what the reference `cef.m` produces after its `flipud`) and
 /// [`poly_rev`](thermite::math::specialized::SpecializedCoreMath::poly_rev). Feeding it
 /// to a constant-term-first evaluator silently produces a different polynomial that
-/// happens to agree at `Z = 1`. That exact confusion has already caused one shipped bug
-/// in this workspace's Lanczos denominator.
+/// happens to agree at `Z = 1`.
 ///
 /// The values come from the recipe in `cef.m`: sample `$e^{-t^2}(L^2 + t^2)$` on the
 /// tangent grid `$t = L\tan(\theta/2)$` at `$4N$` points, take the real FFT, keep and
@@ -92,28 +91,6 @@ pub trait WeidemanTables: Weideman<8> + Weideman<16> + Weideman<24> + Weideman<3
     /// `$|\operatorname{Re} z|$` above which it does not, the correction's own error
     /// growing like `$x^2$` until the direct evaluation is the better of the two.
     const REAL_AXIS_X: Self;
-}
-
-/// The term count for a precision tier, clamped to what `max_n` can deliver.
-///
-/// Each tier is the smallest `N` whose measured error (see the [module docs](self))
-/// clears the next format-relevant threshold.
-pub const fn weideman_n(precision: thermite::math::policy::PrecisionPolicy, max_n: usize) -> usize {
-    use thermite::math::policy::PrecisionPolicy;
-
-    let n = if precision.le(PrecisionPolicy::Worst) {
-        8 // 3.1e-4
-    } else if precision.le(PrecisionPolicy::Medium) {
-        16 // 4.3e-7, the f32 floor
-    } else if precision.le(PrecisionPolicy::Average) {
-        24 // 4.2e-10
-    } else if precision.le(PrecisionPolicy::Best) {
-        32 // 3.1e-13
-    } else {
-        40 // 8.7e-16, the f64 floor
-    };
-
-    if n > max_n { max_n } else { n }
 }
 
 impl Weideman<8> for f64 {
@@ -433,4 +410,26 @@ impl WeidemanTables for f32 {
     const HUGE: Self = 1.0e17;
     const REAL_AXIS_Y: Self = 1.0e-3;
     const REAL_AXIS_X: Self = 1.0e2;
+}
+/// The term count for a precision tier, clamped to what `max_n` can deliver.
+///
+/// Each tier below `Best` is the smallest `N` whose measured error (see the
+/// [module docs](self)) clears the next format-relevant threshold. `Best` takes the
+/// floor of the format, as it does for every other function: `N = 32` there measures
+/// **138 ulp at `erfcx(0)`** against 3 ulp for `N = 40` (`tests/erfcx.rs`). Its 3.1e-13
+/// is fourteen hundred ulps of binary64, which is not a `Best`. Eight more fused multiply-adds buy the difference.
+pub const fn weideman_n(precision: thermite::math::policy::PrecisionPolicy, max_n: usize) -> usize {
+    use thermite::math::policy::PrecisionPolicy;
+
+    let n = if precision.le(PrecisionPolicy::Worst) {
+        8 // 3.1e-4
+    } else if precision.le(PrecisionPolicy::Medium) {
+        16 // 4.3e-7, the f32 floor
+    } else if precision.le(PrecisionPolicy::Average) {
+        24 // 4.2e-10
+    } else {
+        40 // 8.7e-16, the f64 floor; 32 (3.1e-13) is not enough for `Best`
+    };
+
+    if n > max_n { max_n } else { n }
 }

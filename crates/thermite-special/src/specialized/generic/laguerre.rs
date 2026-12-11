@@ -35,7 +35,7 @@ where
 /// `(k+1)(k+alpha+1)` leaves 2^53 for large `alpha` while the two factors separately never
 /// do.
 ///
-/// The `sqrt` and divide are taken on the *splat*, not in `E`: `FloatElement::sqrt` is
+/// The `sqrt` and divide are taken on the _splat_, not in `E`: `FloatElement::sqrt` is
 /// `libm`'s legacy-encoded `sqrtsd` under `no_std`, and one of those inside an AVX body
 /// costs an SSE/AVX transition each way, measured at 30x on the whole function with a
 /// runtime weight (at a literal one LLVM hoists the pure asm out of the loop and hides
@@ -82,8 +82,8 @@ where
 /// `1/sqrt(alpha!)` is a scalar factorial loop, one `sqrt` and one divide of a splat
 /// (a literal at a compile-time weight), and `x^{alpha/2}` is `powi` by squaring at a
 /// uniform exponent, `log2(alpha/2)` vector multiplies, plus one vector `sqrt` when
-/// `alpha` is odd. That replaces a vector `ln`, `lgamma` and `exp`, and is *more*
-/// accurate, not less: `lgamma(alpha+1)` is `O(alpha ln alpha)` and its half-ulp
+/// `alpha` is odd. That replaces a vector `ln`, `lgamma` and `exp`, and is _more_
+/// accurate: `lgamma(alpha+1)` is `O(alpha ln alpha)` and its half-ulp
 /// absolute error becomes that many ulp of relative error once exponentiated, whereas
 /// the product's error is a handful of roundings.
 ///
@@ -93,7 +93,7 @@ where
 /// yet underflowed to zero (`x` under about 2980 / 416), so a finite `f` never meets an
 /// infinite power: `2980^88` and `416^14` fit, giving `alpha <= 170` and `alpha <= 29`.
 /// Past those `x` the true `l_0` is zero to the last denormal and `f` is exactly `0`,
-/// so the one place the power *can* overflow is masked to `0` rather than `inf * 0`.
+/// so the one place the power _can_ overflow is masked to `0` rather than `inf * 0`.
 ///
 /// `x = 0` needs no patch here: `0^h = 0` and `sqrt 0 = 0` give the `l_0(0) = 0` limit
 /// for `alpha > 0` directly (`alpha = 0` never reaches this function).
@@ -123,7 +123,7 @@ where
     // so scale the power down before the seed's own decay is applied.
     let g = (p * c) * f;
 
-    // A zero f is the one place p may be inf (see above); the limit there is 0.
+    // A zero f is the one place p may be inf (see above). The limit there is 0.
     f.is_zero().select(V::ZERO, g)
 }
 
@@ -138,13 +138,13 @@ where
 /// `l_n^{(\alpha)}` sits near `4n`).
 ///
 /// `g` carries the whole parameter dependence `x^{alpha/2} / sqrt(Gamma(alpha+1))`, and
-/// how it is formed decides both range and accuracy. Not as that literal product: near the
-/// peak the two factors are enormous and tiny and cancel to `$O(1)$`, but separately
+/// how it is formed sets both range and accuracy. The literal product fails: near the peak
+/// the two factors are enormous and tiny and cancel to `$O(1)$`, but separately
 /// `x^{alpha/2}` overflows binary64 near `alpha = 250` while `1/sqrt(Gamma(alpha+1))`
-/// underflows near `alpha = 320`, and their overlap is `inf * 0 = NaN`. And not as the
-/// exponential of the combined log `alpha/2 ln x - lgamma(alpha+1)/2 - x/4` either, which
-/// keeps range but turns `lgamma`'s half-ulp *absolute* error, `O(alpha ln alpha)` in size,
-/// into that many ulp of relative error. Instead, by weight:
+/// underflows near `alpha = 320`, and their overlap is `inf * 0 = NaN`. The exponential of
+/// the combined log `alpha/2 ln x - lgamma(alpha+1)/2 - x/4` keeps range but turns
+/// `lgamma`'s half-ulp _absolute_ error, `O(alpha ln alpha)` in size, into that many ulp of
+/// relative error. So `g` is formed by weight:
 ///
 /// - `alpha = 0`, the ordinary Laguerre function and the common case: `g = f` exactly.
 /// - integer `alpha` up to `LAGUERRE_PRODUCT_SEED_CAP`: the direct product with an exact
@@ -154,7 +154,7 @@ where
 ///   exact product. No `lgamma` anywhere, and no `ln` at all near the peak.
 ///
 /// The Gamma is unavoidable in general: `alpha` is a free parameter of the family and
-/// `Gamma(alpha+1)` is literally the `n = 0` normalization, which is why the Hermite seed
+/// `Gamma(alpha+1)` is the `n = 0` normalization, which is why the Hermite seed
 /// needs no such call (its `n = 0` constant is the parameter-free `pi^{-1/4}`).
 #[inline(always)]
 fn seed<P, E, V, const INT_ALPHA: bool>(x: V, alpha: V, alpha_int: i32) -> (V, V)
@@ -179,7 +179,7 @@ where
             return (f, product_seed::<P, E, V>(x, f, alpha_int));
         }
     } else {
-        // The vector form has to reduce a mask, which stays a *runtime* branch even at
+        // The vector form has to reduce a mask, which stays a _runtime_ branch even at
         // a visible-constant zero: on AVX2 the compare is `_mm256_cmp_pd`, which LLVM does
         // not constant fold, so the general path remains compiled behind it.
         if const { !P::POLICY.avoid_branching } && alpha.is_zero().all() {
@@ -215,7 +215,7 @@ where
 /// branch-specific, and both are skipped when no lane needs them.
 ///
 /// `base` is `+x/4` on `alpha >= 9` lanes (their `rest` already contains `-x`) and `-x/4`
-/// on shifted lanes (their `rest` leaves `-x` out, see `pmf_parts`); either way it is the one
+/// on shifted lanes (their `rest` leaves `-x` out, see `pmf_parts`). Either way it is the one
 /// large term, and [`poisson::exp_two_sum`] keeps its rounding out of the result, since the
 /// exponent is up to ~700 and half an ulp of that is hundreds of ulp after the `exp`.
 ///
@@ -236,11 +236,11 @@ where
 
     let x4 = x * quarter;
     // The seed is the square root of the mass, so both exponent words are halved (exact).
-    // Dropping the second word graded ~6 ulp against 0.55 on the `alpha = 0` lanes that
-    // skip the seed, which is how the shared `pmf_parts` defect was found.
+    // Dropping the second word grades ~6 ulp against 0.55 on the `alpha = 0` lanes that
+    // skip the seed.
     let g = poisson::exp_sum::<P, E, V>(x4.neg_c(!large), rest * V::HALF, rest_lo * V::HALF);
     let g = g * (n * V::splat(E::TAU)).sqrt().inverse_sqrt_p::<P>();
-    // sqrt(prod) is 1 wherever no lane was shifted, and a sqrt is not free.
+    // sqrt(prod) is 1 wherever no lane was shifted, so the sqrt is skipped there.
     let g = if const { ALL_LARGE } || (const { !P::POLICY.avoid_branching } && large.all()) {
         g
     } else {
@@ -266,8 +266,8 @@ where
 ///
 /// which keeps every intermediate `O(1)`. The `s_k` depend only on `k` and the weight, not
 /// on the running values, so they sit beside the recurrence rather than on its critical
-/// path. Under `INT_ALPHA` they are scalars and fold to literals at a compile-time weight;
-/// otherwise each step carries a vector `sqrt` and reciprocal. See [`seed`] for the range.
+/// path. Under `INT_ALPHA` they are scalars and fold to literals at a compile-time weight.
+/// Otherwise each step carries a vector `sqrt` and reciprocal. See `seed` for the range.
 #[inline(always)]
 pub fn laguerre_function_n<P, E, V, const N: usize, const INT_ALPHA: bool>(x: V, alpha: V, alpha_int: i32) -> V
 where
@@ -352,13 +352,13 @@ where
 
 /// Runtime-length form of [`laguerre_function_series`].
 ///
-/// A genuine port of the recurrence rather than a fold over the const kernel: a series
+/// A separate implementation of the recurrence rather than a fold over the const kernel: a series
 /// carries `k`-dependent state and does not partition the way the slice reductions in
 /// `thermite` do. Both forms must be edited together.
 ///
 /// Same pre-scaling, same seed, same backward `s_k` order. Read
 /// [`laguerre_function_series`] for the reasoning. `INT_ALPHA` still selects the
-/// integer-weight path, but the weights are no longer folded literals at any `alpha`,
+/// integer-weight path, but the weights are not folded literals at any `alpha`,
 /// since `k` is not a constant, so the per-step `sqrt` is paid in full here.
 ///
 /// The empty series is `0`, where the const form refuses to compile.
@@ -460,7 +460,7 @@ where
         let (_, d_k1) = step_scale::<P, E, V, INT_ALPHA>(k + 1, alpha, alpha_int);
 
         // alpha_k = (2k + alpha + 1 - x) / s_k and beta_{k+1} = -s_k / s_{k+1}, both off
-        // the chain. beta is a genuine runtime value, so its sign is taken by the FMA form.
+        // the chain. beta is a runtime value, so its sign is taken by the FMA form.
         let alpha_k = (two_k_a1::<E, V, INT_ALPHA>(k, a1, alpha_int) - x) * d_k;
         let ratio_k1 = s_k * d_k1;
 
@@ -469,7 +469,8 @@ where
         y1 = yk;
     }
 
-    // S = g0 * (alpha_0 y_1 + (f c_0 + beta_1 y_2)); s_0 = sqrt(alpha+1), s_1 = sqrt(2(alpha+2)).
+    // S = g0 * (alpha_0 y_1 + (f c_0 + beta_1 y_2)),
+    // with s_0 = sqrt(alpha+1) and s_1 = sqrt(2(alpha+2)).
     let (s0, d0) = step_scale::<P, E, V, INT_ALPHA>(0, alpha, alpha_int);
     let (_, d1) = step_scale::<P, E, V, INT_ALPHA>(1, alpha, alpha_int);
     let alpha_0 = (a1 - x) * d0;

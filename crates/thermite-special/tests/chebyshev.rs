@@ -25,6 +25,9 @@ use thermite::math::policy::policies::{Performance, Precision};
 use thermite::prelude::*;
 use thermite_special::SpecialMathWithPolicy;
 
+include!("common/wide.rs");
+include!("common/lanes.rs");
+
 type D = Vector<f64>;
 type FV = Vector<f32>;
 
@@ -286,19 +289,17 @@ fn precision_policy_bounds_the_endpoint_error_more_tightly() {
 fn lanes_carrying_different_arguments_stay_independent() {
     // Everything above runs one lane. The coefficient array is scalar but x is not, so a
     // kernel that reduced across lanes anywhere in the recurrence would pass all of it.
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
     let c = decay::<N>();
     // Deliberately straddling zero, which is where the branchless Reinsch sign selection
     // has to disagree between lanes: a scalar `if x >= 0` would give the wrong answer for
-    // half of these.
-    let xs = [-0.99999, -0.25, 0.25, 0.99999];
+    // half of these. Lane `i` takes case `i % 4`.
+    let cases = [-0.99999, -0.25, 0.25, 0.99999];
 
-    let got_fast = D4::new(xs).chebyshev_n_p::<Performance, 1, N>(&c);
-    let got_best = D4::new(xs).chebyshev_n_p::<Precision, 1, N>(&c);
+    let got_fast = spread::<W>(&cases).chebyshev_n_p::<Performance, 1, N>(&c);
+    let got_best = spread::<W>(&cases).chebyshev_n_p::<Precision, 1, N>(&c);
 
-    for (lane, &x) in xs.iter().enumerate() {
+    for lane in 0..W::LANES {
+        let x = cases[lane % 4];
         let want = reference(1, &c, x);
         assert!(
             rel_err(got_fast.as_slice()[lane], want) <= 1e-14,
@@ -323,9 +324,6 @@ fn both_endpoint_forms_are_exercised_within_one_vector() {
     // The sharper version of the test above: adversarial coefficients, and every lane
     // pinned right up against an endpoint, alternating sides. If the sign selection were
     // ever hoisted out of the lanes this would fail on half of them.
-    use thermite::backend::scalar::Scalar;
-    type D4 = thermite::simd::f64x4<Scalar>;
-
     let mut c = [0.0; N];
     for (k, slot) in c.iter_mut().enumerate() {
         *slot = if k % 2 == 0 { 1.0 } else { -1.0 };
@@ -333,10 +331,12 @@ fn both_endpoint_forms_are_exercised_within_one_vector() {
 
     for j in 1..=30 {
         let e = 2f64.powi(-j);
-        let xs = [1.0 - e, -1.0 + e, -(1.0 - e), 1.0 - e * 0.5];
-        let got = D4::new(xs).chebyshev_n_p::<Precision, 1, N>(&c);
+        // Lane `i` takes case `i % 4`.
+        let cases = [1.0 - e, -1.0 + e, -(1.0 - e), 1.0 - e * 0.5];
+        let got = spread::<W>(&cases).chebyshev_n_p::<Precision, 1, N>(&c);
 
-        for (lane, &x) in xs.iter().enumerate() {
+        for lane in 0..W::LANES {
+            let x = cases[lane % 4];
             let want = reference(1, &c, x);
             let bound = f64::EPSILON * condition(1, &c, x) * 64.0;
             assert!(

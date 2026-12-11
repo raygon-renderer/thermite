@@ -24,13 +24,13 @@
 //! ```
 //!
 //! The usual alternative is a table of minimax rationals over five or six intervals in `s`
-//! (this is what Boost does, in about a thousand lines). That is excellent scalar code and the
-//! wrong shape for a vector unit, where selecting a coefficient _table_ per lane means either a
+//! (this is what Boost does, in about a thousand lines). That suits scalar code but not a
+//! vector unit, where selecting a coefficient _table_ per lane means either a
 //! gather or evaluating every interval and discarding all but one. Euler-Maclaurin is one
 //! straight-line expression for the whole positive axis instead.
 //!
-//! Borwein's accelerated eta series was the other candidate, and is the more famous one because
-//! it converges in the critical strip and over the complex plane. Measured, it needs **22 terms
+//! Borwein's accelerated eta series was the other candidate, and is better known because it
+//! converges in the critical strip and over the complex plane. Measured, it needs **22 terms
 //! to match this at 10**, more than twice the transcendental calls for the same answer, so it
 //! lost on cost. If complex `s` is ever wanted, it becomes interesting again.
 //!
@@ -45,7 +45,8 @@
 //! (4.89e-16 against 4.41e-16).
 //!
 //! The count is `$\pi(N)$`, the prime-counting function, not `N`, so raising `N` to tighten
-//! the critical strip is cheaper than it looks: `N = 16` costs six, `N = 20` costs eight.
+//! the critical strip costs less than the term count suggests: `N = 16` costs six, `N = 20`
+//! costs eight.
 //!
 //! The correction sum needs **no transcendentals at all**. `$N^{-(s+2k-1)}$` is `$N^{-s}$` times
 //! a constant, and `$(s)_{2k-1}/(2k)!$` advances by a two-factor recurrence whose denominator is
@@ -56,8 +57,8 @@
 //!
 //! Against mpmath at 40 digits, worst relative error with `N = 10` and 8 correction terms:
 //! 4.4e-16 for `s` in `[1.5, 5]`, 4.3e-16 for `[5, 40]`, 2.3e-15 through the critical strip
-//! `[0.1, 0.9]`, and 4.6e-16 approaching the pole. The strip is the weak region, and `N` is the
-//! lever if it ever matters.
+//! `[0.1, 0.9]`, and 4.6e-16 approaching the pole. The strip is the weak region, and raising
+//! `N` is the way to improve it if needed.
 //!
 //! Negative `s` is **not** reachable by adding terms. The expansion is asymptotic, and its
 //! error there gets _worse_ with larger `N` (measured 3.7e-9 at `N = 10`, 5.4e-8 at `N = 16`).
@@ -79,24 +80,11 @@ use crate::specialized::SpecializedSpecialMath;
 use crate::tables::bernoulli::BernoulliNumbers;
 
 /// The truncation point of the direct sum. Ten is the knee: eight direct terms and six
-/// correction terms leave 2.4e-14, ten and eight reach 4.4e-16, and more of either buys nothing
-/// (12 and 8 measured 2.7e-16). Because the terms factor over the primes, the transcendental
+/// correction terms leave 2.4e-14, ten and eight reach 4.4e-16, and more of either gains
+/// little (12 and 8 measured 2.7e-16). Because the terms factor over the primes, the transcendental
 /// cost is `pi(10) = 4` rather than 9.
 #[allow(dead_code)] // named in the docs as the truncation point; the value is inlined below
 pub const N: usize = 10;
-
-/// Correction terms by precision tier. The dropped term bounds the error directly, and the
-/// series is convergent-then-asymptotic in this range, so the tiers are: 8 terms is 4.4e-16, 4
-/// is around 1e-11, and 2 is around 1e-7, which straddles f32's floor, where the whole tail is
-/// nearly free anyway.
-#[inline(always)]
-pub const fn bernoulli_terms(precision: PrecisionPolicy) -> usize {
-    match precision {
-        PrecisionPolicy::Worst => 2,
-        PrecisionPolicy::Medium => 4,
-        _ => 8,
-    }
-}
 
 /// Per-element constants: the base-2 logarithms of the primes under `N`. `log2(pi)` for
 /// the functional equation comes from `FloatConsts`. Declared for `f32`/`f64`. Add more as needed.
@@ -121,6 +109,19 @@ impl ZetaConsts for f64 {
     const LOG2_7: f64 = 2.807354922057604;
 }
 
+/// Correction terms by precision tier. The dropped term bounds the error directly, and the
+/// series is convergent-then-asymptotic in this range, so the tiers are: 8 terms is 4.4e-16, 4
+/// is around 1e-11, and 2 is around 1e-7, which straddles f32's floor, where the whole tail is
+/// nearly free anyway.
+#[inline(always)]
+pub const fn bernoulli_terms(precision: PrecisionPolicy) -> usize {
+    match precision {
+        PrecisionPolicy::Worst => 2,
+        PrecisionPolicy::Medium => 4,
+        _ => 8,
+    }
+}
+
 /// `zeta(s) - 1` by Euler-Maclaurin for `s > 0`, and optionally `zeta'(s)` alongside it. The
 /// leading `n = 1` term is simply never added, which is what makes the complement exact rather
 /// than a cancellation. Since the two functions differ by a constant, one derivative
@@ -131,9 +132,9 @@ impl ZetaConsts for f64 {
 /// (`log n = log2 n * ln 2`, and the composite ones are sums of the prime ones), and the
 /// correction sum's derivative rides the same ladder with a second accumulator.
 ///
-/// That second accumulator is not optional. Dropping the correction sum's own
-/// `d/ds (s)_{2k-1}` term (the tempting simplification, since the correction is already tiny)
-/// was measured at **8.9e-5** relative against **2.4e-15** for the full form. The tail is small
+/// That second accumulator is required. Dropping the correction sum's own
+/// `d/ds (s)_{2k-1}` term (a natural simplification, since the correction is already tiny)
+/// measured **8.9e-5** relative against **2.4e-15** for the full form. The tail is small
 /// but its derivative is not small in the same way.
 #[inline(always)]
 fn zetac_positive<P, E, V, const DERIV: bool>(s: V) -> (V, V)
@@ -154,7 +155,7 @@ where
     let p6 = p2 * p3;
     let p8 = p4 * p2;
     let p9 = p3 * p3;
-    let n_s = p2 * p5; // 10^-s, and the fifth call it saves
+    let n_s = p2 * p5; // 10^-s, which saves a fifth call
 
     // n = 2..9, ordered small-to-large so the accumulation adds like magnitudes together.
     let direct = ((p9 + p8) + (p7 + p6)) + ((p5 + p4) + (p3 + p2));
@@ -198,7 +199,7 @@ where
         }
 
         // u_{k+1} = u_k a(a+1) r_k, so du_{k+1} = [du_k a(a+1) + u_k (2a+1)] r_k. The r_k are
-        // pure constants (every bit of the s-dependence lives in u_1), so nothing else enters.
+        // pure constants (all of the s-dependence is in u_1), so nothing else enters.
         let step = a * (a + V::ONE);
         let r = V::splat(recur[k]);
         if const { DERIV } {

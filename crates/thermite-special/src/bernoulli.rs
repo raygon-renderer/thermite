@@ -2,7 +2,7 @@
 //!
 //! This is the public face of the Bernoulli tables. The raw per-format tables live in
 //! [`tables::bernoulli`](crate::tables::bernoulli) and hold only the even-index numbers
-//! from `$B_2$` up, because those are the ones that need a table; [`BernoulliSequence`]
+//! from `$B_2$` up, because those are the ones that need a table. [`BernoulliSequence`]
 //! puts the head and the zeros back so the whole sequence can be iterated.
 //!
 //! ```
@@ -56,6 +56,22 @@ pub struct BernoulliSequence<V: RealPrimalMath<Element: BernoulliNumbers>> {
     b1: V::Element,
 }
 
+/// Bernoulli numbers for real primal vectors.
+///
+/// Blanket-implemented for every [`RealPrimalMath`] vector whose element carries the
+/// tables, so bringing the trait into scope is all that is needed.
+pub trait BernoulliMath: RealPrimalMath<Element: BernoulliNumbers> + Sized {
+    /// The sequence `$B_0, B_1, B_2, \ldots$` as splatted vectors, zeros included.
+    ///
+    /// `b1` is the value of `$B_1$`, which the tables deliberately do not choose for you.
+    /// See the [module docs](self).
+    #[inline]
+    #[must_use]
+    fn bernoulli_numbers(b1: Self::Element) -> BernoulliSequence<Self> {
+        BernoulliSequence::new(b1)
+    }
+}
+
 impl<V: RealPrimalMath<Element: BernoulliNumbers>> BernoulliSequence<V> {
     /// Starts at `$B_0$`, with `b1` as the value of `$B_1$`.
     #[inline]
@@ -101,21 +117,5 @@ impl<V: RealPrimalMath<Element: BernoulliNumbers>> Iterator for BernoulliSequenc
 impl<V: RealPrimalMath<Element: BernoulliNumbers>> ExactSizeIterator for BernoulliSequence<V> {}
 
 impl<V: RealPrimalMath<Element: BernoulliNumbers>> FusedIterator for BernoulliSequence<V> {}
-
-/// Bernoulli numbers for real primal vectors.
-///
-/// Blanket-implemented for every [`RealPrimalMath`] vector whose element carries the
-/// tables, so bringing the trait into scope is all that is needed.
-pub trait BernoulliMath: RealPrimalMath<Element: BernoulliNumbers> + Sized {
-    /// The sequence `$B_0, B_1, B_2, \ldots$` as splatted vectors, zeros included.
-    ///
-    /// `b1` is the value of `$B_1$`, which the tables deliberately do not choose for you.
-    /// See the [module docs](self).
-    #[inline]
-    #[must_use]
-    fn bernoulli_numbers(b1: Self::Element) -> BernoulliSequence<Self> {
-        BernoulliSequence::new(b1)
-    }
-}
 
 impl<V: RealPrimalMath<Element: BernoulliNumbers>> BernoulliMath for V {}

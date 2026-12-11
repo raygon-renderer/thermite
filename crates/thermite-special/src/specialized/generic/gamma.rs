@@ -13,7 +13,7 @@ use crate::tables::gamma::Lanczos;
 
 /// Shared `tgamma` implementation for all real element types.
 ///
-/// Covers only the `precision >= Average` path; the low-precision shortcut through
+/// Covers only the `precision >= Average` path. The low-precision shortcut through
 /// `lgamma_r` stays at the call site, because on f32 `lgamma_r` has its own
 /// low-precision Pade branch that this module deliberately does not know about.
 ///
@@ -65,7 +65,7 @@ where
 
     if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
         let zf = z.floor();
-        // Capped at int_cap - Γ overflows beyond that, and this bounds the loop.
+        // Capped at int_cap: Γ overflows beyond that, and the cap bounds the loop.
         is_int = zf.cmp_eq(z) & zf.cmp_lt(V::splat(int_cap)) & !is_neg_int & !is_zero;
 
         if thermite::unlikely(is_int.any()) {
@@ -91,8 +91,8 @@ where
 
     let gh = V::splat(l.g) - V::HALF;
 
-    // Uses the leading-term-first (reversed) Lanczos arrays - see `Lanczos`.
-    let lanczos_sum = z.poly_rev_n_p::<P, _>(&l.p_rev) / z.poly_rev_n_p::<P, _>(&l.q_rev);
+    // Uses the leading-term-first (reversed) Lanczos arrays (see `Lanczos`).
+    let lanczos_sum = z.poly_rev_p::<P, _>(&l.p_rev) / z.poly_rev_p::<P, _>(&l.q_rev);
 
     let zgh = z + gh;
     let lzgh = zgh.ln_p::<P>();
@@ -110,26 +110,25 @@ where
         lanczos_sum * (-zgh).exp_p::<P>()
     };
 
-    // ASSOCIATION IS LOAD-BEARING. `h` is the half-exponent power precisely so that
-    // `zgh^(z - 1/2)` never forms as one value, and `h * h` forms it anyway: at
-    // z = 142.75 (f64) that is 10^308.8, an overflow to +inf, and `denom` (~1e-64,
-    // which would have brought it back into range) arrives too late to help. Fold
-    // `denom` in BETWEEN the two halves. Same instruction count as `(h * h) * denom`.
+    // The ASSOCIATION matters. `h` is the half-exponent power so that `zgh^(z - 1/2)`
+    // never forms as one value, but `h * h` forms it anyway: at z = 142.75 (f64) that is
+    // 10^308.8, an overflow to +inf, before `denom` (~1e-64, which would bring it back
+    // into range) is applied. So `denom` is folded in BETWEEN the two halves. Same instruction count as `(h * h) * denom`.
     let hd = h * denom;
     let mut normal_res = very_large.select(hd * h, hd);
 
     if const { P::POLICY.check_overflow } {
         // Past `int_cap` the answer exceeds the format, and the arithmetic above cannot
         // say so on its own: `h` overflows to `inf` while `denom` underflows to 0, and
-        // `inf * 0` is NaN. Measured before this guard: `tgamma(1e30)` and `tgamma(inf)`
-        // returned **NaN**, as did everything above ~300 (f64) and ~100 (f32).
+        // `inf * 0` is NaN. Without this guard `tgamma(1e30)` and `tgamma(inf)` return
+        // **NaN**, as does everything above ~300 (f64) and ~100 (f32).
         //
         // `int_cap` is 172 / 36, the first integer whose factorial overflows, and the
         // true overflow points are 171.624 and 35.040, so this cannot clip a finite
         // result. The interval between is handled by the arithmetic, which reaches `inf`
         // there without help.
         //
-        // Correct for the reflected lanes too, and not by accident: a reflected result is
+        // This is also correct for the reflected lanes: a reflected result is
         // `-pi / res`, so driving `res` to infinity gives -0.0, which is the right
         // saturation for `Gamma` of a large negative non-integer. A NaN input compares
         // false and passes through untouched.
@@ -167,7 +166,7 @@ where
 /// Shared `lgamma_r` implementation (log-gamma with its separate sign) for all real
 /// element types, via the `exp(g)`-scaled Lanczos sum.
 ///
-/// f32 short-circuits to a cheaper Pade approximant below `Average` precision; that
+/// f32 short-circuits to a cheaper Pade approximant below `Average` precision. That
 /// branch lives at the call site and never reaches here.
 #[inline(always)]
 pub fn lgamma_r_impl<P, E, V, const N: usize>(z_in: V, l: &Lanczos<E, N>) -> (V, V)
@@ -179,7 +178,9 @@ where
     let mut z = z_in.flush_denormals_p::<P>();
     let mut signum = V::ONE;
 
-    let reflect = z.is_negative();
+    // Strictly below zero: `-0` must take the `+0` path (lgamma(-0) = +inf), and
+    // the reflection at `-0` would evaluate `inf * 0`.
+    let reflect = z.cmp_lt(V::ZERO);
 
     let mut t = V::ONE;
 
@@ -189,8 +190,11 @@ where
         signum |= reflect.select(pix.signed_zero(), signum);
 
         t = reflect.select(pix.abs(), t);
-        z = z.abs();
     }
+
+    // Unconditional: also turns `-0` into `+0`, whose tiny-argument path below
+    // would otherwise take `1 / -0 = -inf` into the log.
+    z = z.abs();
 
     let b = z - V::HALF;
     let g = V::splat(l.g);
@@ -227,7 +231,7 @@ where
 /// Lanczos sums directly rather than through three `tgamma` calls, so the large
 /// common factors cancel symbolically instead of overflowing.
 ///
-/// Only defined for `a, b > 0`; anything else is NaN under `check_overflow`.
+/// Only defined for `a, b > 0`. Anything else is NaN under `check_overflow`.
 #[inline(always)]
 pub fn beta_impl<P, E, V, const N: usize>(a: V, b: V, l: &Lanczos<E, N>) -> V
 where
@@ -243,12 +247,32 @@ where
         return V::NAN;
     }
 
+    // The Lanczos sum is fitted for z >= 1 and its own error grows below that: with the
+    // 6-term f32 table, `beta_impl` in EXACT arithmetic is 1.4e-5 off (120 f32 ulp) at
+    // a = 0.05, b = 0.016 and 0.0 ulp once both arguments pass 1
+    // (`tests/audit_ulps.rs`). So at `Best` an argument below 1 is shifted
+    // up by one and the recurrence puts the factor back:
+    //   B(a, b) = B(a + 1, b) (a + b) / a,   then   B(a + 1, b) = B(a + 1, b + 1) (a + b + 1) / b.
+    // One division per shifted lane, each a rounding of about an ulp.
+    let (a, b, shift) = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        let sa = a.cmp_lt(V::ONE);
+        let sb = b.cmp_lt(V::ONE);
+        let c0 = a + b;
+        let fa = sa.select(c0 / a, V::ONE);
+        let c1 = c0.add_c(sa, V::ONE);
+        let fb = sb.select(c1 / b, V::ONE);
+        (a.add_c(sa, V::ONE), b.add_c(sb, V::ONE), fa * fb)
+    } else {
+        (a, b, V::ONE)
+    };
+
     let c = a + b;
 
     // if a < b then swap
     let (a, b) = (a.max(b), a.min(b));
 
-    let mut result = a.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
+    let mut result = shift
+        * a.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
         * (b.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
             / c.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q));
 
@@ -257,6 +281,58 @@ where
     let agh = a + gh;
     let bgh = b + gh;
     let cgh = c + gh;
+
+    if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        // The two `powf`s carry their logs to extra precision, but their BASES and the
+        // first EXPONENT are single-rounded here, and a power hands a relative `eps`
+        // on its base back as `|exponent| eps`, 162 ulp in f32 at b = 193
+        // (`tests/audit_ulps.rs`). So each is formed as two words and the power is
+        // corrected to first order: `(B (1 + d))^b = B^b (1 + b d)`, exact enough
+        // because `d` is under an ulp and `b d` well under `sqrt(eps)` on this domain.
+        //
+        // The three sums round too, and those roundings are the biggest term: half an
+        // ulp on `cgh` alone, carried through `q1^e` and `base^b`, was ~70 of the 144 ulp
+        // measured at a = 121, b = 14. So each sum is two words as well, and its low
+        // word enters the base corrections as a relative `lo/sum`.
+        let (_, c_lo) = a.two_sum(b);
+        let (agh, a_lo) = a.two_sum(gh);
+        let (bgh, b_lo) = b.two_sum(gh);
+        let (cgh, t) = c.two_sum(gh);
+        let d_a = a_lo / agh;
+        let d_b = b_lo / bgh;
+        let d_c = (c_lo + t) / cgh;
+
+        // Base of the second power, always as the product of the two quotients (the
+        // `cgh > 1e10` split below exists only to keep `agh * bgh` finite, and two quotients
+        // never overflow):  base = q1 q2 (1 + d_q1 + d_q2 + pl/p).
+        let (q1, r1) = agh.two_quot(cgh);
+        let (q2, r2) = bgh.two_quot(cgh);
+        let (p, pl) = q1.two_prod(q2);
+        let d_q1 = (r1 / agh + d_a) - d_c;
+        let d_q2 = (r2 / bgh + d_b) - d_c;
+        let d_base = (d_q1 + d_q2) + pl / p;
+
+        // Exponent of the first power, `a - 1/2 - b`: two subtractions, each rounding
+        // to `a`'s ulp, and an absolute error `de` there costs `de ln(q1)` relative.
+        let (e_hi, e1) = a.two_diff(V::HALF);
+        let (e_hi, e2) = e_hi.two_diff(b);
+        let d_exp = (e1 + e2) * q1.ln_p::<P>();
+
+        let denom = V::SQRT_E / bgh.sqrt();
+
+        let first = q1.powf_p::<P>(e_hi);
+        let first = (d_q1 * e_hi + d_exp).mul_adde(first, first);
+        let second = p.powf_p::<P>(b);
+        let second = (b * d_base).mul_adde(second, second);
+
+        result *= first * (second * denom);
+
+        if const { P::POLICY.check_overflow } {
+            result = is_valid.select(result, V::NAN);
+        }
+
+        return result;
+    }
 
     let agh_d_cgh = agh / cgh;
     let bgh_d_cgh = bgh / cgh;

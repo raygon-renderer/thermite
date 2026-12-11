@@ -582,3 +582,22 @@ fn a_mixed_packet_agrees_with_its_lanes() {
     lane!(2);
     lane!(3);
 }
+
+/// At a signed zero the parity fold follows the sign bit, so `-0` takes the limit
+/// from the left: `y_0(x) = -cos(x)/x` goes to `+inf` as `x -> 0-` (SciPy's
+/// `spherical_yn(0, -0.0)` tests `x < 0` and returns the right-hand `-inf`), and
+/// the odd `j_1` keeps the sign of its zero. Derived from the closed forms.
+#[test]
+fn signed_zero_takes_the_one_sided_limit() {
+    fn check<W: SpecialMathWithPolicy + GenericVector<Element = f64>>(name: &str) {
+        let y0 = |x: f64| W::splat(x).sph_bessel_n_p::<Precision, Y, 0>().extract::<0>();
+        let j1 = |x: f64| W::splat(x).sph_bessel_n_p::<Precision, J, 1>().extract::<0>();
+
+        assert_eq!(y0(-0.0), f64::INFINITY, "{name}: y0(-0)");
+        assert_eq!(y0(0.0), f64::NEG_INFINITY, "{name}: y0(+0)");
+        assert_eq!(j1(-0.0).to_bits(), (-0.0f64).to_bits(), "{name}: j1(-0) = {}", j1(-0.0));
+        assert_eq!(j1(0.0).to_bits(), 0.0f64.to_bits(), "{name}: j1(+0) = {}", j1(0.0));
+    }
+    check::<V>("scalar");
+    check::<f64x4>("f64x4");
+}

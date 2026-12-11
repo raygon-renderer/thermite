@@ -2,21 +2,21 @@ use thermite::{element::FloatElement, prelude::*};
 
 /// Runtime-length form of [`legendre_series`].
 ///
-/// A genuine port of the recurrence rather than a fold over the const kernel: a series
+/// A separate implementation of the recurrence rather than a fold over the const kernel: a series
 /// carries `k`-dependent state and does not partition the way the slice reductions in
 /// `thermite` do. Both forms must be edited together.
 ///
-/// `chebyshev_series` no longer has a twin like this, its two bodies having been merged
-/// behind an `N = 0` sentinel and an `assert_unchecked`. **This one has not been merged,
-/// and the reason is `a` and `b_next` below.** They are `E::from_ratio` calls, not
+/// `chebyshev_series` serves both forms from one body behind an `N = 0` sentinel and an
+/// `assert_unchecked`. **This one keeps a separate body, and the reason is `a` and `b_next`
+/// below.** They are `E::from_ratio` calls, not
 /// `const fn`s, so they become literals only when LLVM fully unrolls the loop. Chebyshev's
 /// only per-step quantity is `coeffs[k]` and has nothing to lose, while merging here would
-/// put a division per step behind an `assume` that nothing would detect. Wants an asm or
-/// llvm-mca check before anyone tries it.
+/// put a division per step behind an `assume` that nothing would detect. Merging them needs
+/// an asm or llvm-mca check first.
 ///
-/// What the runtime length costs here is more than the lost unrolling: `a_k` and `b_{k+1}`
-/// are no longer compile-time constants, so each step pays a division to form them. If the
-/// degree is known, [`legendre_series`] is meaningfully cheaper, not just tidier.
+/// The runtime length costs more here than the lost unrolling: `a_k` and `b_{k+1}` are not
+/// compile-time constants, so each step pays a division to form them. If the degree is
+/// known, [`legendre_series`] is noticeably cheaper.
 ///
 /// The empty series is `0`, where the const form refuses to compile.
 #[inline(always)]
@@ -75,7 +75,7 @@ where
 ///
 /// Both ratios depend only on `k`, which is a compile-time constant at every step of the
 /// unrolled loop, so they fold to literals. The per-step critical path is the one FMA
-/// that carries `y_{k+1}`, exactly as in the Chebyshev kernel. Unlike that kernel there is
+/// that carries `y_{k+1}`, as in the Chebyshev kernel. Unlike that kernel there is
 /// no endpoint-cancellation variant here: `P_n(1) = 1` for every `n` makes the same
 /// degeneracy exist at `$x = \pm 1$`, but its Reinsch-style rewrite has not been derived
 /// or measured, so this is plain Clenshaw at every policy, which is why, unlike its
