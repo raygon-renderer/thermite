@@ -75,10 +75,12 @@ jobs:
       - name: Generate C Header
         run: cbindgen -q --config crates/thermite-ffi/cbindgen.toml --crate thermite-ffi --output thermite.h
 
+      # `-Znext-solver=no`: thermite does not type-check under the next trait
+      # solver yet (see next_solver_canary.yml, which reports when it does).
       - name: Build the shared library
         run: cargo build --profile release-ffi -p thermite-ffi --target ${{ matrix.target }}
         env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
+          RUSTFLAGS: ${{ matrix.rustflags }} -Znext-solver=no
 
       # The library is `no_std` and touches no C runtime, which is only worth
       # claiming if it stays true. A stray `copy_nonoverlapping` is enough to pull

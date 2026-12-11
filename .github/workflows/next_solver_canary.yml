@@ -1,0 +1,46 @@
+name: Next-solver canary
+
+# Thermite does not type-check under rustc's next trait solver, which nightly
+# turned on by default in December 2026 ("type annotations needed" on the
+# `simd_grid!` slot bounds and the blanket `Simd*` impls). The nightly jobs in
+# ci.yml, rustdoc.yml and ffi_artifacts.yaml therefore pass `-Znext-solver=no`.
+#
+# This job checks thermite on the latest nightly WITHOUT that flag, once a week.
+# It stays green while the solver still rejects thermite, and FAILS once it is
+# accepted, so the failure email is the signal to drop the flag everywhere.
+# A failure for any other reason is reported as the canary itself breaking.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays, 06:00 UTC
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  canary:
+    name: thermite under the next trait solver
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Check thermite
+        run: |
+          rustc --version
+          if cargo check -p thermite 2> check.log; then
+            echo "::error::The next trait solver now accepts thermite. Remove -Znext-solver=no from ci.yml, rustdoc.yml and ffi_artifacts.yaml."
+            exit 1
+          fi
+          if grep -qE '^error\[E028[234]\]' check.log; then
+            echo "Still rejected by the next trait solver (expected):"
+            grep -cE '^error\[E028[234]\]' check.log
+            exit 0
+          fi
+          cat check.log
+          echo "::error::thermite failed for a reason other than the known next-solver errors. The canary needs a look."
+          exit 1

@@ -161,10 +161,13 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
+      # `-Znext-solver=no`: thermite does not type-check under the next trait
+      # solver yet (see next_solver_canary.yml, which reports when it does).
       - name: Check thermite-ffi
         run: cargo check --profile release-ffi -p thermite-ffi
         env:
           RUSTUP_TOOLCHAIN: nightly
+          RUSTFLAGS: "-Znext-solver=no"
 
   # Skipped wholesale under `[skip tests]` - measuring coverage means running the
   # suite. The badge keeps whatever value the last measured commit published.

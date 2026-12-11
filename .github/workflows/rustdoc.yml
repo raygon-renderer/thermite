@@ -15,7 +15,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTDOCFLAGS: "--cfg docsrs"
+  # `-Znext-solver=no`: thermite does not type-check under the next trait solver
+  # yet (see next_solver_canary.yml, which reports when it does).
+  RUSTFLAGS: "-Znext-solver=no"
+  RUSTDOCFLAGS: "--cfg docsrs -Znext-solver=no"
 
 jobs:
   build:
