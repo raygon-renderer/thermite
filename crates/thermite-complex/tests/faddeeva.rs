@@ -336,8 +336,8 @@ fn real_axis_correction_recovers_the_real_part() {
         let (e_good, e_ctrl) = ((good - want).abs() / want.abs(), (ctrl - want).abs() / want.abs());
 
         // The bound is the tier's, not the correction's: the seed's imaginary part comes
-        // from the same N-term evaluation, so `Best` (N=32) lands at ~1e-9 in the worst
-        // case here while `Reference` (N=40) reaches 2e-10.
+        // from the same N-term evaluation. `Best` and `Reference` both take N = 40 and
+        // reach ~2e-10 here, and the N = 32 rung lands near 1e-9.
         assert!(e_good < 1e-8, "Re w({x} + {y}i) = {good}, want {want}, rel {e_good:e}");
         assert!(
             (parts(c(x, y).faddeeva_w_p::<Reference>()).0 - want).abs() / want.abs() < 1e-9,
@@ -380,10 +380,16 @@ fn correction_is_continuous_across_its_gate() {
     // The x bound is deliberate rather than incidental: past it the correction's own
     // error (which grows like x^2) overtakes the direct evaluation's, so `Re w` at
     // x = 1000 is expected to be the *uncorrected* value.
+    //
+    // Uncorrected, the evaluation's normwise error `eps` lands on `Re w` as about
+    // `eps * x / y`, which at (1000, 1e-8) is `1e11 * eps`: 1e-4 at the N = 40 floor,
+    // 4e-7 measured. Corrected, the previous test holds it under 1e-8 just inside the
+    // gate. So 1e-8 is the line between the two states. A 1e-6 line fits the N = 32 rung
+    // and does not separate them at N = 40.
     let at_bound = parts(c(1000.0, 1e-8).faddeeva_w_p::<Precision>()).0;
     let want = 5.6419042983424735e-15;
     assert!(
-        (at_bound - want).abs() / want > 1e-6,
+        (at_bound - want).abs() / want > 1e-8,
         "x = REAL_AXIS_X should fall outside the gate, but Re w looks corrected: {at_bound}"
     );
 }
@@ -475,7 +481,11 @@ fn f32_clamps_to_its_own_ladder() {
         // the near-real-axis box, though, because the correction is gated at `Best`, so inside
         // it the two policies deliberately run different code.
         if y.abs() >= 1e-3 || x.abs() >= 1e2 {
-            assert_eq!(parts32(f(x as f32, y as f32).faddeeva_w_p::<Performance>()), (re, im));
+            assert_eq!(
+                parts32(f(x as f32, y as f32).faddeeva_w_p::<Performance>()),
+                (re, im),
+                "f32 w({x} + {y}i): Performance vs Precision"
+            );
         }
     }
 }

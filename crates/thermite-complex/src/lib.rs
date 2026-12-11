@@ -4,7 +4,7 @@
 
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign};
 
-use thermite::tribool::{self, Tribool};
+use thermite::tribool::Tribool;
 use thermite::vector::ops::{MulAddAssignExt, MulAddExt, Square};
 
 pub mod math;
@@ -19,9 +19,8 @@ pub use crate::vector::RealFloatVector;
 /// use thermite_complex::prelude::*;
 /// ```
 ///
-/// [`Complex`] itself lives at the crate root, being the type this crate is about;
-/// the traits are spread across [`math`] and its submodules, and that layout is an
-/// implementation detail. Import from here.
+/// [`Complex`] itself lives at the crate root. The traits are spread across [`math`]
+/// and its submodules, and that layout is an implementation detail. Import from here.
 pub mod prelude {
     pub use crate::RealFloatVector;
     pub use crate::math::specialized::{ComplexVector, SpecializedComplexMath};
@@ -30,6 +29,94 @@ pub mod prelude {
 
     #[cfg(feature = "special")]
     pub use crate::math::special::{ComplexSpecialMath, ComplexSpecialMathWithPolicy, SpecializedComplexSpecialMath};
+}
+
+// --- Float constants (real-valued) ---
+
+macro_rules! impl_float_consts {
+    ($($name:ident),* $(,)?) => {
+        impl<V: RealValue + thermite::math::FloatConsts> thermite::math::FloatConsts for Complex<V> {
+            $(const $name: Self = Self::real(<V as thermite::math::FloatConsts>::$name);)*
+        }
+    };
+}
+
+/// A complex number `re + im*i`.
+///
+/// The derived [`PartialOrd`] is lexicographic on `(re, im)`, matching
+/// [`PartialOrdVector`](thermite::prelude::PartialOrdVector). The [crate docs](crate)
+/// cover the rest of the ordering/sign/rounding semantics.
+#[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd, thermite::ComponentVector)]
+#[repr(C)]
+pub struct Complex<V> {
+    /// The real part.
+    pub re: V,
+    /// The imaginary part.
+    pub im: V,
+}
+
+/// `|z|` without overflow or underflow in the squares, and NaN only from a NaN part.
+#[inline(always)]
+fn error_modulus<V: thermite::prelude::FloatVector>(re: V, im: V) -> V {
+    use thermite::prelude::GenericMask as _;
+    let (a, b) = (re.abs(), im.abs());
+    let (hi, lo) = (a.max(b), a.min(b));
+    let r = lo / hi;
+    let m = hi * r.mul_add(r, V::ONE).sqrt();
+    // 0/0 at the origin, inf/inf at an infinite pair.
+    let m = hi.cmp_eq(V::ZERO).select(V::ZERO, m);
+    let m = hi.is_infinite().select(hi, m);
+    (re.is_nan() | im.is_nan()).select(V::NAN, m)
+}
+
+// The error of a complex value is one number, its modulus, against the modulus of the
+// scale: the real and imaginary parts are not separate quantities with scales of their
+// own. Plain storage only: over `Dual` or `Compensated` storage the modulus would need
+// that type's arithmetic.
+impl<V> thermite::math::ErrorNorm for Complex<V>
+where
+    V: thermite::prelude::FloatVector + thermite::vector::ComponentVector<Component = V>,
+{
+    const ERROR_TERMS: usize = 1;
+
+    #[inline(always)]
+    fn error_abs(self) -> Self {
+        Complex {
+            re: error_modulus(self.re, self.im),
+            im: V::ZERO,
+        }
+    }
+
+    #[inline(always)]
+    fn within(self, scale: Self, tol: V) -> V::Mask {
+        error_modulus(self.re, self.im).cmp_le(tol * error_modulus(scale.re, scale.im))
+    }
+
+    #[inline(always)]
+    fn exceeds(self, scale: Self, tol: V) -> V::Mask {
+        error_modulus(self.re, self.im).cmp_gt(tol * error_modulus(scale.re, scale.im))
+    }
+
+    #[inline(always)]
+    fn error_ratio(self, scale: Self) -> V {
+        error_modulus(self.re, self.im) / error_modulus(scale.re, scale.im)
+    }
+
+    #[inline(always)]
+    fn error_rms(self, scale: Self) -> V {
+        self.error_ratio(scale)
+    }
+
+    #[inline(always)]
+    fn error_ratio_into(self, scale: Self, acc: V) -> V {
+        acc.max(self.error_ratio(scale))
+    }
+
+    #[inline(always)]
+    fn error_sq_into(self, scale: Self, acc: V) -> V {
+        let r = self.error_ratio(scale);
+        acc + r * r
+    }
 }
 
 /// A value usable as the real/imaginary storage of a [`Complex`].
@@ -110,9 +197,9 @@ impl<V: thermite_dual::DualValue, const N: usize> RealValue for thermite_dual::D
 /// roughly doubling the mantissa of the complex arithmetic and of every kernel built
 /// on it.
 ///
-/// [`Compensated`] carries no error term of its own through a complex multiply; the
-/// compensation is per component, and the cross terms of `(a + bi)(c + di)` are
-/// summed in double-double, which is where the precision comes from.
+/// [`Compensated`] carries no error term of its own through a complex multiply. The
+/// compensation is per component, and the precision comes from summing the cross terms
+/// of `(a + bi)(c + di)` in double-double.
 ///
 /// [`Compensated`]: thermite_compensated::Compensated
 #[cfg(feature = "compensated")]
@@ -133,20 +220,6 @@ impl<V: thermite_compensated::ScalarValue> RealValue for thermite_compensated::C
     fn val_trunc(self) -> Self {
         thermite_compensated::Compensated::new(self.value().scalar_trunc())
     }
-}
-
-/// A complex number `re + im*i`.
-///
-/// The derived [`PartialOrd`] is lexicographic on `(re, im)`, matching
-/// [`PartialOrdVector`](thermite::prelude::PartialOrdVector). The [crate docs](crate)
-/// cover the rest of the ordering/sign/rounding semantics.
-#[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd)]
-#[repr(C)]
-pub struct Complex<V> {
-    /// The real part.
-    pub re: V,
-    /// The imaginary part.
-    pub im: V,
 }
 
 impl<V: RealValue> thermite::const_default::ConstDefault for Complex<V> {
@@ -196,7 +269,7 @@ impl<V: RealValue> Complex<V> {
 
     /// The multiplicative inverse `$1/z = \bar{z}/|z|^2$`.
     ///
-    /// Inherits the range limits of [`norm_sqr`](Complex::norm_sqr); the scaled
+    /// Inherits the range limits of [`norm_sqr`](Complex::norm_sqr). The scaled
     /// form is [`finv`](crate::math::ComplexMath::finv).
     #[inline(always)]
     pub fn inv(self) -> Self {
@@ -265,7 +338,7 @@ impl<V: RealValue> Div for Complex<V> {
 }
 
 // z % w = z - trunc(z/w)*w, truncating the quotient componentwise. Required by
-// num_traits::NumOps for NumericVector; not a complex-analytic operation.
+// num_traits::NumOps for NumericVector. Not a complex-analytic operation.
 #[allow(clippy::suspicious_arithmetic_impl)]
 impl<V: RealValue> Rem for Complex<V> {
     type Output = Self;
@@ -322,19 +395,6 @@ impl<V: RealValue> Div<V> for Complex<V> {
     }
 }
 
-#[allow(clippy::suspicious_arithmetic_impl)]
-impl<V: RealValue> Rem<V> for Complex<V> {
-    type Output = Self;
-
-    #[inline(always)]
-    fn rem(self, rhs: V) -> Self {
-        let q = self / rhs;
-        let k = Complex::new(q.re.val_trunc(), q.im.val_trunc());
-
-        k.nmul_adde(Complex::real(rhs), self)
-    }
-}
-
 // --- Fused multiply-add by a real value ---
 //
 // z*r + w with real r is a single fused op per component (re*r + w.re,
@@ -351,13 +411,17 @@ macro_rules! complex_real_fma {
     };
 }
 
-#[rustfmt::skip]
-impl<V: RealValue> MulAddExt<V, Self> for Complex<V> {
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl<V: RealValue> Rem<V> for Complex<V> {
     type Output = Self;
 
-    const HAS_NATIVE_FMA: Tribool = <V as MulAddExt<V, V>>::HAS_NATIVE_FMA;
+    #[inline(always)]
+    fn rem(self, rhs: V) -> Self {
+        let q = self / rhs;
+        let k = Complex::new(q.re.val_trunc(), q.im.val_trunc());
 
-    complex_real_fma!(mul_add, mul_sub, nmul_add, nmul_sub, mul_adde, mul_sube, nmul_adde, nmul_sube);
+        k.nmul_adde(Complex::real(rhs), self)
+    }
 }
 
 // --- Assignment variants ---
@@ -377,12 +441,12 @@ macro_rules! impl_assign {
 }
 
 #[rustfmt::skip]
-impl_assign! {
-    AddAssign::add_assign => Add::add,
-    SubAssign::sub_assign => Sub::sub,
-    MulAssign::mul_assign => Mul::mul,
-    DivAssign::div_assign => Div::div,
-    RemAssign::rem_assign => Rem::rem,
+impl<V: RealValue> MulAddExt<V, Self> for Complex<V> {
+    type Output = Self;
+
+    const HAS_NATIVE_FMA: Tribool = <V as MulAddExt<V, V>>::HAS_NATIVE_FMA;
+
+    complex_real_fma!(mul_add, mul_sub, nmul_add, nmul_sub, mul_adde, mul_sube, nmul_adde, nmul_sube);
 }
 
 // --- Fused multiply-add ---
@@ -416,6 +480,15 @@ macro_rules! complex_mul_add {
             }
         )*
     };
+}
+
+#[rustfmt::skip]
+impl_assign! {
+    AddAssign::add_assign => Add::add,
+    SubAssign::sub_assign => Sub::sub,
+    MulAssign::mul_assign => Mul::mul,
+    DivAssign::div_assign => Div::div,
+    RemAssign::rem_assign => Rem::rem,
 }
 
 #[rustfmt::skip]
@@ -479,16 +552,6 @@ impl<V: RealValue> core::iter::Product for Complex<V> {
     fn product<I: Iterator<Item = Self>>(iter: I) -> Self {
         iter.fold(Self::ONE, |a, b| a * b)
     }
-}
-
-// --- Float constants (real-valued) ---
-
-macro_rules! impl_float_consts {
-    ($($name:ident),* $(,)?) => {
-        impl<V: RealValue + thermite::math::FloatConsts> thermite::math::FloatConsts for Complex<V> {
-            $(const $name: Self = Self::real(<V as thermite::math::FloatConsts>::$name);)*
-        }
-    };
 }
 
 thermite::for_each_float_const!(impl_float_consts);

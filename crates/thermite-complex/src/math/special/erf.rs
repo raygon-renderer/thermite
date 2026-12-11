@@ -37,14 +37,12 @@ const SERIES_RADIUS_SQ: i64 = 64;
 /// `$e^{-z^2}$` out front removes the alternation for real `z`, where the peak term and
 /// the sum are the same size. Every unit of `$\mathrm{Im}(z)^2$` puts two back.
 ///
-/// This limit was previously compared against `$-\mathrm{Re}(z^2) = y^2 - x^2$`, which
-/// is the same quantity **only on the imaginary axis**, where it was tested. Along any
-/// ray at 45 degrees `$\mathrm{Re}(z^2)$` is exactly zero however large `z` grows, so
-/// the guard never fired and the series ran at a cancellation of `$e^{2y^2}$`: measured,
-/// `erf` on `$z = a(1-i)$` was wrong by 2e-6 at `$\lvert z\rvert = 5.7$` and returned
-/// `-3.0e10` at `$\lvert z\rvert = 8$`, where `$\lvert\mathrm{erf}\rvert \le 1.2$`.
-/// The value 8 is unchanged and still means ~3.5 digits. Only the quantity it is
-/// compared against is corrected.
+/// Comparing the limit against `$-\mathrm{Re}(z^2) = y^2 - x^2$` instead is wrong away
+/// from the imaginary axis, the only place the two quantities agree. Along any ray at 45
+/// degrees `$\mathrm{Re}(z^2)$` is exactly zero however large `z` grows, so that guard
+/// never fires and the series runs at a cancellation of `$e^{2y^2}$`: measured, `erf` on
+/// `$z = a(1-i)$` is then wrong by 2e-6 at `$\lvert z\rvert = 5.7$` and returns `-3.0e10`
+/// at `$\lvert z\rvert = 8$`, where `$\lvert\mathrm{erf}\rvert \le 1.2$`.
 ///
 /// Inside the remaining band the series is the better regime and is _structurally_
 /// exact in ways `w` is not: for purely imaginary `z` every term is purely imaginary,
@@ -62,9 +60,8 @@ const SERIES_RADIUS_SQ: i64 = 64;
 /// | `Best`+ | 2.9e-13 | 7.2 | 8 |
 /// | below | 4.2e-10 | 14.5 | 16 |
 ///
-/// 16 is also exactly what the old guard did on the imaginary axis (`$-Re(z^2) \ge 8$`
-/// is `$y^2 \ge 8$`, i.e. `$2y^2 \ge 16$`), so the lower tiers keep the behaviour they
-/// were tuned for, including the exact-zero real part out to `$y = 2.83$`.
+/// On the imaginary axis 16 is `$-Re(z^2) \ge 8$` (`$y^2 \ge 8$`, i.e. `$2y^2 \ge 16$`),
+/// so the lower tiers keep the exact-zero real part out to `$y = 2.83$`.
 const SERIES_ALTERNATION_LIMIT: i64 = 16;
 
 /// [`SERIES_ALTERNATION_LIMIT`] at `Best` and above, where `w` is accurate enough to be
@@ -90,12 +87,12 @@ const DIRECT_ERFC_LIMIT: i64 = 6;
 /// `$\operatorname{erfc}(z) = e^{-z^2}w(iz)$` for `$|z| \ge 1$` and from the Taylor
 /// series inside that. The two regimes have no gap between them.
 ///
-/// This replaced a continued fraction keyed on `Re(z^2) >= 6`, which left a wedge of
-/// large `|Im z|` where neither regime was valid: the series truncated before converging
-/// and the continued fraction was never selected. Measured against a 50-digit oracle,
-/// `erfc(0.1 + 10i)` was wrong by 36 orders of magnitude and is now good to 1e-13.
+/// A continued fraction keyed on `Re(z^2) >= 6` instead leaves a wedge of large `|Im z|`
+/// where neither regime is valid: the series truncates before converging and the continued
+/// fraction is never selected. Measured against a 50-digit oracle, that form is wrong by 36
+/// orders of magnitude at `erfc(0.1 + 10i)`, where this one is good to 1e-13.
 #[inline(always)]
-pub(crate) fn erf_erfc_positive<P: Policy, E, V>(z: Complex<V>) -> (Complex<V>, Complex<V>)
+pub(crate) fn erf_erfc_positive<P: Policy, E, V, const NEED_ERFC: bool>(z: Complex<V>) -> (Complex<V>, Complex<V>)
 where
     V: RealFloatVector<Element = E>,
     Complex<V>: SpecializedComplexSpecialMath<Complex<E>> + GenericVector<Mask = V::Mask>,
@@ -103,22 +100,29 @@ where
     let one = Complex::<V>::ONE;
 
     let z2 = z.square();
-    let exp_nz2 = (-z2).exp_p::<P>(); // e^{-z^2}, common to both regimes
+
+    // e^{-z^2}, common to both regimes. At `Best` the square's rounding is carried
+    // through the exponential (`|z|^2` half-ulps of the result otherwise: 349 ulp
+    // measured at |z| = 20).
+    let exp_nz2 = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        super::two_word::exp_neg_square::<P, V>(z, z2)
+    } else {
+        (-z2).exp_p::<P>()
+    };
 
     // --- regime selection ---
     //
     // Three independent reasons to take `erfc` from `w` rather than from `1 - erf`:
     //
     //  1. `Re(z^2) >= 6`, where `erfc` is so much smaller than `erf` that the
-    //     subtraction has no digits left. This was the old continued fraction's job.
+    //     subtraction has no digits left.
     //  2. `2 Im(z)^2` past the policy's limit, where the series cancels. See
-    //     [`SERIES_ALTERNATION_LIMIT`] for why that is the right quantity, what this
-    //     used to be compared against, and what that cost on the 45-degree rays.
+    //     [`SERIES_ALTERNATION_LIMIT`] for why that is the right quantity, and what
+    //     comparing `Re(z^2)` instead costs on the 45-degree rays.
     //  3. `|z| > 8`, where the series truncates before it converges.
     //
-    // Cases 2 and 3 together are the wedge, and neither was covered before: the
-    // continued fraction was selected on `Re(z^2) >= 6`, so everything with large
-    // `|Im z|` fell through to a series that could not deliver it.
+    // Cases 2 and 3 together cover the wedge of large `|Im z|` that case 1 alone would
+    // leave to a series that cannot deliver it.
     //
     // Inside the remaining band the series is kept: `w` at `Average` is 4e-10 where the
     // series is at the last ulp, and near the origin that gap is all that matters.
@@ -141,6 +145,19 @@ where
         .cmp_gt(thermite::const_splat!(int <V::Element>: SERIES_RADIUS_SQ));
 
     let use_w = cancels | alternates | beyond_series;
+
+    // `erfc` from `1 - erf` cancels by `e^{Re z^2}` even below `DIRECT_ERFC_LIMIT`, and
+    // the series' own alternation error rides on top: `erfc(2.48 + 1.69i)` reads 22320
+    // ulp that way. At `Best` `w` is good to a few ulp, so an `erfc` caller
+    // takes it from `w` on every lane where `erfc` is the smaller of the two
+    // (`Re z^2 >= 0`) and `1 - erf` would not have been exact anyway (`|z| >= 1`).
+    // `erf` keeps the series there, where `e^{-z^2}` absorbs the alternation. An
+    // `erf`-only caller pays nothing for this.
+    let erfc_from_w = if const { NEED_ERFC && P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        use_w | (z2.re.cmp_ge(V::ZERO) & z.norm_sqr().cmp_ge(V::ONE))
+    } else {
+        use_w
+    };
 
     let mut series_erf = Complex::<V>::EMPTY;
     let mut w_erfc = Complex::<V>::EMPTY;
@@ -196,14 +213,14 @@ where
     //
     // `Re z >= 0` here, so `Im(iz) >= 0` and `w` never pays for its lower half-plane
     // reflection. `e^{-z^2}` is already in hand for the series, so this costs one
-    // `w` (a single reciprocal and an N-term Horner) where the continued fraction it
-    // replaced took 32 complex divisions.
-    if const { P::POLICY.avoid_branching } || use_w.any() {
+    // `w` (a single reciprocal and an N-term Horner) where a continued fraction takes
+    // 32 complex divisions.
+    if const { P::POLICY.avoid_branching } || erfc_from_w.any() {
         w_erfc = exp_nz2 * SpecializedComplexSpecialMath::faddeeva_w::<P>(Complex::new(-z.im, z.re));
     }
 
     let erf = use_w.select(one - w_erfc, series_erf);
-    let erfc = use_w.select(w_erfc, one - series_erf);
+    let erfc = erfc_from_w.select(w_erfc, one - series_erf);
 
     (erf, erfc)
 }

@@ -125,8 +125,8 @@ pub trait ComplexVector:
 
     /// Non-temporal store of the whole block to `ptr`, in `Self`'s own memory layout (the
     /// planar/SoA `[re | im]` layout for `Complex<V>`), bypassing the cache. This is for
-    /// **relocating blocks within a `[Self]` buffer** - e.g. an FFT transpose whose output is
-    /// too large to cache - NOT the AoS boundary (that is [`store`](thermite::prelude::GenericVector::store)
+    /// **relocating blocks within a `[Self]` buffer**, such as an FFT transpose whose output is
+    /// too large to cache. It is NOT for the AoS boundary (that is [`store`](thermite::prelude::GenericVector::store)
     /// / [`store_streaming`](thermite::prelude::GenericVector::store_streaming), which interleave re/im).
     ///
     /// Weakly ordered: a non-temporal store is not guaranteed visible to a later load until an
@@ -136,7 +136,7 @@ pub trait ComplexVector:
     ///
     /// The default is a plain store (correct everywhere, no NT benefit). `Complex<V>` overrides
     /// it to stream each half with the real [`store_streaming`](thermite::prelude::GenericVector::store_streaming)
-    /// of its component vector (`_mm256_stream_ps` on AVX2; a plain store on backends without NT).
+    /// of its component vector (`_mm256_stream_ps` on AVX2, a plain store on backends without NT).
     ///
     /// # Safety
     /// `ptr` must be valid for writes and aligned to `Self` (a `[Self]` slot satisfies this).
@@ -165,7 +165,7 @@ pub trait ComplexVector:
 
     /// The multiplicative inverse `$1/z = \bar{z}/|z|^2$`.
     ///
-    /// Inherits the range limits of [`norm_sqr`](ComplexVector::norm_sqr); the
+    /// Inherits the range limits of [`norm_sqr`](ComplexVector::norm_sqr). The
     /// scaled form is [`ComplexMath::finv`](crate::math::ComplexMath::finv).
     fn inv(self) -> Self;
 }
@@ -177,7 +177,7 @@ pub trait ComplexVector:
 /// [`ComplexMathWithPolicy`](crate::math::ComplexMathWithPolicy), as implementing `SpecializedTranscendentalMath`
 /// gives it `TranscendentalMath`.
 ///
-/// Bound on [`ComplexMath`](crate::math::ComplexMath); this trait is for implementors.
+/// Bound on [`ComplexMath`](crate::math::ComplexMath). This trait is for implementors.
 pub trait SpecializedComplexMath<E>: ComplexVector<Element = E> {
     /// The modulus (magnitude) `|z|`.
     fn norm<P: Policy>(self) -> Self::Real;

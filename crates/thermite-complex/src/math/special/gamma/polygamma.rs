@@ -140,8 +140,8 @@ where
 
             // Bounded-variable regrouping. The naive `pi^(n+1) P(c) / s^(n+1)` pairs
             // an overflowing `c^(n-1)` against an underflowing `(pi/s)^(n+1)` as
-            // |Im z| grows (both are e^(pi|Im z|) to n-ish powers), and 0 * inf is
-            // NaN long before either factor is genuinely out of range. With
+            // |Im z| grows (both are e^(pi|Im z|) to n-ish powers), and 0 * inf gives
+            // NaN long before the product itself is out of range. With
             // t = cot(pi z) = c/s (|t| -> 1 as |Im z| grows) and v = 1/s^2 (small
             // there), the same sum is
             //

@@ -226,9 +226,8 @@ fn polygamma_c_dual_low_orders_differentiate() {
 }
 
 // `Complex<Dual>` has no element tables for the higher orders, so `polygamma(n >= 2)` is
-// unimplemented rather than undefined, and panics. It used to return NaN, which is
-// indistinguishable from a genuine domain result and propagates silently. The owner's call
-// (2026-08-30) is that a missing implementation should panic.
+// unimplemented rather than undefined, and panics. A NaN would be indistinguishable from a
+// genuine domain result and propagate silently, so a missing implementation panics.
 //
 // Note this is only possible because `n` is a _scalar_: the per-lane NaNs elsewhere in this
 // file (reflected lanes past the cot table, orders past the factorial table) are limits of an

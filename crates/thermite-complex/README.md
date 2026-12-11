@@ -52,7 +52,7 @@ Complex<Compensated<V>>  => complex arithmetic in double-double        (`compens
 C is neither ordered nor signed, but the vector traits require both, so each one
 needs an answer:
 
-- Ordering (`cmp_lt` and friends, `min`, `max`, `clamp`, `arg_minmax`, the
+- Ordering (`cmp_lt` and friends, `min`, `max`, `clamp`, the
   derived `PartialOrd`) is lexicographic by `(re, im)`. It is a tiebreak rule,
   not a statement about magnitudes.
 - `abs` and `signum` are modulus-based, `|z|` as a real complex and `z/|z|`,

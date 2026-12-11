@@ -9,13 +9,10 @@
 //! Reference values are mpmath 1.3.0 at 30 digits; `expint_reference.py` regenerates the
 //! tables below. mpmath shares no code with the implementation.
 //!
-//! Tolerances widen with `N` on purpose. `E_1` is at machine precision over the whole
-//! set, and each order above it goes through one step of
-//! `E_{n+1} = (e^-z - z E_n) / n`, which amplifies error by `|z|/n`, so the loss grows
-//! like `|z|^(N-1)/(N-1)!`. That is the same contract the real path holds itself to
-//! (see `RECURRENCE_THRESHOLD` in `thermite-special`), and these points sit well inside
-//! it. The asymptotic series that path swaps in beyond the threshold has no complex
-//! counterpart yet, so very large `|z|` at high `N` is still out of scope.
+//! Every order is computed directly (the order-`N` series or continued fraction), not by
+//! recurring up from `E_1`, so the tolerances do not need to grow with `N`.
+//! `expint_high_order_at_large_modulus` covers the large-`|z|`, high-`N` corner where a
+//! recurrence loses accuracy.
 
 #![cfg(feature = "special")]
 
@@ -185,4 +182,48 @@ fn far_off_axis_small_real_part_uses_the_right_regime() {
 
     assert!((re - 3.14866779430731346e-03).abs() < 1e-15, "got re {re}");
     assert!((im + 5.18249190899322792e-03).abs() < 1e-15, "got im {im}");
+}
+
+/// `-0 + iy` is the same point as `+0 + iy` (the cut is the negative real axis), so it
+/// must take the same regime. A sign-bit "Re z < 0" test once sent it to the power
+/// series, whose terms rotate without decaying on the imaginary axis (about 12 digits
+/// lost at |y| = 30).
+#[test]
+fn imaginary_axis_ignores_the_sign_of_a_zero_real_part() {
+    for y in [1.0, -5.0, 30.0, -100.0] {
+        let plus = c(0.0, y).expint_n::<1>();
+        let minus = c(-0.0, y).expint_n::<1>();
+        let (pr, pi) = parts(plus);
+        let want = Complex64::new(pr, pi);
+        let err = rel_err(minus, want);
+        assert!(err < 1e-14, "E1(-0 + {y}i) vs E1(+0 + {y}i): rel err {err:e}");
+    }
+}
+
+/// Large `|z|` at high order, where the recurrence `E_{n+1} = (e^-z - z E_n)/n` fails:
+/// both terms approach `e^-z` and each step multiplies the error by about `|z|/n`, so
+/// `E_10(200)` comes back half wrong. `E_n` is computed directly in both regimes. Values:
+/// mpmath at 50 digits. The error is truly relative (these values reach 1e-90).
+#[test]
+fn expint_high_order_at_large_modulus() {
+    #[rustfmt::skip]
+    const CASES: &[(usize, f64, f64, f64, f64)] = &[
+        (10, 200.0, 0.0, 6.591464742130053e-90, 0.0),
+        (10, 20.0, 10.0, -4.069100408063314e-11, 5.156289016677831e-11),
+        (10, 50.0, -30.0, 1.673372636725312e-24, -2.3427504109888548e-24),
+        (5, 0.5, 100.0, 0.0033468208690038046, -0.005043772640445696),
+        (10, -30.0, 1.0, -321864212547.15204, 446314927005.32916),
+        (5, 5.0, 40.0, -0.00014409397665093968, 7.622540098707523e-05),
+    ];
+    for &(n, re, im, wr, wi) in CASES {
+        let z = c(re, im);
+        let got = if n == 5 { z.expint_n::<5>() } else { z.expint_n::<10>() };
+        let runtime = z.expint(n as u32);
+        let want = Complex64::new(wr, wi);
+        for (form, g) in [("const", got), ("runtime", runtime)] {
+            let (gr, gi) = parts(g);
+            let err = Complex64::new(gr - wr, gi - wi).norm() / want.norm();
+            assert!(err <= 32.0 * f64::EPSILON, "E_{n}({re}{im:+}i) {form}: {gr}{gi:+}i vs {wr}{wi:+}i, rel {err:e}");
+        }
+    }
 }

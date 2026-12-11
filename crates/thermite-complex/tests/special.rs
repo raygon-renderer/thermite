@@ -676,10 +676,9 @@ fn tgamma_reaches_the_top_of_the_range() {
 
 /// The wedge: large `|Im z|` with `|z| > 8`.
 ///
-/// This is the region a continued fraction selected on
-/// `Re(z^2)`, which is very negative here, so these points fell through to a Taylor
-/// series that truncates long before converging. `erfc(0.1 + 10i)` was wrong by 36
-/// orders of magnitude. It is now `exp(-z^2) w(iz)` from [`thermite_complex::faddeeva`].
+/// A continued fraction selected on `Re(z^2)` (very negative here) leaves these points to
+/// a Taylor series that truncates long before converging, 36 orders of magnitude wrong at
+/// `erfc(0.1 + 10i)`. They take `exp(-z^2) w(iz)` from [`thermite_complex::faddeeva`].
 ///
 /// Reference values from mpmath at 50 digits.
 #[test]

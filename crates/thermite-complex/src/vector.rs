@@ -2,13 +2,14 @@
 //!
 //! `Complex<E>` over a scalar float element implements
 //! [`Element`]/[`SignedElement`]/[`FloatElement`], so it can be the element of a
-//! complex vector; `Complex<V>` over a real [`FloatVector`] implements the
+//! complex vector. `Complex<V>` over a real [`FloatVector`] implements the
 //! [`GenericVector`] -> [`FloatVector`] stack, with `Element = Complex<V::Element>`
 //! and the mask and lanes of `V`.
 //!
 //! The ordering, sign and rounding semantics are in the [crate docs](crate).
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ops::{Add, Div, Mul, Rem, Sub};
 
 use num_traits::Bounded;
@@ -27,11 +28,30 @@ use thermite::{LargeInt, features, prelude::*};
 
 use crate::{Complex, RealValue};
 
+/// Splats a compile-time integer constant as a real `Complex<E>`.
+pub struct ComplexIntConst<E, const VAL: LargeInt>(PhantomData<E>);
+
+/// Splats a compile-time rational constant `N/D` as a real `Complex<E>`.
+pub struct ComplexRatioConst<E, const NUM: LargeInt, const DEN: LargeInt>(PhantomData<E>);
+
+// --- Compile-time splat / new machinery ---
+
+/// Carriers extracting one component of a `Complex` element constant.
+struct ComplexReSplat<E, V>(PhantomData<(E, V)>);
+struct ComplexImSplat<E, V>(PhantomData<(E, V)>);
+
+/// Carriers extracting the per-lane components of a `Complex` element array.
+struct ComplexReNew<C, V>(PhantomData<(C, V)>);
+struct ComplexImNew<C, V>(PhantomData<(C, V)>);
+
+/// `VectorValue` implementor for per-lane (`new`) construction of `Complex` vectors.
+pub struct ComplexNewImpl;
+
 /// A real [`FloatVector`] usable as the inner storage of a [`Complex`] vector.
 ///
 /// The complex primitives (`sqrt`, `abs`, `signum`, `rcp`, ...) are built out of
 /// the inner vector's `hypot`/`reciprocal`, so the policy math library is required
-/// here. `Dual`/`Compensated` split theirs into a separate tier; there is no useful
+/// here. `Dual`/`Compensated` split theirs into a separate tier, but there is no useful
 /// math-free tier to split out of this one.
 pub trait RealFloatVector:
     RealValue + FloatVector<Element: RealValue> + CastVector<Self> + RealMathWithPolicy + SwizzleVector
@@ -75,7 +95,7 @@ impl<E: RealValue + Element> Element for Complex<E> {
     const ONE: Self = Self::ONE;
 
     // The (documented, if artificial) order on complex numbers here is
-    // lexicographic (re, im) - see `PartialOrdVector for Complex` - so the
+    // lexicographic (re, im) (see `PartialOrdVector for Complex`), so the
     // order extremes are extreme in both components, and unordered values
     // (NaN in either part) exist exactly when the component type has them.
     const ORDER_MAX: Self = Self { re: E::ORDER_MAX, im: E::ORDER_MAX };
@@ -117,12 +137,6 @@ impl<E: RealValue + FloatElement> SignedElement for Complex<E> {
     }
 }
 
-/// Splats a compile-time integer constant as a real `Complex<E>`.
-pub struct ComplexIntConst<E, const VAL: LargeInt>(PhantomData<E>);
-
-/// Splats a compile-time rational constant `N/D` as a real `Complex<E>`.
-pub struct ComplexRatioConst<E, const NUM: LargeInt, const DEN: LargeInt>(PhantomData<E>);
-
 impl<E: RealValue + FloatElement, const VAL: LargeInt> SplatConst<Complex<E>> for ComplexIntConst<E, VAL> {
     const VALUE: Complex<E> = Complex::real(<E::ConstInt<VAL> as SplatConst<E>>::VALUE);
 }
@@ -135,7 +149,7 @@ impl<E: RealValue + FloatElement, const NUM: LargeInt, const DEN: LargeInt> Spla
 
 #[rustfmt::skip]
 impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
-    /// The principal square root, in Kahan's form; see `FloatVector::sqrt` below for
+    /// The principal square root, in Kahan's form. See `FloatVector::sqrt` below for
     /// why the symmetric formula is unusable.
     #[inline(always)]
     fn sqrt(this: Self) -> Self {
@@ -158,7 +172,7 @@ impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
         }
     }
 
-    // Rounding is componentwise; see the crate docs.
+    // Rounding is componentwise. See the crate docs.
     #[inline(always)] fn floor(this: Self) -> Self { Self::new(E::floor(this.re), E::floor(this.im)) }
     #[inline(always)] fn ceil(this: Self) -> Self { Self::new(E::ceil(this.re), E::ceil(this.im)) }
     #[inline(always)] fn round(this: Self) -> Self { Self::new(E::round(this.re), E::round(this.im)) }
@@ -187,7 +201,7 @@ impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
 
 // --- HasIsa / Selectable / Interleave ---
 
-impl<V: thermite::simd::HasIsa> thermite::simd::HasIsa for Complex<V> {
+unsafe impl<V: thermite::simd::HasIsa> thermite::simd::HasIsa for Complex<V> {
     type Native = V::Native;
 
     const ISA: thermite::isa::InstructionSet = V::ISA;
@@ -226,11 +240,110 @@ impl<V: RealFloatVector> Interleave for Complex<V> {
     }
 }
 
-// --- Compile-time splat / new machinery ---
+// Block ops apply to `re` and `im` alike. A block of a complex vector is the
+// complex of the parts' blocks.
+impl<V> BlockVector for Complex<V>
+where
+    V: RealFloatVector + BlockVector<Block: RealFloatVector>,
+{
+    type Block = Complex<V::Block>;
+    type Blocks = V::Blocks;
 
-/// Carriers extracting one component of a `Complex` element constant.
-struct ComplexReSplat<E, V>(PhantomData<(E, V)>);
-struct ComplexImSplat<E, V>(PhantomData<(E, V)>);
+    const BLOCKS: usize = V::BLOCKS;
+
+    #[inline(always)]
+    fn extract_block<const K: usize>(self) -> Complex<V::Block> {
+        Complex::new(self.re.extract_block::<K>(), self.im.extract_block::<K>())
+    }
+
+    #[inline(always)]
+    fn insert_block<const K: usize>(self, block: Complex<V::Block>) -> Self {
+        Complex::new(self.re.insert_block::<K>(block.re), self.im.insert_block::<K>(block.im))
+    }
+
+    #[inline(always)]
+    fn broadcast_block(block: Complex<V::Block>) -> Self {
+        Complex::new(V::broadcast_block(block.re), V::broadcast_block(block.im))
+    }
+
+    #[inline(always)]
+    fn to_blocks(self) -> GenericArray<Complex<V::Block>, V::Blocks> {
+        let re = self.re.to_blocks();
+        let im = self.im.to_blocks();
+
+        let mut out = MaybeUninit::<GenericArray<Complex<V::Block>, V::Blocks>>::uninit();
+        let dst = out.as_mut_ptr().cast::<Complex<V::Block>>();
+
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: `out` has `BLOCKS` slots.
+            unsafe { dst.add(i).write(Complex::new(re[i], im[i])) };
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe { out.assume_init() }
+    }
+
+    #[inline(always)]
+    fn from_blocks(blocks: GenericArray<Complex<V::Block>, V::Blocks>) -> Self {
+        let mut re = MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let mut im = MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let (re_dst, im_dst) = (re.as_mut_ptr().cast::<V::Block>(), im.as_mut_ptr().cast::<V::Block>());
+
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: both arrays have `BLOCKS` slots.
+            unsafe {
+                re_dst.add(i).write(blocks[i].re);
+                im_dst.add(i).write(blocks[i].im);
+            }
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe { Complex::new(V::from_blocks(re.assume_init()), V::from_blocks(im.assume_init())) }
+    }
+
+    #[inline(always)]
+    fn extract_block_mask<const K: usize>(mask: V::Mask) -> <V::Block as GenericVector>::Mask {
+        V::extract_block_mask::<K>(mask)
+    }
+
+    #[inline(always)]
+    fn insert_block_mask<const K: usize>(mask: V::Mask, block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::insert_block_mask::<K>(mask, block)
+    }
+
+    #[inline(always)]
+    fn broadcast_block_mask(block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::broadcast_block_mask(block)
+    }
+
+    #[inline(always)]
+    fn permute_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self) -> Self {
+        Complex::new(self.re.permute_in_blocks_const::<I>(), self.im.permute_in_blocks_const::<I>())
+    }
+
+    #[inline(always)]
+    fn shuffle_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self, other: Self) -> Self {
+        Complex::new(
+            self.re.shuffle_in_blocks_const::<I>(other.re),
+            self.im.shuffle_in_blocks_const::<I>(other.im),
+        )
+    }
+
+    #[inline(always)]
+    fn interleave_lower_in_blocks(self, other: Self) -> Self {
+        Complex::new(self.re.interleave_lower_in_blocks(other.re), self.im.interleave_lower_in_blocks(other.im))
+    }
+
+    #[inline(always)]
+    fn interleave_upper_in_blocks(self, other: Self) -> Self {
+        Complex::new(self.re.interleave_upper_in_blocks(other.re), self.im.interleave_upper_in_blocks(other.im))
+    }
+
+    #[inline(always)]
+    fn select_blocks<const PICK: u32>(self, other: Self) -> Self {
+        Complex::new(self.re.select_blocks::<PICK>(other.re), self.im.select_blocks::<PICK>(other.im))
+    }
+}
 
 impl<E, V: RealFloatVector> SplatConst<V::Element> for ComplexReSplat<E, V>
 where
@@ -257,10 +370,6 @@ impl<V: RealFloatVector, E: SplatConst<Complex<V::Element>>> VectorValue<E, Comp
     };
 }
 
-/// Carriers extracting the per-lane components of a `Complex` element array.
-struct ComplexReNew<C, V>(PhantomData<(C, V)>);
-struct ComplexImNew<C, V>(PhantomData<(C, V)>);
-
 macro_rules! impl_new_const {
     ($($carrier:ident => $field:ident),* $(,)?) => {$(
         impl<C, V: RealFloatVector> NewConst<V::Element, V::Lanes> for $carrier<C, V>
@@ -285,9 +394,6 @@ macro_rules! impl_new_const {
 }
 
 impl_new_const!(ComplexReNew => re, ComplexImNew => im);
-
-/// `VectorValue` implementor for per-lane (`new`) construction of `Complex` vectors.
-pub struct ComplexNewImpl;
 
 impl<T, V: RealFloatVector> VectorValue<T, Complex<V>> for ComplexNewImpl
 where
@@ -333,11 +439,11 @@ impl<V: RealFloatVector> crate::math::specialized::ComplexVector for Complex<V> 
 
     #[inline(always)]
     unsafe fn store_streaming_block(self, ptr: *mut Self) {
-        // Stream each half with the real per-vector NT store (`_mm256_stream_ps` on AVX2; a
+        // Stream each half with the real per-vector NT store (`_mm256_stream_ps` on AVX2, a
         // plain store where the backend has no NT). `&raw mut (*ptr).re/.im` are the true field
-        // addresses, so no `repr` assumption; a `[Self]` slot is `Self`-aligned, `re` sits at
-        // offset 0 and `im` at `size_of::<V>()`, both aligned for the vector NT store. Preserves
-        // the planar `[re | im]` block layout (NO interleave - see the trait doc).
+        // addresses, so there is no `repr` assumption. A `[Self]` slot is `Self`-aligned, `re`
+        // sits at offset 0 and `im` at `size_of::<V>()`, both aligned for the vector NT store.
+        // Preserves the planar `[re | im]` block layout (no interleave, see the trait doc).
         unsafe {
             self.re.store_streaming((&raw mut (*ptr).re).cast());
             self.im.store_streaming((&raw mut (*ptr).im).cast());
@@ -353,47 +459,28 @@ impl<V: RealFloatVector> crate::math::specialized::ComplexVector for Complex<V> 
     #[inline(always)] fn norm_l1(self) -> V { self.re.abs() + self.im.abs() }
 }
 
-// --- GenericVector ---
-
-/// Applies one of the inner vector's radix (de)interleaves to both components.
-///
-/// The four `*_radix*` members differ only in which inner routine they call, so they
-/// share this: split the planar parts out, permute each, weave them back. `f` is a
-/// monomorphized fn item (`V::interleave_radix::<N>` and friends), not a closure over
-/// runtime state, so nothing survives inlining but the permutation itself.
-#[inline(always)]
-fn radix_per_component<V: RealFloatVector, const N: usize>(
-    inputs: [Complex<V>; N],
-    f: impl Fn([V; N]) -> [V; N],
-) -> [Complex<V>; N] {
-    let (mut re, mut im) = ([V::EMPTY; N], [V::EMPTY; N]);
-
-    let mut i = 0;
-    while i < N {
-        re[i] = inputs[i].re;
-        im[i] = inputs[i].im;
-        i += 1;
-    }
-
-    let re = f(re);
-    let im = f(im);
-
-    let mut out = [Complex::<V>::EMPTY; N];
-
-    let mut i = 0;
-    while i < N {
-        out[i] = Complex::new(re[i], im[i]);
-        i += 1;
-    }
-
-    out
-}
-
 impl<V: RealFloatVector> Complex<V> {
     /// Splat a real and imaginary part across every lane.
     #[inline(always)]
     pub fn splat_parts(re: V::Element, im: V::Element) -> Self {
         Self::new(V::splat(re), V::splat(im))
+    }
+}
+
+/// Component-wise: both parts lift alike, so `Complex<f64>` broadcasts into `Complex<f64x4>`
+/// and a `Complex<V>` passes through.
+impl<V, W> thermite::into_vector::IntoVector<Complex<W>> for Complex<V>
+where
+    V: thermite::into_vector::IntoVector<W>,
+{
+    const IS_VECTOR: bool = V::IS_VECTOR;
+
+    #[inline(always)]
+    fn into_vector(self) -> Complex<W> {
+        Complex {
+            re: self.re.into_vector(),
+            im: self.im.into_vector(),
+        }
     }
 }
 
@@ -450,6 +537,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
 
     const EMPTY: Self = Self::ZERO;
     const LANES: usize = V::LANES;
+    const IS_COMPOSITE: bool = true;
 
     type Lanes = V::Lanes;
 
@@ -514,20 +602,25 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
         Complex::new(V::single(value.re), V::single(value.im))
     }
 
-    // A Complex element only guarantees the alignment of one V::Element. The aligned
-    // load/store have no fast path to take and forward to the unaligned one.
+    /// Element-aligned, as `load_deinterleaved` requires (the `load_aligned`/`store_aligned`
+    /// defaults go through here). A `Complex` element is `#[repr(C)]` over two floats, so one
+    /// record is the inner vector's two-stream
+    /// [`load_deinterleaved::<2>`](GenericVector::load_deinterleaved), called directly: the
+    /// grouped form's record arrays and loops would be left at every inlined call site for
+    /// LLVM to unpick.
     #[inline(always)]
     unsafe fn load(ptr: *const Self::Element) -> Self {
-        unsafe { Self::load_unaligned(ptr) }
+        let [re, im] = unsafe { V::load_deinterleaved::<2>(ptr as *const V::Element) };
+        Complex::new(re, im)
     }
 
-    /// A `Complex` element is `#[repr(C)]` over two floats, so one element is
-    /// [`load_deinterleaved::<1>`](Self::load_deinterleaved), which routes through the
-    /// inner vector's register engine and not a lane-by-lane loop.
+    /// Any byte alignment: two unaligned inner loads, deinterleaved in registers.
     #[inline(always)]
     unsafe fn load_unaligned(ptr: *const Self::Element) -> Self {
-        let [out] = unsafe { Self::load_deinterleaved::<1>(ptr) };
-        out
+        let ptr = ptr as *const V::Element;
+        let (a, b) = unsafe { (V::load_unaligned(ptr), V::load_unaligned(ptr.wrapping_add(V::LANES))) };
+        let (re, im) = a.deinterleave(b);
+        Complex::new(re, im)
     }
 
     #[inline(always)]
@@ -551,37 +644,55 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
 
     #[inline(always)]
     fn interleave_radix<const N: usize>(inputs: [Self; N]) -> [Self; N] {
-        radix_per_component::<V, N>(inputs, V::interleave_radix::<N>)
+        let (re, im) = split_components(inputs);
+        join_components(V::interleave_radix::<N>(re), V::interleave_radix::<N>(im))
     }
 
     #[inline(always)]
     fn deinterleave_radix<const N: usize>(inputs: [Self; N]) -> [Self; N] {
-        radix_per_component::<V, N>(inputs, V::deinterleave_radix::<N>)
+        let (re, im) = split_components(inputs);
+        join_components(V::deinterleave_radix::<N>(re), V::deinterleave_radix::<N>(im))
     }
 
     #[inline(always)]
     fn deinterleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Self; N]) -> [Self; N] {
-        radix_per_component::<V, N>(inputs, V::deinterleave_radix_by::<N, GROUP>)
+        let (re, im) = split_components(inputs);
+        join_components(
+            V::deinterleave_radix_by::<N, GROUP>(re),
+            V::deinterleave_radix_by::<N, GROUP>(im),
+        )
     }
 
     #[inline(always)]
     fn interleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Self; N]) -> [Self; N] {
-        radix_per_component::<V, N>(inputs, V::interleave_radix_by::<N, GROUP>)
+        let (re, im) = split_components(inputs);
+        join_components(
+            V::interleave_radix_by::<N, GROUP>(re),
+            V::interleave_radix_by::<N, GROUP>(im),
+        )
     }
 
     /// `M` interleaved `Complex` streams are `2 * M` interleaved float streams, i.e.
     /// a grouped problem with `TAIL = 1` (see [`StreamGroup`]). `M` goes straight to
-    /// the inner vector's [`GenericVector::load_deinterleaved_grouped`] - a NEON
-    /// `LD2`/`LD4`, or a shuffle network on x86 - for any `M`.
+    /// the inner vector's [`GenericVector::load_deinterleaved_grouped`] (a NEON
+    /// `LD2`/`LD4`, or a shuffle network on x86) for any `M`.
     #[inline(always)]
     unsafe fn load_deinterleaved<const M: usize>(ptr: *const Self::Element) -> [Self; M] {
-        let groups = unsafe { V::load_deinterleaved_grouped::<M, 1>(ptr as *const V::Element) };
-
         let mut out = [Self::EMPTY; M];
-        let mut j = 0;
-        while j < M {
-            out[j] = Complex::new(groups[j].head, groups[j].tail[0]);
-            j += 1;
+
+        // One record: the direct two-stream form (see `load`).
+        if const { M == 1 } {
+            if let Some(o) = out.first_mut() {
+                *o = unsafe { Self::load(ptr) };
+            }
+        } else {
+            let groups = unsafe { V::load_deinterleaved_grouped::<M, 1>(ptr as *const V::Element) };
+
+            let mut j = 0;
+            while j < M {
+                out[j] = Complex::new(groups[j].head, groups[j].tail[0]);
+                j += 1;
+            }
         }
         out
     }
@@ -589,21 +700,28 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
     /// The exact inverse of [`load_deinterleaved`](Self::load_deinterleaved).
     #[inline(always)]
     unsafe fn store_interleaved<const M: usize>(ptr: *mut Self::Element, values: [Self; M]) {
-        let mut groups = [StreamGroup {
-            head: V::ZERO,
-            tail: [V::ZERO; 1],
-        }; M];
+        // One record: the direct two-stream form (see `store`).
+        if const { M == 1 } {
+            if let Some(v) = values.first() {
+                unsafe { v.store(ptr) };
+            }
+        } else {
+            let mut groups = [StreamGroup {
+                head: V::ZERO,
+                tail: [V::ZERO; 1],
+            }; M];
 
-        let mut j = 0;
-        while j < M {
-            groups[j] = StreamGroup {
-                head: values[j].re,
-                tail: [values[j].im],
-            };
-            j += 1;
+            let mut j = 0;
+            while j < M {
+                groups[j] = StreamGroup {
+                    head: values[j].re,
+                    tail: [values[j].im],
+                };
+                j += 1;
+            }
+
+            unsafe { V::store_interleaved_grouped::<M, 1>(ptr as *mut V::Element, groups) }
         }
-
-        unsafe { V::store_interleaved_grouped::<M, 1>(ptr as *mut V::Element, groups) }
     }
 
     #[inline(always)]
@@ -616,7 +734,8 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
         let (src_a, src_b) = src.re.interleave(src.im);
 
         let a = unsafe { V::load_m(src_a, a_mask, ptr) };
-        let b = unsafe { V::load_m(src_b, b_mask, ptr.add(V::LANES)) };
+        // `wrapping_add`: the second half may lie past a short tail's allocation.
+        let b = unsafe { V::load_m(src_b, b_mask, ptr.wrapping_add(V::LANES)) };
 
         let (re, im) = a.deinterleave(b);
         Complex::new(re, im)
@@ -627,20 +746,33 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
         unsafe { Self::load_m(Self::EMPTY, mask, ptr) }
     }
 
-    // See the note on `load` above: the aligned store forwards to unaligned.
+    /// Element-aligned, the inverse of [`load`](Self::load).
     #[inline(always)]
     unsafe fn store(self, ptr: *mut Self::Element) {
-        unsafe { self.store_unaligned(ptr) }
+        unsafe { V::store_interleaved::<2>(ptr as *mut V::Element, [self.re, self.im]) }
     }
 
+    /// Any byte alignment: interleaved in registers, then two unaligned inner stores.
     #[inline(always)]
     unsafe fn store_unaligned(self, ptr: *mut Self::Element) {
-        unsafe { Self::store_interleaved::<1>(ptr, [self]) }
+        let ptr = ptr as *mut V::Element;
+        let (a, b) = self.re.interleave(self.im);
+        unsafe {
+            a.store_unaligned(ptr);
+            b.store_unaligned(ptr.wrapping_add(V::LANES));
+        }
     }
 
+    /// Interleaved in registers, then two non-temporal inner stores. Needs whole-vector
+    /// alignment, like every `store_streaming`.
     #[inline(always)]
     unsafe fn store_streaming(self, ptr: *mut Self::Element) {
-        unsafe { self.store(ptr) }
+        let ptr = ptr as *mut V::Element;
+        let (a, b) = self.re.interleave(self.im);
+        unsafe {
+            a.store_streaming(ptr);
+            b.store_streaming(ptr.add(V::LANES));
+        }
     }
 
     #[inline(always)]
@@ -652,7 +784,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
 
         unsafe {
             a.store_masked(a_mask, ptr);
-            b.store_masked(b_mask, ptr.add(V::LANES));
+            b.store_masked(b_mask, ptr.wrapping_add(V::LANES));
         }
     }
 
@@ -971,22 +1103,6 @@ impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
 
-// =====================================================================================
-// Lane-alternating add/sub (`AddSubExt`), over the *inner vector's* lanes - so the
-// even/odd parity applies per complex number. `Add`/`Sub` are component-wise on
-// `re`/`im`, so this is exact: `neg_even` flips the even-lane signs of both parts,
-// then:
-//   addsub(a, b)      = a + neg_even(b)
-//   fmaddsub(a, b, c) = a*b + neg_even(c)   (via the complex product-rule mul_adde)
-//   fmsubadd(a, b, c) = a*b - neg_even(c)
-// =====================================================================================
-
-#[inline(always)]
-fn neg_even_complex<V: RealFloatVector>(x: Complex<V>) -> Complex<V> {
-    // `addsub(0, w) = [-w0, w1, -w2, ...]` flips the even lanes exactly.
-    Complex::new(V::ZERO.addsub(x.re), V::ZERO.addsub(x.im))
-}
-
 impl<V: RealFloatVector> AddSubExt for Complex<V> {
     type Output = Self;
 
@@ -1062,6 +1178,25 @@ impl<V: RealFloatVector> SquareMasked<V::Mask> for Complex<V> {
     }
 }
 
+// --- NumericVector ---
+
+#[rustfmt::skip]
+impl<V: RealFloatVector> Bounded for Complex<V> {
+    #[inline(always)] fn min_value() -> Self { Complex::new(V::MIN, V::MIN) }
+    #[inline(always)] fn max_value() -> Self { Complex::new(V::MAX, V::MAX) }
+}
+
+/// The lane-sort key: strictly-before under the lexicographic (re, im)
+/// order, i.e. `cmp_lt`. See `thermite::sort::SortKey` for why this is a
+/// static trait method and not a closure.
+#[rustfmt::skip]
+impl<V: RealFloatVector> thermite::sort::SortKey<Self> for Complex<V> {
+    #[inline(always)]
+    fn key_lt(a: Self, b: Self) -> V::Mask {
+        a.cmp_lt(b)
+    }
+}
+
 // The _c/_m/_z variants of the unary (fn m(self) -> Self) and binary
 // (fn m(self, Self) -> Self) ops, as plain blends, like impl_masked! above.
 macro_rules! complex_masked {
@@ -1079,53 +1214,6 @@ macro_rules! complex_masked {
             #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
         )*
     }};
-}
-
-// --- NumericVector ---
-
-#[rustfmt::skip]
-impl<V: RealFloatVector> Bounded for Complex<V> {
-    #[inline(always)] fn min_value() -> Self { Complex::new(V::MIN, V::MIN) }
-    #[inline(always)] fn max_value() -> Self { Complex::new(V::MAX, V::MAX) }
-}
-
-#[rustfmt::skip]
-/// The lane-sort key: strictly-before under the lexicographic (re, im)
-/// order, i.e. `cmp_lt`. See `thermite::sort::SortKey` for why this is a
-/// static trait method and not a closure.
-impl<V: RealFloatVector> thermite::sort::SortKey<Self> for Complex<V> {
-    #[inline(always)]
-    fn key_lt(a: Self, b: Self) -> V::Mask {
-        a.cmp_lt(b)
-    }
-}
-
-/// Scalar insertion walk over whole lanes, for widths past the network ladder.
-/// Quadratic, like core's `sort_any`; compares composite elements through
-/// `PartialOrd` (lexicographic, matching the vector comparisons).
-#[inline(always)]
-fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
-where
-    V::Element: PartialOrd,
-{
-    let mut out = v;
-    let mut i = 1;
-    while i < V::LANES {
-        let key = out.extractv(i);
-        let mut j = i;
-        while j > 0 {
-            let prev = out.extractv(j - 1);
-            let misplaced = if O::IS_ASCENDING { prev > key } else { prev < key };
-            if !misplaced {
-                break;
-            }
-            out = out.insertv(j, prev);
-            j -= 1;
-        }
-        out = out.insertv(j, key);
-        i += 1;
-    }
-    out
 }
 
 impl<V: RealFloatVector> NumericVector for Complex<V> {
@@ -1169,8 +1257,8 @@ impl<V: RealFloatVector> NumericVector for Complex<V> {
         self.re.is_all_zero() && self.im.is_all_zero()
     }
 
-    // Lane sorts are keyed on the lexicographic (re, im) order - which is exactly
-    // `cmp_lt` here, so the key IS the comparison. Each compare-exchange derives one
+    // Lane sorts are keyed on the lexicographic (re, im) order, which `cmp_lt` already
+    // implements, so the key is the comparison itself. Each compare-exchange derives one
     // routing mask from it and moves both components through the same permutation
     // and select (`thermite::sort::sort_lanes_by_key`).
     #[inline(always)]
@@ -1214,8 +1302,8 @@ impl<V: RealFloatVector> NumericVector for Complex<V> {
     }
 
     // Lexicographic order spans both components: there is no single inner vector to
-    // hand to arg_minmax. Reduce the extracted elements in log2(LANES) steps with the
-    // derived PartialOrd.
+    // reduce. Reduce the extracted elements in log2(LANES) steps with the derived
+    // PartialOrd.
     #[inline(always)]
     fn min_element(self) -> Self::Element {
         let mut arr = self.into_array();
@@ -1235,22 +1323,10 @@ impl<V: RealFloatVector> NumericVector for Complex<V> {
         (self.min_element(), self.max_element())
     }
 
+    // Matches `cmp_eq`: both components equal.
     #[inline(always)]
-    fn arg_minmax(self) -> (usize, usize) {
-        let arr = self.into_array();
-
-        let (mut lo, mut hi) = (0, 0);
-
-        for i in 1..Self::LANES {
-            if arr[i] < arr[lo] {
-                lo = i;
-            }
-            if arr[i] > arr[hi] {
-                hi = i;
-            }
-        }
-
-        (lo, hi)
+    fn index_of(self, x: Self::Element) -> Option<usize> {
+        self.cmp_eq(Self::splat(x)).first_set()
     }
 
     // Sum is linear and commutes with the re/im split: each component reduces through
@@ -1261,8 +1337,8 @@ impl<V: RealFloatVector> NumericVector for Complex<V> {
         Complex::new(self.re.sum_elements(), self.im.sum_elements())
     }
 
-    // Complex addition is componentwise, so the scan is too - the same argument as
-    // `sum_elements`, one step at a time instead of all the way down.
+    // Complex addition is componentwise, so the scan is too. Same reasoning as
+    // `sum_elements`, applied to each prefix instead of the full reduction.
     #[inline(always)]
     fn prefix_sum(self) -> Self {
         Complex::new(self.re.prefix_sum(), self.im.prefix_sum())
@@ -1420,82 +1496,6 @@ impl<V: RealFloatVector> SignedVector for Complex<V> {
     complex_masked!(binary: copysign);
 }
 
-// --- FloatVector ---
-
-/// Kahan's principal square root, plus a mask of the lanes that degenerated.
-///
-/// Split out so those lanes can re-enter it on a rescaled argument; see
-/// [`sqrt_rescaled`]. Both `t` and the modulus have to be tested, and which one fires
-/// depends on how the build handles denormals - see the mask's own comment.
-#[inline(always)]
-fn sqrt_kahan<V: RealFloatVector>(z: Complex<V>) -> (Complex<V>, V::Mask) {
-    let half = <V as FloatVector>::HALF;
-
-    let m = z.modulus();
-
-    // Halving each term before the sum, not after: `|re| + |z|` overflows for a `re`
-    // near the top of the range even though `sqrt(z)` is comfortably representable
-    // there (`sqrt(1.7e308)` gave `inf` for a true 1.3e154). Scaling by a power of two
-    // is exact, so this is the same value at no extra instruction - the multiply folds
-    // into the FMA.
-    let t = z.re.abs().mul_adde(half, m * half).sqrt(); // sqrt((|re| + |z|)/2)
-    let half_im = z.im * half;
-
-    // One quotient serves both branches: t >= 0, so |im/2|/t is |im/2t| exactly.
-    let q = half_im / t;
-
-    // re >= 0: (t, im/2t).   re < 0: (|im|/2t, sign(im)*t).
-    let re_pos = z.re.is_positive();
-
-    // *Which* of the two goes to zero depends on how the build handles denormals, and
-    // neither implies the other - so the flag picks the test, at one instruction either
-    // way. Testing only one unconditionally returns silent garbage in the other
-    // configuration, which is exactly how this was found.
-    //
-    // - Flushing (the default): `hypot` drops a subnormal `|z|` to zero while the
-    //   `|re|` beside it survives, so `m == 0` while `t == sqrt(|re|/2)` is non-zero -
-    //   and a factor of sqrt(2) below the answer. A normal `|z|` keeps `t >= sqrt(m/2)`
-    //   positive, so `m` alone decides.
-    // - Preserving or ignoring: `m` keeps the subnormal, so it is zero only for a true
-    //   zero - but halving the *smallest* subnormals underflows, leaving `t == 0` with
-    //   `m != 0`. A true zero sets `t` too, so `t` alone decides.
-    let degenerate = if const { features::PRESERVE_DENORMALS || features::IGNORE_DENORMALS } {
-        t.is_zero()
-    } else {
-        m.is_zero()
-    };
-
-    (
-        Complex::new(re_pos.select(t, q.abs()), re_pos.select(q, t.mul_sign(z.im))),
-        degenerate,
-    )
-}
-
-/// The degenerate lanes of [`sqrt_kahan`].
-///
-/// That means one of two things. Either `z` is genuinely zero, where the root is zero
-/// and both quotients were `0/0`; or `|z|` is subnormal, and either `hypot` flushed it
-/// even though the *answer* is an entirely ordinary number - `sqrt(5e-324)` is 2.2e-162,
-/// a perfectly normal double. Denormal flushing exists to avoid hardware stalls on
-/// denormal intermediates and results; here there are none, only a denormal input, so
-/// preserving it costs nothing at runtime and buys back 160 orders of magnitude.
-///
-/// Scaling into the normal range recovers it. `1/MIN_POSITIVE` is an exact power of two
-/// whose exponent is even in both binary formats (2^1022 for f64, 2^126 for f32), so
-/// `sqrt(MIN_POSITIVE)` is exact as well and undoing the scale introduces no rounding of
-/// its own.
-#[inline(always)]
-fn sqrt_rescaled<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
-    let up = V::ONE / <V as SignedVector>::MIN_POSITIVE;
-    let down = <V as SignedVector>::MIN_POSITIVE.sqrt();
-
-    let (r, _) = sqrt_kahan(Complex::new(z.re * up, z.im * up));
-
-    let is_zero = z.is_zero();
-
-    Complex::new((r.re * down).nz(is_zero), (r.im * down).nz(is_zero))
-}
-
 #[rustfmt::skip]
 impl<V: RealFloatVector> FloatVector for Complex<V> {
     const HALF: Self = Self::real(<V as FloatVector>::HALF);
@@ -1540,9 +1540,9 @@ impl<V: RealFloatVector> FloatVector for Complex<V> {
         // cancellation.
         let (res, degenerate) = sqrt_kahan(self);
 
-        // Branching rather than blending costs the common path nothing: it trades the two
-        // unconditional `nz` this used to end with for a test the predictor will call
-        // correctly essentially always, and takes them off the dependency chain.
+        // Branching rather than blending costs the common path nothing: it trades two
+        // unconditional `nz` for a test the predictor will call correctly essentially
+        // always, and takes them off the dependency chain.
         if thermite::unlikely(degenerate.any()) {
             return degenerate.select(sqrt_rescaled(self), res);
         }
@@ -1567,7 +1567,7 @@ impl<V: RealFloatVector> FloatVector for Complex<V> {
         Complex::new(s.re * inv, -(s.im * inv))
     }
 
-    // Rounding is componentwise; see the crate docs.
+    // Rounding is componentwise. See the crate docs.
     #[inline(always)] fn floor(self) -> Self { Complex::new(self.re.floor(), self.im.floor()) }
     #[inline(always)] fn ceil(self) -> Self { Complex::new(self.re.ceil(), self.im.ceil()) }
     #[inline(always)] fn round(self) -> Self { Complex::new(self.re.round(), self.im.round()) }
@@ -1594,4 +1594,160 @@ impl<V: RealFloatVector> FloatVector for Complex<V> {
 
     complex_masked!(unary: sqrt, rsqrt, rcp, floor, ceil, round, trunc, fract, signed_zero, next_up, next_down);
     complex_masked!(binary: mul_sign);
+}
+// --- GenericVector ---
+
+/// Splits `N` complex vectors into their planar parts, for the four `*_radix*` members,
+/// which permute each part with the inner vector's routine and weave them back with
+/// [`join_components`].
+///
+/// The inner routine is called directly at each site rather than passed in as an
+/// `impl Fn`: a fn item called through `Fn::call` goes through a shim that carries no
+/// `target_feature`, so inside a dispatched kernel it stays out of line.
+#[inline(always)]
+fn split_components<V: RealFloatVector, const N: usize>(inputs: [Complex<V>; N]) -> ([V; N], [V; N]) {
+    let (mut re, mut im) = ([V::EMPTY; N], [V::EMPTY; N]);
+
+    let mut i = 0;
+    while i < N {
+        re[i] = inputs[i].re;
+        im[i] = inputs[i].im;
+        i += 1;
+    }
+
+    (re, im)
+}
+
+/// The inverse of [`split_components`].
+#[inline(always)]
+fn join_components<V: RealFloatVector, const N: usize>(re: [V; N], im: [V; N]) -> [Complex<V>; N] {
+    let mut out = [Complex::<V>::EMPTY; N];
+
+    let mut i = 0;
+    while i < N {
+        out[i] = Complex::new(re[i], im[i]);
+        i += 1;
+    }
+
+    out
+}
+
+// =====================================================================================
+// Lane-alternating add/sub (`AddSubExt`), over the _inner vector's_ lanes, so the
+// even/odd parity applies per complex number. `Add`/`Sub` are component-wise on
+// `re`/`im`, so this is exact: `neg_even` flips the even-lane signs of both parts,
+// then:
+//   addsub(a, b)      = a + neg_even(b)
+//   fmaddsub(a, b, c) = a*b + neg_even(c)   (via the complex product-rule mul_adde)
+//   fmsubadd(a, b, c) = a*b - neg_even(c)
+// =====================================================================================
+
+#[inline(always)]
+fn neg_even_complex<V: RealFloatVector>(x: Complex<V>) -> Complex<V> {
+    // `addsub(0, w) = [-w0, w1, -w2, ...]` flips the even lanes exactly.
+    Complex::new(V::ZERO.addsub(x.re), V::ZERO.addsub(x.im))
+}
+
+/// Scalar insertion walk over whole lanes, for widths past the network ladder.
+/// Quadratic, like core's `sort_any`. Compares composite elements through
+/// `PartialOrd` (lexicographic, matching the vector comparisons).
+#[inline(always)]
+fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
+where
+    V::Element: PartialOrd,
+{
+    let mut out = v;
+    let mut i = 1;
+    while i < V::LANES {
+        let key = out.extractv(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = out.extractv(j - 1);
+            let misplaced = if O::IS_ASCENDING { prev > key } else { prev < key };
+            if !misplaced {
+                break;
+            }
+            out = out.insertv(j, prev);
+            j -= 1;
+        }
+        out = out.insertv(j, key);
+        i += 1;
+    }
+    out
+}
+
+// --- FloatVector ---
+
+/// Kahan's principal square root, plus a mask of the lanes that degenerated.
+///
+/// Split out so those lanes can re-enter it on a rescaled argument, see
+/// [`sqrt_rescaled`]. Both `t` and the modulus have to be tested, and which one fires
+/// depends on how the build handles denormals (see the mask's own comment).
+#[inline(always)]
+fn sqrt_kahan<V: RealFloatVector>(z: Complex<V>) -> (Complex<V>, V::Mask) {
+    let half = <V as FloatVector>::HALF;
+
+    let m = z.modulus();
+
+    // Halving each term before the sum, not after: `|re| + |z|` overflows for a `re`
+    // near the top of the range even though `sqrt(z)` is well within range there
+    // (halving after the sum gives `sqrt(1.7e308) = inf` for a true 1.3e154). Scaling by
+    // a power of two is exact, so this is the same value, and costs no extra instruction
+    // because the multiply folds into the FMA.
+    let t = z.re.abs().mul_adde(half, m * half).sqrt(); // sqrt((|re| + |z|)/2)
+    let half_im = z.im * half;
+
+    // One quotient serves both branches: t >= 0, so |im/2|/t is |im/2t| exactly.
+    let q = half_im / t;
+
+    // re >= 0: (t, im/2t).   re < 0: (|im|/2t, sign(im)*t).
+    let re_pos = z.re.is_positive();
+
+    // _Which_ of the two goes to zero depends on how the build handles denormals, and
+    // neither implies the other, so the flag picks the test, at one instruction either
+    // way. Testing only one of them unconditionally silently returns garbage in the
+    // other configuration.
+    //
+    // - Flushing (the default): `hypot` drops a subnormal `|z|` to zero while the
+    //   `|re|` beside it survives, so `m == 0` while `t == sqrt(|re|/2)` is non-zero,
+    //   and a factor of sqrt(2) below the answer. A normal `|z|` keeps `t >= sqrt(m/2)`
+    //   positive, so `m` alone decides.
+    // - Preserving or ignoring: `m` keeps the subnormal, so it is zero only for a true
+    //   zero. But halving the _smallest_ subnormals underflows, leaving `t == 0` with
+    //   `m != 0`. A true zero sets `t` too, so `t` alone decides.
+    let degenerate = if const { features::PRESERVE_DENORMALS || features::IGNORE_DENORMALS } {
+        t.is_zero()
+    } else {
+        m.is_zero()
+    };
+
+    (
+        Complex::new(re_pos.select(t, q.abs()), re_pos.select(q, t.mul_sign(z.im))),
+        degenerate,
+    )
+}
+
+/// The degenerate lanes of [`sqrt_kahan`].
+///
+/// That means one of two things. Either `z` is a true zero, where the root is zero
+/// and both quotients were `0/0`, or `|z|` is subnormal and `hypot` flushed it
+/// even though the _answer_ is a normal number (`sqrt(5e-324)` is 2.2e-162).
+/// Denormal flushing exists to avoid hardware stalls on denormal intermediates and
+/// results. Here there are none, only a denormal input, so preserving it costs nothing
+/// at runtime and recovers results across 160 orders of magnitude.
+///
+/// Scaling into the normal range recovers it. `1/MIN_POSITIVE` is an exact power of two
+/// whose exponent is even in both binary formats (2^1022 for f64, 2^126 for f32), so
+/// `sqrt(MIN_POSITIVE)` is exact as well and undoing the scale introduces no rounding of
+/// its own.
+#[inline(always)]
+fn sqrt_rescaled<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
+    let up = V::ONE / <V as SignedVector>::MIN_POSITIVE;
+    let down = <V as SignedVector>::MIN_POSITIVE.sqrt();
+
+    let (r, _) = sqrt_kahan(Complex::new(z.re * up, z.im * up));
+
+    let is_zero = z.is_zero();
+
+    Complex::new((r.re * down).nz(is_zero), (r.im * down).nz(is_zero))
 }

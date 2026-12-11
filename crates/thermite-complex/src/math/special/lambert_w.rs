@@ -85,7 +85,7 @@ pub(crate) fn lambert_w_impl<P: Policy, V: RealFloatVector>(
         let zero = z.re.is_zero() & z.im.is_zero();
         let nonzero = !zero;
 
-        // W_0(0) = 0; W_{-1}(0) = -inf, the real convention for the limit.
+        // W_0(0) = 0, and W_{-1}(0) = -inf, the real convention for the limit.
         w0 = nonzero.select(w0, Complex::ZERO);
         wm1 = nonzero.select(wm1, Complex::new(V::NEG_INFINITY, V::ZERO));
     }

@@ -13,6 +13,7 @@ use thermite::math::{PrimalProjection, TranscendentalMathWithPolicy as _};
 use thermite::prelude::*;
 use thermite_special::BesselOrder;
 use thermite_special::specialized::{BesselDetails, kernels};
+use thermite_special::strict::times_twice;
 use thermite_special::tables::lgamma1p::LogGamma1p;
 
 use crate::Complex;
@@ -66,9 +67,10 @@ impl_hankel_fn! {
 /// what the kernel _compares_ is restated here, because on `Complex` the default
 /// comparisons are a lexicographic order and not a modulus.
 ///
-/// Phase 0 of the port: the closed right half-plane, `Re z >= 0`, which is where Amos's own
+/// Covers only the closed right half-plane, `Re z >= 0`, which is where Amos's own
 /// `zbknu` / `zwrsk` / `zasyi` run and where every arm below is valid as written. The left
-/// half-plane needs the analytic continuation (`zacon`), and is not here yet.
+/// half-plane needs the analytic continuation (Amos's `zacon`), which is not part of these
+/// decisions. `ik_whole_plane` applies it on top of the right-half-plane kernel.
 impl<V: RealFloatVector + PrimalProjection<Primal = V>> BesselDetails<Complex<V>> for Complex<V> {
     /// `|z| <= 2`, compared as `norm_sqr <= 4` to skip the root.
     #[inline(always)]
@@ -149,7 +151,10 @@ fn unscale_by_real<P: Policy, V: RealFloatVector>(c: Complex<V>, x: V, far_thres
     let far = ax.cmp_ge(V::splat(far_threshold));
     if thermite::unlikely(far.any()) {
         let half = (ax * V::HALF).exp_p::<P>();
-        far.select((c * half) * half, c * ax.exp_p::<P>())
+        // `(c * half) * half` per component, never `c * (half * half)`, which overflows
+        // exactly where the halving was meant to help.
+        let split = Complex::new(times_twice(c.re, half), times_twice(c.im, half));
+        far.select(split, c * ax.exp_p::<P>())
     } else {
         c * ax.exp_p::<P>()
     }
@@ -207,10 +212,7 @@ where
     };
 
     // `e^{-w}I(w)` to `e^{-Re w}I(w)`: a unit rotation by `Im w`. On the left `Im w = -Im z`.
-    let mut i_out = match const { NEED_I } {
-        false => Complex::ZERO,
-        true => is * phasor::<P, V>(w.im),
-    };
+    let mut i_out = if const { NEED_I } { is * phasor::<P, V>(w.im) } else { Complex::ZERO };
     let mut k_out = ks;
 
     if left.any() {
@@ -229,15 +231,11 @@ where
         k_out = left.select(k_left - times_i(pi_i), k_out);
     }
 
-    match const { SCALED } {
-        true => (i_out, k_out),
-        false => {
-            let i_out = match const { NEED_I } {
-                false => i_out,
-                true => unscale_by_real::<P, V>(i_out, z.re, far_threshold),
-            };
-            (i_out, k_out * (-z).exp_p::<P>())
-        }
+    if const { SCALED } {
+        (i_out, k_out)
+    } else {
+        let i_out = if const { NEED_I } { unscale_by_real::<P, V>(i_out, z.re, far_threshold) } else { i_out };
+        (i_out, k_out * (-z).exp_p::<P>())
     }
 }
 
@@ -361,14 +359,13 @@ where
     let h1s = zero.select(Complex::new(jr, yr), h1_out);
     let h2s = zero.select(Complex::new(jr, -yr), h2_out);
 
-    match const { SCALED } {
-        true => (js, ys, h1s, h2s),
-        false => {
-            let j = unscale_by_real::<P, V>(js, z.im, far_threshold);
-            let y = unscale_by_real::<P, V>(ys, z.im, far_threshold);
-            let e_iz = times_i(z).exp_p::<P>();
-            let e_miz = (-times_i(z)).exp_p::<P>();
-            (j, y, h1s * e_iz, h2s * e_miz)
-        }
+    if const { SCALED } {
+        (js, ys, h1s, h2s)
+    } else {
+        let j = unscale_by_real::<P, V>(js, z.im, far_threshold);
+        let y = unscale_by_real::<P, V>(ys, z.im, far_threshold);
+        let e_iz = times_i(z).exp_p::<P>();
+        let e_miz = (-times_i(z)).exp_p::<P>();
+        (j, y, h1s * e_iz, h2s * e_miz)
     }
 }

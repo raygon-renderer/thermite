@@ -23,17 +23,16 @@
 //! The ranges straddle both crossovers (2.5265 for Fresnel, 12 for sici), which is
 //! where a coefficient or branch-selection mistake would show first.
 //!
-//! # This test found a bug in complex `erf`, and then verified its fix
+//! # Complex `erf` on the 45-degree ray
 //!
-//! `z = sqrt(pi)(1-i)x/2` walks a 45-degree ray, and the regime guard inside
-//! `math/special/erf.rs` used to select its Taylor series there on a criterion
-//! (`-Re(z^2)`) that is identically zero on that ray however large `z` grows, so the
-//! series ran at a cancellation of `e^{2 Im(z)^2}`. Measured against this oracle before
-//! the fix: 2.3e-11 at x = 3, 3.9e-9 at 3.5, 2.1e-6 at 4, and `erf` returning -3.0e10
-//! at |z| = 8 where `|erf| <= 1.2`.
+//! `z = sqrt(pi)(1-i)x/2` walks a 45-degree ray. A regime guard in `math/special/erf.rs`
+//! that selected its Taylor series on `-Re(z^2)`, which is identically zero on that ray
+//! however large `z` grows, would run the series at a cancellation of `e^{2 Im(z)^2}`.
+//! Against this oracle that reads 2.3e-11 at x = 3, 3.9e-9 at 3.5, 2.1e-6 at 4, and `erf`
+//! returning -3.0e10 at |z| = 8 where `|erf| <= 1.2`.
 //!
-//! The guard now tests `2 Im(z)^2`. This file covers the range that exposed it.
-//! `erf_wedge.rs` is the direct regression test for the fix. This one is what found it.
+//! The guard tests `2 Im(z)^2`. `erf_wedge.rs` is the direct test for that guard. This file
+//! covers the same range from an independent function.
 
 #![cfg(feature = "special")]
 

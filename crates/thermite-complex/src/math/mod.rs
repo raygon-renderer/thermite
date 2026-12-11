@@ -18,13 +18,22 @@
 //! bottom of this file.
 
 use thermite::math::PrimalProjection;
+use thermite::math::base::{Base, BaseE};
 use thermite::math::policy::{DefaultPolicy, Policy, PrecisionPolicy};
 use thermite::math::specialized::{SpecializedCoreMath, SpecializedSpatialMath, SpecializedTranscendentalMath};
 use thermite::prelude::*;
 
 use self::specialized::{ComplexVector, SpecializedComplexMath};
-use crate::Complex;
 use crate::vector::RealFloatVector;
+use crate::{Complex, RealValue};
+
+pub mod base;
+pub mod specialized;
+
+pub use base::{BaseI, BaseNegOne};
+
+#[cfg(feature = "special")]
+pub mod special;
 
 thermite::math_traits! {
     #![thermite(thermite)]
@@ -58,7 +67,7 @@ thermite::math_traits! {
         /// The unit complex number at angle `theta`, `$e^{i\theta} = \cos\theta + i\sin\theta$`.
         ///
         /// The `r = 1` case of [`from_polar`](ComplexMath::from_polar), and cheaper than
-        /// doing it that way, it's just one `sin_cos` and nothing else. This is the
+        /// calling it with `r = 1`, since it is one `sin_cos` and nothing else. This is the
         /// rotation/phasor constructor, for twiddle factors, unit-circle sampling, and the
         /// angle term of an [`expf`](ComplexMath::expf).
         fn from_angle(theta: Self::Real) -> Self;
@@ -90,11 +99,6 @@ thermite::math_traits! {
     }
 }
 
-pub mod specialized;
-
-#[cfg(feature = "special")]
-pub mod special;
-
 // --- SpecializedComplexMath: the real-valued and real-argument operations ---
 
 impl<V: RealFloatVector> SpecializedComplexMath<Complex<V::Element>> for Complex<V> {
@@ -110,14 +114,14 @@ impl<V: RealFloatVector> SpecializedComplexMath<Complex<V::Element>> for Complex
 
     #[inline(always)]
     fn from_polar<P: Policy>(r: V, theta: V) -> Self {
-        // C99 takes `e^(-inf + iy)` to +-0 for every non-finite `y`, and the same rule
-        // is what every caller here wants: once the modulus has collapsed to zero the
-        // result is the origin whatever direction it was approached from, but
-        // `r * cos(theta)` still reads `0 * NaN`. `z^(1 + i)` at z = 0 has a genuine
-        // -inf angle (the spiral never settles) and comes out NaN without this.
+        // C99 takes `e^(-inf + iy)` to +-0 for every non-finite `y`, and every caller here
+        // wants the same rule. Once the modulus has collapsed to zero the result is the
+        // origin from any direction, but `r * cos(theta)` still computes `0 * NaN`.
+        // `z^(1 + i)` at z = 0 has a true -inf angle (the spiral never settles) and comes
+        // out NaN without this.
         //
-        // The `is_finite` test is what keeps it honest: a finite angle is left exactly
-        // as it was, signed zeros included, so nothing well-defined moves.
+        // The `is_finite` test limits the change to non-finite angles. A finite angle is
+        // left exactly as it was, signed zeros included.
         let theta = if const { P::POLICY.check_overflow } {
             theta.nz(r.cmp_eq(V::ZERO).bitandnot(theta.is_finite()))
         } else {
@@ -199,7 +203,7 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
     /// `mul_adde(re, m.re, nmul_adde(im, m.im, a))` is two FMAs where multiply-then-add
     /// is an FMA, a multiply and an add. That saves one instruction per Horner step,
     /// measured at 48 vs 60 vector ops over a 13-term complex polynomial
-    /// (`bin/poly_n_primal_probe`). It also rounds once less.
+    /// (`probes/poly_primal_probe`). It also rounds once less.
     #[inline(always)]
     fn mul_add_primal<P: Policy>(self, m: Self, a: Self::Primal) -> Self {
         let re = self.re.mul_adde(m.re, self.im.nmul_adde(m.im, V::from_primal(a)));
@@ -232,10 +236,8 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
         let a = self;
 
         Complex::new(
-            a.re.difference_of_products_p::<P>(b.re, c.re, d.re)
-                + c.im.difference_of_products_p::<P>(d.im, a.im, b.im),
-            a.re.difference_of_products_p::<P>(b.im, c.im, d.re)
-                + a.im.difference_of_products_p::<P>(b.re, c.re, d.im),
+            a.re.difference_of_products_p::<P>(b.re, c.re, d.re) + c.im.difference_of_products_p::<P>(d.im, a.im, b.im),
+            a.re.difference_of_products_p::<P>(b.im, c.im, d.re) + a.im.difference_of_products_p::<P>(b.re, c.re, d.im),
         )
     }
 
@@ -257,8 +259,7 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
         let a = self;
 
         Complex::new(
-            a.re.difference_of_products_p::<P>(b.re, c.im, d.im)
-                + c.re.difference_of_products_p::<P>(d.re, a.im, b.im),
+            a.re.difference_of_products_p::<P>(b.re, c.im, d.im) + c.re.difference_of_products_p::<P>(d.re, a.im, b.im),
             a.re.sum_of_products_p::<P>(b.im, c.im, d.re) + c.re.sum_of_products_p::<P>(d.im, a.im, b.re),
         )
     }
@@ -268,9 +269,9 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
     ///
     /// Overridden only to change *which quantity* that decision is made on. The
     /// generic default tests `x.cmp_gt(ONE)`, which over C is the lexicographic order
-    /// on `(re, im)`, so it keys off the real part alone and will happily evaluate
-    /// the direct form at `z = 10^150 i`, overflowing, while reporting that `z` is
-    /// "not greater than one". The condition that actually matters is `|z| > 1`.
+    /// on `(re, im)`. It keys off the real part alone, so at `z = 10^150 i` it reports
+    /// that `z` is "not greater than one" and evaluates the direct form, which
+    /// overflows. The condition that matters is `|z| > 1`.
     ///
     /// Both forms are the same rational function (`P_rev(1/z)/Q_rev(1/z)` differs from
     /// `P(z)/Q(z)` only by `z^(D-N)`, corrected below), so this is a conditioning fix,
@@ -284,8 +285,8 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
         let x = self;
 
         if const { P::POLICY.precision.le(thermite::math::policy::PrecisionPolicy::Average) } {
-            let n = SpecializedCoreMath::poly_n::<P, N>(x, numerator);
-            let d = SpecializedCoreMath::poly_n::<P, D>(x, denominator);
+            let n = SpecializedCoreMath::poly::<P, _>(x, numerator);
+            let d = SpecializedCoreMath::poly::<P, _>(x, denominator);
 
             return n.approx_div_p::<P>(d);
         }
@@ -296,8 +297,8 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
         let mut d0 = Self::EMPTY;
 
         if const { P::POLICY.avoid_branching } || !invert.all() {
-            n0 = SpecializedCoreMath::poly_n::<P, N>(x, numerator);
-            d0 = SpecializedCoreMath::poly_n::<P, D>(x, denominator);
+            n0 = SpecializedCoreMath::poly::<P, _>(x, numerator);
+            d0 = SpecializedCoreMath::poly::<P, _>(x, denominator);
         }
 
         let mut z = Self::EMPTY;
@@ -306,8 +307,8 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
 
         if const { P::POLICY.avoid_branching } || invert.any() {
             z = SpecializedCoreMath::approx_reciprocal::<P>(x);
-            n1 = SpecializedCoreMath::poly_rev_n::<P, N>(z, numerator);
-            d1 = SpecializedCoreMath::poly_rev_n::<P, D>(z, denominator);
+            n1 = SpecializedCoreMath::poly_rev::<P, _>(z, numerator);
+            d1 = SpecializedCoreMath::poly_rev::<P, _>(z, denominator);
         }
 
         let n = invert.select(n1, n0);
@@ -339,187 +340,6 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
     }
 }
 
-// --- SpecializedTranscendentalMath ---
-
-/// `$iz = -\operatorname{Im} z + i\operatorname{Re} z$`: a component swap and a sign flip.
-///
-/// Worth a helper because the natural spelling is not free. `z.mul_add(Self::I, w)`
-/// is a complex FMA (four inner FMAs) over a constant of zeros and ones, and IEEE
-/// forbids folding `a*0.0 + b` to `b` (`a` may be infinite, and the zero has a sign),
-/// so all four survive into the assembly.
-#[inline(always)]
-fn mul_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
-    Complex::new(-z.im, z.re)
-}
-
-/// `$-iz = \operatorname{Im} z - i\operatorname{Re} z$`. See [`mul_i`].
-#[inline(always)]
-fn mul_neg_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
-    Complex::new(z.im, -z.re)
-}
-
-/// Replaces the lanes where a hyperbolic quotient has overflowed with its limit.
-///
-/// `tan`/`tanh` divide by `cosh` plus a bounded term. Past `$|2x| \approx 710$` in
-/// binary64 that denominator is infinite while the numerator's `sinh` is too, so the
-/// quotient is `inf/inf`, giving `NaN` in the component that should have saturated and a
-/// signed zero in the other. The function itself is perfectly well behaved there and
-/// tends to a unit along one axis.
-///
-/// Keyed on the denominator rather than a magnitude threshold, so it fires exactly on
-/// the lanes that lost the value and needs no per-element constant. `is_infinite`, not
-/// `!is_finite`: a `NaN` argument must still produce `NaN`.
-///
-/// A no-op unless the policy sets
-/// [`check_overflow`](thermite::math::policy::PolicyParameters::check_overflow).
-#[inline(always)]
-fn saturate<P: Policy, V: RealFloatVector>(res: Complex<V>, denom: V, limit: Complex<V>) -> Complex<V> {
-    if const { !P::POLICY.check_overflow } {
-        return res;
-    }
-
-    let lost = denom.is_infinite();
-
-    if thermite::unlikely(lost.any()) {
-        return lost.select(limit, res);
-    }
-
-    res
-}
-
-/// `$\operatorname{asinh}(p) = \ln(p + \sqrt{1 + p^2})$`, conditioned at both ends.
-///
-/// Serves `asin` too: `$(iz)^2 = -z^2$`, so `$\sqrt{1 - z^2}$` is this function's
-/// `$\sqrt{1 + p^2}$` at `$p = iz$`, and `$\operatorname{asin}(z) = -i\operatorname{asinh}(iz)$`
-/// exactly. One kernel, two functions.
-///
-/// The naive `$\ln(p + s)$` loses everything at both extremes:
-///
-/// - **Large `$|p|$`**: `$s \to \mp p$` and the sum cancels. At `$z = 10^8 i$` the
-///   `asin` sum is `$-10^8 + 10^8$`, *exactly* zero, so `$\ln 0$` returned an
-///   infinity where the true value is `19.11i`. The companion `$s - p$` is the other
-///   root, and `$(p + s)(s - p) = s^2 - p^2 = 1$`, so it is both exact and the
-///   well-conditioned one. `$|w| < 1$` tests which cancelled, and `$\ln w = -\ln w'$`
-///   holds outright rather than up to `$2\pi i$`, the companion lying in the right
-///   half-plane exactly when it is selected.
-/// - **Small `$|p|$`**: `$w = 1 + O(p)$`, and forming that sum rounds away the very
-///   `$p$` the answer consists of: `asinh(1e-8)` kept 8 of its 16 digits. Feeding
-///   `$w - 1$` to `ln_1p` instead fixes it, provided `$w - 1$` is *not* formed by
-///   subtracting: `$s - 1 = p^2/(s + 1)$` has no cancellation of its own.
-///
-/// # Policy
-///
-/// Both corrections are gated at [`Best`](PrecisionPolicy::Best) and above, together
-/// costing one complex division and, only where a lane actually cancels, a second
-/// logarithm. Below that the plain `$\ln(p + s)$` stands, as before.
-#[inline(always)]
-fn log_asinh<P: Policy, V: RealFloatVector>(p: Complex<V>) -> Complex<V> {
-    let s = p.mul_add(p, Complex::ONE).sqrt();
-    let w = p + s;
-
-    if const { !P::POLICY.precision.ge(PrecisionPolicy::Best) } {
-        return w.ln_p::<P>();
-    }
-
-    // w - 1, without ever forming the difference.
-    let mut res = (p + p.square() / (s + Complex::ONE)).ln_1p_p::<P>();
-
-    // `|w| < 1` alone is too eager. For tiny `p` with a negative real part `w = 1 + p`
-    // sits just under one without anything having cancelled, and the log branch would
-    // undo the `ln_1p` correction above. Genuine cancellation needs the two terms to be
-    // large and nearly opposite, so `|p| > 1` as well, which is also where `u` itself
-    // stops being trustworthy, `u = w - 1 ~ -1` then being a difference of two terms of
-    // size `|p|`.
-    let flip = w.norm_sqr().cmp_lt(V::ONE) & p.norm_sqr().cmp_gt(V::ONE);
-
-    if thermite::unlikely(flip.any()) {
-        let l = (s - p).ln_p::<P>();
-
-        res = flip.select(Complex::new(-l.re, -l.im), res);
-    }
-
-    res
-}
-
-/// `$\ln w$`, taking the reciprocal companion where `w` has cancelled.
-///
-/// The inverse trigonometric and hyperbolic functions are each `$\ln$` of a sum of two
-/// terms whose *difference* is the algebraically conjugate root, and in every case the
-/// product of the two is exactly one:
-///
-/// ```text
-/// asin :  (iz + s)(s - iz) = s^2 + z^2 = 1      s = sqrt(1 - z^2)
-/// acos :  (z + is)(z - is) = z^2 + s^2 = 1      s = sqrt(1 - z^2)
-/// asinh:  (z + s)(s - z)   = s^2 - z^2 = 1      s = sqrt(1 + z^2)
-/// ```
-///
-/// So exactly one of the pair is well conditioned: for large `$|z|$` the two terms are
-/// nearly equal in magnitude, one sum cancels to nothing and the other doubles. At
-/// `$z = 10^8 i$` the `asin` sum is `$-10^8 + 10^8$`, *exactly zero*, and `$\ln 0$`
-/// returned an infinity for a true value of `19.11i`.
-///
-/// Since `$ww' = 1$`, `$|w| < 1$` is an exact test for which one cancelled, and
-/// `$\ln w = -\ln w'$` unambiguously, not merely up to `$2\pi i$`, because the
-/// companion is in the right half-plane exactly when it is the one being selected.
-///
-/// One `ln` either way: the argument is blended *before* the logarithm, so the cost
-/// over the naive form is a complex add, a `norm_sqr` and two selects.
-///
-/// # Policy
-///
-/// Gated at [`Best`](PrecisionPolicy::Best) and above. Below it the cancelling form is
-/// used unconditionally, as it was before. The failure needs `$|z| \gg 1$`, and the
-/// lower tiers do not promise the digits that are lost.
-#[inline(always)]
-fn ln_reciprocal_pair<P: Policy, V: RealFloatVector>(w: Complex<V>, companion: Complex<V>) -> Complex<V> {
-    if const { !P::POLICY.precision.ge(PrecisionPolicy::Best) } {
-        return w.ln_p::<P>();
-    }
-
-    let flip = w.norm_sqr().cmp_lt(V::ONE);
-
-    let l = flip.select(companion, w).ln_p::<P>();
-
-    Complex::new(l.re.neg_c(flip), l.im.neg_c(flip))
-}
-
-/// `$b^{a+ci} - 1$` from the real `$b^a - 1$` and the angle `$\phi = c\ln b$`.
-///
-/// ```text
-/// b^(a+ci) - 1 = (b^a cos(phi) - 1) + i b^a sin(phi)
-///              = (bm1 cos(phi) + (cos(phi) - 1)) + i (bm1 + 1) sin(phi)
-/// ```
-///
-/// `exp_m1` and `cos_m1` are the cancellation-free primitives, keeping the relative
-/// accuracy near `z = 0` that the naive form loses entirely. Shared by the `e`, `2`
-/// and `10` bases, which differ only in which real `*_m1` supplies `bm1` and in the
-/// scale of `phi`.
-#[inline(always)]
-fn expm1_from<P: Policy, V: RealFloatVector>(bm1: V, phi: V) -> Complex<V> {
-    let (s, c) = phi.sin_cos_p::<P>();
-    let cm1 = phi.cos_m1_p::<P>();
-
-    Complex::new(bm1.mul_adde(c, cm1), s.mul_adde(bm1, s))
-}
-
-/// Masks `+-inf` out of a `d * ln r` angle term.
-///
-/// `ln r` is -inf at r = 0 and +inf at r = inf, so a real exponent (`d == 0`, the
-/// overwhelmingly common case) forms `0 * inf` where the limit is plainly 0, and one
-/// NaN there takes the whole result with it: `(0+0i)^2` was NaN on the strength of it.
-/// Killing the infinity before the product exists is a compare and an AND, no branch,
-/// and it leaves the term identical wherever `d` is not zero.
-///
-/// This is what reduces `powf` to the `powfr` formula, which never forms `ln r` at all.
-#[inline(always)]
-fn finite_log_term<P: Policy, V: RealFloatVector>(ln_r: V, d: V) -> V {
-    if const { !P::POLICY.check_overflow } {
-        return ln_r;
-    }
-
-    ln_r.zz(d.cmp_ne(V::ZERO))
-}
-
 impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for Complex<V> {
     /// `sin(a + bi) = sin(a)cosh(b) + i*cos(a)sinh(b)`,
     /// `cos(a + bi) = cos(a)cosh(b) - i*sin(a)sinh(b)`.
@@ -534,11 +354,11 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// `$\sin(\pi z)$` and `$\cos(\pi z)$`, from the *real* `sincos_pi`.
     ///
     /// Must be overridden rather than left to the default. That default is
-    /// `sin_cos(z * pi)`, which rounds `pi * Re z` before doing any reduction and so
-    /// throws away the exact argument reduction real `sincos_pi` performs near the
-    /// integers, precisely where the Gamma reflection formulas put their poles, and
-    /// where `sin(pi z)` passes through zero. It is also no more work: one real
-    /// `sincos_pi` and one real `sinh_cosh`, the same two calls the default makes.
+    /// `sin_cos(z * pi)`, which rounds `pi * Re z` before any reduction. It loses the
+    /// exact argument reduction real `sincos_pi` performs near the integers, which is
+    /// where the Gamma reflection formulas put their poles and where `sin(pi z)` passes
+    /// through zero. It is also no more work: one real `sincos_pi` and one real
+    /// `sinh_cosh`, the same two calls the default makes.
     #[inline(always)]
     fn sincos_pi<P: Policy>(self) -> (Self, Self) {
         let (s, c) = self.re.sincos_pi_p::<P>();
@@ -555,7 +375,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// Under [`check_overflow`](thermite::math::policy::PolicyParameters::check_overflow)
     /// the saturation is handled: `$\tan(z) \to i\,\mathrm{sign}(b)$` as `$|b|$` grows,
     /// but `$\sinh$` and `$\cosh$` both overflow past `$|2b| \approx 710$` and the
-    /// quotient becomes `inf/inf`. `tan(1 + 400i)` was `NaN`.
+    /// quotient becomes `inf/inf`. Without the saturation, `tan(1 + 400i)` is `NaN`.
     #[inline(always)]
     fn tan<P: Policy>(self) -> Self {
         let (two_re, two_im) = (self.re + self.re, self.im + self.im);
@@ -581,7 +401,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
 
     /// `tanh(a + bi) = (sinh(2a) + i*sin(2b)) / (cosh(2a) + cos(2b))`.
     ///
-    /// Saturates to `$\mathrm{sign}(a)$` for large `$|a|$` under `check_overflow`; see
+    /// Saturates to `$\mathrm{sign}(a)$` for large `$|a|$` under `check_overflow`. See
     /// [`tan`](Self::tan), of which this is the transpose.
     #[inline(always)]
     fn tanh<P: Policy>(self) -> Self {
@@ -814,7 +634,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
 
     /// The principal natural logarithm: `ln(z) = ln|z| + i*arg(z)`.
     ///
-    /// Branch cut on `(-inf, 0]`, continuous from above; `-pi <= Im(ln z) <= pi`.
+    /// Branch cut on `(-inf, 0]`, continuous from above, with `-pi <= Im(ln z) <= pi`.
     #[inline(always)]
     fn ln<P: Policy>(self) -> Self {
         let (r, theta) = self.to_polar_p::<P>();
@@ -842,7 +662,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// Through the real `log2` rather than `ln(z) * log2(e)`, which is the same work
     /// (one multiply fewer, in fact, as the argument is scaled but `ln|z|` is not) and
     /// picks up whatever the element's own `log2` does. Measured identical to the
-    /// rescaled form on f64, where thermite's `log2` *is* `ln * LOG2_E`; f32 has a
+    /// rescaled form on f64, where thermite's `log2` _is_ `ln * LOG2_E`. f32 has a
     /// dedicated kernel, so no policy gate is warranted either way.
     #[inline(always)]
     fn log2<P: Policy>(self) -> Self {
@@ -890,16 +710,16 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// `asin(z) = -i ln(iz + sqrt(1 - z^2))`.
     ///
     /// Branch cuts on `(-inf, -1)` (continuous from above) and `(1, inf)`
-    /// (continuous from below); `-pi/2 <= Re(asin z) <= pi/2`.
+    /// (continuous from below), with `-pi/2 <= Re(asin z) <= pi/2`.
     #[inline(always)]
     fn asin<P: Policy>(self) -> Self {
-        // asin(z) = -i*asinh(iz); see [`log_asinh`] for the conditioning.
+        // asin(z) = -i*asinh(iz). See [`log_asinh`] for the conditioning.
         mul_neg_i(log_asinh::<P, V>(mul_i(self)))
     }
 
     /// `acos(z) = -i ln(z + i sqrt(1 - z^2))`.
     ///
-    /// Branch cuts on `(-inf, -1)` and `(1, inf)`; `0 <= Re(acos z) <= pi`.
+    /// Branch cuts on `(-inf, -1)` and `(1, inf)`, with `0 <= Re(acos z) <= pi`.
     #[inline(always)]
     fn acos<P: Policy>(self) -> Self {
         let is = mul_i(self.nmul_add(self, Self::ONE).sqrt());
@@ -909,7 +729,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
 
     /// `atan(z) = (ln(1 + iz) - ln(1 - iz)) / (2i)`.
     ///
-    /// Branch cuts on `(-inf*i, -i]` and `[i, inf*i)`; `-pi/2 <= Re(atan z) <= pi/2`.
+    /// Branch cuts on `(-inf*i, -i]` and `[i, inf*i)`, with `-pi/2 <= Re(atan z) <= pi/2`.
     #[inline(always)]
     fn atan<P: Policy>(self) -> Self {
         // 1 +- iz = (1 -+ Im z) +- i*Re z: two adds, no multiply by the unit.
@@ -951,22 +771,6 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     fn atanh<P: Policy>(self) -> Self {
         ((Self::ONE + self).ln_p::<P>() - (Self::ONE - self).ln_p::<P>()) * <V as FloatVector>::HALF
     }
-}
-
-// --- SpecializedSpatialMath: the norms, as real-valued complex numbers ---
-
-/// The modulus of each term, for the `hypot` family.
-#[inline(always)]
-fn moduli<V: RealFloatVector, P: Policy, const N: usize>(values: [Complex<V>; N]) -> [V; N] {
-    let mut out = [V::ZERO; N];
-
-    let mut i = 0;
-    while i < N {
-        out[i] = values[i].norm_p::<P>();
-        i += 1;
-    }
-
-    out
 }
 
 impl<V: RealFloatVector> SpecializedSpatialMath<Complex<V::Element>> for Complex<V> {
@@ -1012,11 +816,317 @@ impl<V: RealFloatVector> SpecializedSpatialMath<Complex<V::Element>> for Complex
     /// The modulus `$|z|$`, as a real complex number.
     ///
     /// The default `sqrt(l2_norm_squared())` squares the range and overflows for
-    /// large components; `hypot` does not.
+    /// large components. `hypot` does not.
     #[inline(always)]
     fn l2_norm<P: Policy>(self) -> Self {
         Self::real(self.norm_p::<P>())
     }
+}
+
+// --- SpecializedTranscendentalMath ---
+
+/// `$iz = -\operatorname{Im} z + i\operatorname{Re} z$`: a component swap and a sign flip.
+///
+/// Worth a helper because the natural spelling is not free. `z.mul_add(Self::I, w)`
+/// is a complex FMA (four inner FMAs) over a constant of zeros and ones, and IEEE
+/// forbids folding `a*0.0 + b` to `b` (`a` may be infinite, and the zero has a sign),
+/// so all four survive into the assembly.
+#[inline(always)]
+fn mul_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
+    Complex::new(-z.im, z.re)
+}
+
+/// `$-iz = \operatorname{Im} z - i\operatorname{Re} z$`. See [`mul_i`].
+#[inline(always)]
+fn mul_neg_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
+    Complex::new(z.im, -z.re)
+}
+
+/// Replaces the lanes where a hyperbolic quotient has overflowed with its limit.
+///
+/// `tan`/`tanh` divide by `cosh` plus a bounded term. Past `$|2x| \approx 710$` in
+/// binary64 that denominator is infinite while the numerator's `sinh` is too, so the
+/// quotient is `inf/inf`, giving `NaN` in the component that should have saturated and a
+/// signed zero in the other. The function itself is well behaved there and tends to a
+/// unit along one axis.
+///
+/// Keyed on the denominator rather than a magnitude threshold, so it fires exactly on
+/// the lanes that lost the value and needs no per-element constant. `is_infinite`, not
+/// `!is_finite`: a `NaN` argument must still produce `NaN`.
+///
+/// A no-op unless the policy sets
+/// [`check_overflow`](thermite::math::policy::PolicyParameters::check_overflow).
+#[inline(always)]
+fn saturate<P: Policy, V: RealFloatVector>(res: Complex<V>, denom: V, limit: Complex<V>) -> Complex<V> {
+    if const { !P::POLICY.check_overflow } {
+        return res;
+    }
+
+    let lost = denom.is_infinite();
+
+    if thermite::unlikely(lost.any()) {
+        return lost.select(limit, res);
+    }
+
+    res
+}
+
+/// `$\operatorname{asinh}(p) = \ln(p + \sqrt{1 + p^2})$`, conditioned at both ends.
+///
+/// Serves `asin` too: `$(iz)^2 = -z^2$`, so `$\sqrt{1 - z^2}$` is this function's
+/// `$\sqrt{1 + p^2}$` at `$p = iz$`, and `$\operatorname{asin}(z) = -i\operatorname{asinh}(iz)$`
+/// exactly. One kernel, two functions.
+///
+/// The naive `$\ln(p + s)$` loses all accuracy at both extremes:
+///
+/// - **Large `$|p|$`**: `$s \to \mp p$` and the sum cancels. At `$z = 10^8 i$` the
+///   `asin` sum is `$-10^8 + 10^8$`, _exactly_ zero, so `$\ln 0$` returns an
+///   infinity where the true value is `19.11i`. The companion `$s - p$` is the other
+///   root, and `$(p + s)(s - p) = s^2 - p^2 = 1$`, so it is both exact and the
+///   well-conditioned one. `$|w| < 1$` tests which cancelled, and `$\ln w = -\ln w'$`
+///   holds outright rather than up to `$2\pi i$`, because the companion lies in the
+///   right half-plane exactly when it is selected.
+/// - **Small `$|p|$`**: `$w = 1 + O(p)$`, and forming that sum rounds away most of
+///   `$p$`, which is what the answer is made of: `asinh(1e-8)` keeps 8 of its 16
+///   digits. Feeding `$w - 1$` to `ln_1p` instead fixes it, provided `$w - 1$` is
+///   _not_ formed by subtracting: `$s - 1 = p^2/(s + 1)$` has no cancellation of its
+///   own.
+///
+/// # Policy
+///
+/// Both corrections are gated at [`Best`](PrecisionPolicy::Best) and above, together
+/// costing one complex division and, only where a lane actually cancels, a second
+/// logarithm. Below that the plain `$\ln(p + s)$` stands.
+#[inline(always)]
+fn log_asinh<P: Policy, V: RealFloatVector>(p: Complex<V>) -> Complex<V> {
+    let s = p.mul_add(p, Complex::ONE).sqrt();
+    let w = p + s;
+
+    if const { !P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        return w.ln_p::<P>();
+    }
+
+    // w - 1, without ever forming the difference.
+    let mut res = (p + p.square() / (s + Complex::ONE)).ln_1p_p::<P>();
+
+    // `|w| < 1` alone is too eager. For tiny `p` with a negative real part `w = 1 + p`
+    // sits just under one without anything having cancelled, and the log branch would
+    // undo the `ln_1p` correction above. Real cancellation needs the two terms to be
+    // large and nearly opposite, so the test also requires `|p| > 1`. That is also where
+    // `u` itself becomes unreliable, since `u = w - 1 ~ -1` is then a difference of two
+    // terms of size `|p|`.
+    let flip = w.norm_sqr().cmp_lt(V::ONE) & p.norm_sqr().cmp_gt(V::ONE);
+
+    if thermite::unlikely(flip.any()) {
+        let l = (s - p).ln_p::<P>();
+
+        res = flip.select(Complex::new(-l.re, -l.im), res);
+    }
+
+    res
+}
+
+/// `$\ln w$`, taking the reciprocal companion where `w` has cancelled.
+///
+/// The inverse trigonometric and hyperbolic functions are each `$\ln$` of a sum of two
+/// terms whose _difference_ is the algebraically conjugate root, and for all three the
+/// product of the two is exactly one:
+///
+/// ```text
+/// asin :  (iz + s)(s - iz) = s^2 + z^2 = 1      s = sqrt(1 - z^2)
+/// acos :  (z + is)(z - is) = z^2 + s^2 = 1      s = sqrt(1 - z^2)
+/// asinh:  (z + s)(s - z)   = s^2 - z^2 = 1      s = sqrt(1 + z^2)
+/// ```
+///
+/// So exactly one of the pair is well conditioned: for large `$|z|$` the two terms are
+/// nearly equal in magnitude, one sum cancels to nothing and the other doubles. At
+/// `$z = 10^8 i$` the `asin` sum is `$-10^8 + 10^8$`, _exactly zero_, and `$\ln 0$`
+/// returns an infinity for a true value of `19.11i`.
+///
+/// Since `$ww' = 1$`, `$|w| < 1$` is an exact test for which one cancelled, and
+/// `$\ln w = -\ln w'$` unambiguously, not merely up to `$2\pi i$`, because the
+/// companion is in the right half-plane exactly when it is the one being selected.
+///
+/// One `ln` either way: the argument is blended _before_ the logarithm, so the cost
+/// over the naive form is a complex add, a `norm_sqr` and two selects.
+///
+/// # Policy
+///
+/// Gated at [`Best`](PrecisionPolicy::Best) and above. Below it the cancelling form is
+/// used unconditionally. The failure needs `$|z| \gg 1$`, and the
+/// lower tiers do not promise the digits that are lost.
+#[inline(always)]
+fn ln_reciprocal_pair<P: Policy, V: RealFloatVector>(w: Complex<V>, companion: Complex<V>) -> Complex<V> {
+    if const { !P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        return w.ln_p::<P>();
+    }
+
+    let flip = w.norm_sqr().cmp_lt(V::ONE);
+
+    let l = flip.select(companion, w).ln_p::<P>();
+
+    Complex::new(l.re.neg_c(flip), l.im.neg_c(flip))
+}
+
+/// `$b^{a+ci} - 1$` from the real `$b^a - 1$` and the angle `$\phi = c\ln b$`.
+///
+/// ```text
+/// b^(a+ci) - 1 = (b^a cos(phi) - 1) + i b^a sin(phi)
+///              = (bm1 cos(phi) + (cos(phi) - 1)) + i (bm1 + 1) sin(phi)
+/// ```
+///
+/// `exp_m1` and `cos_m1` are the cancellation-free primitives, keeping the relative
+/// accuracy near `z = 0` that the naive form loses entirely. Shared by the `e`, `2`
+/// and `10` bases, which differ only in which real `*_m1` supplies `bm1` and in the
+/// scale of `phi`.
+#[inline(always)]
+fn expm1_from<P: Policy, V: RealFloatVector>(bm1: V, phi: V) -> Complex<V> {
+    let (s, c) = phi.sin_cos_p::<P>();
+    let cm1 = phi.cos_m1_p::<P>();
+
+    Complex::new(bm1.mul_adde(c, cm1), s.mul_adde(bm1, s))
+}
+
+/// Masks `+-inf` out of a `d * ln r` angle term.
+///
+/// `ln r` is -inf at r = 0 and +inf at r = inf, so a real exponent (`d == 0`, by far
+/// the most common case) forms `0 * inf` where the limit is 0. That NaN propagates to
+/// the whole result, so without this mask `(0+0i)^2` is NaN. Zeroing the infinity
+/// before the product costs a compare and an AND with no branch, and leaves the term
+/// unchanged wherever `d` is not zero.
+///
+/// This is what reduces `powf` to the `powfr` formula, which never forms `ln r` at all.
+#[inline(always)]
+fn finite_log_term<P: Policy, V: RealFloatVector>(ln_r: V, d: V) -> V {
+    if const { !P::POLICY.check_overflow } {
+        return ln_r;
+    }
+
+    ln_r.zz(d.cmp_ne(V::ZERO))
+}
+
+/// The reduction behind `power` on a complex, for `z^w` and `(1 + z)^w`: `|b|^c` through
+/// the real two-word reduction, the rest single-word as in `powf`. The rotation's
+/// contribution to the modulus, `e^{-d theta}`, is folded into the log2 exponent and
+/// re-rounded, and the angle `c theta + d ln r` rides the fraction's imaginary part. `1 + z`
+/// keeps `z`'s low bits through `|1 + z|^2 = 1 + h`, `h = 2x + x^2 + y^2`, so
+/// `|1 + z|^c = (1 + h)^(c/2)` with the halving exact.
+///
+/// A free function, not the `SpecializedTranscendentalMath::pow_reduce` override: the
+/// real element's `pow_reduce` is a specialized-trait seam, and the only impl of
+/// `Complex<V>` that can carry `V: SpecializedTranscendentalMath<E>` without that bound
+/// cascading through every special function is `SpecializedExperimentalMath` (`base.rs`),
+/// whose `power` calls this.
+#[inline(always)]
+pub(crate) fn pow_reduce_complex<P: Policy, V, E, const ONE_PLUS: bool>(
+    z: Complex<V>,
+    w: Complex<V>,
+) -> (Complex<V>, Complex<V>)
+where
+    E: RealValue,
+    V: RealFloatVector + FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
+    BaseE: Base<E>,
+{
+    let (theta, ln_r, k1, f1) = if const { ONE_PLUS } {
+        let h = z.re.mul_adde(z.re + V::TWO, z.im * z.im);
+        let theta = z.im.atan2_p::<P>(V::ONE + z.re);
+        let ln_r = h.ln_1p_p::<P>() * V::HALF;
+        let (k1, f1, f1_lo) = <V as SpecializedTranscendentalMath<E>>::pow_reduce::<P, true>(h, w.re * V::HALF);
+        // One word: the fraction is re-rounded below anyway.
+        let f1 = f1 + f1_lo;
+        (theta, ln_r, k1, f1)
+    } else {
+        let (r, theta) = z.to_polar_p::<P>();
+
+        // At `Average` and above the modulus goes in as two words: `|z|^2 = s + s_lo`
+        // exactly (error-free squares and sum), `|z|^c = (s + s_lo)^(c/2)`, the real
+        // reduction on the exact `s` and the low word as the first-order
+        // `log2(1 + s_lo / s) = s_lo / (s ln 2)`. A one-word `hypot` rounds the modulus
+        // by `2^-53`, which the exponent multiplies by `c`: the whole `c ln r` term of
+        // the error budget, 62 ulp at `(0.5 + 0.2i)^(-100 + 50i)`. Only
+        // where `s` is finite and normal on every lane. A modulus past 2^-500 or 2^500
+        // (whose square leaves the format) takes the `hypot` form, which scales.
+        let words = if const { P::POLICY.precision.ge(PrecisionPolicy::Average) } {
+            modulus_square_words::<V>(z.re, z.im)
+        } else {
+            None
+        };
+
+        match words {
+            Some([s, s_lo]) if thermite::likely(modulus_square_in_range(s).all()) => {
+                let c2 = w.re * V::HALF;
+                let (k1, f1, f1_lo) = <V as SpecializedTranscendentalMath<E>>::pow_reduce::<P, false>(s, c2);
+                let f1 = f1 + f1_lo;
+                let lo_over_s = s_lo / s;
+                let f1 = c2.mul_adde(lo_over_s * V::LOG2_E, f1);
+                // `ln r = (ln s + s_lo / s) / 2`, the same low word.
+                let ln_r = (s.ln_p::<P>() + lo_over_s) * V::HALF;
+                (theta, ln_r, k1, f1)
+            }
+            _ => {
+                let ln_r = r.ln_p::<P>();
+                let (k1, f1, f1_lo) = <V as SpecializedTranscendentalMath<E>>::pow_reduce::<P, false>(r, w.re);
+                let f1 = f1 + f1_lo;
+                (theta, ln_r, k1, f1)
+            }
+        }
+    };
+
+    let phi = w.im.mul_adde(finite_log_term::<P, V>(ln_r, w.im), w.re * theta);
+
+    // The rotation's factor on the modulus, `e^{-d theta}`, reduced by the real base-e
+    // Cody-Waite (`-q = kq ln 2 + rq`, `rq` exact to its last bit) and added in log2
+    // units. `q = d theta` rounds once, which a one-word `theta` cannot avoid. Scaling
+    // `theta` by `log2 e` first would round a second time of the same size
+    // (`(7 + 7i)^(10 + 150i)` reads 116 ulp that way, against `powf`'s 60).
+    let q = w.im * theta;
+    let (kq, rq, rq_lo) = BaseE::reduce::<P, V>(-q);
+    let rq = rq + rq_lo;
+
+    let t = rq.mul_adde(V::LOG2_E, f1);
+    let kt = t.round();
+
+    (Complex::real((k1 + kq) + kt), Complex::new(t - kt, phi))
+}
+
+/// `|z|^2` as `(s, s_lo)` with `s + s_lo == x^2 + y^2` exactly (error-free squares, sum,
+/// and a renormalisation), or `None` on a composite real type.
+#[inline(always)]
+fn modulus_square_words<V: FloatVector>(re: V, im: V) -> Option<[V; 2]> {
+    thermite::with_bits!([re, im]: [V; 2] as fn(v: [W; _]) -> [V; 2] {
+        let [re, im] = v;
+        let (a, a_lo) = re.two_square();
+        let (b, b_lo) = im.two_square();
+        let (s, s_err) = a.two_sum(b);
+        let lo = (s_err + a_lo) + b_lo;
+        // `s >= |lo|` by construction, so Fast2Sum is exact.
+        let (s, s_lo) = s.fast_two_sum(lo);
+        [W::cast_into(s), W::cast_into(s_lo)]
+    })
+}
+
+/// Whether `|z|^2` can carry the two-word form: finite (the squares did not overflow)
+/// and normal (`1 / s` and `s_lo / s` stay in the format, and a subnormal low word only
+/// blunts a correction that is `2^-53` relative to begin with).
+#[inline(always)]
+fn modulus_square_in_range<V: RealFloatVector>(s: V) -> V::Mask {
+    s.is_finite() & s.cmp_gt(V::MIN_POSITIVE)
+}
+
+// --- SpecializedSpatialMath: the norms, as real-valued complex numbers ---
+
+/// The modulus of each term, for the `hypot` family.
+#[inline(always)]
+fn moduli<V: RealFloatVector, P: Policy, const N: usize>(values: [Complex<V>; N]) -> [V; N] {
+    let mut out = [V::ZERO; N];
+
+    let mut i = 0;
+    while i < N {
+        out[i] = values[i].norm_p::<P>();
+        i += 1;
+    }
+
+    out
 }
 
 // --- No SpecializedRealMath ---

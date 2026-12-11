@@ -294,6 +294,33 @@ fn lanes_and_memory() {
     unsafe { z.store_unaligned(out.as_mut_ptr()) };
     assert_eq!(out, elems, "store must invert load");
 
+    // The element-aligned pair.
+    let za = unsafe { CW::load(elems.as_ptr()) };
+    assert_eq!(za, z, "load and load_unaligned must agree");
+    let mut out = vec![Complex::new(0.0f64, 0.0); CW::LANES];
+    unsafe { za.store(out.as_mut_ptr()) };
+    assert_eq!(out, elems, "store must invert load");
+
+    // Non-temporal store into a whole-vector-aligned buffer, ordered by the fence.
+    #[repr(align(64))]
+    struct Aligned([Complex<f64>; 8]);
+    let mut aligned = Aligned([Complex::new(0.0, 0.0); 8]);
+    unsafe { z.store_streaming(aligned.0.as_mut_ptr()) };
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    assert_eq!(&aligned.0[..CW::LANES], &elems[..], "store_streaming must match store");
+
+    // One byte off element alignment: the unaligned pair only.
+    let bytes = CW::LANES * size_of::<Complex<f64>>();
+    let mut raw = vec![0u8; bytes + 1];
+    unsafe {
+        core::ptr::copy_nonoverlapping(elems.as_ptr().cast::<u8>(), raw.as_mut_ptr().add(1), bytes);
+        let p = raw.as_mut_ptr().add(1).cast::<Complex<f64>>();
+        assert_eq!(CW::load_unaligned(p), z, "byte-misaligned load_unaligned");
+        raw.fill(0);
+        z.store_unaligned(p);
+    }
+    assert_eq!(&raw[1..], unsafe { core::slice::from_raw_parts(elems.as_ptr().cast::<u8>(), bytes) }, "byte-misaligned store_unaligned");
+
     // sum_elements is componentwise, while prod_elements needs real complex multiplies.
     let sum = z.sum_elements();
     let want: Complex<f64> = elems.iter().copied().fold(Complex::new(0.0, 0.0), |a, b| a + b);
@@ -758,4 +785,193 @@ fn harmonic_mean_and_inv_sum_inv() {
 
     let recip = C::ONE / zero;
     assert!(recip.re.extract::<0>().is_nan(), "because 1/0 is itself NaN here");
+}
+
+/// `BlockVector` on `Complex<V>`: every op checked lane by lane against slices of
+/// the component inputs.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod blocks {
+    use thermite::prelude::*;
+    use thermite::swizzle_in_blocks;
+    use thermite_complex::{Complex, RealFloatVector};
+
+    /// Component split and rebuild, so one checker serves every composite.
+    trait Parts<V>: Sized {
+        fn parts(self) -> Vec<V>;
+        fn build(p: &[V]) -> Self;
+    }
+
+    impl<V: RealFloatVector> Parts<V> for Complex<V> {
+        fn parts(self) -> Vec<V> {
+            vec![self.re, self.im]
+        }
+
+        fn build(p: &[V]) -> Self {
+            Complex::new(p[0], p[1])
+        }
+    }
+
+    fn lanes<V: GenericVector>(v: V) -> Vec<V::Element> {
+        (0..V::LANES).map(|i| v.extractv(i)).collect()
+    }
+
+    fn float_block<T: FloatBlockVector>() {}
+
+    macro_rules! block_suite {
+        ($name:ident, $V:ty, $E:ty, $T:ty, perm: $perm:tt, shuf: $shuf:tt) => {
+            #[test]
+            fn $name() {
+                type V = $V;
+                type T = $T;
+                type B = <T as BlockVector>::Block;
+                type VB = <V as BlockVector>::Block;
+
+                float_block::<T>();
+
+                let n = V::LANES;
+                let bl = V::BLOCK_LANES;
+                let nb = V::BLOCKS;
+                assert_eq!((T::BLOCKS, T::BLOCK_LANES), (nb, bl));
+
+                let ramp = |off: $E, step: $E, len: usize| -> Vec<$E> { (0..len).map(|i| off + step * i as $E).collect() };
+                let np = <T as Parts<V>>::parts(T::EMPTY).len();
+
+                // Distinct lanes in every component of z, w and the block b, each
+                // component lane-wise above the previous one (valid as an interval).
+                let zin: Vec<Vec<$E>> = (0..np).map(|c| ramp(1.0 + 64.0 * c as $E, 1.0, n)).collect();
+                let win: Vec<Vec<$E>> = (0..np).map(|c| ramp(-500.0 + 64.0 * c as $E, -1.0, n)).collect();
+                let bin: Vec<Vec<$E>> = (0..np).map(|c| ramp(1000.0 + 64.0 * c as $E, 0.5, bl)).collect();
+
+                let z = T::build(&zin.iter().map(|l| V::from_slice(l)).collect::<Vec<_>>());
+                let w = T::build(&win.iter().map(|l| V::from_slice(l)).collect::<Vec<_>>());
+                let b = B::build(&bin.iter().map(|l| VB::from_slice(l)).collect::<Vec<_>>());
+
+                let check = |what: &str, got: T, want: &dyn Fn(usize, usize) -> $E| {
+                    for (c, p) in got.parts().into_iter().enumerate() {
+                        let want: Vec<$E> = (0..n).map(|i| want(c, i)).collect();
+                        assert_eq!(lanes(p), want, "{} component {c}", what);
+                    }
+                };
+
+                // Mask oracle: lane i set iff `bits[i]`.
+                fn mask_of(bits: &[bool]) -> <V as GenericVector>::Mask {
+                    let ones: Vec<$E> = bits.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
+                    V::from_slice(&ones).cmp_eq(V::splat(1.0))
+                }
+
+                // Mask threshold for z's first component and b's first component.
+                const ZT: $E = 4.5;
+                const BT: $E = 1001.25;
+
+                fn at_k<const K: usize>(z: T, b: B, zin: &[Vec<$E>], bin: &[Vec<$E>]) {
+                    if K >= <T as BlockVector>::BLOCKS {
+                        return;
+                    }
+
+                    let (n, bl) = (V::LANES, V::BLOCK_LANES);
+                    let window = K * bl..(K + 1) * bl;
+
+                    let got = z.extract_block::<K>().parts();
+                    for (c, p) in got.into_iter().enumerate() {
+                        assert_eq!(lanes(p), &zin[c][window.clone()], "extract_block::<{K}> component {c}");
+                    }
+
+                    let got = z.insert_block::<K>(b).parts();
+                    for (c, p) in got.into_iter().enumerate() {
+                        let mut want = zin[c].clone();
+                        want[window.clone()].copy_from_slice(&bin[c]);
+                        assert_eq!(lanes(p), want, "insert_block::<{K}> component {c}");
+                    }
+
+                    let m = mask_of(&zin[0].iter().map(|&x| x > ZT).collect::<Vec<_>>());
+                    let got = T::extract_block_mask::<K>(m);
+                    let want = VB::from_slice(&zin[0][window.clone()]).cmp_gt(VB::splat(ZT));
+                    assert!((got ^ want).none(), "extract_block_mask::<{K}>");
+
+                    let bm = VB::from_slice(&bin[0]).cmp_lt(VB::splat(BT));
+                    let got = T::insert_block_mask::<K>(m, bm);
+                    let mut want: Vec<bool> = zin[0].iter().map(|&x| x > ZT).collect();
+                    for (j, &x) in bin[0].iter().enumerate() {
+                        want[K * bl + j] = x < BT;
+                    }
+                    assert!((got ^ mask_of(&want)).none(), "insert_block_mask::<{K}>");
+                    assert_eq!(want.len(), n);
+                }
+
+                at_k::<0>(z, b, &zin, &bin);
+                at_k::<1>(z, b, &zin, &bin);
+                at_k::<2>(z, b, &zin, &bin);
+                at_k::<3>(z, b, &zin, &bin);
+                at_k::<4>(z, b, &zin, &bin);
+                at_k::<5>(z, b, &zin, &bin);
+                at_k::<6>(z, b, &zin, &bin);
+                at_k::<7>(z, b, &zin, &bin);
+
+                let bm = VB::from_slice(&bin[0]).cmp_lt(VB::splat(BT));
+                let want: Vec<bool> = (0..n).map(|i| bin[0][i % bl] < BT).collect();
+                assert!((T::broadcast_block_mask(bm) ^ mask_of(&want)).none(), "broadcast_block_mask");
+
+                check("broadcast_block", T::broadcast_block(b), &|c, i| bin[c][i % bl]);
+
+                let split = z.to_blocks();
+                assert_eq!(split.len(), nb);
+                for k in 0..nb {
+                    for (c, p) in split[k].parts().into_iter().enumerate() {
+                        assert_eq!(lanes(p), &zin[c][k * bl..(k + 1) * bl], "to_blocks[{k}] component {c}");
+                    }
+                }
+                check("from_blocks", T::from_blocks(split), &|c, i| zin[c][i]);
+
+                let perm: Vec<usize> = $perm.to_vec();
+                check("permute_in_blocks", swizzle_in_blocks!(z, $perm), &|c, i| {
+                    zin[c][i - i % bl + perm[i % bl]]
+                });
+
+                let shuf: Vec<usize> = $shuf.to_vec();
+                check("shuffle_in_blocks", swizzle_in_blocks!(z, w, $shuf), &|c, i| {
+                    let (base, j) = (i - i % bl, shuf[i % bl]);
+                    if j < bl { zin[c][base + j] } else { win[c][base + j - bl] }
+                });
+
+                check("interleave_lower_in_blocks", z.interleave_lower_in_blocks(w), &|c, i| {
+                    let (base, j) = (i - i % bl, i % bl);
+                    if j % 2 == 0 { zin[c][base + j / 2] } else { win[c][base + j / 2] }
+                });
+
+                check("interleave_upper_in_blocks", z.interleave_upper_in_blocks(w), &|c, i| {
+                    let (base, j) = (i - i % bl, i % bl);
+                    if j % 2 == 0 { zin[c][base + bl / 2 + j / 2] } else { win[c][base + bl / 2 + j / 2] }
+                });
+
+                check("select_blocks", z.select_blocks::<0b0101>(w), &|c, i| {
+                    if (0b0101 >> (i / bl)) & 1 != 0 { win[c][i] } else { zin[c][i] }
+                });
+            }
+        };
+    }
+
+    block_suite!(f32x16_v2, thermite::backend::x86_v2::f32x16, f32, Complex<V>, perm: [3, 0, 2, 1], shuf: [0, 5, 7, 2]);
+    block_suite!(f64x4_v2, thermite::backend::x86_v2::f64x4, f64, Complex<V>, perm: [1, 0], shuf: [3, 0]);
+    block_suite!(f32x8_v1, thermite::backend::x86_v1::f32x8, f32, Complex<V>, perm: [2, 2, 0, 1], shuf: [4, 1, 6, 3]);
+}
+
+/// The error of a complex value is its modulus, judged against the scale's modulus.
+#[test]
+fn error_norm_is_the_modulus() {
+    use thermite::math::ErrorNorm;
+
+    assert_eq!(<C as ErrorNorm>::ERROR_TERMS, 1);
+    let (err, scale) = (c(3e-9, -4e-9), c(0.0, 1.0));
+    let near = |x: f64, want: f64| (x - want).abs() <= 2.0 * f64::EPSILON * want;
+    assert!(near(err.error_ratio(scale).extract::<0>(), 5e-9));
+    assert!(near(err.error_abs().re.extract::<0>(), 5e-9));
+    // Per part, the real error would fail against the zero real scale.
+    assert!(!err.component_abs().all_components_le(scale.component_mul(C::splat_components(V::splat(1e-8)))).any());
+    assert!(err.within(scale, V::splat(1e-8)).all() && !err.exceeds(scale, V::splat(1e-8)).any());
+    assert!(err.exceeds(scale, V::splat(1e-9)).all());
+    // No overflow in the squares, and the edge cases.
+    assert!(near(c(3e300, 4e300).error_ratio(c(1.0, 0.0)).extract::<0>(), 5e300));
+    assert_eq!(c(0.0, 0.0).error_ratio(c(1.0, 0.0)).extract::<0>(), 0.0);
+    assert!(c(f64::INFINITY, 1.0).error_ratio(c(1.0, 0.0)).extract::<0>().is_infinite());
+    assert!(!c(f64::NAN, 0.0).within(scale, V::ONE).any());
 }

@@ -10,7 +10,7 @@
 pub mod polygamma;
 
 use thermite::math::policy::Policy;
-use thermite::math::{CoreMathWithPolicy as _, FloatConsts, TranscendentalMathWithPolicy as _};
+use thermite::math::{CoreMathWithPolicy as _, FloatConsts, Primal, TranscendentalMathWithPolicy as _};
 use thermite::prelude::*;
 use thermite_special::tables::primal::GammaPrimalTables;
 
@@ -41,7 +41,7 @@ where
     let gh = V::from_primal(l.g) - V::HALF;
     let zgh = Complex::new(w.re + gh, w.im);
 
-    let lanczos = w.poly_rev_n_primal_p::<P, _>(&l.p_rev) / w.poly_rev_n_primal_p::<P, _>(&l.q_rev);
+    let lanczos = w.poly_rev_p::<P, _>(Primal(&l.p_rev)) / w.poly_rev_p::<P, _>(Primal(&l.q_rev));
 
     // zgh^(w - 1/2) * e^(-zgh) * lanczos_sum(w), with the two exponentials folded into
     // one: exp((w - 1/2) ln(zgh) - zgh).
@@ -86,7 +86,7 @@ where
     let b = Complex::new(w.re - V::HALF, w.im);
     let a = Complex::new(b.re + V::from_primal(l.g), b.im).ln_p::<P>() - Complex::ONE;
 
-    let s = w.poly_n_primal_p::<P, _>(&l.p_expg_scaled) / w.poly_n_primal_p::<P, _>(&l.q);
+    let s = w.poly_p::<P, _>(Primal(&l.p_expg_scaled)) / w.poly_p::<P, _>(Primal(&l.q));
 
     let res = a * b + s.ln_p::<P>();
 
@@ -100,8 +100,8 @@ where
 ///
 /// Only `p_large` of the real [`Digamma`] table is usable here: the `[1, 2]` rational
 /// beside it is a minimax fit to a real interval and says nothing off the axis, while
-/// `p_large` is a genuine asymptotic series. So the recurrence does the work the
-/// rational does in the real version, walking `Re z` up to `shift` before expanding.
+/// `p_large` is an asymptotic series and holds off the axis. The recurrence replaces the
+/// rational of the real version, walking `Re z` up to `shift` before expanding.
 #[inline(always)]
 pub(crate) fn digamma_impl<P: Policy, V: RealFloatVector>(z: Complex<V>) -> Complex<V>
 where
@@ -135,7 +135,7 @@ where
     let xm1 = w - Complex::ONE;
     let u = (xm1 * xm1).finv_p::<P>();
 
-    let psi = xm1.ln_p::<P>() + (xm1 + xm1).finv_p::<P>() - u * u.poly_n_primal_p::<P, _>(&p_large);
+    let psi = xm1.ln_p::<P>() + (xm1 + xm1).finv_p::<P>() - u * u.poly_p::<P, _>(Primal(&p_large));
 
     let total = acc + psi;
 

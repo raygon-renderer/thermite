@@ -7397,7 +7397,7 @@ fn the_positive_real_axis_agrees_with_the_real_kernels() {
                 // Steed arm returns `Y = -120.8499078725141` against mpmath's
                 // `-120.84990787442137` (1.6e-11), while this path is within 1e-15. Steed is
                 // run at the full order there, and loses digits once `nu` is well above `x`.
-                // Recorded in `notes/special`. The tolerance here is the real kernel's.
+                // The tolerance here is the real kernel's.
                 let tol = if name == "J" || name == "Y" { 1e-10 } else { 4e-14 };
                 let (gr, gi) = parts(got);
                 assert!((gr - want).abs() <= tol * scale, "{name}_{nu}({x}): {gr} vs {want}");

@@ -34,7 +34,12 @@ const PAIRS: &[(f64, f64, f64, f64)] = &[
     (0.1, 0.7, 1.0 / 7.0, core::f64::consts::PI),
     (core::f64::consts::PI, 6.02214076e23, -1.380649e-23, -0.875),
     (0.3, 9.007199254740992e15, 2.5e-5, 3.7e12),
-    (1.0 / 3.0, core::f64::consts::PI, 2.2250738585072013e-152, 2.2250738585072013e-152),
+    (
+        1.0 / 3.0,
+        core::f64::consts::PI,
+        2.2250738585072013e-152,
+        2.2250738585072013e-152,
+    ),
 ];
 
 #[inline(always)]
@@ -100,7 +105,11 @@ fn agrees_with_the_naive_form_imp() {
 
 fn skip() -> bool {
     if <S as HasIsa>::ISA > InstructionSet::get() {
-        eprintln!("skipped: {:?} unavailable (host is {:?})", <S as HasIsa>::ISA, InstructionSet::get());
+        eprintln!(
+            "skipped: {:?} unavailable (host is {:?})",
+            <S as HasIsa>::ISA,
+            InstructionSet::get()
+        );
         return true;
     }
     false

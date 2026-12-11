@@ -26,7 +26,7 @@
 //! Anything carrying a coefficient table goes through
 //! [`SpecializedComplexSpecialMath`], which is implemented per element type the way
 //! `thermite-special`'s own `ps.rs`/`pd.rs` are. [`trigamma`](SpecializedSpecialMath::trigamma)
-//! and [`lambert_w`](SpecializedSpecialMath::lambert_w) are implemented there;
+//! and [`lambert_w`](SpecializedSpecialMath::lambert_w) are implemented there, and
 //! [`beta`](SpecializedSpecialMath::beta) is a default written on `tgamma`. So is the
 //! Faddeeva function, whose own module is [`faddeeva`].
 //!
@@ -34,23 +34,23 @@
 //! from [`thermite_special::tables::gamma`]. Only part of each table survives the crossing:
 //! the Lanczos sums and the digamma `p_large` are analytic approximations that hold
 //! off the real axis, while the digamma `[1, 2]` rational and the trigamma regions
-//! are minimax fits to real intervals and are unusable here - so `digamma` and
-//! `trigamma` lean on a recurrence where the real versions reach for a rational.
+//! are minimax fits to real intervals and are unusable here. So `digamma` and
+//! `trigamma` use a recurrence where the real versions use a rational.
 //!
-//! [`expint`](SpecializedSpecialMath::expint) is inherited whole and simply runs in
-//! complex arithmetic; what changes is [`ExpIntDetails`], all three methods of it.
+//! [`expint`](SpecializedSpecialMath::expint) is inherited whole and runs in complex
+//! arithmetic. What changes is [`ExpIntDetails`], all three of its methods.
 //! [`use_series`](ExpIntDetails::use_series) picks the regime by `norm_sqr` rather than
 //! the lexicographic `cmp_lt`, and additionally claims the whole left half-plane, where
 //! the Stieltjes continued fraction degrades toward the cut but the series stops
 //! alternating and converges cleanly. [`invalid`](ExpIntDetails::invalid) drops the real
-//! version's `x < 0` hole, since the principal branch covers the cut plane; the cut
+//! version's `x < 0` hole, since the principal branch covers the cut plane. The cut
 //! itself needs no handling, as all of the multivaluedness is the `-ln z` term and the
 //! principal `ln` already carries it. [`cf_tiny`](ExpIntDetails::cf_tiny) backs the Lentz
 //! sentinel off `MIN_POSITIVE`, which a complex reciprocal squares into zero.
 //!
 //! `E_1` holds machine precision over the cut plane. Higher orders come off the order
 //! recurrence and lose roughly `|z|^(N-1)/(N-1)!`, matching what the real path considers
-//! reliable - but the asymptotic series that path swaps in past its threshold has no
+//! reliable. The asymptotic series that path swaps in past its threshold has no
 //! complex counterpart yet, so very large `|z|` at high `N` is not covered.
 //!
 //! # Bessel and Airy functions
@@ -72,7 +72,7 @@
 //! available over C. The runtime-order entries above cover the cylindrical family.
 //!
 //! `Complex<Compensated<..>>` gets the element-agnostic functions but `todo!()`s the
-//! table-driven ones; `Complex<Dual<..>>` has all of them, and differentiates through
+//! table-driven ones. `Complex<Dual<..>>` has all of them, and differentiates through
 //! them, since the shared bodies are generic over [`RealValue`](crate::RealValue).
 
 use thermite::math::policy::{DefaultPolicy, Policy};
@@ -94,6 +94,7 @@ pub mod faddeeva;
 mod gamma;
 mod lambert_w;
 mod polylog;
+mod two_word;
 mod zeta;
 
 use self::bessel::real_order;
@@ -103,299 +104,6 @@ use self::gamma::polygamma::polygamma_impl;
 use self::gamma::{digamma_impl, lgamma_impl, tgamma_impl, trigamma_impl};
 use self::lambert_w::lambert_w_impl;
 use self::zeta::zeta_impl;
-
-// `E` is named rather than written `V::Element` because the self-referential form
-// sends the trait solver into an overflow. The supertrait pins it regardless.
-impl<E, V: RealFloatVector<Element = E>> SpecializedSpecialMath<Complex<E>> for Complex<V>
-where
-    Complex<V>: SpecializedComplexSpecialMath<Complex<E>>
-        + GenericVector<Mask = V::Mask, Signed = V::Signed>
-        + ComplexVector<Real = V>,
-{
-    type ExpIntDetails = Self;
-
-    /// `$I_\nu(z)$` at real order on the right half-plane. The `Real` payload of a
-    /// complex-typed [`BesselOrder`] is complex. Complex _order_ is not implemented, so a
-    /// lane whose order has an imaginary part is NaN. See
-    /// [`complex_bessel_iv`](SpecializedComplexSpecialMath::complex_bessel_iv).
-    #[inline(always)]
-    fn bessel_iv<P: Policy, const SCALED: bool>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
-        let (order, bad) = real_order::<V>(order);
-        bad.select(Self::NAN, self.complex_bessel_iv::<P, SCALED>(order))
-    }
-
-    /// `$K_\nu(z)$` at real order on the right half-plane. See
-    /// [`bessel_iv`](Self::bessel_iv).
-    #[inline(always)]
-    fn bessel_kv<P: Policy, const SCALED: bool>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
-        let (order, bad) = real_order::<V>(order);
-        bad.select(Self::NAN, self.complex_bessel_kv::<P, SCALED>(order))
-    }
-
-    /// `$J_\nu(z)$` at real order over the whole plane, unscaled. It grows like
-    /// `$e^{|\mathrm{Im}\,z|}$`. `bessel::<Scaled<J>>` (reaching
-    /// [`bessel_jv_scaled`](Self::bessel_jv_scaled)) is the form that does not overflow, and
-    /// the Hankel pair is the right basis off the
-    /// axis. See [`complex_bessel_jyh`](SpecializedComplexSpecialMath::complex_bessel_jyh).
-    #[inline(always)]
-    fn bessel_jv<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
-        let (order, bad) = real_order::<V>(order);
-        bad.select(Self::NAN, self.complex_bessel_jyh::<P, false>(order).0)
-    }
-
-    /// `$Y_\nu(z)$` at real order over the whole plane, unscaled. See
-    /// [`bessel_jv`](Self::bessel_jv).
-    #[inline(always)]
-    fn bessel_yv<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
-        let (order, bad) = real_order::<V>(order);
-        bad.select(Self::NAN, self.complex_bessel_jyh::<P, false>(order).1)
-    }
-
-    /// `$e^{-|\mathrm{Im}\,z|}J_\nu(z)$`, SciPy's `jve`: what `z.bessel(Scaled(J), order)`
-    /// reaches. The upstream default is the unscaled value, which is right on the real axis
-    /// only.
-    #[inline(always)]
-    fn bessel_jv_scaled<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
-        let (order, bad) = real_order::<V>(order);
-        bad.select(Self::NAN, self.complex_bessel_jyh::<P, true>(order).0)
-    }
-
-    /// `$e^{-|\mathrm{Im}\,z|}Y_\nu(z)$`, SciPy's `yve`, for `z.bessel(Scaled(Y), order)`.
-    #[inline(always)]
-    fn bessel_yv_scaled<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
-        let (order, bad) = real_order::<V>(order);
-        bad.select(Self::NAN, self.complex_bessel_jyh::<P, true>(order).1)
-    }
-
-    // The Airy family over C. Unlike the real line, the single-value entries are
-    // projections of the tuple: the two sectors each run two Bessel passes regardless, and
-    // trimming a pass per wanted output is queued rather than done.
-
-    /// `$(\mathrm{Ai}, \mathrm{Ai}', \mathrm{Bi}, \mathrm{Bi}')$` at complex `z`, over the
-    /// whole plane. See [`bessel::airy`].
-    #[inline(always)]
-    fn airy_tuple<P: Policy>(self) -> (Self, Self, Self, Self) {
-        self.complex_airy::<P, false>()
-    }
-
-    /// SciPy's `airye`: `$e^{\zeta}\mathrm{Ai}$`, `$e^{\zeta}\mathrm{Ai}'$`,
-    /// `$e^{-|\mathrm{Re}\,\zeta|}\mathrm{Bi}$`, `$e^{-|\mathrm{Re}\,\zeta|}\mathrm{Bi}'$`
-    /// with the principal `$\zeta = \tfrac{2}{3}z^{3/2}$`, everywhere. Unlike the real
-    /// line, which leaves the oscillating side unscaled. See [`bessel::airy`].
-    #[inline(always)]
-    fn airy_tuple_scaled<P: Policy>(self) -> (Self, Self, Self, Self) {
-        self.complex_airy::<P, true>()
-    }
-
-    #[inline(always)]
-    fn airy_ai<P: Policy>(self) -> Self {
-        self.complex_airy::<P, false>().0
-    }
-
-    #[inline(always)]
-    fn airy_ai_scaled<P: Policy>(self) -> Self {
-        self.complex_airy::<P, true>().0
-    }
-
-    #[inline(always)]
-    fn airy_bi<P: Policy>(self) -> Self {
-        self.complex_airy::<P, false>().2
-    }
-
-    #[inline(always)]
-    fn airy_bi_scaled<P: Policy>(self) -> Self {
-        self.complex_airy::<P, true>().2
-    }
-
-    #[inline(always)]
-    fn airy_ai_prime<P: Policy>(self) -> Self {
-        self.complex_airy::<P, false>().1
-    }
-
-    #[inline(always)]
-    fn airy_ai_prime_scaled<P: Policy>(self) -> Self {
-        self.complex_airy::<P, true>().1
-    }
-
-    #[inline(always)]
-    fn airy_bi_prime<P: Policy>(self) -> Self {
-        self.complex_airy::<P, false>().3
-    }
-
-    #[inline(always)]
-    fn airy_bi_prime_scaled<P: Policy>(self) -> Self {
-        self.complex_airy::<P, true>().3
-    }
-
-    /// The error function over the whole complex plane.
-    ///
-    /// `erf` is entire and odd. The negative-real half-plane comes from
-    /// `erf(-z) = -erf(z)`, a conditional negation, not a branch.
-    #[inline(always)]
-    fn erf<P: Policy>(self) -> Self {
-        let neg = self.re.is_negative();
-        let z = Complex::new(self.re.neg_c(neg), self.im.neg_c(neg));
-
-        let (erf, _) = erf_erfc_positive::<P, E, V>(z);
-
-        Complex::new(erf.re.neg_c(neg), erf.im.neg_c(neg))
-    }
-
-    /// The complementary error function over the whole complex plane.
-    ///
-    /// The `1 - erf(z)` default cancels for large `Re z`, where `erfc` is the function
-    /// one wants in the first place; the continued fraction computes it directly there.
-    /// The negative half-plane uses `erfc(z) = 2 - erfc(-z)`.
-    #[inline(always)]
-    fn erfc<P: Policy>(self) -> Self {
-        let neg = self.re.is_negative();
-        let z = Complex::new(self.re.neg_c(neg), self.im.neg_c(neg));
-
-        let (_, erfc) = erf_erfc_positive::<P, E, V>(z);
-
-        neg.select(Self::TWO - erfc, erfc)
-    }
-
-    /// `$\sigma(z) = \frac{1}{1 + e^{-z}}$`
-    ///
-    /// The default stabilizes for the real axis by negating on `is_positive()` and
-    /// selecting, neither of which is holomorphic. The plain definition is, and the
-    /// default itself falls back to it at lower precision policies.
-    #[inline(always)]
-    fn logistic_sigmoid<P: Policy>(self) -> Self {
-        (Self::ONE + (-self).exp_p::<P>()).approx_reciprocal_p::<P>()
-    }
-
-    /// `$\frac{1}{k}\ln(1 + e^{kz})$`
-    ///
-    /// The default's `max(x, 0) + ln1p(e^{-|kx|})` is the real-axis overflow-stable
-    /// rearrangement, and neither `|x|` nor `max` is holomorphic. This uses the
-    /// analytic definition, and so overflows for large `Re(kz)` where the real form
-    /// would not.
-    #[inline(always)]
-    fn softplus<P: Policy>(self, k: Self, rcp_k: Self) -> Self {
-        (Self::ONE + (self * k).exp_p::<P>()).ln_p::<P>() * rcp_k
-    }
-
-    // The Gamma family and Lambert W carry element-specific coefficient tables, so
-    // they route through `SpecializedComplexSpecialMath` below rather than living here.
-
-    #[inline(always)]
-    fn tgamma<P: Policy>(self) -> Self {
-        self.complex_tgamma::<P>()
-    }
-
-    #[inline(always)]
-    fn lgamma<P: Policy>(self) -> Self {
-        self.complex_lgamma::<P>()
-    }
-
-    #[inline(always)]
-    fn digamma<P: Policy>(self) -> Self {
-        self.complex_digamma::<P>()
-    }
-
-    #[inline(always)]
-    fn trigamma<P: Policy>(self) -> Self {
-        self.complex_trigamma::<P>()
-    }
-
-    #[inline(always)]
-    fn polygamma<P: Policy>(self, n: u32) -> Self {
-        self.complex_polygamma::<P>(n)
-    }
-
-    #[inline(always)]
-    fn zeta<P: Policy>(self) -> Self {
-        self.complex_zeta::<P, false>()
-    }
-
-    #[inline(always)]
-    fn zetac<P: Policy>(self) -> Self {
-        self.complex_zeta::<P, true>()
-    }
-
-    /// `$\mathrm{Li}_s(z)$` over the whole plane at a real scalar order (given in this
-    /// vector's complex element, and a non-real order answers NaN).
-    #[inline(always)]
-    fn polylog<P: Policy>(
-        self,
-        order: thermite_special::PolylogOrder<Complex<E>, <<Self as GenericVector>::Signed as GenericVector>::Element>,
-    ) -> Self {
-        self.complex_polylog::<P>(order)
-    }
-
-    #[inline(always)]
-    fn beta<P: Policy>(a: Self, b: Self) -> Self {
-        a.complex_beta::<P>(b)
-    }
-
-    /// Both `$W_0$` and `$W_{-1}$` are genuine branches of the complex Lambert W, so
-    /// the real signature carries over unchanged - it simply cannot reach `$W_k$` for
-    /// `$|k| \ge 2$`.
-    #[inline(always)]
-    fn lambert_w<P: Policy>(self) -> (Self, Self) {
-        self.complex_lambert_w::<P>()
-    }
-
-    // TEMP(bessel_j): disabled until orders beyond J_0 exist - see thermite-special/src/lib.rs.
-    //#[inline(always)]
-    //fn bessel_j<P: Policy, const N: usize>(self) -> Self {
-    //    todo!()
-    //}
-}
-
-/// All three of the shared `expint` kernel's decisions change over C. Everything else
-/// about that kernel - the series, the Lentz continued fraction, the order recurrence -
-/// is inherited unchanged and simply runs in complex arithmetic.
-impl<E, V: RealFloatVector<Element = E>> ExpIntDetails<Complex<E>, Complex<V>> for Complex<V>
-where
-    Complex<V>: FloatVector<Element = Complex<E>, Mask = V::Mask>,
-{
-    #[inline(always)]
-    fn use_series(z: Complex<V>) -> V::Mask {
-        // Two regions, for two different reasons.
-        //
-        // The unit disc is the real rule, but by modulus rather than by `cmp_lt` (which
-        // on `Complex` is the lexicographic sort order, and would hand a point like
-        // 0.5 + 100i to the series, where it diverges). Compared as `norm_sqr < 1` to
-        // skip the root - squaring is monotone and the threshold is its own square.
-        //
-        // The whole left half-plane is added because the Stieltjes continued fraction
-        // degrades as arg z approaches the cut - measurably by |Arg z| ~ 177 deg, and
-        // completely on the cut itself. The series has no such trouble there: its terms
-        // are (-z)^k / (k k!), so for Re z < 0 they stop alternating and the sum simply
-        // accumulates, which is the cancellation-free direction. (The reverse of the
-        // real line, where positive x is exactly what makes the series cancel and the
-        // fraction is preferred.)
-        z.norm_sqr().cmp_lt(V::ONE) | z.re.is_negative()
-    }
-
-    /// Nothing but NaN is out of domain.
-    ///
-    /// Real `E_N` is a half-line function and the default NaNs out `x < 0`. `E_N(z)` is
-    /// holomorphic on the whole cut plane `|Arg z| < pi`, so the negative reals are
-    /// in-domain here, approached from above. The cut needs no handling of its own: all
-    /// of the multivaluedness sits in the `-ln z` term of the series, and the principal
-    /// `ln` this crate provides already carries exactly that branch.
-    #[inline(always)]
-    fn invalid(z: Complex<V>) -> V::Mask {
-        z.is_nan()
-    }
-
-    /// The default sentinel, `MIN_POSITIVE`, cannot be used here: a complex reciprocal
-    /// is `conj(z) / |z|^2`, and `MIN_POSITIVE^2` underflows to zero, so the very first
-    /// Lentz step divides by zero and every continued-fraction lane comes back NaN.
-    ///
-    /// `sqrt(MIN_POSITIVE) / EPSILON` is the principled choice: the square root is the
-    /// hard floor for surviving the squaring, and dividing by EPSILON backs off it far
-    /// enough that the reciprocal's square stays inside the exponent range too. Holds
-    /// with room to spare for f32 and f64 alike.
-    #[inline(always)]
-    fn cf_tiny() -> Complex<V> {
-        Complex::real(V::MIN_POSITIVE.sqrt() / <V as FloatVector>::EPSILON)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Per-element hook
@@ -407,9 +115,9 @@ where
 /// [`SpecializedSpecialMath`] for `Complex<V>` is one blanket impl that forwards here,
 /// so the f32 and f64 cases can diverge exactly the way `thermite-special`'s own
 /// `ps.rs`/`pd.rs` do. The shared bodies are free functions in this module that take
-/// their coefficients as slices; an impl supplies the table and little else.
+/// their coefficients as slices, so an impl supplies the table and little else.
 ///
-/// `Self` is the *complex* vector, so these are ordinary `self` methods and the
+/// `Self` is the _complex_ vector, so these are ordinary `self` methods and the
 /// per-element dispatch is in the impl header (`for Complex<V> where V::Element = f64`).
 /// That shape is what lets [`decl_complex_math!`](crate::math::specialized) generate
 /// [`ComplexSpecialMath`] from it, exactly as it generates
@@ -550,8 +258,8 @@ pub trait SpecializedComplexSpecialMath<E>: ComplexVector<Element = E> {
     /// The Voigt function `$K(x, y) = \operatorname{Re} w(x + iy)$`, the convolution of
     /// a Gaussian and a Lorentzian in normalized coordinates, as a real value.
     ///
-    /// The one consumer that wants the real part *alone*, and so the one that depends on
-    /// the near-real-axis correction. Use `Best` or above; that is where it is enabled.
+    /// The one consumer that wants the real part _alone_, and so the one that depends on
+    /// the near-real-axis correction. Use `Best` or above, where the correction is enabled.
     ///
     /// Normalization is left to the caller: physical line shapes want an additional
     /// `$1/(\sigma\sqrt{2\pi})$` and a scaling of `x` and `y` by the Doppler width.
@@ -562,7 +270,7 @@ pub trait SpecializedComplexSpecialMath<E>: ComplexVector<Element = E> {
 
     /// `$B(a, b) = \frac{\Gamma(a)\Gamma(b)}{\Gamma(a+b)}$`
     ///
-    /// Deliberately *not* `exp(lgamma(a) + lgamma(b) - lgamma(a+b))`: over C the
+    /// Deliberately _not_ `exp(lgamma(a) + lgamma(b) - lgamma(a+b))`: over C the
     /// principal log-gamma branches do not add, so the exponentiated form is correct
     /// only up to a factor of `$e^{2\pi i k}$`. The quotient of gammas has no branch
     /// to get wrong, at the cost of overflowing where the log form would not.
@@ -572,24 +280,292 @@ pub trait SpecializedComplexSpecialMath<E>: ComplexVector<Element = E> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-element impls
-// ---------------------------------------------------------------------------
+// `E` is named rather than written `V::Element` because the self-referential form
+// sends the trait solver into an overflow. The supertrait pins it regardless.
+impl<E, V: RealFloatVector<Element = E>> SpecializedSpecialMath<Complex<E>> for Complex<V>
+where
+    Complex<V>: SpecializedComplexSpecialMath<Complex<E>>
+        + GenericVector<Mask = V::Mask, Signed = V::Signed>
+        + ComplexVector<Real = V>,
+{
+    type ExpIntDetails = Self;
 
-/// `$B_2, B_4, \ldots, B_{14}$`. Exact rationals, so f32 and f64 differ only in the
-/// rounding; what differs materially is how many are worth keeping.
-macro_rules! bernoulli_b2n {
-    ($t:ty) => {
-        [
-            1.0 / 6.0,
-            -1.0 / 30.0,
-            1.0 / 42.0,
-            -1.0 / 30.0,
-            5.0 / 66.0,
-            -691.0 / 2730.0,
-            7.0 / 6.0,
-        ]
-    };
+    /// `$I_\nu(z)$` at real order on the right half-plane. The `Real` payload of a
+    /// complex-typed [`BesselOrder`] is complex. Complex _order_ is not implemented, so a
+    /// lane whose order has an imaginary part is NaN. See
+    /// [`complex_bessel_iv`](SpecializedComplexSpecialMath::complex_bessel_iv).
+    #[inline(always)]
+    fn bessel_iv<P: Policy, const SCALED: bool>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
+        let (order, bad) = real_order::<V>(order);
+        bad.select(Self::NAN, self.complex_bessel_iv::<P, SCALED>(order))
+    }
+
+    /// `$K_\nu(z)$` at real order on the right half-plane. See
+    /// [`bessel_iv`](Self::bessel_iv).
+    #[inline(always)]
+    fn bessel_kv<P: Policy, const SCALED: bool>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
+        let (order, bad) = real_order::<V>(order);
+        bad.select(Self::NAN, self.complex_bessel_kv::<P, SCALED>(order))
+    }
+
+    /// `$J_\nu(z)$` at real order over the whole plane, unscaled. It grows like
+    /// `$e^{|\mathrm{Im}\,z|}$`. `bessel::<Scaled<J>>` (reaching
+    /// [`bessel_jv_scaled`](Self::bessel_jv_scaled)) is the form that does not overflow, and
+    /// the Hankel pair is the right basis off the
+    /// axis. See [`complex_bessel_jyh`](SpecializedComplexSpecialMath::complex_bessel_jyh).
+    #[inline(always)]
+    fn bessel_jv<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
+        let (order, bad) = real_order::<V>(order);
+        bad.select(Self::NAN, self.complex_bessel_jyh::<P, false>(order).0)
+    }
+
+    /// `$Y_\nu(z)$` at real order over the whole plane, unscaled. See
+    /// [`bessel_jv`](Self::bessel_jv).
+    #[inline(always)]
+    fn bessel_yv<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
+        let (order, bad) = real_order::<V>(order);
+        bad.select(Self::NAN, self.complex_bessel_jyh::<P, false>(order).1)
+    }
+
+    /// `$e^{-|\mathrm{Im}\,z|}J_\nu(z)$`, SciPy's `jve`: what `z.bessel(Scaled(J), order)`
+    /// reaches. The upstream default is the unscaled value, which is right on the real axis
+    /// only.
+    #[inline(always)]
+    fn bessel_jv_scaled<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
+        let (order, bad) = real_order::<V>(order);
+        bad.select(Self::NAN, self.complex_bessel_jyh::<P, true>(order).0)
+    }
+
+    /// `$e^{-|\mathrm{Im}\,z|}Y_\nu(z)$`, SciPy's `yve`, for `z.bessel(Scaled(Y), order)`.
+    #[inline(always)]
+    fn bessel_yv_scaled<P: Policy>(self, order: BesselOrder<Self, Self::Signed>) -> Self {
+        let (order, bad) = real_order::<V>(order);
+        bad.select(Self::NAN, self.complex_bessel_jyh::<P, true>(order).1)
+    }
+
+    // The Airy family over C. Unlike the real line, the single-value entries are
+    // projections of the tuple: the two sectors each run two Bessel passes regardless, and
+    // trimming a pass per wanted output is queued rather than done.
+
+    /// `$(\mathrm{Ai}, \mathrm{Ai}', \mathrm{Bi}, \mathrm{Bi}')$` at complex `z`, over the
+    /// whole plane. See [`bessel::airy`].
+    #[inline(always)]
+    fn airy_tuple<P: Policy>(self) -> (Self, Self, Self, Self) {
+        self.complex_airy::<P, false>()
+    }
+
+    /// SciPy's `airye`: `$e^{\zeta}\mathrm{Ai}$`, `$e^{\zeta}\mathrm{Ai}'$`,
+    /// `$e^{-|\mathrm{Re}\,\zeta|}\mathrm{Bi}$`, `$e^{-|\mathrm{Re}\,\zeta|}\mathrm{Bi}'$`
+    /// with the principal `$\zeta = \tfrac{2}{3}z^{3/2}$`, everywhere. Unlike the real
+    /// line, which leaves the oscillating side unscaled. See [`bessel::airy`].
+    #[inline(always)]
+    fn airy_tuple_scaled<P: Policy>(self) -> (Self, Self, Self, Self) {
+        self.complex_airy::<P, true>()
+    }
+
+    #[inline(always)]
+    fn airy_ai<P: Policy>(self) -> Self {
+        self.complex_airy::<P, false>().0
+    }
+
+    #[inline(always)]
+    fn airy_ai_scaled<P: Policy>(self) -> Self {
+        self.complex_airy::<P, true>().0
+    }
+
+    #[inline(always)]
+    fn airy_bi<P: Policy>(self) -> Self {
+        self.complex_airy::<P, false>().2
+    }
+
+    #[inline(always)]
+    fn airy_bi_scaled<P: Policy>(self) -> Self {
+        self.complex_airy::<P, true>().2
+    }
+
+    #[inline(always)]
+    fn airy_ai_prime<P: Policy>(self) -> Self {
+        self.complex_airy::<P, false>().1
+    }
+
+    #[inline(always)]
+    fn airy_ai_prime_scaled<P: Policy>(self) -> Self {
+        self.complex_airy::<P, true>().1
+    }
+
+    #[inline(always)]
+    fn airy_bi_prime<P: Policy>(self) -> Self {
+        self.complex_airy::<P, false>().3
+    }
+
+    #[inline(always)]
+    fn airy_bi_prime_scaled<P: Policy>(self) -> Self {
+        self.complex_airy::<P, true>().3
+    }
+
+    /// The error function over the whole complex plane.
+    ///
+    /// `erf` is entire and odd. The negative-real half-plane comes from
+    /// `erf(-z) = -erf(z)`, a conditional negation, not a branch.
+    #[inline(always)]
+    fn erf<P: Policy>(self) -> Self {
+        let neg = self.re.is_negative();
+        let z = Complex::new(self.re.neg_c(neg), self.im.neg_c(neg));
+
+        let (erf, _) = erf_erfc_positive::<P, E, V, false>(z);
+
+        Complex::new(erf.re.neg_c(neg), erf.im.neg_c(neg))
+    }
+
+    /// The complementary error function over the whole complex plane.
+    ///
+    /// The `1 - erf(z)` default cancels for large `Re z`, where `erfc` is the function
+    /// one wants in the first place; the continued fraction computes it directly there.
+    /// The negative half-plane uses `erfc(z) = 2 - erfc(-z)`.
+    #[inline(always)]
+    fn erfc<P: Policy>(self) -> Self {
+        let neg = self.re.is_negative();
+        let z = Complex::new(self.re.neg_c(neg), self.im.neg_c(neg));
+
+        let (_, erfc) = erf_erfc_positive::<P, E, V, true>(z);
+
+        neg.select(Self::TWO - erfc, erfc)
+    }
+
+    /// `$\sigma(z) = \frac{1}{1 + e^{-z}}$`
+    ///
+    /// The default stabilizes for the real axis by negating on `is_positive()` and
+    /// selecting, neither of which is holomorphic. The plain definition is, and the
+    /// default itself falls back to it at lower precision policies.
+    #[inline(always)]
+    fn logistic_sigmoid<P: Policy>(self) -> Self {
+        (Self::ONE + (-self).exp_p::<P>()).approx_reciprocal_p::<P>()
+    }
+
+    /// `$\frac{1}{k}\ln(1 + e^{kz})$`
+    ///
+    /// The default's `max(x, 0) + ln1p(e^{-|kx|})` is the real-axis overflow-stable
+    /// rearrangement, and neither `|x|` nor `max` is holomorphic. This uses the
+    /// analytic definition, and so overflows for large `Re(kz)` where the real form
+    /// would not.
+    #[inline(always)]
+    fn softplus<P: Policy>(self, k: Self, rcp_k: Self) -> Self {
+        (Self::ONE + (self * k).exp_p::<P>()).ln_p::<P>() * rcp_k
+    }
+
+    // The Gamma family and Lambert W carry element-specific coefficient tables, so
+    // they route through `SpecializedComplexSpecialMath` below rather than living here.
+
+    #[inline(always)]
+    fn tgamma<P: Policy>(self) -> Self {
+        self.complex_tgamma::<P>()
+    }
+
+    #[inline(always)]
+    fn lgamma<P: Policy>(self) -> Self {
+        self.complex_lgamma::<P>()
+    }
+
+    #[inline(always)]
+    fn digamma<P: Policy>(self) -> Self {
+        self.complex_digamma::<P>()
+    }
+
+    #[inline(always)]
+    fn trigamma<P: Policy>(self) -> Self {
+        self.complex_trigamma::<P>()
+    }
+
+    #[inline(always)]
+    fn polygamma<P: Policy>(self, n: u32) -> Self {
+        self.complex_polygamma::<P>(n)
+    }
+
+    #[inline(always)]
+    fn zeta<P: Policy>(self) -> Self {
+        self.complex_zeta::<P, false>()
+    }
+
+    #[inline(always)]
+    fn zetac<P: Policy>(self) -> Self {
+        self.complex_zeta::<P, true>()
+    }
+
+    /// `$\mathrm{Li}_s(z)$` over the whole plane at a real scalar order (given in this
+    /// vector's complex element, and a non-real order answers NaN).
+    #[inline(always)]
+    fn polylog<P: Policy>(
+        self,
+        order: thermite_special::PolylogOrder<Complex<E>, <<Self as GenericVector>::Signed as GenericVector>::Element>,
+    ) -> Self {
+        self.complex_polylog::<P>(order)
+    }
+
+    #[inline(always)]
+    fn beta<P: Policy>(a: Self, b: Self) -> Self {
+        a.complex_beta::<P>(b)
+    }
+
+    /// Both `$W_0$` and `$W_{-1}$` are ordinary branches of the complex Lambert W, so
+    /// the real signature carries over unchanged. It cannot reach `$W_k$` for
+    /// `$|k| \ge 2$`.
+    #[inline(always)]
+    fn lambert_w<P: Policy>(self) -> (Self, Self) {
+        self.complex_lambert_w::<P>()
+    }
+}
+
+/// All three of the shared `expint` kernel's decisions change over C. The rest of that
+/// kernel (the order-`n` series and the order-`n` Lentz continued fraction) is inherited
+/// unchanged and runs in complex arithmetic.
+impl<E, V: RealFloatVector<Element = E>> ExpIntDetails<Complex<E>, Complex<V>> for Complex<V>
+where
+    Complex<V>: FloatVector<Element = Complex<E>, Mask = V::Mask>,
+{
+    #[inline(always)]
+    fn use_series(z: Complex<V>) -> V::Mask {
+        // Two regions, for two different reasons.
+        //
+        // The unit disc is the real rule, but by modulus rather than by `cmp_lt` (which
+        // on `Complex` is the lexicographic sort order, and would hand a point like
+        // 0.5 + 100i to the series, where it diverges). Compared as `norm_sqr < 1` to
+        // skip the root, since squaring is monotone and the threshold is its own square.
+        //
+        // The whole left half-plane is added because the Stieltjes continued fraction
+        // degrades as arg z approaches the cut, measurably by |Arg z| ~ 177 deg, and
+        // completely on the cut itself. The series works there: its terms are
+        // (-z)^k / (k k!), so for Re z < 0 they stop alternating and the sum accumulates
+        // without cancellation. (On the real line it is the reverse: positive x makes the
+        // series cancel, and the fraction is preferred.)
+        // Strictly `Re z < 0`: on the imaginary axis (`Re z = -0` included) the
+        // series terms rotate instead of decaying, so it must stay on the fraction.
+        z.norm_sqr().cmp_lt(V::ONE) | z.re.cmp_lt(V::ZERO)
+    }
+
+    /// Nothing but NaN is out of domain.
+    ///
+    /// Real `E_N` is a half-line function and the default NaNs out `x < 0`. `E_N(z)` is
+    /// holomorphic on the whole cut plane `|Arg z| < pi`, so the negative reals are
+    /// in-domain here, approached from above. The cut needs no handling of its own: all
+    /// of the multivaluedness sits in the `-ln z` term of the series, and the principal
+    /// `ln` this crate provides already carries exactly that branch.
+    #[inline(always)]
+    fn invalid(z: Complex<V>) -> V::Mask {
+        z.is_nan()
+    }
+
+    /// The default sentinel, `MIN_POSITIVE`, cannot be used here: a complex reciprocal
+    /// is `conj(z) / |z|^2`, and `MIN_POSITIVE^2` underflows to zero, so the very first
+    /// Lentz step divides by zero and every continued-fraction lane comes back NaN.
+    ///
+    /// `sqrt(MIN_POSITIVE) / EPSILON` is used instead. The square root is the smallest
+    /// value whose square does not underflow, and dividing by EPSILON moves far enough
+    /// above it that the reciprocal's square stays inside the exponent range too. This
+    /// holds with a wide margin for both f32 and f64.
+    #[inline(always)]
+    fn cf_tiny() -> Complex<V> {
+        Complex::real(V::MIN_POSITIVE.sqrt() / <V as FloatVector>::EPSILON)
+    }
 }
 
 // The `Primal = V` pin: a real vector is its own primal, but the rigid
@@ -699,6 +675,26 @@ impl<V: RealFloatVector<Element = f32> + PrimalProjection<Primal = V> + FloatVec
     }
 }
 
+// ---------------------------------------------------------------------------
+// Per-element impls
+// ---------------------------------------------------------------------------
+
+/// `$B_2, B_4, \ldots, B_{14}$`. Exact rationals, so f32 and f64 differ only in the
+/// rounding. What differs materially is how many are worth keeping.
+macro_rules! bernoulli_b2n {
+    ($t:ty) => {
+        [
+            1.0 / 6.0,
+            -1.0 / 30.0,
+            1.0 / 42.0,
+            -1.0 / 30.0,
+            5.0 / 66.0,
+            -691.0 / 2730.0,
+            7.0 / 6.0,
+        ]
+    };
+}
+
 // See the `Primal = V` pin note on the f32 impl above.
 impl<V: RealFloatVector<Element = f64> + PrimalProjection<Primal = V> + FloatVectorWithBits>
     SpecializedComplexSpecialMath<Complex<f64>> for Complex<V>
@@ -804,13 +800,12 @@ impl<V: RealFloatVector<Element = f64> + PrimalProjection<Primal = V> + FloatVec
 }
 
 // The composite storage types reach `SpecialMath` over C through this trait like any
-// other. They take no position on the coefficient tables - which is the status quo,
-// since the Gamma family was unimplemented for them before this trait existed too -
-// but implementing it is what keeps `erf`, `erfc`, `logistic_sigmoid` and the
+// other. They take no position on the coefficient tables, but implementing it is what
+// keeps `erf`, `erfc`, `logistic_sigmoid` and the
 // polynomial families working on `Complex<Dual<..>>` / `Complex<Compensated<..>>`.
 //
 // The element type is written out structurally rather than as an associated type so
-// that it is visibly disjoint from the f32/f64 impls above; a bare `E` would leave
+// that it is visibly disjoint from the f32/f64 impls above. A bare `E` would leave
 // coherence unable to prove the two cannot overlap.
 #[cfg(feature = "dual")]
 impl<E, V: FloatVector<Element = E>, const N: usize> SpecializedComplexSpecialMath<Complex<thermite_dual::Dual<E, N>>>
@@ -822,9 +817,9 @@ where
     // normalize: selecting thermite-dual's `PrimalProjection` impl would need
     // `V: DualMathVector`, which is more than this impl otherwise requires.
     //
-    // This is also where the f32 inner stops paying for the f64 table: the provider is
+    // This is also why an f32 inner does not pay for the f64 table: the provider is
     // selected on `V`, where the element is concrete, so an f32 inner supplies its own
-    // 6-term Lanczos instead of the narrowed 13-term one the old adapter hardcoded.
+    // 6-term Lanczos rather than a narrowed 13-term one.
     thermite_dual::Dual<V, N>: RealFloatVector<Element = thermite_dual::Dual<E, N>>
         + PrimalProjection<Primal = V>
         + thermite::math::specialized::SpecializedCoreMath<thermite_dual::Dual<E, N>>,
@@ -846,10 +841,10 @@ where
     }
 
     /// The shared body is already generic over `RealValue`, so it differentiates
-    /// itself; all `Dual` has to supply is the same table with zero derivative parts,
-    /// which is what `Dual::constant` means.
+    /// itself. `Dual` only has to supply the same table with zero derivative parts,
+    /// which is what `Dual::constant` gives.
     ///
-    /// This is `psi_2` by forward-mode AD, without a tetragamma ever being written.
+    /// The derivative parts are `psi_2` by forward-mode AD, with no separate kernel for it.
     #[inline(always)]
     fn complex_trigamma<P: Policy>(self) -> Self {
         // The f64-grade table regardless of the inner element: `V::Element` is not
@@ -888,7 +883,7 @@ where
 
         // The coefficient table and its matched `L` come from `E`, the *primal*
         // element, so an f32 inner gets f32's own Weideman constants and ladder rather
-        // than f64's narrowed - the same fix the Gamma family got from
+        // than f64's narrowed, the same way the Gamma family uses
         // `GammaPrimalTables`. They also stay real: `horner_real` adds them through
         // `nmul_add_primal`, which touches the value component only.
         macro_rules! tier {

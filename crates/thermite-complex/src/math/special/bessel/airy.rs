@@ -88,7 +88,7 @@ where
         // of it `Im zeta` lands on, while `sqrt z` has already committed to a side. Inside
         // the sector `ph zeta = (3/2) ph z` has the sign of `Im z`, so pinning the sign is a
         // no-op there and, on the rays, keeps the continuation on the side `sqrt z` chose.
-        // Measured before this: `Ai` on the `-2pi/3` ray came back negated.
+        // Without the pin, `Ai` on the `-2pi/3` ray comes back negated.
         let zeta_k = Complex::new(zeta.re, zeta.im.copysign(z.im));
         let (i1, k1) = ik_whole_plane::<P, E, V, NE, NO, true, true>(third, zeta_k, t, far_threshold);
         let (i2, k2) = ik_whole_plane::<P, E, V, NE, NO, true, true>(two_third, zeta_k, t, far_threshold);
@@ -143,19 +143,18 @@ where
     let bi = at_zero.select(Complex::real(V::splat(at_origin.bi)), bi);
     let bip = at_zero.select(Complex::real(V::splat(at_origin.bip)), bip);
 
-    match const { SCALED } {
-        true => (ai, aip, bi, bip),
-        false => {
-            // The scaled zeta on origin lanes is the substitute 1. The true one is 0, and
-            // the unscaled value there is the tabled one already.
-            let e_mz = at_zero.select(Complex::ONE, (-zeta).exp_p::<P>());
-            let re_z = at_zero.select(V::ZERO, zeta.re);
-            (
-                ai * e_mz,
-                aip * e_mz,
-                unscale_by_real::<P, V>(bi, re_z, far_threshold),
-                unscale_by_real::<P, V>(bip, re_z, far_threshold),
-            )
-        }
+    if const { SCALED } {
+        (ai, aip, bi, bip)
+    } else {
+        // The scaled zeta on origin lanes is the substitute 1. The true one is 0, and
+        // the unscaled value there is the tabled one already.
+        let e_mz = at_zero.select(Complex::ONE, (-zeta).exp_p::<P>());
+        let re_z = at_zero.select(V::ZERO, zeta.re);
+        (
+            ai * e_mz,
+            aip * e_mz,
+            unscale_by_real::<P, V>(bi, re_z, far_threshold),
+            unscale_by_real::<P, V>(bip, re_z, far_threshold),
+        )
     }
 }

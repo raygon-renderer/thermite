@@ -37,29 +37,32 @@
 //! | max relative error | 3.1e-4 | 4.3e-7 | 4.2e-10 | 3.1e-13 | 8.7e-16 |
 //!
 //! Convergence is geometric, about `$10^{-0.385 N}$`. `N = 40` reaches the binary64
-//! roundoff floor; `N = 48` measures no better (6.1e-16 against 8.7e-16 - both are the
-//! floor, not convergence), so 40 ends the ladder and [`weideman_n`] never exceeds it.
+//! roundoff floor. `N = 48` measures no better (6.1e-16 against 8.7e-16, both at the
+//! floor rather than still converging), so 40 ends the ladder and [`weideman_n`] never
+//! exceeds it.
 //! f32 floors at `N = 16` (~5 ulp) for the same reason.
 //!
 //! This error is **normwise**, relative to `$|w|$`, and uniform over the upper
 //! half-plane: it does not degrade at `$\operatorname{Im} z = 0$`, and it *improves*
 //! with large `$|\operatorname{Re} z|$` (2.6e-16 at `x = 1e4`, `N = 32`).
 //!
-//! The received wisdom that this method "fails near the real axis" is a statement about
-//! `$\operatorname{Re} w$` alone, and it is a property of `$w$` rather than of the
+//! This method is often said to "fail near the real axis". That applies to
+//! `$\operatorname{Re} w$` alone, and comes from `$w$` itself rather than from the
 //! approximation. On the real axis `$\operatorname{Re} w(x) = e^{-x^2}$` while
-//! `$|w| \sim 1/(\sqrt{\pi}x)$`, so a uniform normwise error `$\epsilon$` lands as
-//! about `$\epsilon\,x/y$` on the real part alone. Consumers of the complex value -
-//! `erf`, `erfc`, `erfi`, Dawson - are unaffected. A Voigt profile, which *is*
-//! `$\operatorname{Re} w$`, is not, so `real_axis_w` takes that strip over at
+//! `$|w| \sim 1/(\sqrt{\pi}x)$`, so a uniform normwise error `$\epsilon$` becomes a
+//! relative error of about `$\epsilon\,|w|/\operatorname{Re} w \approx \epsilon\,e^{x^2}/(\sqrt{\pi}x)$`
+//! on the real part alone. Consumers of the complex value
+//! (`erf`, `erfc`, `erfi`, Dawson) are unaffected. A Voigt profile, which _is_
+//! `$\operatorname{Re} w$`, is affected, so `real_axis_w` handles that strip at
 //! `Best` and above. It needs no separate Dawson kernel: on the axis
 //! `$\operatorname{Im} w(x) = \frac{2}{\sqrt{\pi}}F(x)$` *is* Dawson's integral, and it
-//! is the component this approximation delivers to full relative accuracy, so the seed
-//! is already in hand and only `$\operatorname{Re} w = e^{-x^2}$` has to be restored.
+//! is the component this approximation delivers to full relative accuracy. The seed is
+//! therefore already available, and only `$\operatorname{Re} w = e^{-x^2}$` has to be
+//! restored.
 
 use thermite::math::policy::{Policy, PrecisionPolicy};
 use thermite::math::specialized::SpecializedCoreMath;
-use thermite::math::{CoreMathWithPolicy as _, TranscendentalMathWithPolicy as _};
+use thermite::math::CoreMathWithPolicy as _;
 use thermite::prelude::*;
 use thermite::register::FloatElement;
 
@@ -77,11 +80,11 @@ pub use thermite_special::tables::weideman::{Weideman, WeidemanTables, weideman_
 
 /// Horner over **real** coefficients at a complex argument, leading-term-first.
 ///
-/// [`poly_rev_n_primal`](thermite::math::specialized::SpecializedCoreMath::poly_rev_n_primal)
-/// does the same job generically and emits the same arithmetic, but its coefficients are
+/// [`poly_rev`](thermite::math::CoreMath::poly_rev) over [`Primal`](thermite::math::Primal)
+/// coefficients does the same job generically and emits the same arithmetic, but its coefficients are
 /// pre-splatted *vectors*: at `N = 40` this loop does not unroll, so the table would have
 /// to be materialized at 32 bytes per term instead of broadcast from 8. Hence the
-/// hand-written form with element coefficients. See `bin/poly_n_primal_probe`. The
+/// hand-written form with element coefficients. See `probes/poly_primal_probe`. The
 /// iteration order matches `poly_rev`'s.
 ///
 /// `N` is a literal at every call site (the ladder in [`faddeeva_w`] instantiates it as
@@ -109,7 +112,7 @@ where
 
         // `c` stays in the PRIMAL, so a composite adds it to its value component only.
         // The coefficient rides inside the negated FMA rather than being added after,
-        // which is one instruction and one rounding per term - see `mul_add_primal`.
+        // which saves one instruction and one rounding per term. See `mul_add_primal`.
         let c = <V::Primal as GenericVector>::splat(a[i]);
         let next_re = re.mul_adde(zr, im.nmul_add_primal::<P>(zi, c));
         let next_im = re.mul_adde(zi, im * zr);
@@ -173,20 +176,20 @@ where
 /// `$\operatorname{Re} w$` is not recoverable from a normwise-accurate evaluation there:
 /// at `$z = -8$` the true value is `$e^{-64} = 1.6 \times 10^{-28}$` while the noise floor
 /// `$\epsilon|w|$` is `$1.6 \times 10^{-17}$`, eleven orders above it. Every intermediate
-/// is a normal number - the smallest is 0.07 - so this is lost information, not underflow,
+/// is a normal number (the smallest is 0.07), so this is lost information, not underflow,
 /// and no rearrangement of the same expression recovers it.
 ///
-/// So the real part is taken from the one place it is exact, and the imaginary part from
-/// the one place the direct evaluation is reliable:
+/// So the real part is taken from its exact closed form on the axis, and the imaginary part
+/// from the direct evaluation on the axis, where it is reliable:
 ///
 /// ```text
 /// a_0 = exp(-x^2) + i*Im w(x, 0)
 /// ```
 ///
-/// `$\operatorname{Im} w(x) = \frac{2}{\sqrt{\pi}}F(x)$` is Dawson's integral, and it is
-/// *what `$|w|$` is made of* out on the axis - so Weideman delivers it to full relative
+/// `$\operatorname{Im} w(x) = \frac{2}{\sqrt{\pi}}F(x)$` is Dawson's integral, and out on
+/// the axis it makes up nearly all of `$|w|$`, so Weideman delivers it to full relative
 /// accuracy (measured 1e-13 at N=32, 6e-16 at N=40 against a 50-digit oracle). No separate
-/// Dawson kernel is needed; the value falls out of the kernel already here.
+/// Dawson kernel is needed, since the existing kernel already produces the value.
 ///
 /// Stepping off the axis uses `$w'(z) = -2zw + 2i/\sqrt{\pi}$` differentiated `n` times,
 /// which gives `$a_{n+1} = -2(x a_n + a_{n-1})/(n+1)$`. Folding `$(iy)^n$` into the terms
@@ -198,7 +201,7 @@ where
 /// ```
 ///
 /// Four terms, and deliberately not more. The series is asymptotic rather than
-/// convergent once `$xy$` grows, so outside the gate extra terms make it *worse* - at
+/// convergent once `$xy$` grows, so outside the gate extra terms make it _worse_. At
 /// `$x = 10^6, y = 10^{-5}$`, four give 3e-3 and twelve give 9.0. Inside the gate,
 /// terms beyond the fourth contribute nothing measurable.
 ///
@@ -218,12 +221,39 @@ where
 {
     let on_axis = weideman_with::<P, E, PE, V, N>(Complex::new(x, V::ZERO), l, a);
 
-    // b_0 = w(x, 0), with the real part replaced by the value it provably has
-    let b0 = Complex::new((-(x * x)).exp_p::<P>(), on_axis.im);
+    // b_0 = w(x, 0), with the real part replaced by its exact value `e^{-x^2}`. Only
+    // `Best` reaches here, so the square's rounding is always carried: at x = 26
+    // `exp(fl(-x^2))` alone is 340 half-ulps off.
+    let b0 = Complex::new(super::two_word::exp_neg_square_real::<P, V>(x), on_axis.im);
 
     // b_1 = a_1 * (iy), a_1 = w'(x) = -2x*b_0 + 2i/sqrt(pi). The 2x is real, so the
     // scale-and-subtract is the componentwise FMA.
-    let a1 = b0.nmul_adde(x + x, Complex::new(V::ZERO, V::FRAC_2_SQRT_PI));
+    let mut a1 = b0.nmul_adde(x + x, Complex::new(V::ZERO, V::FRAC_2_SQRT_PI));
+
+    // `Im a_1 = 2/sqrt(pi) - 2x Im w(x)` cancels: `2x Im w(x) = (2/sqrt(pi)) 2x D(x)` with
+    // `D` Dawson's integral, and `2x D(x) = 1 + u + 3u^2 + 15u^3 + ...`, `u = 1/(2x^2)`,
+    // so the difference is `u` of the operands and the subtraction loses `2x^2`: at
+    // x = 26 that is 1352 ulp of `Re w` in the far wing, where `Re w ~ y Im a_1` is
+    // the Lorentzian tail a Voigt profile is made of (measured). Past
+    // x = 8 the asymptotic series is exact to working precision in 20 terms (the
+    // smallest term sits at k = x^2), so the difference is summed directly there:
+    // `Im a_1 = -(2/sqrt(pi)) sum_{k>=1} (2k-1)!! u^k`. Below 8 the direct form stays,
+    // since its loss is `2x^2 <= 128` ulp of `Re w` and the series would need ~50 terms.
+    let far = x.abs().cmp_ge(V::splat(<E as FloatElement>::from_int(8)));
+
+    if thermite::unlikely(far.any()) {
+        let x2 = x * x;
+        let u = V::ONE / (x2 + x2);
+        let mut term = u;
+        let mut sum = u;
+        let mut k: thermite::LargeInt = 2;
+        while k <= 20 {
+            term *= u * V::splat(<E as FloatElement>::from_int(2 * k - 1));
+            sum += term;
+            k += 1;
+        }
+        a1.im = far.select(-(V::FRAC_2_SQRT_PI * sum), a1.im);
+    }
     let b1 = Complex::new(-y * a1.im, y * a1.re);
 
     // x*(iy)*b - y^2*prev, the bracket of the recursion. (iy)*b swaps the components
@@ -292,7 +322,11 @@ where
     let mut res = w;
 
     if thermite::unlikely(lower.any()) {
-        let refl = (-z.square()).exp_p::<P>();
+        // `2 e^{-z^2} - w(-z)`: the exponential dominates below the axis, and its
+        // argument's rounding is `|z|^2` half-ulps of the result unless carried.
+        // At every tier: the lower-half-plane lanes are the only ones paying, and the
+        // f32 ladder test holds `Precision` and `Performance` to identical bits.
+        let refl = super::two_word::exp_neg_square::<P, V>(z, z.square());
         res = lower.select(refl + refl - w, w);
     }
 

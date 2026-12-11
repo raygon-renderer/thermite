@@ -1,14 +1,14 @@
-//! `erf` and `erfc` over the right half-plane, with the wedge that the series regime
-//! used to be selected into wrongly.
+//! `erf` and `erfc` over the right half-plane, with the wedge where the series regime is
+//! easy to select wrongly.
 //!
 //! The regime guard in `math/special/erf.rs` decides between a Taylor series and the
 //! Faddeeva function. The series' cancellation is `e^{2 Im(z)^2}`: the terms peak near
-//! `e^{|z|^2}` while the sum is `(sqrt(pi)/2) e^{z^2} erf(z)`. The guard used to test
-//! `-Re(z^2) = y^2 - x^2` instead, which is the same quantity only on the imaginary axis.
-//! Along a ray at 45 degrees `Re(z^2)` is exactly zero however large `z` grows, so the
-//! guard never fired and the series ran at a cancellation of `e^{2y^2}`.
+//! `e^{|z|^2}` while the sum is `(sqrt(pi)/2) e^{z^2} erf(z)`. A guard testing
+//! `-Re(z^2) = y^2 - x^2` instead agrees with that only on the imaginary axis. Along a ray
+//! at 45 degrees `Re(z^2)` is exactly zero however large `z` grows, so such a guard never
+//! fires and the series runs at a cancellation of `e^{2y^2}`.
 //!
-//! What that cost, measured before the fix on `z = a(1-i)`:
+//! What that costs on `z = a(1-i)`:
 //!
 //! ```text
 //! |z|    erf                    correct                  |erf| is <= 1.2 here
@@ -18,12 +18,11 @@
 //! 8.00   (-3.020e10,-2.368e10)  (9.291e-1, 1.081e-1)
 //! ```
 //!
-//! It was found by differencing the new real `fresnel` against
-//! `C + iS = (1+i)/2 erf(sqrt(pi)(1-i)x/2)`, which walks exactly that ray (see
-//! `fresnel_sici_oracle.rs`).
+//! Differencing the real `fresnel` against `C + iS = (1+i)/2 erf(sqrt(pi)(1-i)x/2)` walks
+//! exactly that ray, which is how the failure shows up (see `fresnel_sici_oracle.rs`).
 //!
 //! The grid below deliberately sweeps the whole right half-plane rather than the ray
-//! alone: the imaginary axis (where the old guard was tested and did work), both signs
+//! alone: the imaginary axis (where a `-Re(z^2)` guard does work), both signs
 //! of `Im z`, and the corners of every regime boundary.
 
 #![cfg(feature = "special")]
@@ -76,9 +75,8 @@ fn normwise(what: &str, x: f64, y: f64, got: (f64, f64), want: (f64, f64), tol: 
 ///
 /// The default figures are the two regimes at their own limits: the `Average`-tier
 /// Weideman `N`, which `erf.rs` documents as ~4e-10, and the series at the lower tiers'
-/// wider cancellation budget. `Best` is the tight one and pins the fix: on
-/// the 45-degree ray the old guard gave 2.3e-11 at `x = 3` and 3.9e-9 at `x = 3.5` even
-/// at that tier.
+/// wider cancellation budget. `Best` is the tight one: on the 45-degree ray a
+/// `-Re(z^2)` guard gives 2.3e-11 at `x = 3` and 3.9e-9 at `x = 3.5` even at that tier.
 const TOL_DEFAULT: f64 = 1e-8;
 const TOL_BEST: f64 = 1e-12;
 
@@ -128,8 +126,8 @@ fn erf_at_performance_precision() {
     }
 }
 
-/// The ray that exposed it, swept finely straight through the old failure band. All of
-/// these previously took the series at a cancellation of `e^{2y^2}`. Past `|z| = 6.4`
+/// The 45-degree ray, swept finely through the band where a `-Re(z^2)` guard fails. Such a
+/// guard sends all of these to the series at a cancellation of `e^{2y^2}`. Past `|z| = 6.4`
 /// that is more than f64 has.
 #[test]
 fn erf_on_the_45_degree_rays() {
