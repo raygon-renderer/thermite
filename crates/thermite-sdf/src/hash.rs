@@ -83,8 +83,8 @@ use thermite::math::policy::Policy;
 
 use thermite_geometry::soa::prim::Vector;
 
+use crate::SdfVector;
 use crate::consts::{frac, vint};
-use crate::{SdfVector};
 
 /// Strategy for hashing an integer lattice cell to a single per-lane
 /// pseudo-random value in `$[0, 1)$`. Implemented as zero-sized strategy types so

@@ -37,9 +37,9 @@ pub(crate) fn unit_or_zero<V: SdfVector, const N: usize>(v: Vector<V, N>, len: V
 
 pub mod consts;
 pub mod d2;
-pub mod displace;
 pub mod d2_linf;
 pub mod d3;
+pub mod displace;
 pub mod dn;
 pub mod fbm;
 pub mod fractal;
@@ -50,9 +50,9 @@ pub mod voronoi;
 
 pub use consts::SdfConsts;
 pub use d2::*;
-pub use displace::*;
 pub use d2_linf::*;
 pub use d3::*;
+pub use displace::*;
 pub use dn::*;
 pub use fbm::*;
 pub use fractal::*;
@@ -1540,10 +1540,7 @@ mod tests {
         // Mirrored repetition: even tiles match naive, the analytic gradient
         // agrees with a finite difference (through the reflection).
         let circ = Circle2D { radius: v(0.3) };
-        let mir = MirroredRepetition {
-            shape: circ,
-            spacing,
-        };
+        let mir = MirroredRepetition { shape: circ, spacing };
         let fd = FiniteDiff::with_eps(mir, v(1e-3));
         for q in [p(0.2, 0.1), p(1.2, -0.15), p(-0.8, 0.25)] {
             let (_, ga) = mir.eval_grad(q);
@@ -1658,7 +1655,12 @@ mod tests {
         // circles so da == db everywhere and the dip is exactly -k below d.
         macro_rules! check_norm {
             ($kernel:expr) => {{
-                let u = SmoothUnionK { a, b, k, kernel: $kernel };
+                let u = SmoothUnionK {
+                    a,
+                    b,
+                    k,
+                    kernel: $kernel,
+                };
                 // at p where da==db==d, smin == d - k
                 let q = p(0.5, 0.0);
                 let d = s(a.eval(q)); // == b.eval(q)
@@ -1677,7 +1679,11 @@ mod tests {
 
         // Quadratic kernel must reproduce the original SmoothUnion exactly, in
         // both value and gradient.
-        let legacy = SmoothUnion { a, b: Box2D { b: p(0.5, 1.0) }, k };
+        let legacy = SmoothUnion {
+            a,
+            b: Box2D { b: p(0.5, 1.0) },
+            k,
+        };
         let modern = SmoothUnionK {
             a,
             b: Box2D { b: p(0.5, 1.0) },
@@ -1700,7 +1706,12 @@ mod tests {
         let outer = Circle2D { radius: v(2.0) };
         macro_rules! rigid_outside {
             ($kernel:expr) => {{
-                let u = SmoothUnionK { a: inner, b: outer, k, kernel: $kernel };
+                let u = SmoothUnionK {
+                    a: inner,
+                    b: outer,
+                    k,
+                    kernel: $kernel,
+                };
                 let q = p(1.0, 0.0);
                 let hard = s(inner.eval(q)).min(s(outer.eval(q)));
                 assert!(
@@ -1739,11 +1750,36 @@ mod tests {
                 }
             }};
         }
-        grad_fd!(SmoothUnionK { a, b: bb, k, kernel: Cubic });
-        grad_fd!(SmoothUnionK { a, b: bb, k, kernel: Circular });
-        grad_fd!(SmoothUnionK { a, b: bb, k, kernel: Root });
-        grad_fd!(SmoothIntersectionK { a, b: bb, k, kernel: Quartic });
-        grad_fd!(SmoothSubtractionK { a, b: bb, k, kernel: Circular });
+        grad_fd!(SmoothUnionK {
+            a,
+            b: bb,
+            k,
+            kernel: Cubic
+        });
+        grad_fd!(SmoothUnionK {
+            a,
+            b: bb,
+            k,
+            kernel: Circular
+        });
+        grad_fd!(SmoothUnionK {
+            a,
+            b: bb,
+            k,
+            kernel: Root
+        });
+        grad_fd!(SmoothIntersectionK {
+            a,
+            b: bb,
+            k,
+            kernel: Quartic
+        });
+        grad_fd!(SmoothSubtractionK {
+            a,
+            b: bb,
+            k,
+            kernel: Circular
+        });
 
         // Mix factor: two separated unit disks. Right at one disk's centre the
         // other is far away (|da-db| >> k), so the blend weight saturates: ~0 of
@@ -1857,7 +1893,10 @@ mod tests {
             let db = s(disk_box.eval(p(x, y)));
             let dc = s(disk_cubic.eval(p(x, y)));
             assert!(db.is_finite() && db <= base + 1e-3, "box-cell fbm finite & additive");
-            assert!(dc.is_finite() && dc <= base + 1e-3, "cubic-kernel fbm finite & additive");
+            assert!(
+                dc.is_finite() && dc <= base + 1e-3,
+                "cubic-kernel fbm finite & additive"
+            );
             if (db - dref).abs() > 1e-4 {
                 box_differs = true;
             }

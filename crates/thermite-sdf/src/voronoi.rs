@@ -361,7 +361,9 @@ impl<V: SdfVector, P: Policy, const EXACT: bool, H: VectorHash + Default, const 
     }
 }
 
-impl<V: SdfVector, P: Policy, const EXACT: bool, H: VectorHash, const RINGS: usize> VoronoiEdges<V, P, EXACT, H, RINGS> {
+impl<V: SdfVector, P: Policy, const EXACT: bool, H: VectorHash, const RINGS: usize>
+    VoronoiEdges<V, P, EXACT, H, RINGS>
+{
     /// Swaps in a different [`VectorHash`], keeping all else.
     #[inline(always)]
     pub fn with_hash<H2: VectorHash>(self, hash: H2) -> VoronoiEdges<V, P, EXACT, H2, RINGS> {

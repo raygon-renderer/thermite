@@ -327,7 +327,9 @@ impl<V: SdfVector> LinfSdf<V, 2> for LinfSegment2D<V> {
         let den = sgn.mul_adde(ba[0], ba[1]); // ba.y + s*ba.x
         // h = clamp(num/den, 0, 1), guarded so den == 0 gives h = 0 (not NaN)
         let zero = den.cmp_eq(V::ZERO);
-        let h = zero.select(V::ZERO, num / zero.select(V::ONE, den)).clamp(V::ZERO, V::ONE);
+        let h = zero
+            .select(V::ZERO, num / zero.select(V::ONE, den))
+            .clamp(V::ZERO, V::ONE);
         let qx = ba[0].nmul_adde(h, pa[0]).abs(); // |pa.x - h*ba.x|
         let qy = ba[1].nmul_adde(h, pa[1]).abs();
         qx.max(qy)
@@ -542,8 +544,14 @@ mod tests {
         }
         check!(Box2D { b: pp(1.0, 0.6) }, [pp(2.0, 1.5), pp(3.0, 0.1), pp(0.2, 2.0)]);
         check!(Circle2D { radius: vv(1.0) }, [pp(3.0, 4.0), pp(2.0, 2.0), pp(0.0, 3.0)]);
-        check!(Ellipse2D { ab: pp(1.5, 0.8) }, [pp(3.0, 2.0), pp(0.0, 2.5), pp(2.5, 0.0)]);
-        check!(Rhombus2D { b: pp(1.3, 0.8) }, [pp(2.0, 1.5), pp(3.0, 0.2), pp(0.1, 2.0)]);
+        check!(
+            Ellipse2D { ab: pp(1.5, 0.8) },
+            [pp(3.0, 2.0), pp(0.0, 2.5), pp(2.5, 0.0)]
+        );
+        check!(
+            Rhombus2D { b: pp(1.3, 0.8) },
+            [pp(2.0, 1.5), pp(3.0, 0.2), pp(0.1, 2.0)]
+        );
     }
 
     #[test]
@@ -615,7 +623,10 @@ mod tests {
 
         // Rounded box: interior negative, surface ~0, exterior positive; box-fold
         // means a face point sits on the surface.
-        let rb = LinfRoundBox2D { b: pp(1.0, 0.7), r: vv(0.2) };
+        let rb = LinfRoundBox2D {
+            b: pp(1.0, 0.7),
+            r: vv(0.2),
+        };
         assert!(sc(rb.eval_linf(pp(0.0, 0.0))) < 0.0);
         assert!(sc(rb.eval_linf(pp(5.0, 5.0))) > 0.0);
         assert!(sc(rb.eval_linf(pp(1.2, 0.0))).abs() < 1e-4); // +x face (b.x + r)
@@ -627,7 +638,10 @@ mod tests {
         let plain = Box2D { b: pp(1.0, 0.6) };
         let ob0 = LinfOrientedBox2D::from_angle::<DefaultPolicy>(pp(1.0, 0.6), vv(0.0));
         for q in [pp(2.0, 0.1), pp(0.3, 1.5), pp(0.0, 0.0), pp(-1.4, -0.9)] {
-            assert!((sc(ob0.eval_linf(q)) - sc(plain.eval_linf(q))).abs() < 1e-4, "oriented@0 == box");
+            assert!(
+                (sc(ob0.eval_linf(q)) - sc(plain.eval_linf(q))).abs() < 1e-4,
+                "oriented@0 == box"
+            );
         }
         // rotated box: interior negative, far exterior positive, finite
         let ob = LinfOrientedBox2D::from_angle::<DefaultPolicy>(pp(1.2, 0.5), vv(0.6));
@@ -641,13 +655,19 @@ mod tests {
                 let x = -4.0 + 8.0 * i as f32 / 40.0;
                 let y = -4.0 + 8.0 * j as f32 / 40.0;
                 if sc(ob.eval_linf(pp(x, y))) <= 0.0 {
-                    assert!(x.abs() <= xm + 1e-2 && y.abs() <= ym + 1e-2, "oriented solid outside bbox");
+                    assert!(
+                        x.abs() <= xm + 1e-2 && y.abs() <= ym + 1e-2,
+                        "oriented solid outside bbox"
+                    );
                 }
             }
         }
 
         // Segment: ~0 along the segment, positive off it, symmetric in endpoints.
-        let seg = LinfSegment2D { a: pp(-1.0, -0.5), b: pp(1.0, 0.5) };
+        let seg = LinfSegment2D {
+            a: pp(-1.0, -0.5),
+            b: pp(1.0, 0.5),
+        };
         for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
             let x = -1.0 + 2.0 * t;
             let y = -0.5 + 1.0 * t;
@@ -655,7 +675,10 @@ mod tests {
         }
         assert!(sc(seg.eval_linf(pp(0.0, 2.0))) > 0.0);
         // axis-aligned (horizontal) segment: ba.x*ba.y == 0 path
-        let h = LinfSegment2D { a: pp(-1.0, 0.0), b: pp(1.0, 0.0) };
+        let h = LinfSegment2D {
+            a: pp(-1.0, 0.0),
+            b: pp(1.0, 0.0),
+        };
         assert!(sc(h.eval_linf(pp(0.0, 0.0))).abs() < 1e-4);
         assert!((sc(h.eval_linf(pp(0.0, 0.8))) - 0.8).abs() < 1e-4); // L-inf dist = |y|
     }
@@ -679,8 +702,14 @@ mod tests {
         for deg in [-80.0f32, -40.0, 0.0, 40.0, 80.0] {
             let a = deg.to_radians();
             let (cx, cy) = (a.cos(), a.sin());
-            assert!(sc(cap.eval_linf(pp(1.0 + 0.5 * cx, 0.5 * cy))).abs() < 1e-4, "+cap {deg}");
-            assert!(sc(cap.eval_linf(pp(-1.0 - 0.5 * cx, 0.5 * cy))).abs() < 1e-4, "-cap {deg}");
+            assert!(
+                sc(cap.eval_linf(pp(1.0 + 0.5 * cx, 0.5 * cy))).abs() < 1e-4,
+                "+cap {deg}"
+            );
+            assert!(
+                sc(cap.eval_linf(pp(-1.0 - 0.5 * cx, 0.5 * cy))).abs() < 1e-4,
+                "-cap {deg}"
+            );
         }
         // interior negative, far exterior positive
         assert!(sc(cap.eval_linf(pp(0.0, 0.0))) < -0.4); // deep inside
@@ -701,7 +730,10 @@ mod tests {
         let (vx, vy) = (-uy, ux); // perpendicular
         for t in [0.0f32, 0.5, 1.0] {
             let (mx, my) = (-0.8 + ab.0 * t, -0.6 + ab.1 * t);
-            assert!(sc(cap2.eval_linf(pp(mx + 0.4 * vx, my + 0.4 * vy))).abs() < 1e-4, "tilt side t={t}");
+            assert!(
+                sc(cap2.eval_linf(pp(mx + 0.4 * vx, my + 0.4 * vy))).abs() < 1e-4,
+                "tilt side t={t}"
+            );
         }
         assert!(sc(cap2.eval_linf(pp(0.05, 0.05))) < 0.0);
     }
@@ -736,7 +768,10 @@ mod tests {
         };
         for deg in [0.0f32, 30.0, 180.0, 210.0, 300.0] {
             let a = deg.to_radians();
-            assert!(sc(arc2.eval_linf(pp(1.2 * a.cos(), 1.2 * a.sin()))).abs() < 1e-3, "arc2 {deg}");
+            assert!(
+                sc(arc2.eval_linf(pp(1.2 * a.cos(), 1.2 * a.sin()))).abs() < 1e-3,
+                "arc2 {deg}"
+            );
         }
     }
 

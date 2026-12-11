@@ -74,7 +74,11 @@ impl<V: SdfVector, S, F> Displacement<V, S, F> {
     /// along its normal, negative carves in.
     #[inline(always)]
     pub fn new(shape: S, height: F, lipschitz: V) -> Self {
-        Self { shape, height, lipschitz }
+        Self {
+            shape,
+            height,
+            lipschitz,
+        }
     }
 }
 
@@ -241,7 +245,11 @@ mod tests {
 
         // warp offset = (0.3*y, 0, 0): Jacobian has a single 0.3 entry, K = 0.3
         let k = 0.3f32;
-        let w = DomainWarp::new(base, |p: Vector3<V>| Vector3::new([v(0.3) * p[1], V::ZERO, V::ZERO]), v(k));
+        let w = DomainWarp::new(
+            base,
+            |p: Vector3<V>| Vector3::new([v(0.3) * p[1], V::ZERO, V::ZERO]),
+            v(k),
+        );
         let eps = 0.02f32;
         for &(x, y, z) in &PTS3 {
             let d0 = s(w.eval(p3(x, y, z)));

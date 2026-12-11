@@ -16,5 +16,9 @@ std = ["thermite/std"]
 thermite = { workspace = true }
 thermite-geometry = { workspace = true }
 
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
+
 [lints]
 workspace = true

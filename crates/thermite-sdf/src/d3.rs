@@ -401,8 +401,17 @@ impl<V: SdfVector> BoundedSdf<V, 3> for Cylinder3D<V> {
         // disk-swept caps: e_i = r * sqrt(1 - axis_i^2 / |axis|^2)
         let axis = self.b - self.a;
         let inv = V::ONE / axis.dot(&axis);
-        let cap = |a: V| self.r * (a * a).nmul_adde(inv, V::ONE).max(V::ZERO).sqrt();
-        let e = Vector3::new([cap(axis[0]), cap(axis[1]), cap(axis[2])]);
+        // Nested `fn`: `#[inline(always)]` is rejected on a `let`-bound closure
+        // (E0658), and a nested `fn` cannot capture, so `r` and `inv` are passed.
+        #[inline(always)]
+        fn cap<V: SdfVector>(a: V, r: V, inv: V) -> V {
+            r * (a * a).nmul_adde(inv, V::ONE).max(V::ZERO).sqrt()
+        }
+        let e = Vector3::new([
+            cap(axis[0], self.r, inv),
+            cap(axis[1], self.r, inv),
+            cap(axis[2], self.r, inv),
+        ]);
         Bounds::from_corners(self.a.min(self.b) - e, self.a.max(self.b) + e)
     }
 }
@@ -428,10 +437,12 @@ impl<V: SdfVector> SDF<V, 3> for BoxFrame3D<V> {
         let qy = (py + self.e).abs() - self.e;
         let qz = (pz + self.e).abs() - self.e;
 
-        let edge = |a: V, b: V, c: V| -> V {
+        // Nested `fn`: see `cap` above. This one captures nothing.
+        #[inline(always)]
+        fn edge<V: SdfVector>(a: V, b: V, c: V) -> V {
             let l = Vector3::new([a.max(V::ZERO), b.max(V::ZERO), c.max(V::ZERO)]).l2_norm();
             l + a.max(b.max(c)).min(V::ZERO)
-        };
+        }
         edge(px, qy, qz).min(edge(qx, py, qz)).min(edge(qx, qy, pz))
     }
 }

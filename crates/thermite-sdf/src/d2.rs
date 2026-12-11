@@ -2294,18 +2294,22 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticBezier
         let q = kx.mul_adde(kx.mul_sube(V::TWO * kx, third * ky), kz); // kx*(2kx^2-3ky)+kz
         let h = q.mul_adde(q, cint::<V, 4>() * p3); // q^2 + 4 p^3
 
-        let bez = |t: V| -> V {
+        // Nested `fn`, not a closure: `#[inline(always)]` is rejected on a
+        // `let`-bound closure (E0658). A nested `fn` cannot capture, so the
+        // control points come in as arguments.
+        #[inline(always)]
+        fn bez<V: SdfVector>(t: V, b: Vector2<V>, c: Vector2<V>, d: Vector2<V>) -> V {
             let qx = b[0].mul_adde(t, c[0]).mul_adde(t, d[0]); // d + (c + b*t)*t
             let qy = b[1].mul_adde(t, c[1]).mul_adde(t, d[1]);
             qx.mul_adde(qx, qy * qy)
-        };
+        }
 
         // h >= 0 branch
         let sh = h.max(V::ZERO).sqrt();
         let ux = ((sh - q) * V::HALF).cbrt_p::<P>();
         let uy = ((-sh - q) * V::HALF).cbrt_p::<P>();
         let t1 = (ux + uy - kx).clamp(V::ZERO, V::ONE);
-        let mut res = bez(t1);
+        let mut res = bez(t1, b, c, d);
 
         let needs_trig = h.cmp_lt(V::ZERO);
         if needs_trig.any() {
@@ -2315,7 +2319,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticBezier
             let n = vv.sin_p::<P>() * V::SQRT_3;
             let tx = (m * V::TWO).mul_sube(z, kx).clamp(V::ZERO, V::ONE); // 2*m*z - kx
             let ty = (n + m).nmul_sube(z, kx).clamp(V::ZERO, V::ONE); // -(n+m)*z - kx
-            res = needs_trig.select(bez(tx).min(bez(ty)), res);
+            res = needs_trig.select(bez(tx, b, c, d).min(bez(ty, b, c, d)), res);
         }
         res.sqrt()
     }
@@ -2331,7 +2335,8 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticBezier
 #[inline(always)]
 fn bezier_root<V: SdfVector>(num: V, den: V) -> V {
     let zero = den.cmp_eq(V::ZERO);
-    zero.select(V::ZERO, num / zero.select(V::ONE, den)).clamp(V::ZERO, V::ONE)
+    zero.select(V::ZERO, num / zero.select(V::ONE, den))
+        .clamp(V::ZERO, V::ONE)
 }
 
 /// Exact axis-aligned bounding box of a quadratic Bezier segment with control

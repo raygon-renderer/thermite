@@ -1072,7 +1072,9 @@ mod tests {
         assert_eq!(sc(Mandelbrot2D::<V>::new(64).with_bailout(vv(1.0e6)).bailout), 1.0e6);
         assert_eq!(sc(Mandelbulb3D::<V>::new(12).with_bailout(vv(1.0e6)).bailout), 1.0e6);
         assert_eq!(
-            sc(QuaternionJulia3D::<V>::new([vv(0.0); 4], 48).with_bailout(vv(1.0e6)).bailout),
+            sc(QuaternionJulia3D::<V>::new([vv(0.0); 4], 48)
+                .with_bailout(vv(1.0e6))
+                .bailout),
             1.0e6
         );
     }
