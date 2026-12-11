@@ -46,6 +46,16 @@ impl<R: Register> Clone for Vector<R> {
 
 impl<R: Register> Copy for Vector<R> {}
 
+// `Vector<R>` and `Mask<R>` must be `Send + Sync` for every register, generically.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    #[allow(dead_code)]
+    const fn check<R: Register>() {
+        assert_send_sync::<Vector<R>>();
+        assert_send_sync::<crate::Mask<R>>();
+    }
+};
+
 /// `[Vector<R>; N]` -> `[Storage<R>; N]`
 #[inline(always)]
 const fn wrap_n<R: Register, const N: usize>(values: [Vector<R>; N]) -> [Storage<R>; N] {
@@ -84,18 +94,6 @@ impl<R: Register> const_default::ConstDefault for Vector<R> {
 impl<R: Register> Default for Vector<R> {
     fn default() -> Self {
         Self::EMPTY
-    }
-}
-
-impl<R: Register> Vector<R> {
-    /// Splat a value in a const context.
-    ///
-    /// This is temporarily marked as deprecated until we can figure out a better way.
-    /// Only use within a `const {}` block.
-    #[deprecated]
-    #[inline(never)]
-    pub const fn splat_const(value: R::Element) -> Self {
-        Vector(register::reg_splat::<R>(value))
     }
 }
 
@@ -223,6 +221,47 @@ where
 }
 
 #[thermite_macros::inline_always]
+impl<R, W> WideningMulVector<Vector<W>> for Vector<R>
+where
+    W: register::IntegerRegister<Element = <R::Element as crate::element::WideningElement>::Wide>,
+    R: register::WideningMulRegister<W>,
+{
+    const NATIVE_WIDENING: crate::widening::WideningLayout = <R as register::WideningMulRegister<W>>::NATIVE_WIDENING;
+
+    fn widening_mul<M: crate::widening::WideningMode>(self, other: Self) -> (Vector<W>, Vector<W>) {
+        let (p, q) = <R as register::WideningMulRegister<W>>::widening_mul::<M>(self.0, other.0);
+        (Vector(p), Vector(q))
+    }
+}
+
+#[thermite_macros::inline_always]
+impl<R, B, A> DotAddVector<Vector<B>, Vector<A>> for Vector<R>
+where
+    R: register::DotAddRegister<B, A>,
+    B: register::IntegerRegister,
+    A: register::IntegerRegister,
+{
+    fn widening_dot_add(self, rhs: Vector<B>, acc: Vector<A>) -> Vector<A> {
+        Vector(<R as register::DotAddRegister<B, A>>::widening_dot_add(self.0, rhs.0, acc.0))
+    }
+
+    fn widening_dot_add_sat(self, rhs: Vector<B>, acc: Vector<A>) -> Vector<A> {
+        Vector(<R as register::DotAddRegister<B, A>>::widening_dot_add_sat(self.0, rhs.0, acc.0))
+    }
+
+    fn widening_dot_add_relaxed(self, rhs: Vector<B>, acc: Vector<A>) -> Vector<A> {
+        Vector(<R as register::DotAddRegister<B, A>>::widening_dot_add_relaxed(self.0, rhs.0, acc.0))
+    }
+}
+
+#[thermite_macros::inline_always]
+impl<R: register::IntegerRegister> MulLowHalvesVector for Vector<R> {
+    fn mul_low_halves(self, other: Self) -> Self {
+        Vector(R::mul_low_halves(self.0, other.0))
+    }
+}
+
+#[thermite_macros::inline_always]
 impl<R> GenericSelectable for Vector<R>
 where
     R: Register,
@@ -237,7 +276,7 @@ where
     }
 }
 
-impl<R: Register> crate::simd::HasIsa for Vector<R> {
+unsafe impl<R: Register> crate::simd::HasIsa for Vector<R> {
     type Native = R::Native;
 
     const ISA: InstructionSet = R::ISA;
@@ -293,6 +332,8 @@ impl<R: Register> GenericVector for Vector<R> {
     const LANES: usize = <R::Lanes as generic_array::typenum::Unsigned>::USIZE;
 
     type Lanes = R::Lanes;
+
+    const IS_COMPOSITE: bool = false; // native vector
 
     type Unsigned = Vector<R::Unsigned>;
     type Signed = Vector<R::Signed>;
@@ -374,10 +415,12 @@ impl<R: Register> GenericVector for Vector<R> {
 
     #[masked] unsafe fn load(ptr: *const Self::Element) -> Self {}
 
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Self { unsafe { Vector(R::load_aligned(ptr)) } }
     unsafe fn load_unaligned(ptr: *const Self::Element) -> Self { unsafe { Vector(R::load_unaligned(ptr)) } }
     unsafe fn load_streaming(ptr: *const Self::Element) -> Self { unsafe { Vector(R::load_stream(ptr)) } }
 
     unsafe fn store(self, ptr: *mut Self::Element) { unsafe { R::store(ptr, self.0) } }
+    unsafe fn store_aligned(self, ptr: *mut Self::Element) { unsafe { R::store_aligned(ptr, self.0) } }
     unsafe fn store_masked(self, mask: Self::Mask, ptr: *mut Self::Element) { unsafe { R::store_masked(ptr, mask.0, self.0) } }
     unsafe fn store_unaligned(self, ptr: *mut Self::Element) { unsafe { R::store_unaligned(ptr, self.0) } }
     unsafe fn store_streaming(self, ptr: *mut Self::Element) { unsafe { R::store_stream(ptr, self.0) } }
@@ -458,7 +501,7 @@ impl<R: Register> GenericVector for Vector<R> {
 impl<R, I> IndexableVector<Vector<I>> for Vector<R>
 where
     R: IndexableRegister<I>,
-    I: UnsignedIntegerRegister<Lanes = R::Lanes>,
+    I: IntegerRegister<Lanes = R::Lanes>,
 {
     unsafe fn gather_ptr(ptr: *const Self::Element, indices: Vector<I>) -> Self {
         unsafe { Vector(R::gather(ptr, indices.0)) }
@@ -568,7 +611,7 @@ impl<R: NumericRegister> NumericVector for Vector<R> {
     fn max_element(self) -> Self::Element { R::max_element(self.0) }
     fn min_max_element(self) -> (Self::Element, Self::Element) { R::min_max_element(self.0) }
 
-    fn arg_minmax(self) -> (usize, usize) { R::arg_minmax(self.0) }
+    fn index_of(self, x: Self::Element) -> Option<usize> { R::index_of(self.0, x) }
 
     #[conditional] fn scale(self, factor: Self::Element) -> Self {}
 
@@ -643,8 +686,29 @@ impl<R: SignedRegister> SignedVector for Vector<R> {
 
     #[conditional] fn copysign(self, sign: Self) -> Self {}
 
-    fn is_positive(self) -> Self::Mask { Mask(R::is_positive(self.0)) }
-    fn is_negative(self) -> Self::Mask { Mask(R::is_negative(self.0)) }
+    // The register layer is the raw sign bit, and `strict_ieee754` also keeps NaN
+    // out of both (IEEE: a NaN is neither negative nor positive).
+    fn is_positive(self) -> Self::Mask {
+        let m = R::is_positive(self.0);
+        #[cfg(feature = "strict_ieee754")]
+        let m = if const { <R::Element as crate::element::Element>::IS_FLOAT } {
+            <R::Mask as BitwiseRegister>::bitandnot(m, R::ne(self.0, self.0))
+        } else {
+            m
+        };
+        Mask(m)
+    }
+
+    fn is_negative(self) -> Self::Mask {
+        let m = R::is_negative(self.0);
+        #[cfg(feature = "strict_ieee754")]
+        let m = if const { <R::Element as crate::element::Element>::IS_FLOAT } {
+            <R::Mask as BitwiseRegister>::bitandnot(m, R::ne(self.0, self.0))
+        } else {
+            m
+        };
+        Mask(m)
+    }
 
     fn select_negative(self, if_neg: Self, if_pos: Self) -> Self {}
 }
@@ -685,6 +749,10 @@ where
     #[conditional] fn trailing_zeros(self) -> Self {}
 
     fn count_conflicts(self) -> Self {}
+
+    fn from_mask(mask: Self::Mask) -> Self {
+        Vector(R::from_mask(mask.0))
+    }
 }
 
 #[thermite_macros::inline_always]
@@ -797,6 +865,16 @@ where
     #[conditional] fn avg(self, other: Self) -> Self {}
     #[conditional] fn abs_diff(self, other: Self) -> Self {}
 
+    fn carrying_add(self, rhs: Self, carry: Self) -> (Self, Self) {
+        let (sum, out) = R::carrying_add(self.0, rhs.0, carry.0);
+        (Vector(sum), Vector(out))
+    }
+
+    fn borrowing_sub(self, rhs: Self, borrow: Self) -> (Self, Self) {
+        let (diff, out) = R::borrowing_sub(self.0, rhs.0, borrow.0);
+        (Vector(diff), Vector(out))
+    }
+
     fn morton<const N: usize>(values: [Self; N]) -> Self {
         Vector(R::morton::<N>(wrap_n(values)))
     }
@@ -898,6 +976,14 @@ impl<R: FloatRegister> FloatVectorWithBits for Vector<R> {
     fn two_quot(self, rhs: Self) -> (Self, Self) {
         let (q, r) = R::two_quot(self.0, rhs.0);
         (Vector(q), Vector(r))
+    }
+
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        self,
+        rhs: Self,
+    ) -> (Self, Self::SignedBits) {
+        let (r, q) = R::rem_quot::<M, QBITS, QRANGE>(self.0, rhs.0);
+        (Vector(r), Vector(q))
     }
 
     const NATIVE_CAP: NativeCapability = R::NATIVE_CAP;
@@ -1133,6 +1219,10 @@ where
         Mask(B::Mask::extend(v.0))
     }
 
+    fn extend_unspecified(v: Mask<R>) -> Self {
+        Mask(B::Mask::extend_unspecified(v.0))
+    }
+
     fn narrow(self) -> Mask<R> {
         Mask(B::Mask::narrow(self.0))
     }
@@ -1160,6 +1250,10 @@ where
 {
     fn extend(v: Vector<R>) -> Self {
         Vector(B::extend(v.0))
+    }
+
+    fn extend_unspecified(v: Vector<R>) -> Self {
+        Vector(B::extend_unspecified(v.0))
     }
 
     fn narrow(self) -> Vector<R> {

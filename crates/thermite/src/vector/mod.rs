@@ -5,7 +5,7 @@
 //! User-facing vector types and the trait hierarchy that defines them.
 //!
 //! This module is the top of Thermite's public API. It provides the
-//! [`Vector<R>`] newtype - the value you actually compute with - and the tower
+//! [`Vector<R>`] newtype (the value you actually compute with) and the tower
 //! of traits ([`GenericVector`] and its descendants) that describe what a
 //! vector can do.
 //!
@@ -15,7 +15,7 @@
 //! [`GenericVector`] (or a more specific trait like [`NumericVector`],
 //! [`FloatVector`], or [`IntegerVector`]) and let the caller pick the concrete
 //! type. That concrete type decides the ISA, the lane count, and the element
-//! type - your code does not name any of them:
+//! type, and your code names none of them:
 //!
 //! ```
 //! use thermite::prelude::*;
@@ -27,30 +27,30 @@
 //! }
 //! ```
 //!
-//! Crucially, "generic" here is stronger than "generic over the hardware
-//! backend". A [`GenericVector`] is not required to be a dense array of scalars
-//! sitting in a hardware register at all. The trait describes an *algebra of
-//! lanes*, and anything that satisfies that algebra is a first-class vector.
+//! "Generic" here covers more than the hardware backend. A [`GenericVector`]
+//! does not have to be a dense array of scalars in a hardware register. The
+//! trait describes an _algebra of lanes_, and any type that satisfies that
+//! algebra is a first-class vector.
 //!
 //! # Composable abstractions all the way up
 //!
 //! Because the trait bounds are the only contract, wrapper types that are not
 //! SIMD registers in any conventional sense can still implement the hierarchy
-//! and flow through the very same generic functions:
+//! and pass through the same generic functions:
 //!
-//! - **Complex numbers** - a `Complex<V>` pairing two real vectors implements
+//! - **Complex numbers**: a `Complex<V>` pairing two real vectors implements
 //!   the [`GenericVector`]/[`FloatVector`] traits, so a function written for
 //!   real `FloatVector`s operates transparently on complex data.
-//! - **Compensated arithmetic** - a double-double `Compensated<V>` that tracks
-//!   rounding error implements the same traits; existing generic code gains
-//!   extended precision just by being instantiated with it.
-//! - **Dual / hyperdual numbers** - automatic differentiation via the same
+//! - **Compensated arithmetic**: a double-double `Compensated<V>` that tracks
+//!   rounding error implements the same traits, so existing generic code gains
+//!   extended precision by being instantiated with it.
+//! - **Dual / hyperdual numbers**: automatic differentiation via the same
 //!   trait composition, so a generic numeric routine differentiates itself when
 //!   handed a dual type.
 //!
-//! And these compose: `Complex<Compensated<f32x8>>` is a perfectly valid vector
-//! type where every complex operation is carried out in compensated real
-//! arithmetic, all still SIMD-accelerated underneath. The function you wrote
+//! These also compose. `Complex<Compensated<f32x8>>` is a valid vector type in
+//! which every complex operation is carried out in compensated real
+//! arithmetic, still SIMD-accelerated underneath. The function you wrote
 //! once against `FloatVector` does not change.
 //!
 //! # The trait hierarchy
@@ -78,7 +78,7 @@
 //! `FloatVector` and `SignedIntegerVector` both sit under [`SignedVector`];
 //! `SignedIntegerVector` additionally requires [`IntegerVector`], so it is the
 //! meeting point of the signed and integer branches. `IntegerVector` itself
-//! does **not** require [`SignedVector`] - unsigned integer vectors are
+//! does **not** require [`SignedVector`], since unsigned integer vectors are
 //! integers without being signed.
 //!
 //! Alongside these, [`LinAlg3Vector`]/[`LinAlg4Vector`] add 3D/4D linear-algebra
@@ -103,7 +103,10 @@ use crate::{
     register::{Element, FloatElement, Lanes, NativeCapability},
 };
 
+mod block;
+pub mod component;
 mod num;
+mod primal;
 
 #[doc(hidden)]
 pub mod splat;
@@ -122,7 +125,13 @@ pub mod ops;
 pub mod streaming;
 pub mod unaligned;
 
+pub use self::block::{
+    BitshiftBlockVector, BitwiseBlockVector, BlockVector, FloatBlockVector, FloatBlockVectorWithBits,
+    IntegerBlockVector, NumericBlockVector, SignedBlockVector, SignedIntegerBlockVector, UnsignedIntegerBlockVector,
+};
+pub use self::component::{ComponentMask, ComponentVector};
 pub use self::num::NumVector;
+pub use self::primal::PrimalProjection;
 pub use self::splat::{NewConst, NewVector, SplatConst, SplatVector, VectorValue, const_new, const_splat};
 pub use self::vector::Vector;
 pub use crate::register::StreamGroup;
@@ -133,7 +142,7 @@ pub use crate::register::StreamGroup;
 /// All three must share the same [`Lanes`](GenericVector::Lanes) count, and
 /// each one's [`Mask`](GenericVector::Mask) must implement [`CastMask`] into
 /// the other two. This is a convenience bound for generic code that selects or
-/// blends across vectors of different element types but identical width - e.g.
+/// blends across vectors of different element types but identical width, e.g.
 /// using a mask produced from a float comparison to select lanes of an integer
 /// vector.
 ///
@@ -246,31 +255,49 @@ trait GenericVectorExt: GenericVector {
 
         I::splat(len)
     }
+
+    /// Lanes of `indices` that address a slice of `len` elements: `idx < len`
+    /// for unsigned indices, `0 <= idx < len` for signed offsets. A length past
+    /// the index type's range bounds every representable non-negative index.
+    #[inline(always)]
+    fn indices_in_bounds<I: IntegerVector>(indices: I, len: usize) -> I::Mask {
+        type E<I> = <I as GenericVector>::Element;
+        let signed = <E<I> as Element>::ORDER_MIN != <E<I> as Element>::ZERO;
+
+        match <E<I> as num_traits::NumCast>::from(len) {
+            Some(len) if signed => indices.cmp_ge(I::splat(<E<I> as Element>::ZERO)) & indices.cmp_lt(I::splat(len)),
+            Some(len) => indices.cmp_lt(I::splat(len)),
+            None if signed => indices.cmp_ge(I::splat(<E<I> as Element>::ZERO)),
+            None => indices.cmp_eq(indices),
+        }
+    }
 }
 
 impl<V: GenericVector> GenericVectorExt for V {}
 
-/// An unsigned integer vector that can be used as the index operand for
+/// An integer vector that can be used as the index operand for
 /// gather/scatter operations producing/consuming a vector of type `V`.
 ///
 /// This is the inverse-facing companion to [`IndexableVector`]: where
 /// `IndexableVector<I>` is implemented on the gathered vector type, this is
 /// implemented on the index type. It is blanket-implemented for every index
 /// type `I` such that `V: IndexableVector<I>`, simply forwarding to `V`'s
-/// methods. The index lanes are element offsets (not byte offsets) and must
-/// match `V`'s lane count.
+/// methods. The lanes count elements, not bytes, and must match `V`'s lane
+/// count. Unsigned lanes are indices (zero-extended), signed lanes are offsets
+/// from the pointer (sign-extended, may be negative).
 ///
 /// The methods here are the raw pointer primitives; prefer the safe,
 /// bounds-checked wrappers on [`GenericVector`] ([`gather`](GenericVector::gather),
 /// [`scatter`](GenericVector::scatter), etc.) instead of calling these directly.
-pub trait VectorIndices<V: GenericVector>: UnsignedIntegerVector<Lanes = V::Lanes> {
+pub trait VectorIndices<V: GenericVector>:
+    IntegerVector<Lanes = V::Lanes, Element: crate::element::IntegerElement>
+{
     /// Gather one element of `V` per lane from `ptr[indices[lane]]`.
     ///
     /// # Safety
-    /// `ptr` must be valid for reads, and for every lane the offset
-    /// `indices[lane]` must land within the allocation `ptr` points into
-    /// (i.e. `ptr.add(indices[lane])` must be readable). Indices are not
-    /// bounds-checked.
+    /// `ptr` must be valid for reads, and for every lane
+    /// `ptr.offset(indices[lane])` must be readable within the allocation `ptr`
+    /// points into. Indices are not bounds-checked.
     unsafe fn gather_ptr(ptr: *const V::Element, indices: Self) -> V;
 
     /// Like [`gather_ptr`](Self::gather_ptr), but only lanes where `mask` is
@@ -311,15 +338,17 @@ pub trait VectorIndices<V: GenericVector>: UnsignedIntegerVector<Lanes = V::Lane
 /// A vector type that supports gather/scatter using index vectors of type `I`.
 ///
 /// Implemented on the gathered/scattered vector type (`Self`), parameterized by
-/// the unsigned integer index vector type `I` (which must share `Self`'s lane
-/// count). Backends with hardware gather/scatter (e.g. AVX2's `vpgatherdd`)
-/// provide an accelerated implementation; others fall back to scalar loops.
+/// the integer index vector type `I` (which must share `Self`'s lane count).
+/// Unsigned lanes are indices (zero-extended), signed lanes are offsets from
+/// the pointer (sign-extended, may be negative). Backends with hardware
+/// gather/scatter (e.g. AVX2's `vpgatherdd`) provide an accelerated
+/// implementation, and others fall back to scalar loops.
 ///
-/// These are the raw pointer primitives; index lanes are element offsets, not
-/// byte offsets, and are not bounds-checked. Prefer the safe, bounds-checked
+/// These are the raw pointer primitives. Lanes count elements, not bytes, and
+/// are not bounds-checked. Prefer the safe, bounds-checked
 /// [`GenericVector`] wrappers ([`gather`](GenericVector::gather),
 /// [`scatter`](GenericVector::scatter), etc.) in normal code.
-pub trait IndexableVector<I: UnsignedIntegerVector<Lanes = Self::Lanes>>: GenericVector {
+pub trait IndexableVector<I: IntegerVector<Lanes = Self::Lanes>>: GenericVector {
     /// Gather one element per lane from `ptr[indices[lane]]`.
     ///
     /// # Safety
@@ -362,7 +391,7 @@ pub trait IndexableVector<I: UnsignedIntegerVector<Lanes = Self::Lanes>>: Generi
 
 impl<I, V> VectorIndices<V> for I
 where
-    I: UnsignedIntegerVector<Lanes = V::Lanes>,
+    I: IntegerVector<Lanes = V::Lanes, Element: crate::element::IntegerElement>,
     V: IndexableVector<I>,
 {
     #[inline(always)]
@@ -430,6 +459,16 @@ pub trait Extend<FROM> {
     /// Widen `v` into `Self`, placing `v`'s lanes in the lower half and filling
     /// the upper half with zeros.
     fn extend(v: FROM) -> Self;
+
+    /// Like [`extend`](Self::extend), but the upper lanes hold unspecified
+    /// values. See [`GenericVector::extend_unspecified`].
+    #[inline(always)]
+    fn extend_unspecified(v: FROM) -> Self
+    where
+        Self: Sized,
+    {
+        Self::extend(v)
+    }
 
     /// Narrow back to `FROM` by keeping the lower lanes and discarding the
     /// upper lanes.
@@ -545,15 +584,21 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// Number of lanes in the vector.
     const LANES: usize;
 
+    /// `true` for composite vector types built from other vectors (`Dual`,
+    /// `Complex`, `Compensated`, ...), `false` for plain `Vector<R>`.
+    ///
+    /// Composite types must set this to `true`.
+    const IS_COMPOSITE: bool;
+
     /// Marks the top of one loop iteration, for the benefit of anything that
     /// *records* a kernel rather than running it.
     ///
     /// Compiles to nothing here (the body is empty and the call is inlined
     /// away), so a kernel may call it in a hot loop at no cost. A symbolic
-    /// vector type overrides it to note the boundary, which is what lets a
-    /// recorded trace be folded back into a loop: the host `while` has already
-    /// unrolled by the time anything sees it, and the boundaries are the one
-    /// piece of structure that cannot be recovered from the data flow alone.
+    /// vector type overrides it to note the boundary, so that a recorded trace
+    /// can be folded back into a loop. The host `while` has already unrolled
+    /// by the time anything sees it, and the iteration boundaries cannot be
+    /// recovered from the data flow alone.
     ///
     /// The call *site* is the loop's identity, so nothing has to be passed in
     /// and no id has to be kept unique.
@@ -561,7 +606,8 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// **Composite vector types must forward this to the value they wrap**
     /// (`fn _loop_hint() { V::_loop_hint() }`) rather than inherit the empty
     /// body, or a kernel traced through them loses the structure. Forwarding
-    /// costs them nothing and pulls in no machinery: this method is core's.
+    /// has no runtime cost and needs no extra dependency, since this method is
+    /// defined in core.
     #[doc(hidden)]
     #[inline(always)]
     #[track_caller]
@@ -746,6 +792,19 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
         <INTO as Extend<Self>>::extend(self)
     }
 
+    /// Like [`extend`](Self::extend), but lanes at and above `Self::LANES` hold
+    /// unspecified (initialized, arbitrary) values. Free on a reduced register,
+    /// where `extend` must mask. Use it when every upper lane is about to be
+    /// overwritten or ignored. The scalar-to-vector smear is this followed by
+    /// a lane broadcast: `v.extend_unspecified::<W>().broadcast::<0>()` is one
+    /// `vbroadcastss` / `shufps`, with no extract.
+    fn extend_unspecified<INTO>(self) -> INTO
+    where
+        INTO: ExtendVector<Self, Element = Self::Element>,
+    {
+        <INTO as Extend<Self>>::extend_unspecified(self)
+    }
+
     /// Narrow this wider vector into a narrower vector by taking the lower lanes.
     ///
     /// The upper lanes are discarded.
@@ -788,8 +847,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     ///
     /// This will emit an unaligned load.
     ///
-    /// If you're looking for masked variants of this, those typically only exist for aligned inputs,
-    /// so you'll need an aligned pointer and use [`load_m`](Self::load_m) or [`load_z`](Self::load_z).
+    /// To read a slice shorter than the vector, use [`from_slice_or`](Self::from_slice_or).
     fn from_slice(slice: &[Self::Element]) -> Self {
         assert!(slice.len() >= Self::lanes(), "Slice must have at least {} elements to create a vector", Self::lanes());
 
@@ -803,6 +861,26 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
         assert!(slice.len() >= Self::lanes(), "Slice must have at least {} elements to copy from a vector", Self::lanes());
 
         unsafe { self.store_unaligned(slice.as_mut_ptr()) }
+    }
+
+    /// Like [`from_slice`](Self::from_slice), but the slice may be shorter than the vector:
+    /// lanes past `slice.len()` are `fill`. A longer slice uses its first `LANES` elements.
+    ///
+    /// One masked load at `slice.as_ptr()`. The masked-off lanes are never accessed, so this
+    /// never reads past the end of the slice, including when it is empty.
+    #[inline(always)]
+    fn from_slice_or(slice: &[Self::Element], fill: Self::Element) -> Self {
+        // SAFETY: the enabled lanes are exactly the slice's first min(len, LANES) elements,
+        // and masked loads need only element alignment.
+        unsafe { Self::load_m(Self::splat(fill), Self::prefix_mask(slice.len()), slice.as_ptr()) }
+    }
+
+    /// Like [`copy_to_slice`](Self::copy_to_slice), but the slice may be shorter than the
+    /// vector: writes the first `min(slice.len(), LANES)` lanes and nothing past the end.
+    #[inline(always)]
+    fn copy_to_slice_partial(self, slice: &mut [Self::Element]) {
+        // SAFETY: as in `from_slice_or`.
+        unsafe { self.store_masked(Self::prefix_mask(slice.len()), slice.as_mut_ptr()) }
     }
 
     /// Transform a slice of element values into an unaligned iterator of vectors,
@@ -859,10 +937,11 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// The provided indices are in number of elements, not bytes.
     ///
     /// # Panics
-    /// If any index is out of bounds for the slice length, or the slice length exceeds
-    /// the maximum supported index for this vector type.
+    /// If any index is out of bounds for the slice length. Unsigned indices are
+    /// in bounds when `idx < len`, signed offsets when `0 <= idx < len`. A slice
+    /// longer than the index type's range is fine.
     fn gather<I: VectorIndices<Self>>(slice: &[Self::Element], indices: I) -> Self {
-        if indices.cmp_lt(Self::len_to_indices::<I>(slice.len())).all() {
+        if Self::indices_in_bounds(indices, slice.len()).all() {
             unsafe { I::gather_ptr(slice.as_ptr(), indices) }
         } else {
             #[cfg(feature = "std")]
@@ -882,7 +961,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     fn gather_or<I: VectorIndices<Self>>(slice: &[Self::Element], indices: I, or: Self) -> Self
         where Self::Mask: CastMask<I::Mask>,
     {
-        let in_bounds = indices.cmp_lt(Self::len_to_indices::<I>(slice.len()));
+        let in_bounds = Self::indices_in_bounds(indices, slice.len());
 
         unsafe { I::gather_ptr_m(or, in_bounds.cast(), slice.as_ptr(), indices) }
     }
@@ -897,7 +976,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     fn gather_or_zero<I: VectorIndices<Self>>(slice: &[Self::Element], indices: I) -> Self
         where Self::Mask: CastMask<I::Mask>,
     {
-        let in_bounds = indices.cmp_lt(Self::len_to_indices::<I>(slice.len()));
+        let in_bounds = Self::indices_in_bounds(indices, slice.len());
 
         unsafe { I::gather_ptr_z(in_bounds.cast(), slice.as_ptr(), indices) }
     }
@@ -914,7 +993,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
         Self::Mask: CastMask<I::Mask>,
         Self::Element: Default,
     {
-        let in_bounds = indices.cmp_lt(Self::len_to_indices::<I>(slice.len()));
+        let in_bounds = Self::indices_in_bounds(indices, slice.len());
 
         unsafe { I::gather_ptr_m(or, enable & in_bounds.cast(), slice.as_ptr(), indices) }
     }
@@ -924,7 +1003,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     fn scatter<I: VectorIndices<Self>>(self, slice: &mut [Self::Element], indices: I)
         where Self::Mask: CastMask<I::Mask>,
     {
-        let in_bounds = indices.cmp_lt(Self::len_to_indices::<I>(slice.len()));
+        let in_bounds = Self::indices_in_bounds(indices, slice.len());
 
         unsafe { I::scatter_ptr_m(self, in_bounds.cast(), slice.as_mut_ptr(), indices) }
     }
@@ -934,25 +1013,50 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     fn scatter_if<I: VectorIndices<Self>>(self, slice: &mut [Self::Element], enable: Self::Mask, indices: I)
         where Self::Mask: CastMask<I::Mask>,
     {
-        let in_bounds = indices.cmp_lt(Self::len_to_indices::<I>(slice.len()));
+        let in_bounds = Self::indices_in_bounds(indices, slice.len());
 
         unsafe { I::scatter_ptr_m(self, enable & in_bounds.cast(), slice.as_mut_ptr(), indices) }
     }
 
-    /// Load a vector from an **aligned** pointer to its elements.
+    /// Load a vector from an **element-aligned** pointer to its elements.
+    ///
+    /// Alignment levels across the load/store family:
+    ///
+    /// | Method | Pointer alignment | Valid memory |
+    /// |---|---|---|
+    /// | `load` / `store` | `align_of::<Self::Element>()` | `LANES` elements |
+    /// | `load_aligned` / `store_aligned` | `align_of::<Self>()` (the whole vector) | `LANES` elements |
+    /// | `load_unaligned` / `store_unaligned` | none | `LANES` elements |
+    /// | `load_m` / `load_z` / `store_masked` | `align_of::<Self::Element>()` | mask-true lanes only |
+    /// | `load_streaming` / `store_streaming` | `align_of::<Self>()` (the whole vector) | `LANES` elements |
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid, aligned, and points to a memory region
-    /// that is at least `Self::Lanes` elements long.
+    /// The pointer must be aligned to `align_of::<Self::Element>()` and valid for reading
+    /// `Self::LANES` elements.
+    ///
+    /// The masked variants (`load_m`, `load_z`) relax the length: only the elements whose mask
+    /// lane is `true` must be valid for reading, and must all lie in the same allocation.
+    /// Masked-off elements are never accessed and may lie outside it, so a masked load can read
+    /// the ragged end of a slice. The pointer must still be element-aligned.
     #[masked] unsafe fn load(ptr: *const Self::Element) -> Self;
+
+    /// Load a vector from a **whole-vector-aligned** pointer to its elements.
+    ///
+    /// On some targets (x86 without VEX) this lets the load fold into the consuming
+    /// instruction. The default forwards to [`load`](Self::load).
+    ///
+    /// # SAFETY
+    /// The pointer must be aligned to `align_of::<Self>()` and valid for reading
+    /// `Self::LANES` elements.
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Self {
+        unsafe { Self::load(ptr) }
+    }
 
     /// Load a vector from an **unaligned** pointer to its elements.
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid and points to a memory region
-    /// that is at least `Self::Lanes` elements long.
-    ///
-    /// Unaligned access may be slower on some older architectures.
+    /// The pointer needs no alignment, but must be valid for reading
+    /// `Self::LANES * size_of::<Self::Element>()` bytes.
     unsafe fn load_unaligned(ptr: *const Self::Element) -> Self;
 
     /// Load a vector from a pointer to its elements using non-temporal (streaming) loads.
@@ -961,34 +1065,44 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// as non-temporal loads are intended for data that will not be reused soon.
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid, aligned, and points to a memory region
-    /// that is at least `Self::Lanes` elements long.
+    /// The pointer must be aligned to `align_of::<Self>()` (the whole vector) and valid
+    /// for reading `Self::LANES` elements.
     unsafe fn load_streaming(ptr: *const Self::Element) -> Self;
 
-    /// Store the vector to an **aligned** pointer to its elements.
+    /// Store the vector to an **element-aligned** pointer to its elements.
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid, aligned, and points to a memory region
-    /// that is at least `Self::Lanes` elements long.
+    /// The pointer must be aligned to `align_of::<Self::Element>()` and valid for writing
+    /// `Self::LANES` elements.
     unsafe fn store(self, ptr: *mut Self::Element);
 
-    /// Store the vector to an **aligned** pointer to its elements, but only for lanes where the corresponding mask lane is `true`.
-    /// For lanes where the mask is `false`, the store is suppressed without panicking.
+    /// Store the vector to a **whole-vector-aligned** pointer to its elements.
+    ///
+    /// The default forwards to [`store`](Self::store).
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid, aligned, and points to a memory region
-    /// that is at least `Self::Lanes` elements long. The mask does NOT shrink this requirement:
-    /// some lowerings form a full-width access even for masked-off lanes, so a region shorter
-    /// than `Self::Lanes` elements is undefined behavior regardless of the mask.
+    /// The pointer must be aligned to `align_of::<Self>()` and valid for writing
+    /// `Self::LANES` elements.
+    unsafe fn store_aligned(self, ptr: *mut Self::Element) {
+        unsafe { self.store(ptr) }
+    }
+
+    /// Store the vector to an **element-aligned** pointer to its elements, but only for lanes where
+    /// the corresponding mask lane is `true`. For lanes where the mask is `false`, the store is
+    /// suppressed without panicking.
+    ///
+    /// # SAFETY
+    /// The pointer must be aligned to `align_of::<Self::Element>()`, and the elements whose mask
+    /// lane is `true` must be valid for writing and all lie in the same allocation. Masked-off
+    /// elements are never accessed and may lie outside it, so a masked store can write the
+    /// ragged end of a slice.
     unsafe fn store_masked(self, mask: Self::Mask, ptr: *mut Self::Element);
 
     /// Store the vector to an **unaligned** pointer to its elements.
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid and points to a memory region
-    /// that is at least `Self::Lanes` elements long. Unaligned access may be slower on some architectures.
-    ///
-    /// Unaligned access may be slower on some older architectures.
+    /// The pointer needs no alignment, but must be valid for writing
+    /// `Self::LANES * size_of::<Self::Element>()` bytes.
     unsafe fn store_unaligned(self, ptr: *mut Self::Element);
 
     /// Store the vector to a pointer to its elements using non-temporal (streaming) stores.
@@ -997,22 +1111,22 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// as non-temporal stores are intended for data that will not be reused soon.
     ///
     /// # SAFETY
-    /// The caller must ensure that the pointer is valid, aligned, and points to a memory region
-    /// that is at least `Self::Lanes` elements long.
+    /// The pointer must be aligned to `align_of::<Self>()` (the whole vector) and valid
+    /// for writing `Self::LANES` elements.
     unsafe fn store_streaming(self, ptr: *mut Self::Element);
 
     /// Interleave two vectors at **group granularity**: blocks of `GROUP` consecutive elements move
     /// as a unit and are never split. `GROUP == 1` is [`interleave`](Interleave::interleave); `GROUP == 2`
-    /// is the complex interleave - `lo == [a.c0, b.c0, a.c1, b.c1, ...]` over the low half of the
-    /// groups, `hi` over the high half - which lowers to the doubled-element unpack (`unpacklo_pd` +
-    /// `permute2f128` on AVX2, `zip` on NEON) rather than a general permute. The primitive for
-    /// complex FFT transposes and any group-structured SIMD. `GROUP` must divide `LANES`.
+    /// is the complex interleave (`lo == [a.c0, b.c0, a.c1, b.c1, ...]` over the low half of the
+    /// groups, `hi` over the high half), which lowers to the doubled-element unpack (`unpacklo_pd` +
+    /// `permute2f128` on AVX2, `zip` on NEON) rather than a general permute. This is the primitive
+    /// for complex FFT transposes and any group-structured SIMD. `GROUP` must divide `LANES`.
     ///
     /// The register-level default forwards `GROUP == 1` to [`interleave`](Interleave::interleave) and uses
     /// a lane-wise fallback otherwise; backends override the group sizes they do natively.
     fn interleave_by<const GROUP: usize>(self, other: Self) -> (Self, Self);
 
-    /// The inverse of [`interleave_by`](Self::interleave_by) - group-granularity de-interleave.
+    /// The inverse of [`interleave_by`](Self::interleave_by): group-granularity de-interleave.
     fn deinterleave_by<const GROUP: usize>(self, other: Self) -> (Self, Self);
 
     /// Radix-`N` interleave: the generic sibling of [`interleave`](Interleave::interleave)
@@ -1021,13 +1135,14 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     ///
     /// `N` is inferred from the array length, so no turbofish is needed:
     /// `V::interleave_radix([a, b])` is the 2-way interleave. `N == 2` reuses the
-    /// native `interleave`, `N == 3` a native radix-3 register sequence; any other
-    /// `N` uses a single permute+blend gather. For the AoS<->SoA memory form over
+    /// native `interleave`, `N == 3` a native radix-3 register sequence, and
+    /// `N >= 4` is [`interleave_radix_by::<N, 1>`](Self::interleave_radix_by) (native
+    /// square transposes, strided squares, the staged engine). For the AoS<->SoA memory form over
     /// arbitrary `N`, use [`load_deinterleaved`](Self::load_deinterleaved) /
     /// [`store_interleaved`](Self::store_interleaved) instead.
     fn interleave_radix<const N: usize>(inputs: [Self; N]) -> [Self; N];
 
-    /// The inverse of [`interleave_radix`](Self::interleave_radix) - radix-`N`
+    /// The inverse of [`interleave_radix`](Self::interleave_radix), a radix-`N`
     /// de-interleave: `out[r].extract(q) == concat(inputs)[q * N + r]`.
     fn deinterleave_radix<const N: usize>(inputs: [Self; N]) -> [Self; N];
 
@@ -1041,14 +1156,54 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// The square case `N == LANES / GROUP` is a register-array transpose of
     /// `GROUP`-wide elements: `deinterleave_radix_by::<4, 2>` on 8-lane f32 is the
     /// 4x4 interleaved-complex transpose (8 ops on AVX2), and
-    /// `deinterleave_radix_by::<4, 1>` on f64x4 is the 4x4 `f64` transpose - the
-    /// primitives for FFT codelets and small matrices. `GROUP` must divide `LANES`.
+    /// `deinterleave_radix_by::<4, 1>` on f64x4 is the 4x4 `f64` transpose. These
+    /// are the primitives for FFT codelets and small matrices. `GROUP` must divide `LANES`.
     fn deinterleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Self; N]) -> [Self; N];
 
-    /// The inverse of [`deinterleave_radix_by`](Self::deinterleave_radix_by) -
+    /// The inverse of [`deinterleave_radix_by`](Self::deinterleave_radix_by), a
     /// group-granularity radix-`N` interleave. For the square case it is the same
     /// (self-inverse) register-array transpose.
     fn interleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Self; N]) -> [Self; N];
+
+    /// Square register transpose: `LANES` vectors in, `LANES` out, with
+    /// `out[j].extract(i) == rows[i].extract(j)`. Its own inverse.
+    ///
+    /// This is [`deinterleave_radix_by::<LANES, 1>`](Self::deinterleave_radix_by),
+    /// spelled so generic code can call it: `LANES` cannot be a const argument on
+    /// stable, but `GenericArray<Self, Self::Lanes>` can be named. It takes the same
+    /// paths: one shuffle network on registers with a native square (24 shuffles for
+    /// AVX2 `f32x8`), a grid of inner squares on emulated widths, component-wise on
+    /// composites.
+    #[inline(always)]
+    fn transpose_lanes(rows: GenericArray<Self, Self::Lanes>) -> GenericArray<Self, Self::Lanes> {
+        #[inline(always)]
+        fn square<V: GenericVector, const K: usize>(mut rows: GenericArray<V, V::Lanes>) -> GenericArray<V, V::Lanes> {
+            let mut a = [V::default(); K];
+            let mut i = 0;
+            while i < K {
+                a[i] = rows[i];
+                i += 1;
+            }
+            let t = V::deinterleave_radix_by::<K, 1>(a);
+            let mut j = 0;
+            while j < K {
+                rows[j] = t[j];
+                j += 1;
+            }
+            rows
+        }
+
+        // `K` must be a literal for the array type, and only the matching arm is codegenned.
+        macro_rules! ladder {
+            ($($k:literal)*) => {$(
+                if const { <Self::Lanes as typenum::Unsigned>::USIZE == $k } {
+                    return square::<Self, $k>(rows);
+                }
+            )*};
+        }
+        ladder!(1 2 3 4 8 16 32 64);
+        unreachable!("no register has this lane count")
+    }
 
     /// Load `N` interleaved (array-of-structures) streams and de-interleave them
     /// into `N` vectors: reads `N * LANES` contiguous elements from `ptr` and
@@ -1089,7 +1244,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// [`Register::load_deinterleaved_arrays`](crate::register::Register::load_deinterleaved_arrays)
     /// for how a backend serves it (NEON: an `LD3` per chunk).
     ///
-    /// The default is a lane-wise gather - correct for ANY vector type, but
+    /// The default is a lane-wise gather, correct for ANY vector type but
     /// scalar. [`Vector`] overrides it with the register engine.
     ///
     /// # SAFETY
@@ -1122,7 +1277,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
         out
     }
 
-    /// Interleave `M` records of `C` components and store them contiguously - the
+    /// Interleave `M` records of `C` components and store them contiguously. The
     /// exact inverse of
     /// [`load_deinterleaved_arrays`](Self::load_deinterleaved_arrays), with the
     /// same lane-wise default.
@@ -1164,8 +1319,8 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// [`load_deinterleaved`](Self::load_deinterleaved) by calling *its inner
     /// vector's* grouped op with the composite's component count folded into
     /// `TAIL`. Only a composite nested inside another composite ever reaches
-    /// this default - at that point layout-aware shuffling has run out of road,
-    /// and correctness is all that is on offer.
+    /// this default. No layout-aware shuffle is available at that depth, so the
+    /// default only guarantees a correct result.
     ///
     /// # SAFETY
     /// `ptr` must be valid for reads of `M * (TAIL + 1) * LANES` elements.
@@ -1204,7 +1359,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     }
 
     /// Interleave `M` [`StreamGroup`]s and store them as a contiguous
-    /// array-of-structures - the exact inverse of
+    /// array-of-structures. The exact inverse of
     /// [`load_deinterleaved_grouped`](Self::load_deinterleaved_grouped), with
     /// the same lane-wise default and the same override expectations.
     ///
@@ -1241,8 +1396,12 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     ///
     /// This is semantically equivalent to `gather`, but specialized for small lookup tables approximately
     /// the same size as the vector itself. If the lookup table is too large, it will fall back to `gather`.
+    ///
+    /// # Panics
+    /// If `values` holds more than `i32::MAX` elements. Use [`gather`](Self::gather) for large tables.
     fn lookup(values: &[Self::Element], indices: Self::Unsigned) -> Self {
-        let in_bounds = indices.cmp_lt(Self::len_to_indices::<Self::Unsigned>(values.len()));
+        assert!(values.len() <= i32::MAX as usize, "lookup table exceeds i32::MAX elements; use gather");
+        let in_bounds = Self::indices_in_bounds(indices, values.len());
 
         unsafe { Self::lookup_unchecked(values, indices.zz(in_bounds)) }
     }
@@ -1251,8 +1410,9 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// into that slice. The indices are NOT checked to be within bounds.
     ///
     /// # Safety
-    /// The caller must ensure that the indices are within bounds for the given values slice,
-    /// otherwise this may panic or result in undefined behavior.
+    /// The caller must ensure that the indices are within bounds for the given values slice
+    /// and that `values` holds at most `i32::MAX` elements, otherwise this may panic or
+    /// result in undefined behavior.
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self;
 
     /// Permute lanes by a live index vector: lane `i` of the result is
@@ -1293,13 +1453,13 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// `I` must be less than [`LANES`](Self::LANES).
     fn extract<const I: usize>(self) -> Self::Element;
 
-    /// Extract lane 0 -- the scalar counterpart to [`single`](Self::single).
+    /// Extract lane 0, the scalar counterpart to [`single`](Self::single).
     ///
-    /// `single` is the way *into* a vector from a bare scalar; this is the way back
-    /// out. Together they are the whole scalar/SIMD boundary, and neither is free:
-    /// lane 0 lives in a vector register, so reading it costs a cross-domain move
-    /// (and a shuffle on backends without a lane-0 extract). Mixing scalar and SIMD
-    /// code pays that on every crossing -- prefer staying in vector form.
+    /// `single` moves a bare scalar _into_ a vector, and this moves it back out.
+    /// Both crossings have a cost. Lane 0 lives in a vector register, so reading it
+    /// costs a cross-domain move (and a shuffle on backends without a lane-0
+    /// extract). Code that mixes scalar and SIMD pays that on every crossing, so
+    /// prefer staying in vector form.
     ///
     /// Equivalent to `self.extract::<0>()`, and lowered identically.
     #[inline(always)]
@@ -1372,8 +1532,8 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// lanes `false`.
     ///
     /// `n` is clamped to [`LANES`](Self::LANES): `n >= LANES` yields an
-    /// all-`true` mask and `n == 0` an all-`false` mask. This is the canonical
-    /// tail-handling helper - given a remainder of `k < LANES` elements,
+    /// all-`true` mask and `n == 0` an all-`false` mask. This is the standard
+    /// tail-handling helper. Given a remainder of `k < LANES` elements,
     /// `Self::prefix_mask(k)` selects exactly those lanes for a masked store,
     /// [`select`](crate::mask::GenericMask::select), or `_c`/`_m`/`_z`
     /// operation.
@@ -1403,13 +1563,13 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
 
     /// Left-pack (a.k.a. `compress`): gather the lanes where `mask` is `true`
     /// into the low lanes, preserving their relative order. The unselected lanes
-    /// are *kept* (not zeroed) and packed into the high lanes, also in order - a
-    /// stable partition of the vector by `mask`.
+    /// are _kept_ (not zeroed) and packed into the high lanes, also in order,
+    /// giving a stable partition of the vector by `mask`.
     ///
     /// For `[a, b, c, d]` with `mask = [true, false, true, false]` this returns
     /// `[a, c, b, d]`. Combined with a masked store of the leading `mask`-count
-    /// lanes, this is the building block for stream compaction - whitespace
-    /// stripping, filtering, JSON minification, and similar. For the zero-filled
+    /// lanes, this is the building block for stream compaction (whitespace
+    /// stripping, filtering, JSON minification, and similar). For the zero-filled
     /// tail variant, see [`compress_z`](Self::compress_z).
     ///
     /// Lowers to AVX-512 `vpcompress*` where available; otherwise a portable
@@ -1444,7 +1604,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// every `v` and `m`.
     ///
     /// For `[a, c, b, d]` with `mask = [true, false, true, false]` this returns
-    /// `[a, b, c, d]` - the return trip of stream compaction (compact the
+    /// `[a, b, c, d]`. This is the return trip of stream compaction (compact the
     /// active lanes, operate on the packed front, expand the results back to
     /// their home lanes).
     fn expand(self, mask: Self::Mask) -> Self;
@@ -1461,7 +1621,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// merge-masked `vpexpand*`.
     ///
     /// For `self = [a, c, _, _]`, `src = [w, x, y, z]`,
-    /// `mask = [true, false, true, false]` this returns `[a, x, c, z]` -
+    /// `mask = [true, false, true, false]` this returns `[a, x, c, z]`,
     /// equivalent to `mask.select(self.expand(mask), src)`.
     fn expand_m(self, src: Self, mask: Self::Mask) -> Self;
 
@@ -1563,9 +1723,9 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// `vext`, `i8x16.shuffle`), two permutes plus a blend where it has only
     /// variable permutes, and a scalar memory round-trip where it has neither.
     ///
-    /// Gate on it when an algorithm is built from a *ladder* of aligns - the
-    /// prefix-scan family is the one in-tree - since a ladder of emulated aligns can
-    /// lose to walking the lanes outright. A composite vector forwards the flag from
+    /// Gate on it when an algorithm is built from a _ladder_ of aligns (the
+    /// prefix-scan family is the one in-tree), since a ladder of emulated aligns can
+    /// be slower than walking the lanes directly. A composite vector forwards the flag from
     /// the vector it wraps, so `Dual`/`Compensated`/`Complex` report whatever their
     /// inner vector does.
     const HAS_NATIVE_ALIGN: bool;
@@ -1762,10 +1922,9 @@ pub trait BitwiseVector:
     /// Both paths compute the same function, so this only selects a lowering:
     /// one instruction where the hardware has ternary logic, up to eight DNF
     /// terms of AND/ANDNOT/OR where it does not. Fork on it when the
-    /// alternative to a ternlog assembly is a `blendv`-style select chain -
-    /// below AVX-512 the blends win (measured on znver3 in `ldexp`'s checked
-    /// tail: 3.8 cyc/iter for blends against 5.8 for ternlogs), while a native
-    /// ternlog makes the bit assembly strictly cheaper.
+    /// alternative to a ternlog assembly is a `blendv`-style select chain.
+    /// Below AVX-512 the blends are faster (measured in `ldexp`'s checked tail),
+    /// while a native ternlog makes the bit assembly strictly cheaper.
     const HAS_NATIVE_TERNLOG: bool;
 
     /// Two-input version of [`ternlog`](Self::ternlog).
@@ -2014,8 +2173,8 @@ pub trait PackedFloatVector<S: crate::element::float::spec::FloatSpec, F>: Gener
 ///
 /// Vector-layer mirror of [`Sad16Register`](crate::register::Sad16Register);
 /// blanket-implemented for every `Vector<R>` whose register implements it. Each output
-/// lane is at most `510`. There is no accumulating form - a `u16` lane saturates after
-/// ~128 accumulations; use [`Sad32Vector`] / [`Sad64Vector`] to reduce over a long run.
+/// lane is at most `510`. There is no accumulating form, because a `u16` lane would
+/// overflow after ~128 accumulations (`65535 / 510`). Use [`Sad32Vector`] / [`Sad64Vector`] to reduce over a long run.
 pub trait Sad16Vector<W>: GenericVector {
     /// Sum of absolute differences over each aligned pair of byte lanes.
     fn sad16(self, other: Self) -> W;
@@ -2031,12 +2190,12 @@ pub trait Sad32Vector<W>: GenericVector {
     /// Sum of absolute differences over each aligned group of 4 byte lanes.
     fn sad32(self, other: Self) -> W;
 
-    /// `acc + self.sad32(other)` - the accumulate step of a blocked SAD loop.
+    /// `acc + self.sad32(other)`, the accumulate step of a blocked SAD loop.
     fn sad32_accum(self, acc: W, other: Self) -> W;
 }
 
 /// A `u8` vector whose absolute differences can be summed in groups of 8 byte-lanes into
-/// the `u64` vector `W` (same total width, `LANES / 8` output lanes) - x86 `PSADBW`
+/// the `u64` vector `W` (same total width, `LANES / 8` output lanes), with x86 `PSADBW`
 /// semantics.
 ///
 /// Vector-layer mirror of [`Sad64Register`](crate::register::Sad64Register). The `u64`
@@ -2053,8 +2212,60 @@ pub trait Sad64Vector<W>: GenericVector {
     /// Sum of absolute differences over each aligned group of 8 byte lanes.
     fn sad64(self, other: Self) -> W;
 
-    /// `acc + self.sad64(other)` - the accumulate step of a blocked SAD loop.
+    /// `acc + self.sad64(other)`, the accumulate step of a blocked SAD loop.
     fn sad64_accum(self, acc: W, other: Self) -> W;
+}
+
+/// An integer vector whose lane-wise products can be taken at twice the element width,
+/// into two vectors `W` of the same total width (`LANES / 2` lanes each).
+///
+/// Vector-layer mirror of [`WideningMulRegister`](crate::register::WideningMulRegister).
+/// The [`WideningMode`](crate::widening::WideningMode) picks which product lands in which
+/// output lane (see [`crate::widening`]).
+pub trait WideningMulVector<W>: GenericVector {
+    /// The layout [`Native`](crate::widening::Native) resolves to for this vector.
+    const NATIVE_WIDENING: crate::widening::WideningLayout;
+
+    /// `self[i] * other[i]` for every lane, exact at the wide element width.
+    fn widening_mul<M: crate::widening::WideningMode>(self, other: Self) -> (W, W);
+}
+
+/// An integer vector whose lanes can be multiplied with `Rhs`'s, summed in groups of `G`
+/// adjacent products, and added into the wider lanes of `Acc` (same total width, so `G` is
+/// the element-width ratio):
+///
+/// ```text
+/// acc[i] + sum_{j<G} self[G*i + j] * rhs[G*i + j]
+/// ```
+///
+/// Vector-layer mirror of [`DotAddRegister`](crate::register::DotAddRegister), which
+/// documents the three variants. `Rhs` and `Acc` are parameters rather than associated
+/// types because one lhs pairs with several: `u8` with `i8` (into `i32`) and `u8` (into
+/// `u32`), `i16` into `i32` or `i64`.
+pub trait DotAddVector<Rhs, Acc>: GenericVector {
+    /// `acc + group sum`, wrapping. Exact for every input.
+    fn widening_dot_add(self, rhs: Rhs, acc: Acc) -> Acc;
+
+    /// `saturate(acc + exact group sum)`.
+    fn widening_dot_add_sat(self, rhs: Rhs, acc: Acc) -> Acc;
+
+    /// As [`widening_dot_add`](Self::widening_dot_add), but 8-bit operands must lie in
+    /// `[-127, 127]` (the signed side of `u8 x i8` may also be `-128`). Other lanes are
+    /// unspecified. Single-instruction on x86 SSSE3+ (`pmaddubsw`) and wasm relaxed-simd.
+    fn widening_dot_add_relaxed(self, rhs: Rhs, acc: Acc) -> Acc;
+}
+
+/// An integer vector with a lane-preserving widening multiply.
+///
+/// Vector-layer form of
+/// [`IntegerRegister::mul_low_halves`](crate::register::IntegerRegister::mul_low_halves),
+/// blanket-implemented for every integer `Vector<R>`. A separate trait rather than an
+/// [`IntegerVector`] method so integer-like composites need not give it a meaning.
+pub trait MulLowHalvesVector: GenericVector {
+    /// Each lane's low half times `other`'s, zero- or sign-extended per signedness, at full
+    /// lane width (`u64` lanes: `(a as u32 as u64) * (b as u32 as u64)`; 8-bit lanes: low
+    /// nibbles). The high halves are ignored. Exact.
+    fn mul_low_halves(self, other: Self) -> Self;
 }
 
 /// Lanes of a vector partitioned into groups of equal value, produced by
@@ -2195,8 +2406,11 @@ pub trait PartialOrdVector: GenericVector + PartialEq {
 /// [`saturating_sub`](IntegerVector::saturating_sub), or the
 /// `num_traits::WrappingAdd` / `WrappingSub` / `WrappingMul` impls.
 ///
-/// Integer division (`/`, `%`) panics on division by zero, matching scalar
-/// Rust. Float division by zero produces an infinity or NaN per IEEE 754.
+/// Integer division never panics. `MIN / -1` wraps to `MIN` (and `MIN % -1` is
+/// `0`). A zero divisor gives `x / 0 == 0` and `x % 0 == x`, the AArch64
+/// convention, which keeps `a == (a / b) * b + a % b` for every `b`. This also
+/// keeps masked division safe when a masked-off lane holds a zero divisor. Float
+/// division by zero produces an infinity or NaN per IEEE 754.
 ///
 /// For float element types, overflow simply produces an infinity per IEEE 754;
 /// there is nothing to wrap.
@@ -2237,7 +2451,7 @@ pub trait NumericVector:
     /// A vector of the maximum value the element type of this vector can represent.
     const MAX: Self;
 
-    /// Convert each lane to the companion signed integer type, with `as` semantics -
+    /// Convert each lane to the companion signed integer type, with `as` semantics:
     /// round toward zero, saturating at the bounds, NaN to zero.
     ///
     /// This is the numeric conversion, *not* a bit reinterpretation; for the bit
@@ -2297,16 +2511,16 @@ pub trait NumericVector:
     /// Sort the lanes of this vector in `O` order.
     ///
     /// Backed by a sorting network where one exists for the lane count, and by
-    /// a scalar compare-and-swap walk otherwise - see
+    /// a scalar compare-and-swap walk otherwise. This delegates to
     /// [`NumericRegister::sort_by`](crate::register::NumericRegister::sort_by),
-    /// which this delegates to so a backend override is picked up here too.
-    /// The direction is free; see [`crate::sort`].
+    /// so a backend override is picked up here too. Both directions cost the
+    /// same (see [`crate::sort`]).
     fn sort_by<O: crate::sort::SortOrder>(self) -> Self;
 
-    /// Sort the lanes of a **bitonic** vector in `O` order - one that rises then
-    /// falls, or a rotation of one.
+    /// Sort the lanes of a **bitonic** vector (one that rises then falls, or a
+    /// rotation of one) in `O` order.
     ///
-    /// Garbage in, garbage out on non-bitonic input. See
+    /// Non-bitonic input is not sorted correctly. See
     /// [`NumericRegister::bitonic_clean_by`](crate::register::NumericRegister::bitonic_clean_by).
     fn bitonic_clean_by<O: crate::sort::SortOrder>(self) -> Self;
 
@@ -2341,8 +2555,16 @@ pub trait NumericVector:
     /// [`max_element`](NumericVector::max_element) separately when both are needed.
     fn min_max_element(self) -> (Self::Element, Self::Element);
 
-    /// Returns the indices of the minimum and maximum elements in the vector, respectively.
-    fn arg_minmax(self) -> (usize, usize);
+    /// Index of the first lane equal to `x`, or `None` if no lane is.
+    ///
+    /// For float vectors a NaN `x` finds the first NaN lane, so
+    /// `v.index_of(v.min_element())` always names a lane holding the minimum,
+    /// even when it is NaN. That is the argmin (`max_element` for argmax), and
+    /// `min_max_element` plus two `index_of` covers both ends.
+    ///
+    /// Composite types match the way their own
+    /// [`cmp_eq`](PartialOrdVector::cmp_eq) does, e.g. on the primal for `Dual`.
+    fn index_of(self, x: Self::Element) -> Option<usize>;
 
     /// Scales each element in the vector by the given factor.
     ///
@@ -2355,6 +2577,8 @@ pub trait NumericVector:
     /// Output: `[lo[0]+lo[1], lo[2]+lo[3], ..., hi[0]+hi[1], hi[2]+hi[3], ...]`
     ///
     /// The result is always in strict order: all pair sums from `lo` followed by all pair sums from `hi`.
+    /// The pairs run over the concatenation `[lo, hi]`, so for an odd lane count the middle
+    /// pair is `lo[LANES-1] + hi[0]`.
     fn pairwise_sum(lo: Self, hi: Self) -> Self;
 
     /// Like [`pairwise_sum`](NumericVector::pairwise_sum), but may return a relaxed (implementation-defined)
@@ -2378,8 +2602,8 @@ pub trait NumericVector:
     /// Inclusive forward prefix sum ("running total"): `out[i] = self[0] + .. + self[i]`.
     ///
     /// Unlike [`sum_elements`](Self::sum_elements), which collapses the register to one
-    /// scalar, this keeps every partial sum in its own lane - the primitive behind
-    /// bin offsets and stream-compaction write indices.
+    /// scalar, this keeps every partial sum in its own lane. It is the primitive
+    /// behind bin offsets and stream-compaction write indices.
     ///
     /// `O(log2 LANES)` vector ops where the backend has a native cross-register
     /// [`align`](GenericVector::align), a sequential lane walk where it does not,
@@ -2476,12 +2700,16 @@ pub trait SignedVector: NumericVector + ops::NegMasked<Self::Mask, Output = Self
     /// element to the sign of the corresponding element in the other vector.
     #[conditional] fn copysign(self, sign: Self) -> Self;
 
-    /// For each element in the vector, return a mask indicating
-    /// whether that element is negative.
+    /// Lanes whose sign bit is clear. For floats that includes `+0` and excludes
+    /// `-0`. A NaN goes by its sign bit, except under `strict_ieee754`, where a
+    /// NaN is neither positive nor negative. For integers, `>= 0`.
     fn is_positive(self) -> Self::Mask;
 
-    /// For each element in the vector, return a mask indicating
-    /// whether that element is positive.
+    /// Lanes whose sign bit is set (the IEEE `signbit`). For floats that includes
+    /// `-0`. A NaN goes by its sign bit (hardware-generated NaNs are negative on
+    /// x86 and positive on ARM/wasm), except under `strict_ieee754`, where a NaN
+    /// is neither. For integers, `< 0`. For "strictly below zero", compare:
+    /// `x.cmp_lt(V::ZERO)`.
     fn is_negative(self) -> Self::Mask;
 
     /// Based on if self is negative, select between `if_neg` and `if_pos`.
@@ -2516,7 +2744,7 @@ pub trait SignedVector: NumericVector + ops::NegMasked<Self::Mask, Output = Self
     note = "`IntegerVector` is implemented by integer vectors (`Vector<i32>`, `Vector<u8>`, `i32xN`, ...). Float vectors implement `FloatVector` instead; convert with `.to_int()` or a cast."
 )]
 pub trait IntegerVector:
-    NumericVector<Element: Denominator>
+    NumericVector<Element: crate::element::IntegerElement>
     + BitshiftVector
     + ops::DivMasked<Self::Mask, Self::Divider, Output = Self>
     + ops::DivMasked<Self::Mask, Self::BranchfreeDivider, Output = Self>
@@ -2623,19 +2851,28 @@ pub trait IntegerVector:
     /// For each lane, how many *earlier* lanes hold the same value:
     /// `out[i] == |{ j < i : self[j] == self[i] }|`.
     ///
-    /// Equivalent to AVX-512CD's `conflict(self).count_ones()`. Two things fall
-    /// out of it:
+    /// Equivalent to AVX-512CD's `conflict(self).count_ones()`. Two uses follow
+    /// directly:
     ///
     /// - `count_conflicts().cmp_eq(Self::ZERO)` is the **first-occurrence** mask.
     /// - The count is the round number for a conflicting read-modify-write. A
     ///   lane of rank `r` is safe to process in round `r`, since every earlier
-    ///   duplicate has a strictly smaller rank and goes first. That is what
-    ///   makes a vectorized histogram / SAH-bin increment correct where a plain
-    ///   scatter would silently drop duplicate writes.
+    ///   duplicate has a strictly smaller rank and goes first. This makes a
+    ///   vectorized histogram / SAH-bin increment correct where a plain scatter
+    ///   would silently drop duplicate writes.
     ///
     /// Backed by [`IntegerRegister::count_conflicts`](crate::register::IntegerRegister::count_conflicts),
     /// so a backend with hardware conflict detection overrides it in one place.
     fn count_conflicts(self) -> Self;
+
+    /// All bits set in the lanes where `mask` is true, zero elsewhere.
+    ///
+    /// Free on backends whose masks already are full-width vectors (SSE, AVX2,
+    /// NEON, wasm), or one move from a mask register on AVX-512. Subtracting it adds
+    /// one where the mask is set, without a blend.
+    fn from_mask(mask: Self::Mask) -> Self {
+        mask.select(!Self::ZERO, Self::ZERO)
+    }
 }
 
 /// The operations that need both a sign and integer lanes: arithmetic
@@ -2650,7 +2887,13 @@ pub trait IntegerVector:
     label = "not a signed integer vector",
     note = "`SignedIntegerVector` is the meeting point of `SignedVector` and `IntegerVector`: it is implemented only by vectors of signed integer elements (`Vector<i32>`, `i16xN`, ...). Unsigned integer and float vectors do not qualify."
 )]
-pub trait SignedIntegerVector: SignedVector + IntegerVector<Element: crate::element::SignedIntegerElement> {
+// `BitCastVector<Self::Unsigned>` restates the `GenericVector::Signed` item bound,
+// which the solver does not carry over once `Self::Signed` normalizes to `Self`.
+pub trait SignedIntegerVector:
+    SignedVector
+    + IntegerVector<Signed = Self, Element: crate::element::SignedIntegerElement>
+    + BitCastVector<Self::Unsigned>
+{
     /// For each lane in the vector, right shift in sign bits by the immediate value.
     #[conditional] fn srai<const I: i32>(self) -> Self;
     /// For each lane in the vector, right shift in sign bits by the given value.
@@ -2690,7 +2933,9 @@ pub trait SignedIntegerVector: SignedVector + IntegerVector<Element: crate::elem
     label = "not an unsigned integer vector",
     note = "`UnsignedIntegerVector` is implemented only by vectors of unsigned integer elements (`Vector<u32>`, `u8xN`, ...). Signed integer and float vectors do not qualify."
 )]
-pub trait UnsignedIntegerVector: IntegerVector<Element: crate::element::UnsignedIntegerElement> {
+pub trait UnsignedIntegerVector:
+    IntegerVector<Unsigned = Self, Element: crate::element::UnsignedIntegerElement> + BitCastVector<Self::Signed>
+{
     /// Determines if each unsigned integer element in the vector is a
     /// power of two, returning a mask indicating whether or not it is.
     /// Zero is not a power of two, matching `uN::is_power_of_two`.
@@ -2701,14 +2946,14 @@ pub trait UnsignedIntegerVector: IntegerVector<Element: crate::element::Unsigned
     ///
     /// Computed branchlessly as `(self - lo) <= (hi - lo)` with wrapping
     /// subtraction: a single unsigned compare instead of the two an explicit
-    /// `self >= lo & self <= hi` would need. The workhorse of byte
-    /// classification - testing digit/alpha/whitespace ranges.
+    /// `self >= lo & self <= hi` would need. This is the core of byte
+    /// classification (testing digit/alpha/whitespace ranges).
     fn in_range(self, lo: Self, hi: Self) -> Self::Mask;
 
-    /// Returns the next power of two minus one for each unsigned integer
-    /// element in the vector.
+    /// Sets every bit at or below each lane's highest set bit: the smallest
+    /// power of two strictly greater than `x`, minus one (`4 -> 7`, `0 -> 0`).
     #[conditional] fn next_power_of_two_m1(self) -> Self;
-    /// Computes log2(x) + 1 for each unsigned integer element in the vector.
+    /// Computes `floor(log2(x)) + 1` per lane, the bit width of `x` (`0 -> 0`).
     #[conditional] fn ilog2p1(self) -> Self;
 
     /// Compute the parity of each unsigned integer lane in the vector.
@@ -2726,6 +2971,30 @@ pub trait UnsignedIntegerVector: IntegerVector<Element: crate::element::Unsigned
     /// differences (block matching, motion estimation).
     #[conditional] fn abs_diff(self, other: Self) -> Self;
 
+    /// Per-lane `self + rhs + carry` with carry-in and carry-out, both `0` or `1`
+    /// per lane. Returns `(sum, carry_out)`. A `carry` lane outside `{0, 1}` gives
+    /// unspecified results.
+    ///
+    /// Chain it limb by limb for multi-word addition, like `u64::carrying_add`.
+    /// Backed by [`UnsignedIntegerRegister::carrying_add`](crate::register::UnsignedIntegerRegister::carrying_add),
+    /// which needs no compare.
+    fn carrying_add(self, rhs: Self, carry: Self) -> (Self, Self) {
+        let sum = self + rhs + carry;
+        let top = (self & rhs) | (self | rhs).bitandnot(sum);
+        (sum, top >> (size_of::<Self::Element>() as u32 * 8 - 1))
+    }
+
+    /// Per-lane `self - rhs - borrow` with borrow-in and borrow-out, both `0` or
+    /// `1` per lane. Returns `(difference, borrow_out)`. A `borrow` lane outside
+    /// `{0, 1}` gives unspecified results.
+    ///
+    /// The subtraction counterpart of [`carrying_add`](Self::carrying_add).
+    fn borrowing_sub(self, rhs: Self, borrow: Self) -> (Self, Self) {
+        let diff = self - rhs - borrow;
+        let top = rhs.bitandnot(self) | diff.bitandnot(self.bitandnot(rhs));
+        (diff, top >> (size_of::<Self::Element>() as u32 * 8 - 1))
+    }
+
     /// Per-lane `N`-dimensional Morton code (Z-order curve index): interleave the
     /// low `floor(W / N)` bits of each of the `N` coordinate vectors into one,
     /// placing bit `i` of `values[d]` at output position `i * N + d`. `N = 2` is
@@ -2740,6 +3009,103 @@ pub trait UnsignedIntegerVector: IntegerVector<Element: crate::element::Unsigned
     /// its `N` coordinate vectors, where `out[d]` gathers output bits
     /// `d, d + N, d + 2N, ...` into the low `floor(W / N)` bits.
     fn reverse_morton<const N: usize>(self) -> [Self; N];
+}
+
+/// An integer vector that is its own signed or unsigned twin: `Self` is
+/// `Self::Signed` when the lanes are signed, `Self::Unsigned` when they are not.
+///
+/// Composite vectors forward their inner vector's twins, so `Self` need not be
+/// either, and this trait excludes them. Every [`SignedIntegerVector`] and
+/// [`UnsignedIntegerVector`] implements it, by dispatching on
+/// [`IntegerElement::IsSigned`](crate::element::IntegerElement::IsSigned),
+/// since a bound cannot say "either" directly.
+///
+/// The twins share lane count and element width, so the casts below are
+/// lossless two's-complement reinterpretations, like `i64::cast_unsigned`.
+pub trait RawIntegerVector: IntegerVector {
+    /// Whether the lanes are signed.
+    const SIGNED: bool;
+
+    /// Reinterpret as the unsigned twin. Identity on unsigned vectors.
+    fn cast_unsigned(self) -> Self::Unsigned;
+    /// Reinterpret as the signed twin. Identity on signed vectors.
+    fn cast_signed(self) -> Self::Signed;
+    /// Inverse of [`cast_unsigned`](Self::cast_unsigned).
+    fn from_unsigned(bits: Self::Unsigned) -> Self;
+    /// Inverse of [`cast_signed`](Self::cast_signed).
+    fn from_signed(bits: Self::Signed) -> Self;
+}
+
+/// [`RawIntegerVector`] split by signedness, so the two blanket impls do not overlap.
+#[doc(hidden)]
+pub trait RawIntegerVectorBySign<S: typenum::Bit>: IntegerVector {
+    fn twin_cast_unsigned(self) -> Self::Unsigned;
+    fn twin_cast_signed(self) -> Self::Signed;
+    fn twin_from_unsigned(bits: Self::Unsigned) -> Self;
+    fn twin_from_signed(bits: Self::Signed) -> Self;
+}
+
+impl<V: SignedIntegerVector> RawIntegerVectorBySign<typenum::B1> for V {
+    #[inline(always)]
+    fn twin_cast_unsigned(self) -> V::Unsigned {
+        <V::Unsigned as BitCastVector<V>>::from_bits(self)
+    }
+    #[inline(always)]
+    fn twin_cast_signed(self) -> V {
+        self
+    }
+    #[inline(always)]
+    fn twin_from_unsigned(bits: V::Unsigned) -> V {
+        <V::Signed as BitCastVector<V::Unsigned>>::from_bits(bits)
+    }
+    #[inline(always)]
+    fn twin_from_signed(bits: V) -> V {
+        bits
+    }
+}
+
+impl<V: UnsignedIntegerVector> RawIntegerVectorBySign<typenum::B0> for V {
+    #[inline(always)]
+    fn twin_cast_unsigned(self) -> V {
+        self
+    }
+    #[inline(always)]
+    fn twin_cast_signed(self) -> V::Signed {
+        <V::Signed as BitCastVector<V>>::from_bits(self)
+    }
+    #[inline(always)]
+    fn twin_from_unsigned(bits: V) -> V {
+        bits
+    }
+    #[inline(always)]
+    fn twin_from_signed(bits: V::Signed) -> V {
+        <V::Unsigned as BitCastVector<V::Signed>>::from_bits(bits)
+    }
+}
+
+impl<V> RawIntegerVector for V
+where
+    V: IntegerVector
+        + RawIntegerVectorBySign<<<V as GenericVector>::Element as crate::element::IntegerElement>::IsSigned>,
+{
+    const SIGNED: bool = <<V::Element as crate::element::IntegerElement>::IsSigned as typenum::Bit>::BOOL;
+
+    #[inline(always)]
+    fn cast_unsigned(self) -> V::Unsigned {
+        self.twin_cast_unsigned()
+    }
+    #[inline(always)]
+    fn cast_signed(self) -> V::Signed {
+        self.twin_cast_signed()
+    }
+    #[inline(always)]
+    fn from_unsigned(bits: V::Unsigned) -> V {
+        V::twin_from_unsigned(bits)
+    }
+    #[inline(always)]
+    fn from_signed(bits: V::Signed) -> V {
+        V::twin_from_signed(bits)
+    }
 }
 
 /// Escape hatch tying a [`Vector`] to its specific underlying
@@ -2908,8 +3274,8 @@ pub trait FloatVector: SignedVector<Element: FloatElement>
 
     /// Lane-wise round-to-nearest, **ties to even** (banker's rounding).
     ///
-    /// Every backend uses its native nearest-integer instruction - `roundps`/`roundpd`
-    /// with `_MM_FROUND_TO_NEAREST_INT`, NEON `frintn`, WASM `nearest` - so this is a
+    /// Every backend uses its native nearest-integer instruction (`roundps`/`roundpd`
+    /// with `_MM_FROUND_TO_NEAREST_INT`, NEON `frintn`, WASM `nearest`), so this is a
     /// single instruction everywhere except SSE2, which has no rounding instruction at
     /// all and synthesizes the same result.
     ///
@@ -2967,7 +3333,7 @@ pub trait FloatVector: SignedVector<Element: FloatElement>
 
     /// Inhibit further LLVM auto-vectorization of code surrounding this call.
     ///
-    /// LLVM sometimes tries to "vectorize the vectors" -- repacking
+    /// LLVM sometimes tries to "vectorize the vectors", repacking
     /// already-SIMD code into a wider form that ends up slower. Inserting
     /// this call inside a hot loop blocks that pass at the use site. The
     /// call itself emits no instructions; only the optimizer barrier remains.
@@ -2999,7 +3365,7 @@ pub trait FloatVector: SignedVector<Element: FloatElement>
 /// the same ladder spelled in [`GenericVector`] methods, exported so those crates
 /// share one copy.
 ///
-/// Invoke inside an `impl` block for the composite -- it resolves `Self`:
+/// Invoke inside an `impl` block for the composite, since it resolves `Self`:
 ///
 /// ```ignore
 /// fn prefix_min(self) -> Self {
@@ -3012,14 +3378,14 @@ pub trait FloatVector: SignedVector<Element: FloatElement>
 ///
 /// `$op` must be associative (a doubling ladder reassociates freely), and `$fill`
 /// must leave the already-final lanes alone: `ZERO` for a sum, and a broadcast of
-/// the *edge* lane for `min`/`max` -- lane 0 forward, lane `LANES - 1` reverse.
-/// `MIN`/`MAX` are finite bounds and would clamp an infinite lane, which is the same
-/// trap the register ladder documents.
+/// the _edge_ lane for `min`/`max` (lane 0 forward, lane `LANES - 1` reverse).
+/// `MIN`/`MAX` are finite bounds and would clamp an infinite lane, the same problem
+/// the register ladder documents.
 ///
 /// `align`'s offset is a const-generic argument and must be a literal. The reverse
 /// direction is fine (the shift *is* the offset), but the forward direction needs
 /// `LANES - s`, hence the match on the compile-time lane count with a per-width
-/// offset list -- exactly one arm survives monomorphization. Widths outside
+/// offset list, of which exactly one arm survives monomorphization. Widths outside
 /// power-of-two `<= 64` have no arm and fall back to reversing, running the reverse
 /// ladder, and reversing back, which needs only literal shifts and is correct at any
 /// width.
@@ -3028,8 +3394,8 @@ pub trait FloatVector: SignedVector<Element: FloatElement>
 /// [`HAS_NATIVE_ALIGN`](GenericVector::HAS_NATIVE_ALIGN) is false each one expands to
 /// a shuffle-and-blend and the ladder gets correspondingly more expensive. It is
 /// still `ceil(log2(LANES))` stages against a per-lane walk's `LANES` extract/insert
-/// pairs, which is why this does not switch lowering the way the register-layer
-/// ladder does -- there the fallback walks a slice in place and is genuinely cheaper.
+/// pairs, so this does not switch lowering the way the register-layer ladder does.
+/// There, the fallback walks a slice in place and is actually cheaper.
 /// Gate on the const at the call site if a specific composite says otherwise.
 #[rustfmt::skip]
 #[doc(hidden)]
@@ -3056,33 +3422,33 @@ macro_rules! scan_ladder {
         if const { Self::LANES.is_power_of_two() && Self::LANES <= 64 } {
             // `a.align::<OFFSET>(b)[i] == concat(a, b)[OFFSET + i]`, so with `a = fill`
             // and `b = v` the stage that wants `v[i - s]` is `OFFSET == LANES - s`.
-            let () = match const { Self::LANES } {
-                0 | 1 => {}
-                2  => { v = $op(v, f.align::<1>(v)); }
+            $crate::const_match! { Self::LANES;
+                0 | 1 => {},
+                2  => { v = $op(v, f.align::<1>(v)); },
                 4  => { v = $op(v, f.align::<3>(v));
-                        v = $op(v, f.align::<2>(v)); }
+                        v = $op(v, f.align::<2>(v)); },
                 8  => { v = $op(v, f.align::<7>(v));
                         v = $op(v, f.align::<6>(v));
-                        v = $op(v, f.align::<4>(v)); }
+                        v = $op(v, f.align::<4>(v)); },
                 16 => { v = $op(v, f.align::<15>(v));
                         v = $op(v, f.align::<14>(v));
                         v = $op(v, f.align::<12>(v));
-                        v = $op(v, f.align::<8>(v)); }
+                        v = $op(v, f.align::<8>(v)); },
                 32 => { v = $op(v, f.align::<31>(v));
                         v = $op(v, f.align::<30>(v));
                         v = $op(v, f.align::<28>(v));
                         v = $op(v, f.align::<24>(v));
-                        v = $op(v, f.align::<16>(v)); }
+                        v = $op(v, f.align::<16>(v)); },
                 64 => { v = $op(v, f.align::<63>(v));
                         v = $op(v, f.align::<62>(v));
                         v = $op(v, f.align::<60>(v));
                         v = $op(v, f.align::<56>(v));
                         v = $op(v, f.align::<48>(v));
-                        v = $op(v, f.align::<32>(v)); }
+                        v = $op(v, f.align::<32>(v)); },
                 // unreachable: guarded by the `if const` above. Panicking is the right
                 // failure mode if a width ever slips past that guard.
                 _ => unreachable!(),
-            };
+            }
             v
         } else {
             // `fill` is the lane-0 broadcast either way: reversing makes it the last
@@ -3202,6 +3568,7 @@ pub trait AsFloatVectorWithBitsKernel<O: FloatVector, const N: usize> {
 )]
 pub trait FloatVectorWithBits:
     BitwiseVector
+    + PrimalProjection<Primal = Self>
     + FloatVector<Element: FloatElementWithBits, Signed: CastVector<Self::SignedBits>, Unsigned: CastVector<Self::Bits>>
     + GenericVector<
         Signed: GenericVector<Mask: CastMask<<Self::SignedBits as GenericVector>::Mask>>,
@@ -3308,7 +3675,8 @@ pub trait FloatVectorWithBits:
     ///
     /// `r` is a remainder, not a second word of the quotient: `self / rhs == q + r / rhs`.
     ///
-    /// The main use is `two_quot(a, b).0`, a correctly-rounded division for free. Under
+    /// The main use is `two_quot(a, b).0`, a correctly-rounded division that costs no more
+    /// than one strict `fdiv`. Under
     /// `algebraic-scalar` the scalar backend's `/` carries `arcp`, which rewrites `x / c`
     /// for a constant `c` into `x * RN(1/c)`, two roundings, measured at 1.204 ulp for
     /// `c = 49.0`. Discarding `r` leaves one strict `fdiv`. `thermite-interval` divides
@@ -3317,6 +3685,18 @@ pub trait FloatVectorWithBits:
     /// `rhs == 0`, an infinite operand or a NaN gives the IEEE quotient in `q` with a
     /// non-finite `r`; mask those lanes before branching on `r`'s sign.
     fn two_quot(self, rhs: Self) -> (Self, Self);
+
+    /// Floating-point remainder `self - n * rhs` and the low `QBITS` bits of the integer
+    /// quotient `n`, rounded per the [`RemMode`](crate::rem::RemMode) `M`, correct while
+    /// `|self / rhs| < 2^QRANGE`.
+    ///
+    /// The tunable primitive under [`FloatMath::fmod`](crate::math::FloatMath::fmod). See
+    /// [`FloatRegister::rem_quot`](crate::register::FloatRegister::rem_quot) and
+    /// [`crate::rem`] for the modes and parameters.
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        self,
+        rhs: Self,
+    ) -> (Self, Self::SignedBits);
 
     /// Bit-flag set describing which `native_*` methods on this trait have a
     /// real hardware implementation on the current backend.
@@ -3330,8 +3710,9 @@ pub trait FloatVectorWithBits:
     ///
     /// # Safety
     /// Only callable when [`NATIVE_CAP`](Self::NATIVE_CAP) advertises `LDEXP`.
-    /// Calling on a backend without hardware support is undefined behavior
-    /// (the default impl panics via `unreachable!` at the register layer).
+    /// Calling on a backend without hardware support is undefined behavior. The
+    /// current default happens to panic via `unreachable!` at the register layer,
+    /// but callers must not rely on that.
     unsafe fn native_ldexp(self, exp: Self::SignedBits) -> Self;
 
     /// Hardware-accelerated `frexp`: split each lane into a normalized
@@ -3396,7 +3777,8 @@ pub trait FloatVectorWithBits:
     unsafe fn native_powf<P: Policy>(self, exp: Self) -> Self;
 
     /// Return a signed integer vector that is capable of encapsulating
-    /// the "total order" of the floating point values in this vector, /// such that when compared as integers, the ordering is the same
+    /// the "total order" of the floating point values in this vector,
+    /// such that when compared as integers, the ordering is the same
     /// as the floating point ordering, including NaNs, in the following order:
     ///
     /// - negative quiet NaN
@@ -3771,20 +4153,16 @@ pub trait LinAlg4Vector: LinAlg3Vector {
     /// In lieu of a full policy system, `FAST` picks the internal behavior.
     /// `true` is the textbook decomposition with partial fusing (5 FP ops), so
     /// the vector lanes of `q * conj(q)` retain the rounding error of the
-    /// products that were supposed to cancel. `false` regroups the terms so each
-    /// cancelling pair sits inside one FMA-compensated group (9 FP ops):
-    /// `q * conj(q)` comes out as exactly `(0, 0, 0, |q|^2)`, and it is slightly
-    /// the more accurate arm in general.
+    /// products that should cancel. `false` regroups the terms so each
+    /// cancelling pair sits inside one FMA-compensated group (9 FP ops).
+    /// `q * conj(q)` then comes out as exactly `(0, 0, 0, |q|^2)`, and results
+    /// are slightly more accurate in general.
     fn quat4_product<const FAST: bool>(self, other: Self) -> Self;
 
     /// Quaternion-vector multiplication.
     ///
-    /// This is optimized to work best on various SIMD architectures. On
-    /// architectures with permute/shuffle instructions, it uses the
-    /// Double-Cross (Giesen) method. On architectures without such instructions,
-    /// it falls back to the standard method of two dot products
-    /// and a single cross product. This is because cross products require
-    /// several shuffles/permutations to compute efficiently with SIMD.
+    /// Uses the double-cross (Giesen) method, `v + 2w(q x v) + 2(q x (q x v))`, on
+    /// every backend: two cross products, one multiply and two adds.
     ///
     /// In lieu of a full policy system, `FAST` is used to pick the internal behavior.
     /// See [`cross3`](LinAlg3Vector::cross3) for why, since this method internally uses cross
@@ -3795,15 +4173,15 @@ pub trait LinAlg4Vector: LinAlg3Vector {
     /// each is unspecified.
     ///
     /// `COLUMN_MAJOR` picks the storage: the rotation's columns when `true`, its
-    /// rows when `false` (i.e. the transpose). The choice is free - only the
-    /// compile-time sign masks differ.
+    /// rows when `false` (i.e. the transpose). Both cost the same, since only
+    /// the compile-time sign masks differ.
     ///
-    /// Trig-free - the entries are pairwise products of `{x, y, z, w}`, no
+    /// Trig-free: the entries are pairwise products of `{x, y, z, w}`, with no
     /// `sin`/`cos`/`sqrt`. The quaternion is assumed normalized.
     ///
     /// To rotate many vectors by one quaternion, convert once here and batch via
     /// [`mat3_vec3_product`](LinAlg3Vector::mat3_vec3_product) with the matching
-    /// `COLUMN_MAJOR` - cheaper than a per-vector
+    /// `COLUMN_MAJOR`, which is cheaper than a per-vector
     /// [`quat4_vec3_product`](Self::quat4_vec3_product) for large `N`.
     fn quat_to_mat3<const COLUMN_MAJOR: bool>(self) -> [Self; 3];
 
@@ -3867,7 +4245,7 @@ pub trait LinAlg4Vector: LinAlg3Vector {
     /// If `COLUMN_MAJOR` is `false`, the matrices are assumed to be in row-major order,
     /// and the order of the multiplication will become `rhs * lhs` to account for that.
     /// This is mathematically equivalent to transposing both matrices, performing
-    /// the multiplication, and then transposing the result, but is obviously more efficient.
+    /// the multiplication, and then transposing the result, but skips all three transposes.
     ///
     /// NOTE: When operating in column-major mode (`COLUMN_MAJOR = true`), the multiplication
     /// is effectively:
@@ -3912,10 +4290,8 @@ pub trait LinAlg4Vector: LinAlg3Vector {
     /// comes back as exactly zero, and every entry of the inverse carries one
     /// rounding instead of two.
     ///
-    /// `true` takes the simpler form for both, at the cost of those edge cases. On
-    /// Zen 3, `false` costs 9.9 cycles per call against `true`'s 8.4 for
-    /// `mat4_det`, and 35.7 against 29.0 at `f32x4` or 64.3 against 46.8 at
-    /// `f64x4` for `mat4_inverse_inplace`.
+    /// `true` takes the simpler form for both, at the cost of those edge cases, and
+    /// is somewhat faster (more so for `f64` than `f32`).
     ///
     /// Which algorithm the minors compile to also depends on hardware FMA. Without
     /// it, the two settings differ only in the final scale.
@@ -3932,10 +4308,8 @@ pub trait LinAlg4Vector: LinAlg3Vector {
     /// comes back as exactly zero, and every entry of the inverse carries one
     /// rounding instead of two.
     ///
-    /// `true` takes the simpler form for both, at the cost of those edge cases. On
-    /// Zen 3, `false` costs 9.9 cycles per call against `true`'s 8.4 for
-    /// `mat4_det`, and 35.7 against 29.0 at `f32x4` or 64.3 against 46.8 at
-    /// `f64x4` for `mat4_inverse_inplace`.
+    /// `true` takes the simpler form for both, at the cost of those edge cases, and
+    /// is somewhat faster.
     ///
     /// Which algorithm the minors compile to also depends on hardware FMA. Without
     /// it, the two settings differ only in the final scale.

@@ -3,9 +3,8 @@
 //! These lower identically to the standard library's methods, and, unlike every
 //! `cfg!`-driven rung below, LLVM selects them using the **enclosing function's**
 //! target features. Inside a `#[thermite::dispatch]` trampoline they become a single
-//! instruction even when the crate baseline has nothing, which is precisely what the
-//! `cfg!` ladder cannot do. This rung therefore supersedes `std` entirely and is
-//! checked first.
+//! instruction even when the crate baseline has nothing, which the `cfg!` ladder
+//! cannot do. This rung therefore supersedes `std` entirely and is checked first.
 //!
 //! `core::intrinsics` is an internal, unstable surface that does churn (there is no
 //! `rintf64`, for one), which is why it sits behind the `nightly` feature with the

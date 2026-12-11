@@ -343,10 +343,10 @@ macro_rules! impl_float_element {
 
                     // Only worth the FMA when it is a single instruction; without one the
                     // estimating forms must stay as separate multiply and add.
-                    #[inline(always)] fn mul_adde(self, rhs: Self, acc: Self) -> Self { if !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) { self * rhs + acc } else { <Self as MulAddExt>::mul_add(self, rhs, acc) } }
-                    #[inline(always)] fn mul_sube(self, rhs: Self, acc: Self) -> Self { if !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) { self * rhs - acc } else { <Self as MulAddExt>::mul_sub(self, rhs, acc) } }
-                    #[inline(always)] fn nmul_adde(self, rhs: Self, acc: Self) -> Self { if !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) { acc - self * rhs } else { <Self as MulAddExt>::nmul_add(self, rhs, acc) } }
-                    #[inline(always)] fn nmul_sube(self, rhs: Self, acc: Self) -> Self { if !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) { self * -rhs - acc } else { <Self as MulAddExt>::nmul_sub(self, rhs, acc) } }
+                    #[inline(always)] fn mul_adde(self, rhs: Self, acc: Self) -> Self { if const { !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) } { self * rhs + acc } else { <Self as MulAddExt>::mul_add(self, rhs, acc) } }
+                    #[inline(always)] fn mul_sube(self, rhs: Self, acc: Self) -> Self { if const { !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) } { self * rhs - acc } else { <Self as MulAddExt>::mul_sub(self, rhs, acc) } }
+                    #[inline(always)] fn nmul_adde(self, rhs: Self, acc: Self) -> Self { if const { !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) } { acc - self * rhs } else { <Self as MulAddExt>::nmul_add(self, rhs, acc) } }
+                    #[inline(always)] fn nmul_sube(self, rhs: Self, acc: Self) -> Self { if const { !matches!(<Self as MulAddExt>::HAS_NATIVE_FMA, tribool::True) } { self * -rhs - acc } else { <Self as MulAddExt>::nmul_sub(self, rhs, acc) } }
                 }
             }
         }
@@ -390,7 +390,7 @@ impl_float_element!(f32: f => u32, i32 {
     // not a safe base for arithmetic in a shared macro.
     VELTKAMP_SPLITTER: f32 = 4097.0;
 
-    // 2^115, NOT 2^116 - see the doc comment. The obvious power lands above the limit.
+    // 2^115, NOT 2^116 (see the doc comment). 2^116 lands above the limit.
     VELTKAMP_SPLIT_THRESH: f32 = 4.153_837_5e34;
     VELTKAMP_SPLIT_DOWN: f32 = 1.220_703_1e-4; // 2^-13
     VELTKAMP_SPLIT_UP: f32 = 8192.0; // 2^13
@@ -431,9 +431,9 @@ impl_float_element!(f64 => u64, i64 {
 });
 
 // Checked at compile time because a wrong value produces plausible numbers, not a failure.
-// The thresholds need not be powers of two (the f64 value is Bailey's QD literal); they
-// only need to keep the split from overflowing. An earlier f32 threshold of 2^116 failed
-// exactly this check: `2^116 * 4097` exceeds `f32::MAX`.
+// The thresholds need not be powers of two (the f64 value is Bailey's QD literal). They
+// only need to keep the split from overflowing. An f32 threshold of 2^116 would fail this
+// check: `2^116 * 4097` exceeds `f32::MAX`.
 const _: () = {
     // 1. The scale factors are exact reciprocals, so rebalancing preserves the product.
     assert!(f32::VELTKAMP_SPLIT_DOWN * f32::VELTKAMP_SPLIT_UP == 1.0);

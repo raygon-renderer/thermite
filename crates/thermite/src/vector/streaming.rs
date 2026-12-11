@@ -2,8 +2,6 @@
 
 //! Non-temporal (streaming) vector loads and stores.
 
-use core::ops::Deref;
-
 use super::GenericVector;
 
 /// Wrapper around an immutable vector reference for non-temporal (streaming) loads.
@@ -22,13 +20,26 @@ impl<V: GenericVector> Copy for StreamingVector<'_, V> {}
 #[repr(transparent)]
 pub struct StreamingVectorMut<'a, V: GenericVector>(pub(crate) &'a mut V);
 
-impl<'a, V: GenericVector> Deref for StreamingVectorMut<'a, V> {
-    type Target = StreamingVector<'a, V>;
-
+// No `Deref` to `StreamingVector`: that is `Copy` with the full `'a`, so it
+// would let a shared reference outlive a later `store` (aliasing UB). The
+// loads below borrow `self` instead.
+impl<V: GenericVector> StreamingVectorMut<'_, V> {
+    /// A shared view, borrowed from this one.
     #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: StreamingVector and StreamingVectorMut have the same representation.
-        unsafe { core::mem::transmute(self) }
+    pub fn as_streaming(&self) -> StreamingVector<'_, V> {
+        StreamingVector(self.0)
+    }
+
+    /// Load a vector using a non-temporal (streaming) load. See [`StreamingVector::load`].
+    #[inline(always)]
+    pub fn load(&self) -> V {
+        self.as_streaming().load()
+    }
+
+    /// Load a vector using a regular (cached) load. See [`StreamingVector::load_cached`].
+    #[inline(always)]
+    pub fn load_cached(&self) -> V {
+        self.as_streaming().load_cached()
     }
 }
 
@@ -50,7 +61,7 @@ impl<V: GenericVector> StreamingVector<'_, V> {
     #[inline(always)]
     pub fn load_cached(&self) -> V {
         // SAFETY: Ensured valid alignment and size by reference type.
-        unsafe { V::load(self.0 as *const _ as *const V::Element) }
+        unsafe { V::load_aligned(self.0 as *const _ as *const V::Element) }
     }
 }
 
@@ -72,6 +83,6 @@ impl<V: GenericVector> StreamingVectorMut<'_, V> {
     #[inline(always)]
     pub fn store_cached(&mut self, vec: V) {
         // SAFETY: Ensured valid alignment and size by reference type.
-        unsafe { vec.store(self.0 as *mut _ as *mut V::Element) }
+        unsafe { vec.store_aligned(self.0 as *mut _ as *mut V::Element) }
     }
 }

@@ -253,10 +253,11 @@ impl<V: FloatVector> num_traits::float::FloatCore for NumVector<V>
     #[inline(always)] fn is_normal(self) -> bool { self.0.is_normal().all() }
     #[inline(always)] fn is_subnormal(self) -> bool { self.0.is_subnormal().any() }
 
-    /// Returns true if **any** lane is negative, false otherwise.
-    #[inline(always)] fn is_sign_negative(self) -> bool { self.0.is_negative().any() }
-    /// Returns true if **all** lanes are positive, false otherwise.
-    #[inline(always)] fn is_sign_positive(self) -> bool { self.0.is_positive().all() }
+    /// Returns true if **any** lane has its sign bit set (NaN included, as num-traits specifies).
+    // `copysign` reads the raw sign bit even for NaN, which `is_negative` does not under `strict_ieee754`.
+    #[inline(always)] fn is_sign_negative(self) -> bool { V::ONE.copysign(self.0).cmp_lt(V::ZERO).any() }
+    /// Returns true if **all** lanes have their sign bit clear (NaN included, as num-traits specifies).
+    #[inline(always)] fn is_sign_positive(self) -> bool { !self.is_sign_negative() }
 
     #[inline(always)] fn floor(self) -> Self { Self(self.0.floor()) }
     #[inline(always)] fn ceil(self) -> Self { Self(self.0.ceil()) }
@@ -316,10 +317,10 @@ where
     #[inline(always)] fn abs(self) -> Self { Self(self.0.abs()) }
     #[inline(always)] fn signum(self) -> Self { Self(self.0.signum()) }
 
-    /// Returns true if **any** lane is negative, false otherwise.
-    #[inline(always)] fn is_sign_negative(self) -> bool { self.0.is_negative().any() }
-    /// Returns true if **all** lanes are positive, false otherwise.
-    #[inline(always)] fn is_sign_positive(self) -> bool { self.0.is_positive().all() }
+    /// Returns true if **any** lane has its sign bit set (NaN included, as num-traits specifies).
+    #[inline(always)] fn is_sign_negative(self) -> bool { num_traits::float::FloatCore::is_sign_negative(self) }
+    /// Returns true if **all** lanes have their sign bit clear (NaN included, as num-traits specifies).
+    #[inline(always)] fn is_sign_positive(self) -> bool { !self.is_sign_negative() }
 
     #[inline(always)] fn mul_add(self, a: Self, b: Self) -> Self { Self(crate::vector::ops::MulAddExt::mul_adde(self.0, a.0, b.0)) }
     #[inline(always)] fn recip(self)            -> Self { Self(V::ONE / self.0) }

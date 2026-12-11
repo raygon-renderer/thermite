@@ -1,8 +1,11 @@
-pub trait FindUSize<U16, U32, U64> {
+use generic_array::typenum;
+
+/// Picks one of three types by the target's pointer width (16, 32 or 64 bits).
+pub trait FindPointerSize<U16, U32, U64> {
     type Output;
 }
 
-impl<U16, U32, U64> FindUSize<U16, U32, U64> for () {
+impl<U16, U32, U64> FindPointerSize<U16, U32, U64> for () {
     #[cfg(target_pointer_width = "16")]
     type Output = U16;
 
@@ -16,14 +19,22 @@ impl<U16, U32, U64> FindUSize<U16, U32, U64> for () {
 /// The unsigned integer type corresponding to the pointer width of the target architecture.
 ///
 /// It will be `u16` on 16-bit targets, `u32` on 32-bit targets, and `u64` on 64-bit targets.
-pub type USize = <() as FindUSize<u16, u32, u64>>::Output;
+pub type USize = <() as FindPointerSize<u16, u32, u64>>::Output;
+
+/// The signed integer type corresponding to the pointer width of the target architecture.
+///
+/// It will be `i16` on 16-bit targets, `i32` on 32-bit targets, and `i64` on 64-bit targets.
+pub type ISize = <() as FindPointerSize<i16, i32, i64>>::Output;
 
 /// Common trait for types that can be used as elements in SIMD registers.
 pub trait Element: 'static + Sized + Copy + Default + PartialEq + PartialOrd + core::fmt::Debug {
     /// Unsigned integer type to be used with operations that require unsigned counts, such as shifts.
     type Unsigned: UnsignedIntegerElement<Signed = Self::Signed>;
     /// SignedBits integer type to be used with operations that require signed counts, such as shifts.
-    type Signed: SignedIntegerElement<Unsigned = Self::Unsigned>;
+    ///
+    /// Always the same width as [`Unsigned`](Self::Unsigned). Not necessarily the width
+    /// of `Self`: composite elements forward their inner element's twins.
+    type Signed: SignedIntegerElement<Unsigned = Self::Unsigned, BitWidth = <Self::Unsigned as IntegerElement>::BitWidth>;
 
     const ZERO: Self;
     const ONE: Self;
@@ -31,29 +42,29 @@ pub trait Element: 'static + Sized + Copy + Default + PartialEq + PartialOrd + c
     /// The greatest value under this type's natural total order, and the least.
     ///
     /// **Not the same as the greatest finite value for floats**, where these are
-    /// the infinities. That distinction is the entire reason they exist: a
-    /// sorting network pads a partial register with a value that must sort past
-    /// every real input, and `f32::MAX` does not sort past `f32::INFINITY`. The
-    /// prefix-scan ladder was bitten by exactly this once, with a `+inf` input
-    /// lane coming back as `f32::MAX`.
+    /// the infinities, which is why these constants exist. A sorting network
+    /// pads a partial register with a value that must sort past every real
+    /// input, and `f32::MAX` does not sort past `f32::INFINITY`. Padding the
+    /// prefix-scan ladder with `f32::MAX` turns a `+inf` input lane into
+    /// `f32::MAX`.
     ///
-    /// NaN is deliberately not accounted for - it is unordered, so no value
+    /// NaN is deliberately not accounted for. It is unordered, so no value
     /// sorts past it and no sentinel can. A float sort has to handle NaN before
-    /// the network sees it; see `thermite-sort`.
+    /// the network sees it (see `thermite-sort`).
     const ORDER_MAX: Self;
     /// The least value under this type's natural total order. See
     /// [`ORDER_MAX`](Self::ORDER_MAX).
     const ORDER_MIN: Self;
 
-    /// Whether values of this type can be *unordered* under [`PartialOrd`] -
-    /// float NaN. `false` for every integer type.
+    /// Whether values of this type can be _unordered_ under [`PartialOrd`]
+    /// (float NaN). `false` for every integer type.
     ///
     /// This is a compile-time gate, not a detector: sorting and searching
     /// algorithms use it to skip their NaN pre-pass entirely for types that
     /// cannot contain one, folding the code away at monomorphization. The
     /// runtime test for the lanes themselves is order-theoretic and needs no
     /// per-type code: a value is unordered iff `v != v`, so
-    /// `v.cmp_eq(v)` masks the ordered lanes on any vector - including
+    /// `v.cmp_eq(v)` masks the ordered lanes on any vector, including
     /// composite vectors, whose comparisons delegate to their value part.
     ///
     /// Composite element types (e.g. `Compensated<E>`) should forward their
@@ -69,15 +80,6 @@ pub trait Element: 'static + Sized + Copy + Default + PartialEq + PartialOrd + c
     fn from_i8(value: i8) -> Self;
     fn from_u8(value: u8) -> Self;
     fn from_u16(value: u16) -> Self;
-
-    /// Returns a scalar `Vector<Self>`.
-    #[inline(always)]
-    fn as_vector(self) -> crate::Vector<Self>
-    where
-        Self: crate::register::Register<Storage = Self>,
-    {
-        crate::Vector(self)
-    }
 }
 
 pub trait ElementExt: Element {
@@ -110,7 +112,7 @@ pub trait SignedElement: Element + core::ops::Neg<Output = Self> {
 }
 
 macro_rules! impl_element {
-    ($(($t:ty, $u:ty, $s:ty)),+) => {$(
+    ($(($t:ty, $u:ty, $s:ty, $sign:ident)),+) => {$(
         impl MaskElement for $t {
             const TRUTHY: Self = !0;
             const FALSY: Self = 0;
@@ -134,7 +136,11 @@ macro_rules! impl_element {
         }
 
         impl IntegerElement for $t {
+            type BitWidth = typenum::U<{ <$t>::BITS as usize }>;
+            type IsSigned = typenum::$sign;
+
             #[inline(always)] fn logical_shr(self, n: $u) -> Self { ((self as $u) >> n) as $t }
+            #[inline(always)] fn to_offset(self) -> isize { self as isize }
         }
     )+};
 
@@ -172,14 +178,14 @@ macro_rules! impl_element {
 }
 
 impl_element! {
-    (u8, u8, i8),
-    (u16, u16, i16),
-    (u32, u32, i32),
-    (u64, u64, i64),
-    (i8, u8, i8),
-    (i16, u16, i16),
-    (i32, u32, i32),
-    (i64, u64, i64)
+    (u8, u8, i8, B0),
+    (u16, u16, i16, B0),
+    (u32, u32, i32, B0),
+    (u64, u64, i64, B0),
+    (i8, u8, i8, B1),
+    (i16, u16, i16, B1),
+    (i32, u32, i32, B1),
+    (i64, u64, i64, B1)
     //(f32, u32, i32),
     //(f64, u64, i64)
 }
@@ -203,21 +209,77 @@ pub trait IntegerElement:
     + core::ops::Shr<Self::Unsigned, Output = Self>
     + core::ops::Shl<Self::Unsigned, Output = Self>
 {
+    /// Width of this type in bits. Tied across the signed/unsigned twins by
+    /// [`Element::Signed`], [`SignedIntegerElement`] and [`UnsignedIntegerElement`].
+    type BitWidth: typenum::Unsigned;
+
+    /// `B1` for signed integers, `B0` for unsigned. Lets impls dispatch on
+    /// signedness without overlapping (see [`RawIntegerVector`](crate::vector::RawIntegerVector)).
+    type IsSigned: typenum::Bit;
+
     /// Logical (zero-fill) right shift by `n` bits, independent of signedness.
     fn logical_shr(self, n: Self::Unsigned) -> Self;
+
+    /// This value as a pointer offset in elements: zero-extended for unsigned
+    /// types (an index), sign-extended for signed ones (an offset that may be
+    /// negative). Used by gather/scatter.
+    fn to_offset(self) -> isize;
 }
 
-pub trait SignedIntegerElement: IntegerElement<Signed = Self> + num_traits::Signed + TryInto<isize> {}
+// The `BitWidth` tie lives here and on `Element::Signed`, not on `IntegerElement`:
+// tying it there is a cycle (E0391), and bounding the twin from the subtraits
+// overflows the solver (E0275) in the `WellFormed*` blanket impls.
+pub trait SignedIntegerElement:
+    IntegerElement<
+        Signed = Self,
+        IsSigned = typenum::B1,
+        BitWidth = <<Self as Element>::Unsigned as IntegerElement>::BitWidth,
+    > + num_traits::Signed
+    + TryInto<isize>
+{
+}
 pub trait UnsignedIntegerElement:
-    IntegerElement<Unsigned = Self> + num_traits::Unsigned + TryInto<usize> + TryFrom<usize>
+    IntegerElement<Unsigned = Self, IsSigned = typenum::B0> + num_traits::Unsigned + TryInto<usize> + TryFrom<usize>
 {
 }
 
-impl<S> SignedIntegerElement for S where S: IntegerElement<Signed = S> + num_traits::Signed + TryInto<isize> {}
-impl<U> UnsignedIntegerElement for U where
-    U: IntegerElement<Unsigned = U> + num_traits::Unsigned + TryInto<usize> + TryFrom<usize>
+impl<S> SignedIntegerElement for S where
+    S: IntegerElement<
+            Signed = S,
+            IsSigned = typenum::B1,
+            BitWidth = <<S as Element>::Unsigned as IntegerElement>::BitWidth,
+        > + num_traits::Signed
+        + TryInto<isize>
 {
 }
+impl<U> UnsignedIntegerElement for U where
+    U: IntegerElement<Unsigned = U, IsSigned = typenum::B0> + num_traits::Unsigned + TryInto<usize> + TryFrom<usize>
+{
+}
+
+/// An integer element with a twice-as-wide element of the same signedness: the output
+/// element of [`WideningMulRegister`](crate::register::WideningMulRegister).
+pub trait WideningElement: IntegerElement {
+    type Wide: IntegerElement<IsSigned = Self::IsSigned>;
+
+    /// Zero- or sign-extend to [`Wide`](Self::Wide), per signedness.
+    fn widen(self) -> Self::Wide;
+}
+
+macro_rules! impl_widening_element {
+    ($($narrow:ty => $wide:ty),* $(,)?) => {$(
+        impl WideningElement for $narrow {
+            type Wide = $wide;
+
+            #[inline(always)]
+            fn widen(self) -> $wide {
+                self as $wide
+            }
+        }
+    )*};
+}
+
+impl_widening_element!(u8 => u16, u16 => u32, u32 => u64, i8 => i16, i16 => i32, i32 => i64);
 
 pub mod float;
 pub use float::{FloatElement, FloatElementWithBits, IntConst, RatioConst};

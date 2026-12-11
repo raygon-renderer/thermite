@@ -188,7 +188,7 @@ pub trait GenericMask: 'static + Sized + Copy + Default + core::fmt::Debug
     fn bitmask(&self) -> bitvec::array::BitArray<impl bitvec::view::BitViewSized<Store = u32>>;
 
     /// Build a mask from a packed integer bitmask, bit `i` driving lane `i`
-    /// (lane 0 in the least-significant bit) - the inverse of
+    /// (lane 0 in the least-significant bit). This is the inverse of
     /// [`native_bitmask`](Self::native_bitmask).
     ///
     /// Bits at or above [`LANES`](Self::LANES) are ignored. A mask wider than 64
@@ -199,7 +199,7 @@ pub trait GenericMask: 'static + Sized + Copy + Default + core::fmt::Debug
     /// `vpmovm2*` on AVX-512.
     fn from_native_bitmask(bitmask: u64) -> Self;
 
-    /// Build a mask from a [`bitvec`] bit array, one bit per lane - the inverse
+    /// Build a mask from a [`bitvec`] bit array, one bit per lane. The inverse
     /// of [`bitmask`](Self::bitmask), and unlike
     /// [`from_native_bitmask`](Self::from_native_bitmask) valid at any width.
     ///
@@ -261,6 +261,17 @@ pub trait GenericMask: 'static + Sized + Copy + Default + core::fmt::Debug
     /// than the DNF polyfill, forwarded from the underlying mask register. See
     /// [`BitwiseVector::HAS_NATIVE_TERNLOG`](crate::vector::BitwiseVector::HAS_NATIVE_TERNLOG).
     const HAS_NATIVE_TERNLOG: bool;
+
+    /// Whether each lane is a full-width all-ones or all-zeros bit pattern the size of the
+    /// vector's lane (SSE/AVX2, NEON, wasm), rather than a predicate (AVX-512 k-masks,
+    /// scalar `bool`). Forwarded from
+    /// [`CoreRegister::HAS_EQUAL_SIZE_MASK`](crate::register::CoreRegister::HAS_EQUAL_SIZE_MASK).
+    ///
+    /// Fork on it to pick a lowering. A lane-wide mask is already bits, so ANDing or ORing
+    /// it into a value (e.g. with `ternlog`) is free, while a masked op like `bitand_c`
+    /// becomes a blend. A predicate is the reverse: the masked op is one instruction, and
+    /// using the mask as bits needs a conversion first.
+    const IS_LANE_WIDE: bool;
 }
 
 /// SIMD Mask Vector, where each lane is a boolean value represented by
@@ -270,9 +281,9 @@ pub trait GenericMask: 'static + Sized + Copy + Default + core::fmt::Debug
 /// type ([`Storage<R::Mask>`](crate::register::Storage)), exposing the
 /// [`GenericMask`] API for combining, reducing, and selecting with masks.
 ///
-/// Masks are most often *produced* by predicate operations on vectors - e.g.
+/// Masks are most often _produced_ by predicate operations on vectors (e.g.
 /// the [`PartialOrdVector`](crate::vector::PartialOrdVector) comparisons
-/// (`cmp_lt`, `cmp_eq`, ...) - and then used to select elements via
+/// `cmp_lt`, `cmp_eq`, ...) and then used to select elements via
 /// [`select`](GenericMask::select) or to drive the `_c`/`_m`/`_z` masked
 /// operation variants. They can also be built directly from a scalar `bool`
 /// (splatting it to every lane) or from a [`Vector<R>`] (nonzero lanes become
@@ -409,8 +420,8 @@ impl<R: Register> GenericMask for Mask<R> {
         <R::Mask as MaskRegister>::count_set([self.0])
     }
 
-    // Hand the whole batch to the register layer in one call - that is where the
-    // merged pack / horizontal-add reductions live.
+    // Hand the whole batch to the register layer in one call, since the merged
+    // pack / horizontal-add reductions live there.
 
     #[inline(always)]
     fn first_set_many<const N: usize>(masks: [Self; N]) -> Option<usize> {
@@ -455,6 +466,7 @@ impl<R: Register> GenericMask for Mask<R> {
     }
 
     const HAS_NATIVE_TERNLOG: bool = <R::Mask as BitwiseRegister>::HAS_NATIVE_TERNLOG;
+    const IS_LANE_WIDE: bool = R::HAS_EQUAL_SIZE_MASK;
 }
 
 /// Trait for types that support selection based on a mask.

@@ -32,11 +32,12 @@ pub trait Denominator: Sized {
     /// Create a branchfree divider for this denominator.
     fn to_branchfree_divider(self) -> BranchfreeDivider<Self>;
 
-    /// Try to create a branchfree divider for this denominator.
-    ///
-    /// Branchfree dividers may not support all divisors, see the documentation of
-    /// [`BranchfreeDivider`] for details.
+    /// Try to create a branchfree divider for this denominator: an error for 0, and for
+    /// any divisor the branchfree algorithm does not support (see [`BranchfreeDivider`]).
     fn try_to_branchfree_divider(self) -> Result<BranchfreeDivider<Self>, UnsupportedDivisor>;
+
+    /// Try to create a divider for this denominator: an error for 0.
+    fn try_to_divider(self) -> Result<Divider<Self>, UnsupportedDivisor>;
 
     /// Shift mask for this type.
     const SHIFT_MASK: u8;
@@ -49,6 +50,9 @@ pub trait Denominator: Sized {
 ///
 /// However, when used with dynamic input, the extra branches can be expensive,
 /// therefore it is recommended to use the branchfree alternative for dynamic divisors.
+///
+/// A divisor of 0 gives unspecified results (handling it would cost every division
+/// an extra operation). The `try_` constructors reject it.
 #[repr(C, packed)]
 pub struct Divider<T> {
     multiplier: T,
@@ -63,6 +67,10 @@ pub struct Divider<T> {
 ///
 /// Furthermore, the unsigned version of this divider does not support a divisor of 1,
 /// due to the way the algorithm works.
+///
+/// A divisor of 0 divides every value to 0, like the SIMD `/` (`x / 0 == 0`), at no
+/// cost: it is only a choice of constants. The `try_` constructors still reject 0, for
+/// callers that want to catch it.
 #[repr(transparent)]
 #[derive(Copy, PartialEq)]
 pub struct BranchfreeDivider<T>(Divider<T>);
@@ -181,11 +189,11 @@ macro_rules! impl_unsigned_divider {
 
                 /// Try to create a new branchfree divider for the given divisor.
                 ///
-                /// The unsigned branchfree divider does not support a divisor of 1, so this returns
-                /// `None` in that case.
+                /// Returns `None` for a divisor of 0, and for 1, which the unsigned branchfree
+                /// divider does not support.
                 #[inline(always)]
                 pub const fn [<try_ $t>](d: $t) -> Option<Self> {
-                    if d == 1 { None } else { Some(Self::[<$t>](d)) }
+                    if d == 0 || d == 1 { None } else { Some(Self::[<$t>](d)) }
                 }
 
                 #[inline(always)]
@@ -228,14 +236,26 @@ macro_rules! impl_unsigned_divider {
                     BranchfreeDivider::[<try_ $t>](self).ok_or(UnsupportedDivisor)
                 }
 
+                #[inline(always)]
+                fn try_to_divider(self) -> Result<Divider<Self>, UnsupportedDivisor> {
+                    Divider::[<try_ $t>](self).ok_or(UnsupportedDivisor)
+                }
+
                 const SHIFT_MASK: u8 = Divider::<$t>::SHIFT_MASK;
             }
 
             impl Divider<$t> {
-                /// Create a new divider for the given divisor.
+                /// Create a new divider for the given divisor. A divisor of 0 gives
+                /// unspecified results. The `try_` constructor rejects it.
                 #[inline(always)]
                 pub const fn [<$t>](d: $t) -> Self {
                     Self::[<$t _internal>](d, false)
+                }
+
+                /// Create a new divider, or `None` for a divisor of 0.
+                #[inline(always)]
+                pub const fn [<try_ $t>](d: $t) -> Option<Self> {
+                    if d == 0 { None } else { Some(Self::[<$t>](d)) }
                 }
 
                 #[inline(always)]
@@ -259,7 +279,11 @@ macro_rules! impl_unsigned_divider {
                 #[inline(always)]
                 const fn [<$t _internal>](d: $t, bf: bool) -> Self {
                     if d == 0 {
-                        return Divider { multiplier: 0, shift: 0 };
+                        // Branchfree: `mulhi(x, 0) = 0`, so the divide is
+                        // `(x >> 1) >> (BITS - 1)`, which is 0 for every `x`.
+                        // Branchful: unspecified (these constants divide by 1).
+                        let shift = if bf { Self::BITS - 1 } else { 0 };
+                        return Divider { multiplier: 0, shift: shift as u8 };
                     }
 
                     if bf && d == 1 {
@@ -322,6 +346,12 @@ macro_rules! impl_signed_divider {
                     BranchfreeDivider(Divider::[<$t _internal>](d, true))
                 }
 
+                /// Try to create a new branchfree divider, or `None` for a divisor of 0.
+                #[inline(always)]
+                pub const fn [<try_ $t>](d: $t) -> Option<Self> {
+                    if d == 0 { None } else { Some(Self::[<$t>](d)) }
+                }
+
                 #[inline(always)]
                 pub fn divide(self, x: $t) -> $t {
                     let multiplier = self.multiplier();
@@ -369,17 +399,29 @@ macro_rules! impl_signed_divider {
 
                 #[inline(always)]
                 fn try_to_branchfree_divider(self) -> Result<BranchfreeDivider<Self>, UnsupportedDivisor> {
-                    Ok(BranchfreeDivider::[<$t>](self))
+                    BranchfreeDivider::[<try_ $t>](self).ok_or(UnsupportedDivisor)
+                }
+
+                #[inline(always)]
+                fn try_to_divider(self) -> Result<Divider<Self>, UnsupportedDivisor> {
+                    Divider::[<try_ $t>](self).ok_or(UnsupportedDivisor)
                 }
 
                 const SHIFT_MASK: u8 = Divider::<$t>::SHIFT_MASK;
             }
 
             impl Divider<$t> {
-                /// Create a new divider for the given divisor.
+                /// Create a new divider for the given divisor. A divisor of 0 gives
+                /// unspecified results. The `try_` constructor rejects it.
                 #[inline(always)]
                 pub const fn [<$t>](d: $t) -> Self {
                     Self::[<$t _internal>](d, false)
+                }
+
+                /// Create a new divider, or `None` for a divisor of 0.
+                #[inline(always)]
+                pub const fn [<try_ $t>](d: $t) -> Option<Self> {
+                    if d == 0 { None } else { Some(Self::[<$t>](d)) }
                 }
 
                 pub fn divide(self, x: $t) -> $t {
@@ -412,7 +454,16 @@ macro_rules! impl_signed_divider {
                 #[inline(always)]
                 const fn [<$t _internal>](d: $t, bf: bool) -> Self {
                     if d == 0 {
-                        return Divider { multiplier: 0, shift: 0 };
+                        // Branchfree: with a nonzero multiplier (so not the power-of-2
+                        // path) and shift `BITS - 1`, `q = x + mulhi(x, 1)` is `x` or
+                        // `x - 1`, the `q < 0` fixup adds `2^(BITS-1)` (wrapping), and
+                        // the arithmetic `>> (BITS - 1)` is 0 for every `x`, `MIN`
+                        // included. Branchful: unspecified (these constants divide by 1).
+                        return if bf {
+                            Divider { multiplier: 1, shift: (Divider::<$ut>::BITS - 1) as u8 }
+                        } else {
+                            Divider { multiplier: 0, shift: 0 }
+                        };
                     }
 
                     let abs_d = d.unsigned_abs();

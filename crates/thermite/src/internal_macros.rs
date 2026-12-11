@@ -6,17 +6,18 @@
 /// The accurate form recovers the rounding that `c * d` discarded
 /// (`mul_sube(c, d, cd)` = `c*d - round(cd)`, subtracted, where pbrt computes the
 /// opposite sign and adds it) and folds it back in. Same algorithm as
-/// `LinAlg3Register::cross3<FAST = false>`. It costs two extra ops per site and
-/// buys the property the whole thing exists for: a 2x2 minor of a
-/// rank-deficient matrix comes back as exactly zero.
+/// `LinAlg3Register::cross3<FAST = false>`. It costs two extra ops per site, and
+/// guarantees that a 2x2 minor of a rank-deficient matrix comes back as exactly
+/// zero, which is the reason this macro exists.
 ///
 /// Only the estimating madd-family `_e` ops appear in the accurate arm, so it
-/// NEVER lowers to the emulated FMA: where they fuse the residual is exact,
-/// and where a wasm relaxed madd turns out unfused the residual computes as
-/// fl(cd) - fl(cd) = exactly 0, degrading to the naive difference, which
-/// keeps the exact self-minor for free. Keeping both ops on `mul_sube` (one
-/// wasm instruction) matters: `nmul_adde` is a different relaxed instruction
-/// the spec would let an engine fuse differently, breaking the cancellation.
+/// NEVER lowers to the emulated FMA. Where they fuse, the residual is exact.
+/// Where a wasm relaxed madd turns out unfused, the residual computes as
+/// fl(cd) - fl(cd) = exactly 0 and the result degrades to the naive difference,
+/// which still gives an exact zero self-minor at no extra cost. Both ops must stay
+/// on `mul_sube` (one wasm instruction): `nmul_adde` is a different relaxed
+/// instruction that the spec allows an engine to fuse differently, which would
+/// break the cancellation.
 ///
 /// `FAST` (and any register whose `HAS_NATIVE_FMA` is definitely unfused) takes
 /// `mul_sube` instead. Which of the two lowerings that picks does not matter
@@ -27,7 +28,7 @@
 ///   exactly zero. Only general cancellation suffers.
 /// - fused -> `fma(a, b, -cd)`, one op cheaper again, but `a*b` stays exact while
 ///   `c*d` rounds, so a self-minor comes back as the discarded rounding rather
-///   than zero. That is the edge case `FAST` buys its performance with.
+///   than zero. `FAST` accepts this edge case in exchange for the saved ops.
 ///
 /// Runtime-decided fusing (`HAS_NATIVE_FMA` = `Indeterminate`, the wasm
 /// relaxed-madd canary) must NOT take the single-`mul_sube` arm at `FAST = false`:
@@ -52,24 +53,17 @@ macro_rules! dop {
 /// entry, the first shared by all sixteen. Otherwise four true divisions, one
 /// correctly-rounded division per entry.
 ///
-/// The division looks 4x worse in isolation (12.0 against 3.0 RThroughput on
-/// znver3) and is not, because `vdivps` occupies FP1 alone and the caller arrives
-/// here ~75% data-dependency bound with the divider idle. Cost of choosing it,
-/// measured on `mat4_inverse` in cycles per call against the same body with the
-/// reciprocal:
-///
-/// | | reciprocal | four divisions |
-/// |---|---|---|
-/// | f32x4 | 34.0 / lat 81 | 35.7 / lat 84 (+5%) |
-/// | f64x4 | 56.0 / lat 96 | 64.3 / lat 104 (+15%) |
+/// In isolation the division looks several times worse. In practice the gap on
+/// `mat4_inverse` is small, because `vdivps` occupies only one FP pipe and the
+/// caller reaches this point mostly bound on data dependencies, with the divider
+/// idle. The gap is larger for `f64` than `f32`.
 ///
 /// **Scale at the widest register available.** `vmulpd`/`vdivpd` cost the same at
-/// 128 and 256 bits on znver3, so scaling a 2x128 pair issues every op twice for
-/// nothing. That is why [`LinAlg4Register::mat4_adjugate`] hands the adjugate back
-/// unscaled: `F64x4V3` computes it paired and recombines before arriving here.
-/// Doing so took `f64x4` from 8 `vdivpd` to 4 and improved both settings of
-/// `FAST`, 49.0 cycles down to 46.8 at `true` and 73.0 down to 64.3 at `false`,
-/// because the pairing had been silently doubling the multiplies too.
+/// 128 and 256 bits on znver3, so scaling a 2x128 pair issues every op twice.
+/// For this reason [`LinAlg4Register::mat4_adjugate`] returns the adjugate
+/// unscaled: `F64x4V3` computes it as a pair and recombines it before scaling.
+/// This halves the `vdivpd` count for `f64x4`, and both settings of `FAST` get
+/// faster, since scaling the pair would double the multiplies as well.
 macro_rules! mat4_scale {
     ($out:ident, $adj:expr, $det:expr) => {{
         let adj = $adj;
@@ -97,8 +91,8 @@ macro_rules! impl_mat4_inverse {
         let [x_axis, y_axis, z_axis, w_axis] = *$input;
 
         // Determinant only: cofactor expansion along the first column using
-        // just the first-row cofactor vector - `det = dot4(col0, C)` - so we
-        // never build the full adjugate the inverse path needs.
+        // just the first-row cofactor vector (`det = dot4(col0, C)`), so the
+        // full adjugate the inverse path needs is never built.
         use crate::{math::FloatConsts as C, register::Element as E};
 
         // Three packings of the six 2x2 minors of the (z, w) columns:
@@ -116,7 +110,7 @@ macro_rules! impl_mat4_inverse {
         let minor_b = dop!(z_b, w_hi, z_lo, w_b);
         let minor_c = dop!(z_b, w_lo, z_hi, w_b);
 
-        // y-column coefficients with alternat... ing signs:
+        // y-column coefficients with alternating signs:
         //   coef_a = [ y1,-y0, y0,-y0]  coef_b = [-y2, y2,-y1, y1]  coef_c = [ y3,-y3, y3,-y2]
         let pnpn = const { reg::<Self, 4>([E::ZERO, C::NEG_ZERO, E::ZERO, C::NEG_ZERO]) };
         let npnp = const { reg::<Self, 4>([C::NEG_ZERO, E::ZERO, C::NEG_ZERO, E::ZERO]) };
@@ -247,4 +241,156 @@ macro_rules! impl_mat4_inverse {
 
         ([inv0, inv1, inv2, inv3], dot0)
     }}
+}
+
+/// Emit `$body` once per literal, each guarded by `if $lit < $n`. This is a
+/// force-unrolled `for $i in 0..$n` for `$n` up to the literal count (32), with a
+/// runtime tail beyond it. `$n` may be a const generic or a local holding a product
+/// of them. Either way the guards fold at monomorphization.
+///
+/// A plain `while` loop whose body is large (index arrays, mask materialization, a
+/// permute+blend chain, a whole inner transpose) is rejected by LLVM's full
+/// unroller even with a constant trip count. The induction variable then stays
+/// runtime and nothing derived from it folds: register arrays indexed by it spill to
+/// the stack (`memset`/`memcpy` staging), and masks get rebuilt lane by lane. With a
+/// literal index the guards are compile-time constants, so everything folds
+/// regardless of the unroller's body-size limit.
+///
+/// `crunchy::unroll!` (already a dependency) is the same trick, but its range
+/// end must be a literal too, so it cannot consume a const-generic bound
+/// directly and would still need the `if $lit < $n` guards plus a `limit_*`
+/// feature to reach 32.
+///
+/// **Prefer the `const for` form whenever the bound is a constant expression** (a
+/// const generic, or `(N * N)`-style arithmetic on them, parenthesized). Its guards are
+/// `if const { $lit < $n }`, which rustc resolves at monomorphization and does not
+/// codegen. The plain form's `if $lit < $n` is an ordinary comparison, so all 32
+/// copies of the body reach LLVM, and `#[inline(always)]` callees are inlined into
+/// every one before the dead ones are deleted. With a large body (an inner radix op or
+/// transpose) and nesting, that multiplies the IR: it took a test binary's build from
+/// minutes to tens of minutes and several GB of `rustc` memory. Use the plain form only
+/// for a value bound (a radix passed as an argument), and keep its body small.
+///
+/// Exported (hidden) so dependent crates can reuse it. Not part of the public API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __unroll_small {
+    (const for $i:ident < $n:tt $body:block) => {
+        $crate::__unroll_small!(@emit_const $i $n $body
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+            16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+
+        // Runtime tail for an exotic bound beyond the emitted literals.
+        if const { $n > 32 } {
+            let mut $i: usize = 32;
+            while $i < $n {
+                $body
+                $i += 1;
+            }
+        }
+    };
+    // `ArrayRegister` chunk loops: literal-unrolled up to 4 chunks (the 2- and 4-chunk
+    // emulated widths, where a runtime loop around a large inner op stages through the
+    // stack), a plain loop beyond. Wider arrays are the scalar backend's one-lane chunks
+    // and the rare 8-chunk widths, where `N` inlined copies of the inner op cost far more
+    // compile time than the loop costs at run time.
+    (chunks for $i:ident < $n:tt $body:block) => {
+        if const { $n <= 4 } {
+            $crate::__unroll_small!(@emit_const $i $n $body 0 1 2 3);
+        } else {
+            let mut $i: usize = 0;
+            while $i < $n {
+                $body
+                $i += 1;
+            }
+        }
+    };
+    (@emit_const $i:ident $n:tt $body:block $($lit:literal)*) => {
+        $(if const { $lit < $n } {
+            let $i: usize = $lit;
+            $body
+        })*
+    };
+    (for $i:ident < $n:ident $body:block) => {
+        $crate::__unroll_small!(@emit $i $n $body
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+            16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+
+        // Runtime tail for an exotic bound beyond the emitted literals.
+        let mut $i = 32;
+        while $i < $n {
+            $body
+            $i += 1;
+        }
+    };
+    (@emit $i:ident $n:ident $body:block $($lit:literal)*) => {
+        $(if $lit < $n {
+            let $i = $lit;
+            $body
+        })*
+    };
+}
+
+/// A `match` on a compile-time value, lowered to an `if const` chain.
+///
+/// rustc drops a dead branch at monomorphization only when its condition is a
+/// constant `bool` (`if const { .. }`). A `match` on a constant, even
+/// `match const { .. }`, instantiates every arm and everything those arms inline,
+/// so a choice between generic bodies on a const must not be a `match`.
+///
+/// Arms are literals (`|` alternatives allowed) compared with `==`, each followed by
+/// a comma, and the bare `_` arm is required and last. A tuple of two or more values
+/// matches tuples of literals of the same length. Any arm but the last may carry an
+/// `if` guard, which must itself be a constant expression. It is `&&`-ed onto the
+/// arm's condition, and `_ if guard` is an arm on the guard alone:
+///
+/// ```ignore
+/// const_match! { I / 2;
+///     0 => a(),
+///     1 | 2 => { b() },
+///     4 if FAST => f(),
+///     _ if I < 32 => g(),
+///     _ => c(),
+/// }
+/// const_match! { (A, B, C);
+///     (0, 1, true) => d(),
+///     _ => e(),
+/// }
+/// ```
+///
+/// Exported (hidden) so dependent crates can reuse it. Not part of the public API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! const_match {
+    // One arm per step. The value (or value tuple) rides along as a single `tt`, so a
+    // tuple arm's literals can be zipped against it in `@eq`.
+    (@arms $kind:ident $value:tt; _ => $default:expr $(,)?) => { $default };
+    (@arms $kind:ident $value:tt; _ if $guard:expr => $arm:expr, $($rest:tt)*) => {
+        if const { $guard } {
+            $arm
+        } else {
+            $crate::const_match!(@arms $kind $value; $($rest)*)
+        }
+    };
+    (@arms tuple $value:tt; ($($lit:literal),+) $(if $guard:expr)? => $arm:expr, $($rest:tt)*) => {
+        if const { $crate::const_match!(@eq $value ($($lit),+)) $(&& ($guard))? } {
+            $arm
+        } else {
+            $crate::const_match!(@arms tuple $value; $($rest)*)
+        }
+    };
+    (@arms scalar $value:tt; $($lit:literal)|+ $(if $guard:expr)? => $arm:expr, $($rest:tt)*) => {
+        if const { ($(($value) == $lit)||+) $(&& ($guard))? } {
+            $arm
+        } else {
+            $crate::const_match!(@arms scalar $value; $($rest)*)
+        }
+    };
+    (@eq ($($value:expr),+) ($($lit:literal),+)) => { true $(&& ($value) == $lit)+ };
+    (($first:expr, $($value:expr),+); $($arms:tt)*) => {
+        $crate::const_match!(@arms tuple ($first, $($value),+); $($arms)*)
+    };
+    ($value:expr; $($arms:tt)*) => {
+        $crate::const_match!(@arms scalar $value; $($arms)*)
+    };
 }

@@ -26,12 +26,14 @@
 //! and CSE and forces caller-saved spills around it. Measured: `floor(x) + floor(x)`
 //! compiles to two calls plus 80 bytes of stack, versus one inlined body and an `addsd`.
 //!
-//! So they are reimplemented here, using the same algorithms `libm` does (from musl,
-//! MIT): integer significand masking for `floor`/`ceil`/`trunc`, and the magic-constant
-//! round trip for ties-to-even. Measured against a branchless magic-number `floor`
-//! (llvm-mca, znver3): 13 vs 30 cycles of latency, and, decisively, this version runs
-//! on the integer ALUs while the branchless one puts 3.00 uOps on each of FP0-FP3, the
-//! exact ports the surrounding SIMD work needs.
+//! So they are reimplemented here, after `libm`'s algorithms (from musl, MIT): integer
+//! significand masking for `floor`/`ceil`/`trunc`, and the magic-constant round trip for
+//! ties-to-even. Unlike musl they are branchless, with every case computed and selected
+//! by bit masks. musl's early returns (fraction bits already clear, sign, `|x| < 1`)
+//! test exactly the bits a vectorized kernel feeds in at random: `floor(n / 2)` of an
+//! integral `n` returns early on its parity, which mispredicted half the time inside
+//! scalar `exp`. The masking still runs on the integer ALUs, leaving the FP ports to
+//! the surrounding work.
 //!
 //! This rung is never trusted for [`HAS_NATIVE_FMA`](super::HAS_NATIVE_FMA), which stays
 //! baseline-gated.
@@ -74,102 +76,91 @@ macro_rules! impl_fallback {
             }
         }
 
+        /// `a` where `mask` is set, `b` elsewhere.
+        #[inline(always)]
+        fn select(mask: $bits, a: $bits, b: $bits) -> $bits {
+            (a & mask) | (b & !mask)
+        }
+
+        /// All ones iff `x < 0` (an arithmetic shift of the sign).
+        #[inline(always)]
+        fn neg_mask_i32(x: i32) -> $bits {
+            (x >> 31) as $ibits as $bits
+        }
+
+        /// The operands every rounding shares: all ones iff `|x| < 1`, all ones iff the
+        /// sign is set, and the fractional significand bits for `1 <= |x|`, which are
+        /// none once `e >= SIG_BITS` (no fraction left, or non-finite).
+        #[inline(always)]
+        fn parts(ix: $bits) -> ($bits, $bits, $bits) {
+            let e = exp_unbiased(ix);
+            let small = neg_mask_i32(e);
+            let neg = ((ix as $ibits) >> (<$bits>::BITS - 1)) as $bits;
+            let m = SIG_MASK >> e.clamp(0, SIG_BITS as i32) as u32;
+            (small, neg, m)
+        }
+
         #[cfg_attr(not(feature = "outline_scalar_math"), inline(always))]
         #[cfg_attr(feature = "outline_scalar_math", inline(never))]
         pub fn $floor(x: $t) -> $t {
-            let mut ix = x.to_bits();
-            let e = exp_unbiased(ix);
+            let ix = x.to_bits();
+            let (small, neg, m) = parts(ix);
 
-            if e >= SIG_BITS as i32 {
-                return x; // no fractional part, or non-finite
-            }
+            // |x| >= 1: bias negatives up by the fraction mask so clearing it truncates
+            // away from zero. With no fraction bits set the bias never carries, so exact
+            // integers come back unchanged.
+            let big = ix.wrapping_add(m & neg) & !m;
 
-            if e >= 0 {
-                // |x| >= 1: mask off the low `SIG_BITS - e` significand bits, biasing
-                // negatives up first so the truncation lands away from zero.
-                let m = SIG_MASK >> e as u32;
-                if ix & m == 0 {
-                    return x;
-                }
-                if ix & SIGN_MASK != 0 {
-                    ix += m;
-                }
-                <$t>::from_bits(ix & !m)
-            } else if ix & SIGN_MASK == 0 {
-                0.0 // 0 <= x < 1
-            } else if ix << 1 != 0 {
-                -1.0 // -1 < x < 0
-            } else {
-                x // -0.0 is unchanged
-            }
+            // |x| < 1: -1.0 for a negative non-zero, otherwise a zero of x's sign.
+            let nonzero = ((ix << 1 != 0) as $bits).wrapping_neg();
+            let tiny = select(neg & nonzero, (-1.0 as $t).to_bits(), ix & SIGN_MASK);
+
+            <$t>::from_bits(select(small, tiny, big))
         }
 
         #[cfg_attr(not(feature = "outline_scalar_math"), inline(always))]
         #[cfg_attr(feature = "outline_scalar_math", inline(never))]
         pub fn $ceil(x: $t) -> $t {
-            let mut ix = x.to_bits();
-            let e = exp_unbiased(ix);
+            let ix = x.to_bits();
+            let (small, neg, m) = parts(ix);
 
-            if e >= SIG_BITS as i32 {
-                return x;
-            }
+            // Mirror of `floor`: bias positives up instead.
+            let big = ix.wrapping_add(m & !neg) & !m;
 
-            if e >= 0 {
-                let m = SIG_MASK >> e as u32;
-                if ix & m == 0 {
-                    return x;
-                }
-                if ix & SIGN_MASK == 0 {
-                    ix += m;
-                }
-                <$t>::from_bits(ix & !m)
-            } else if ix & SIGN_MASK != 0 {
-                -0.0 // -1 < x <= -0
-            } else if ix << 1 != 0 {
-                1.0 // 0 < x < 1
-            } else {
-                x // +0.0 is unchanged
-            }
+            // |x| < 1: 1.0 for a positive non-zero, otherwise a zero of x's sign.
+            let nonzero = ((ix << 1 != 0) as $bits).wrapping_neg();
+            let tiny = select(!neg & nonzero, (1.0 as $t).to_bits(), ix & SIGN_MASK);
+
+            <$t>::from_bits(select(small, tiny, big))
         }
 
         #[cfg_attr(not(feature = "outline_scalar_math"), inline(always))]
         #[cfg_attr(feature = "outline_scalar_math", inline(never))]
         pub fn $trunc(x: $t) -> $t {
             let ix = x.to_bits();
-            let e = exp_unbiased(ix);
+            let (small, _, m) = parts(ix);
 
-            if e >= SIG_BITS as i32 {
-                return x;
-            }
-
-            // A negative exponent means |x| < 1, so everything but the sign goes.
-            let mask = if e < 0 { SIGN_MASK } else { !(SIG_MASK >> e as u32) };
-
-            if ix & !mask == 0 {
-                return x;
-            }
-
-            <$t>::from_bits(ix & mask)
+            // |x| < 1 keeps only the sign.
+            <$t>::from_bits(ix & !select(small, !SIGN_MASK, m))
         }
 
         // Ties to even, matching the vector backends. Adding and subtracting 2^SIG_BITS
         // forces the fractional bits out through the active rounding mode, which Rust
-        // fixes at nearest-ties-even; the guard keeps values that already have no
-        // fractional part (and non-finites) untouched.
+        // fixes at nearest-ties-even. Values with no fractional part (and non-finites)
+        // are selected back unchanged, since the round trip would round the large ones.
         #[cfg_attr(not(feature = "outline_scalar_math"), inline(always))]
         #[cfg_attr(feature = "outline_scalar_math", inline(never))]
         pub fn $round(x: $t) -> $t {
             const MAGIC: $t = (1 as $ibits << SIG_BITS) as $t;
 
             let ix = x.to_bits();
-            if exp_unbiased(ix) >= SIG_BITS as i32 {
-                return x;
-            }
+            let integral = neg_mask_i32(SIG_BITS as i32 - 1 - exp_unbiased(ix));
 
             let a = <$t>::from_bits(ix & !SIGN_MASK);
             let r = (a + MAGIC) - MAGIC;
 
-            <$t>::from_bits(r.to_bits() | (ix & SIGN_MASK)) // copysign(r, x)
+            // copysign(r, x)
+            <$t>::from_bits(select(integral, ix, r.to_bits() | (ix & SIGN_MASK)))
         }
     };
 }

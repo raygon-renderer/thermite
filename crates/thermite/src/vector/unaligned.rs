@@ -1,9 +1,6 @@
 //! Unaligned vector loads and stores, directly and via iterators.
 
-use core::{
-    iter::{DoubleEndedIterator, ExactSizeIterator, Iterator},
-    ops::Deref,
-};
+use core::iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 
 use generic_array::typenum::Unsigned;
 
@@ -46,12 +43,17 @@ impl<'a, V: GenericVector> Unaligned<'a, V> {
 
     /// Attempt to get an aligned slice of vectors.
     ///
-    /// Returns `None` if the underlying slice is not properly aligned.
+    /// Returns `None` if the underlying slice is not properly aligned, or if `V`
+    /// is padded (its size is not `LANES` elements, e.g. a 3-lane vector).
     ///
     /// This is provided for cases where `Unaligned` was constructed from
     /// a slice that is actually aligned, allowing for more efficient processing.
     #[inline(always)]
     pub fn try_aligned(&self) -> Option<&'a [V]> {
+        if const { size_of::<V>() != size_of::<V::Element>() * <V::Lanes as Unsigned>::USIZE } {
+            return None;
+        }
+
         if self.0.as_ptr().align_offset(core::mem::align_of::<V>()) == 0 {
             let len = self.0.len() / <V::Lanes as Unsigned>::USIZE;
             // SAFETY: Alignment was checked.
@@ -95,12 +97,17 @@ impl<'a, V: GenericVector> UnalignedMut<'a, V> {
 
     /// Attempt to get an aligned mutable slice of vectors.
     ///
-    /// Returns `None` if the underlying slice is not properly aligned.
+    /// Returns `Err(self)` if the underlying slice is not properly aligned, or if
+    /// `V` is padded (its size is not `LANES` elements, e.g. a 3-lane vector).
     ///
     /// This is provided for cases where `UnalignedMut` was constructed from
     /// a slice that is actually aligned, allowing for more efficient processing.
     #[inline(always)]
     pub fn try_aligned_mut(self) -> Result<&'a mut [V], Self> {
+        if const { size_of::<V>() != size_of::<V::Element>() * <V::Lanes as Unsigned>::USIZE } {
+            return Err(self);
+        }
+
         if self.0.as_ptr().align_offset(core::mem::align_of::<V>()) == 0 {
             let len = self.0.len() / <V::Lanes as Unsigned>::USIZE;
             // SAFETY: Alignment was checked.
@@ -111,13 +118,115 @@ impl<'a, V: GenericVector> UnalignedMut<'a, V> {
     }
 }
 
-impl<'a, V: GenericVector> Deref for UnalignedMut<'a, V> {
-    type Target = Unaligned<'a, V>;
+// No `Deref` to `Unaligned`: that is `Copy` with the full `'a`, so it would let
+// a shared view of the data outlive a later `write` (aliasing UB). The shared
+// accessors below borrow `self` instead.
+impl<'a, V: GenericVector> UnalignedMut<'a, V> {
+    /// Number of whole vectors in the view.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.0.len() / <V::Lanes as Unsigned>::USIZE
+    }
+
+    /// Whether the view holds no whole vector.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Read a vector at the given index. Returns `None` if the index is out of bounds.
+    #[inline(always)]
+    pub fn read(&self, idx: usize) -> Option<V> {
+        self.as_unaligned().read(idx)
+    }
+
+    /// A shared view, borrowed from this one.
+    #[inline(always)]
+    pub fn as_unaligned(&self) -> Unaligned<'_, V> {
+        Unaligned(self.0)
+    }
+}
+
+impl<'a, V: GenericVector> IntoIterator for UnalignedMut<'a, V> {
+    type Item = UnalignedVectorMut<'a, V>;
+    type IntoIter = UnalignedIterMut<'a, V>;
 
     #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: Unaligned and UnalignedMut have the same representation.
-        unsafe { core::mem::transmute(self) }
+    fn into_iter(self) -> Self::IntoIter {
+        UnalignedIterMut(self.0)
+    }
+}
+
+/// One vector-sized, unaligned piece of a mutable slice, yielded by iterating an
+/// [`UnalignedMut`]. Each piece owns its own `LANES` elements, so loading and
+/// storing through it while iterating is sound.
+#[repr(transparent)]
+pub struct UnalignedVectorMut<'a, V: GenericVector>(&'a mut [V::Element]);
+
+impl<V: GenericVector> UnalignedVectorMut<'_, V> {
+    /// Load the vector with an unaligned load.
+    #[inline(always)]
+    pub fn load(&self) -> V {
+        // SAFETY: The piece is exactly `LANES` elements long.
+        unsafe { V::load_unaligned(self.0.as_ptr()) }
+    }
+
+    /// Store a vector with an unaligned store.
+    #[inline(always)]
+    pub fn store(&mut self, value: V) {
+        // SAFETY: The piece is exactly `LANES` elements long.
+        unsafe { value.store_unaligned(self.0.as_mut_ptr()) }
+    }
+}
+
+/// Iterator over the disjoint vector-sized pieces of an [`UnalignedMut`].
+pub struct UnalignedIterMut<'a, V: GenericVector>(&'a mut [V::Element]);
+
+impl<'a, V: GenericVector> Iterator for UnalignedIterMut<'a, V> {
+    type Item = UnalignedVectorMut<'a, V>;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if crate::unlikely(self.0.is_empty()) {
+            return None;
+        }
+
+        let rest = core::mem::take(&mut self.0);
+        // SAFETY: Length was assured to be a multiple of vector lanes at construction.
+        let (head, tail) = unsafe { rest.split_at_mut_unchecked(<V::Lanes as Unsigned>::USIZE) };
+        self.0 = tail;
+
+        Some(UnalignedVectorMut(head))
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a, V: GenericVector> DoubleEndedIterator for UnalignedIterMut<'a, V> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if crate::unlikely(self.0.is_empty()) {
+            return None;
+        }
+
+        let rest = core::mem::take(&mut self.0);
+        let mid = rest.len() - <V::Lanes as Unsigned>::USIZE;
+        // SAFETY: Length was assured to be a multiple of vector lanes at construction.
+        let (head, tail) = unsafe { rest.split_at_mut_unchecked(mid) };
+        self.0 = head;
+
+        Some(UnalignedVectorMut(tail))
+    }
+}
+
+impl<'a, V: GenericVector> ExactSizeIterator for UnalignedIterMut<'a, V> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.0.len() / <V::Lanes as Unsigned>::USIZE
     }
 }
 

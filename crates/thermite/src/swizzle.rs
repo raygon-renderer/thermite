@@ -12,8 +12,8 @@ pub use crate::register::SwizzleIndices;
 /// then `b`'s).
 ///
 /// Fed to [`swizzle_const`](Swizzle::swizzle_const) this produces a
-/// `palignr`-style sliding window - `Self::Lanes` lanes starting `OFFSET` lanes
-/// into `a` and spilling into `b`. `OFFSET == 0` yields `a`; `OFFSET == LANES`
+/// `palignr`-style sliding window: `Self::Lanes` lanes starting `OFFSET` lanes
+/// into `a` and continuing into `b`. `OFFSET == 0` yields `a`, `OFFSET == LANES`
 /// yields `b`.
 pub(crate) struct AlignIndices<const OFFSET: usize, N>(PhantomData<N>);
 

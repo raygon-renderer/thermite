@@ -37,7 +37,13 @@ where
         let mut shifts = GenericArray::default();
 
         for ((m, s), d) in multipliers.iter_mut().zip(shifts.iter_mut()).zip(divisor.as_slice()) {
-            let divisor = d.try_to_branchfree_divider()?;
+            // A zero lane is fine here: its branchfree constants divide to 0, the same
+            // `x / 0 == 0` as the SIMD `/`. Only the scalar `try_` constructors reject 0.
+            let divisor = if *d == <R::Element as Element>::ZERO {
+                d.to_branchfree_divider()
+            } else {
+                d.try_to_branchfree_divider()?
+            };
 
             *m = divisor.multiplier();
             *s = Element::from_i8(divisor.shift() as i8);

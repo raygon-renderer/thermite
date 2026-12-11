@@ -41,15 +41,20 @@ macro_rules! s {
 }
 
 pub mod array;
+pub mod block;
 // pub mod dp;
 pub mod linalg;
 pub mod reduced;
 pub mod well_formed;
+mod widening;
 
 use core::marker::PhantomData;
 
 pub use crate::element::{Element, FloatElement, MaskElement};
+pub use block::{BlockIndices, BlockLanes, BlockMask, BlockRegister, FullBlockRegister, InterleaveBlockIndices};
 pub use linalg::{LinAlg3Register, LinAlg4Register, ValidLinAlg3Length};
+pub use widening::{DotAddRegister, WideningMulRegister};
+pub(crate) use widening::{dot_add_lanes, mul_low_halves_default, widening_mul_lanes};
 
 use generic_array::{
     ArrayLength, GenericArray, IntoArrayLength,
@@ -117,14 +122,14 @@ where
 /// `bitxor(x, ...)` flips the sign of `x` on exactly those lanes.
 ///
 /// With `neg_on_even = true` this yields `[-0.0, +0.0, -0.0, +0.0, ...]`
-/// (`ALT_NEG` - even lanes flip); with `false` it yields `[+0.0, -0.0, ...]`
-/// (`ALT_POS` - odd lanes flip). Materialized entirely at compile time (a plain
+/// (`ALT_NEG`, even lanes flip), and with `false` it yields `[+0.0, -0.0, ...]`
+/// (`ALT_POS`, odd lanes flip). Materialized entirely at compile time (a plain
 /// constant load at runtime), so `addsub`/`fmaddsub`/`fmsubadd` need no runtime
 /// shuffle to construct their mask.
 ///
-/// Works for every float register - including the emulated `ArrayRegister` and
-/// `ReducedRegister` widths - because it treats the storage as a flat run of
-/// `R::Element` lanes, exactly like [`reg_splat`].
+/// Works for every float register, including the emulated `ArrayRegister` and
+/// `ReducedRegister` widths, because it treats the storage as a flat run of
+/// `R::Element` lanes, as [`reg_splat`] does.
 #[inline(always)]
 pub(crate) const fn alt_sign_reg<R: FloatRegister>(neg_on_even: bool) -> Storage<R> {
     // Start from all `+0.0` (zeroed storage) and copy the element-wise `-0.0`
@@ -271,14 +276,14 @@ impl<R: CoreRegister> ZeroUpper for OwnLanes<R> {
 /// without any intertwining trait bounds.
 ///
 /// Every register advertises its owning backend via the [`HasIsa`](crate::simd::HasIsa)
-/// supertrait (`impl HasIsa for MyReg { type Native = X86V3; }`, usually via the
+/// supertrait (`unsafe impl HasIsa for MyReg { type Native = X86V3; }`, usually via the
 /// `impl_has_isa!` macro). Emulated registers forward the register they are built
 /// from, so `ArrayRegister<F32x4V1, 2>` reports `X86V1` while `ArrayRegister<i16, 2>`
 /// reports `Scalar`. This is what lets `#[thermite::dispatch(R)]` work over bare
 /// register types.
 pub trait CoreRegister: 'static + Sized + crate::simd::HasIsa {
     type Lanes: Lanes;
-    type Storage: Sized + Copy + core::fmt::Debug;
+    type Storage: Sized + Copy + Send + Sync + core::fmt::Debug;
     type Mask: MaskRegister<Lanes = Self::Lanes>;
 
     /// Number of lanes in the register, as a runtime value.
@@ -351,8 +356,6 @@ pub trait BitwiseRegister: CoreRegister {
     /// `blendv`-style select chain should fork on this: the polyfill expands
     /// to up to 8 DNF terms, so below AVX-512 the blends win, while a native
     /// ternlog collapses the whole assembly into one instruction per term.
-    /// Measured on znver3 (ldexp's checked tail): 3.8 cyc/iter for the blend
-    /// form against 5.8 for the ternlog form.
     const HAS_NATIVE_TERNLOG: bool = false;
 
     /// const A = 0xF0, B = 0xCC, C = 0xAA
@@ -472,14 +475,14 @@ pub trait MaskRegister: BitwiseRegister<Mask = Self> + CastMaskRegister<Self> + 
     }
 
     /// Build a mask from a packed integer bitmask, bit `i` driving lane `i`
-    /// (lane 0 in the least-significant bit) - the inverse of
+    /// (lane 0 in the least-significant bit). This is the inverse of
     /// [`native_bitmask`](Self::native_bitmask).
     ///
     /// Bits at or above the lane count **must** be ignored by every
     /// implementation; callers rely on that to hand a wider bitmask straight
     /// through (`ArrayRegister` shifts one word per sub-register without
     /// re-masking). Masks wider than 64 lanes take their low 64 lanes from
-    /// `bitmask` and leave everything above lane 63 `false` - for those, use
+    /// `bitmask` and leave everything above lane 63 `false`. For those, use
     /// [`from_bitmask`](Self::from_bitmask) instead.
     ///
     /// The default is a per-lane [`set`](Self::set) loop; every backend with a
@@ -500,7 +503,7 @@ pub trait MaskRegister: BitwiseRegister<Mask = Self> + CastMaskRegister<Self> + 
         result
     }
 
-    /// Build a mask from a [`bitvec`] bit array, one bit per lane - the inverse
+    /// Build a mask from a [`bitvec`] bit array, one bit per lane. The inverse
     /// of [`bitmask`](Self::bitmask).
     ///
     /// Unlike [`from_native_bitmask`](Self::from_native_bitmask) this covers
@@ -530,7 +533,7 @@ pub trait MaskRegister: BitwiseRegister<Mask = Self> + CastMaskRegister<Self> + 
     // returns `None` (wider than 64 lanes). The only such type today,
     // `ArrayRegister`, overrides the `*_one` forms with a sub-register scan, so
     // these fall back to the canonical `bitmask()` word-scan (the same packing
-    // `bitmask()` itself uses) rather than poking one lane at a time - dropping
+    // `bitmask()` itself uses) rather than poking one lane at a time. They drop
     // to the per-lane `test` loop only when `bitvec` is unavailable.
 
     /// Single-register form of [`first_set`](Self::first_set).
@@ -633,9 +636,9 @@ pub trait MaskRegister: BitwiseRegister<Mask = Self> + CastMaskRegister<Self> + 
     /// count of the concatenated mask).
     ///
     /// **Lane order across `values` is unspecified and irrelevant.** A
-    /// population count cannot observe it, which is what lets an implementation
-    /// merge several masks with a saturating narrowing pack - scrambling the
-    /// lane order in the process - and extract a single bitmask, instead of one
+    /// population count cannot observe it, so an implementation may merge
+    /// several masks with a saturating narrowing pack (scrambling the lane
+    /// order in the process) and extract a single bitmask, instead of one
     /// bitmask extraction and popcount per register. Any override is free to
     /// exploit that; nothing here may depend on where a given lane lands.
     fn count_set<const N: usize>(values: [Storage<Self>; N]) -> usize {
@@ -670,14 +673,12 @@ pub trait Register:
         Self::into_mask(value)
     }
 
-    /// Convert the most significant bit of each element into a mask register. Only
-    /// the MSB of each element is considered. The rest of the bits are ignored.
-    ///
-    /// This can skip some intermediate steps on some architectures and data types,
-    /// and useful when dealing with sign bits.
-    ///
-    /// For floats this is often free, but for integers it'll have to effectively call `is_negative`.
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask>;
+    /// Per-lane select on the most significant bit of `sel`: `on_set` where the
+    /// lane's MSB (the sign bit) is set, `on_clear` where it is clear. Only the
+    /// MSB is read, and the other bits of `sel` are ignored. This is the only
+    /// MSB-as-mask operation: build a real mask (e.g. `is_negative`) for
+    /// anything else.
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self>;
 
     /// Unsigned integer register type with the same number of lanes, used for
     /// variable shifts and other operations.
@@ -718,13 +719,25 @@ pub trait Register:
         Self::splat(Self::as_slice(&value)[idx])
     }
 
+    /// Load `LANES` contiguous elements.
+    ///
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` must be aligned to `align_of::<Self::Element>()` and valid for
+    /// reading `Self::Lanes::USIZE` elements.
     unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+        unsafe { Self::load_unaligned(ptr) }
+    }
+
+    /// Load `LANES` contiguous elements from a whole-vector-aligned address.
+    ///
+    /// # SAFETY
+    ///
+    /// `ptr` must be aligned to `align_of::<Storage<Self>>()` and valid for
+    /// reading `Self::Lanes::USIZE` elements.
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         // The default reads size_of::<Storage>() bytes, but the safety contract only
-        // promises Lanes * size_of::<Element>() -- padded storage must override.
+        // promises Lanes * size_of::<Element>(), so padded storage must override.
         const {
             assert!(
                 size_of::<Storage<Self>>() == (size_of::<Self::Element>() * <Self::Lanes as Unsigned>::USIZE),
@@ -732,14 +745,17 @@ pub trait Register:
             );
         }
 
-        // SAFETY: This is safe as long as the pointer is valid, aligned, and of the correct length.
+        // SAFETY: the pointer is vector-aligned and valid for the whole storage.
         unsafe { core::ptr::read(ptr as *const Storage<Self>) }
     }
 
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` must be aligned to `align_of::<Self::Element>()`. Every lane whose
+    /// mask bit is set must be valid for reading a `Self::Element`, all within
+    /// one allocation.
+    ///
+    /// The memory locations where the mask is false are not accessed.
     unsafe fn load_m(src: Storage<Self>, mask: Storage<Self::Mask>, ptr: *const Self::Element) -> Storage<Self> {
         unsafe {
             let mut result = src;
@@ -750,7 +766,9 @@ pub trait Register:
                     continue;
                 }
 
-                res[i] = ptr.add(i).read();
+                // `wrapping_add`: `ptr` itself may lie outside the allocation
+                // when its leading lanes are masked off.
+                res[i] = ptr.wrapping_add(i).read();
             }
 
             result
@@ -759,16 +777,19 @@ pub trait Register:
 
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// Same as [`load_m`](Self::load_m): `ptr` must be element-aligned, only the
+    /// locations where the mask is true must be valid for reading, and the
+    /// others are not accessed.
     unsafe fn load_z(mask: Storage<Self::Mask>, ptr: *const Self::Element) -> Storage<Self> {
         unsafe { Self::load_m(Self::EMPTY, mask, ptr) }
     }
 
+    /// Load `LANES` contiguous elements from any byte address.
+    ///
     /// # SAFETY
     ///
-    /// The pointer must be valid and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` needs no alignment, but must be valid for reading
+    /// `Self::Lanes::USIZE * size_of::<Self::Element>()` bytes.
     unsafe fn load_unaligned(ptr: *const Self::Element) -> Storage<Self> {
         const {
             assert!(
@@ -781,22 +802,36 @@ pub trait Register:
         unsafe { core::ptr::read_unaligned(ptr as *const Storage<Self>) }
     }
 
+    /// Non-temporal load of `LANES` contiguous elements.
+    ///
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` must be aligned to `align_of::<Storage<Self>>()` and valid for
+    /// reading `Self::Lanes::USIZE` elements.
     unsafe fn load_stream(ptr: *const Self::Element) -> Storage<Self> {
-        // Default to regular load if streaming loads are not supported.
-        unsafe { Self::load(ptr) }
+        // Plain aligned load where streaming loads are not supported.
+        unsafe { Self::load_aligned(ptr) }
     }
 
+    /// Store `LANES` contiguous elements.
+    ///
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` must be aligned to `align_of::<Self::Element>()` and valid for
+    /// writing `Self::Lanes::USIZE` elements.
     unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+        unsafe { Self::store_unaligned(ptr, value) }
+    }
+
+    /// Store `LANES` contiguous elements to a whole-vector-aligned address.
+    ///
+    /// # SAFETY
+    ///
+    /// `ptr` must be aligned to `align_of::<Storage<Self>>()` and valid for
+    /// writing `Self::Lanes::USIZE` elements.
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         // The default writes size_of::<Storage>() bytes, but the safety contract only
-        // promises Lanes * size_of::<Element>() -- padded storage must override.
+        // promises Lanes * size_of::<Element>(), so padded storage must override.
         const {
             assert!(
                 size_of::<Storage<Self>>() == (size_of::<Self::Element>() * <Self::Lanes as Unsigned>::USIZE),
@@ -804,14 +839,15 @@ pub trait Register:
             );
         }
 
-        // SAFETY: This is safe as long as the pointer is valid, aligned, and of the correct length.
+        // SAFETY: the pointer is vector-aligned and valid for the whole storage.
         unsafe { core::ptr::write(ptr as *mut Storage<Self>, value) }
     }
 
     /// # Safety
     ///
-    /// The pointer must be valid, aligned, and point to a memory location where, when the mask is true,
-    /// is valid for writing a value of type `Self::Element`.
+    /// `ptr` must be aligned to `align_of::<Self::Element>()`. Every lane whose
+    /// mask bit is set must be valid for writing a `Self::Element`, all within
+    /// one allocation.
     ///
     /// The memory locations where the mask is false are not accessed.
     unsafe fn store_masked(ptr: *mut Self::Element, mask: Storage<Self::Mask>, value: Storage<Self>) {
@@ -823,15 +859,17 @@ pub trait Register:
                     continue;
                 }
 
-                ptr.add(i).write(res[i]);
+                ptr.wrapping_add(i).write(res[i]); // see `load_m`
             }
         }
     }
 
+    /// Store `LANES` contiguous elements to any byte address.
+    ///
     /// # SAFETY
     ///
-    /// The pointer must be valid and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` needs no alignment, but must be valid for writing
+    /// `Self::Lanes::USIZE * size_of::<Self::Element>()` bytes.
     unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         const {
             assert!(
@@ -844,13 +882,15 @@ pub trait Register:
         unsafe { core::ptr::write_unaligned(ptr as *mut Storage<Self>, value) }
     }
 
+    /// Non-temporal store of `LANES` contiguous elements.
+    ///
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and point to a memory location
-    /// of at least length `Self::Lanes::USIZE * size_of::<Self::Element>()`.
+    /// `ptr` must be aligned to `align_of::<Storage<Self>>()` and valid for
+    /// writing `Self::Lanes::USIZE` elements.
     unsafe fn store_stream(ptr: *mut Self::Element, value: Storage<Self>) {
-        // Default to regular store if streaming stores are not supported.
-        unsafe { Self::store(ptr, value) }
+        // Plain aligned store where streaming stores are not supported.
+        unsafe { Self::store_aligned(ptr, value) }
     }
 
     /// Radix-`N` de-interleave: the generic sibling of
@@ -861,26 +901,27 @@ pub trait Register:
     /// `N` is inferred from the array length, so radix-2/3 call sites need no
     /// turbofish: `R::deinterleave_radix([a, b])` is the 2-way split. The default
     /// forwards `N == 2` to the required [`deinterleave`](InterleaveRegister::deinterleave)
-    /// primitive and sends every other `N` to the single-round permute+blend
-    /// gather ([`deinterleave_any`](crate::backend::generic::polyfills::deinterleave_any)).
+    /// primitive, `N >= 4` to [`deinterleave_radix_by::<N, 1>`](Self::deinterleave_radix_by)
+    /// (native square transposes, strided squares, the staged engine), and `N == 3`
+    /// to the single-round permute+blend gather
+    /// ([`deinterleave_any`](crate::backend::generic::polyfills::deinterleave_any)).
     /// Backends with a native radix-3 sequence (NEON `TBL3`, an x86 shuffle
     /// network) override this via `impl_native_radix3!` to add an `N == 3` arm;
     /// this radix-3 primitive is what the `2^a * 3^b` part of
-    /// [`load_deinterleaved`](Self::load_deinterleaved) rides on.
-    ///
-    /// This is a primitive for small, fixed radices; the tuned mixed-radix engine
-    /// for arbitrary `N` is [`load_deinterleaved`](Self::load_deinterleaved).
+    /// [`load_deinterleaved`](Self::load_deinterleaved) rides on, which is also why
+    /// `N == 3` must not route back into that engine.
     fn deinterleave_radix<const N: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
         crate::backend::generic::polyfills::deinterleave_radix_default::<Self, N>(inputs)
     }
 
-    /// Radix-`N` interleave - the exact inverse of
+    /// Radix-`N` interleave, the exact inverse of
     /// [`deinterleave_radix`](Self::deinterleave_radix):
     /// `concat(out)[q * N + r]` is lane `q` of the `r`-th input.
     ///
     /// Same dispatch as [`deinterleave_radix`](Self::deinterleave_radix): `N == 2`
-    /// forwards to [`interleave`](InterleaveRegister::interleave), a native radix-3
-    /// override (via `impl_native_radix3!`) handles `N == 3`, and any other `N`
+    /// forwards to [`interleave`](InterleaveRegister::interleave), `N >= 4` to
+    /// [`interleave_radix_by::<N, 1>`](Self::interleave_radix_by), a native radix-3
+    /// override (via `impl_native_radix3!`) handles `N == 3`, and otherwise `N == 3`
     /// uses [`interleave_any`](crate::backend::generic::polyfills::interleave_any).
     fn interleave_radix<const N: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
         crate::backend::generic::polyfills::interleave_radix_default::<Self, N>(inputs)
@@ -899,7 +940,8 @@ pub trait Register:
     /// `deinterleave_radix_by::<4, 2>` on an 8-lane f32 register is the 4x4
     /// interleaved-complex transpose (four `unpacklo/hi_pd` + four `permute2f128` =
     /// 8 ops on AVX2), and `deinterleave_radix_by::<4, 1>` on f64x4 is the plain 4x4
-    /// `f64` transpose - the natural primitives for FFT codelets and small matrices.
+    /// `f64` transpose. These are the natural primitives for FFT codelets and small
+    /// matrices.
     ///
     /// The default forwards `GROUP == 1` to [`deinterleave_radix`](Self::deinterleave_radix)
     /// (inheriting its native radix-2/3 paths) and `N == 2` to
@@ -918,6 +960,19 @@ pub trait Register:
         crate::backend::generic::polyfills::interleave_radix_by_default::<Self, N, GROUP>(inputs)
     }
 
+    /// Whether [`load_deinterleaved`](Self::load_deinterleaved) /
+    /// [`store_interleaved`](Self::store_interleaved) lower to true structural
+    /// memory instructions (ARM `LD2`/`LD3`/`LD4` + `ST2`/`ST3`/`ST4`, where
+    /// the transpose happens in the load/store unit) for small stream counts,
+    /// rather than to plain loads plus a register shuffle network.
+    ///
+    /// The grouped memory ops use this to pick their strategy. With structural
+    /// hardware, splitting a grouped load into per-chunk structural loads is
+    /// clearly faster. Without it, the chunk loads are shuffles anyway and the
+    /// flat full-width engine produces less code (for example an x86
+    /// `Dual<f32x8, 2>` pair load).
+    const HAS_STRUCTURAL_MEMOPS: bool = false;
+
     /// Load `N` interleaved (array-of-structures) streams and de-interleave them
     /// into `N` registers: reads `N * LANES` contiguous elements starting at
     /// `ptr`, and returns `out` such that `out[j]` holds every `j`-th element,
@@ -927,7 +982,7 @@ pub trait Register:
     /// `xyzxyzxyz...` in memory becomes one register each of `xxx`, `yyy`, `zzz`.
     ///
     /// **Any `N >= 1`.** The pointer needs **no alignment** beyond that of
-    /// `Element` - ARM's structural loads (`LD2`/`LD3`/`LD4`) have no alignment
+    /// `Element`. ARM's structural loads (`LD2`/`LD3`/`LD4`) have no alignment
     /// requirement on AArch64, and the portable path uses unaligned loads.
     ///
     /// The default loads `N` contiguous registers and hands them to
@@ -938,19 +993,6 @@ pub trait Register:
     /// handles any leftover factor. A backend with true structural loads
     /// overrides this for the widths it supports.
     ///
-    /// Whether [`load_deinterleaved`](Self::load_deinterleaved) /
-    /// [`store_interleaved`](Self::store_interleaved) lower to true structural
-    /// memory instructions (ARM `LD2`/`LD3`/`LD4` + `ST2`/`ST3`/`ST4`, where
-    /// the transpose happens in the load/store unit) for small stream counts,
-    /// rather than to plain loads plus a register shuffle network.
-    ///
-    /// The grouped memory ops use this to pick their strategy: with structural
-    /// hardware, splitting a grouped load into per-chunk structural loads is a
-    /// clear win; without it, the chunk loads are shuffles anyway and the flat
-    /// full-width engine is measurably tighter (an x86 `Dual<f32x8, 2>` pair
-    /// load: 47 instructions flat vs 55 per-chunk).
-    const HAS_STRUCTURAL_MEMOPS: bool = false;
-
     /// # Safety
     ///
     /// `ptr` must be valid for reads of `N * LANES` elements.
@@ -959,10 +1001,13 @@ pub trait Register:
 
         let lanes = Self::lanes();
 
+        // Literal-indexed: a load loop is recognized as a `memcpy` into `src`, which
+        // then round-trips through the stack whenever the engine's stage loops only
+        // unroll late (see `copy_regs` in the interleave polyfills).
         let mut src = [Self::EMPTY; N];
-        for (i, s) in src.iter_mut().enumerate() {
-            *s = unsafe { Self::load_unaligned(ptr.add(i * lanes)) };
-        }
+        __unroll_small!(const for i < N {
+            src[i] = unsafe { Self::load_unaligned(ptr.add(i * lanes)) };
+        });
 
         crate::backend::generic::polyfills::deinterleave_n::<Self, N>(src)
     }
@@ -986,9 +1031,10 @@ pub trait Register:
 
         let out = crate::backend::generic::polyfills::interleave_n::<Self, N>(values);
 
-        for (i, o) in out.iter().enumerate() {
-            unsafe { Self::store_unaligned(ptr.add(i * lanes), *o) };
-        }
+        // Literal-indexed for the same reason as `load_deinterleaved`'s loads.
+        __unroll_small!(const for i < N {
+            unsafe { Self::store_unaligned(ptr.add(i * lanes), out[i]) };
+        });
     }
 
     /// Load `M` interleaved AoS records of `C` components each and de-interleave
@@ -1001,8 +1047,8 @@ pub trait Register:
     /// the component COUNT rather than the count minus one. Both exist because
     /// stable Rust can compute neither `C = TAIL + 1` nor `TAIL = C - 1` as a
     /// const-generic argument, so each caller uses whichever its own const
-    /// generic already spells - see
-    /// [`deinterleave_arrays`](crate::backend::generic::polyfills::deinterleave_arrays).
+    /// generic already spells (see
+    /// [`deinterleave_arrays`](crate::backend::generic::polyfills::deinterleave_arrays)).
     ///
     /// This is the natural spelling for geometry: an AoS `[[f32; 3]]` of points
     /// is `M = 1, C = 3`, and a ray (origin + direction) is `M = 2, C = 3`.
@@ -1010,12 +1056,12 @@ pub trait Register:
     /// Two strategies, chosen at compile time. With structural loads
     /// ([`HAS_STRUCTURAL_MEMOPS`](Self::HAS_STRUCTURAL_MEMOPS)), each chunk of
     /// `LANES` records is loaded by [`load_deinterleaved`](Self::load_deinterleaved)
-    /// at radix `C` - an `LD2`/`LD3`/`LD4`, transposing in the load unit - and one
+    /// at radix `C` (an `LD2`/`LD3`/`LD4`, transposing in the load unit), and one
     /// radix-`M` register de-interleave per component re-sorts chunk order into
     /// stream order. (No dispatch ladder is needed here, unlike the grouped form:
     /// `C` IS the chunk radix, so it passes straight through as the const-generic
     /// argument.) Otherwise the whole `M * C`-stream problem goes to the flat
-    /// shuffle engine in one go, which measures tighter when the chunk loads would
+    /// shuffle engine in one go, which measured smaller when the chunk loads would
     /// be shuffles anyway.
     ///
     /// # Safety
@@ -1078,9 +1124,9 @@ pub trait Register:
     }
 
     /// Interleave `M` records of `C` components and store them as a contiguous
-    /// array-of-structures - the exact inverse of
+    /// array-of-structures. The exact inverse of
     /// [`load_deinterleaved_arrays`](Self::load_deinterleaved_arrays), with the
-    /// same two strategies replayed backwards.
+    /// same two strategies run in reverse.
     ///
     /// # Safety
     ///
@@ -1146,16 +1192,16 @@ pub trait Register:
     ///
     /// The `TAIL` spelling of
     /// [`load_deinterleaved_arrays`](Self::load_deinterleaved_arrays), which is
-    /// the real implementation - this only re-shapes `[[_; TAIL + 1]; M]` into
+    /// the real implementation. This only re-shapes `[[_; TAIL + 1]; M]` into
     /// `[StreamGroup<_, TAIL>; M]`. It exists because a composite type built as
     /// "a head plus `N` more" (`Dual<V, N>`: a primal and `N` derivatives) can
     /// spell `TAIL = N` but not `C = N + 1`, while a type built as "`N`
     /// components" (a geometric `Vector<V, N>`) is the reverse. Stable Rust can
     /// bridge neither direction: `arrays::<M, { TAIL + 1 }>` is a const-generic
     /// ARGUMENT computed from a generic parameter, which needs
-    /// `generic_const_exprs`. Hence the small `TAIL -> C` dispatch below - three
+    /// `generic_const_exprs`. Hence the small `TAIL -> C` dispatch below: four
     /// arms, naming the only component counts a structural load can serve
-    /// anyway, and no duplicated transpose logic.
+    /// anyway, with no duplicated transpose logic.
     ///
     /// # Safety
     ///
@@ -1187,38 +1233,36 @@ pub trait Register:
             }};
         }
 
-        if const { TAIL == 0 } {
-            reshape!(1);
-        } else if const { TAIL == 1 } {
-            reshape!(2);
-        } else if const { TAIL == 2 } {
-            reshape!(3);
-        } else if const { TAIL == 3 } {
-            reshape!(4);
-        } else {
-            // Beyond the structural widths the array form has nothing extra to
-            // offer, so take the flat engine directly and skip the re-shape.
-            let lanes = Self::lanes();
-            let empty = StreamGroup { head: Self::EMPTY, tail: [Self::EMPTY; TAIL] };
-            let mut buf = [empty; M];
+        crate::const_match! { TAIL;
+            0 => reshape!(1),
+            1 => reshape!(2),
+            2 => reshape!(3),
+            3 => reshape!(4),
+            _ => {
+                // Beyond the structural widths the array form has nothing extra to
+                // offer, so take the flat engine directly and skip the re-shape.
+                let lanes = Self::lanes();
+                let empty = StreamGroup { head: Self::EMPTY, tail: [Self::EMPTY; TAIL] };
+                let mut buf = [empty; M];
 
-            {
-                let flat = crate::backend::generic::polyfills::flat_groups_mut(&mut buf);
-                let mut i = 0;
-                while i < M * (TAIL + 1) {
-                    flat[i] = unsafe { Self::load_unaligned(ptr.add(i * lanes)) };
-                    i += 1;
+                {
+                    let flat = crate::backend::generic::polyfills::flat_groups_mut(&mut buf);
+                    let mut i = 0;
+                    while i < M * (TAIL + 1) {
+                        flat[i] = unsafe { Self::load_unaligned(ptr.add(i * lanes)) };
+                        i += 1;
+                    }
                 }
-            }
 
-            return crate::backend::generic::polyfills::deinterleave_grouped::<Self, M, TAIL>(buf);
+                return crate::backend::generic::polyfills::deinterleave_grouped::<Self, M, TAIL>(buf);
+            }
         }
 
         out
     }
 
     /// Interleave `M` [`StreamGroup`]s and store them as a contiguous
-    /// array-of-structures - the exact inverse of
+    /// array-of-structures. The exact inverse of
     /// [`load_deinterleaved_grouped`](Self::load_deinterleaved_grouped), and the
     /// same thin re-shape over
     /// [`store_interleaved_arrays`](Self::store_interleaved_arrays).
@@ -1252,46 +1296,35 @@ pub trait Register:
             }};
         }
 
-        if const { TAIL == 0 } {
-            reshape!(1);
-        } else if const { TAIL == 1 } {
-            reshape!(2);
-        } else if const { TAIL == 2 } {
-            reshape!(3);
-        } else if const { TAIL == 3 } {
-            reshape!(4);
-        } else {
-            let lanes = Self::lanes();
-            let out = crate::backend::generic::polyfills::interleave_grouped::<Self, M, TAIL>(values);
-            let flat = crate::backend::generic::polyfills::flat_groups(&out);
+        crate::const_match! { TAIL;
+            0 => reshape!(1),
+            1 => reshape!(2),
+            2 => reshape!(3),
+            3 => reshape!(4),
+            _ => {
+                let lanes = Self::lanes();
+                let out = crate::backend::generic::polyfills::interleave_grouped::<Self, M, TAIL>(values);
+                let flat = crate::backend::generic::polyfills::flat_groups(&out);
 
-            let mut i = 0;
-            while i < M * (TAIL + 1) {
-                unsafe { Self::store_unaligned(ptr.add(i * lanes), flat[i]) };
-                i += 1;
+                let mut i = 0;
+                while i < M * (TAIL + 1) {
+                    unsafe { Self::store_unaligned(ptr.add(i * lanes), flat[i]) };
+                    i += 1;
+                }
             }
         }
     }
 
     /// # Safety
     ///
-    /// Every lane of `indices` must be a valid index into `values` (i.e. `< values.len()`).
-    /// The default implementation bounds-checks and panics on an out-of-range index, but
-    /// hardware-gather overrides (e.g. `_mm256_permutevar8x32_ps`, `vpgatherdd`) do not -
-    /// passing an out-of-range index there is undefined behavior.
+    /// Every lane of `indices` must be a valid index into `values` (i.e. `< values.len()`),
+    /// and `values.len()` must not exceed `i32::MAX`: lookup is for small tables, and the
+    /// hardware overrides read indices as signed 32-bit offsets. The default implementation
+    /// bounds-checks and panics on an out-of-range index, but hardware-gather overrides
+    /// (e.g. `_mm256_permutevar8x32_ps`, `vpgatherdd`) do not. Violating either is undefined
+    /// behavior.
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
-        let indices = <Self::Unsigned as Register>::as_slice(&indices);
-
-        let mut res = Self::EMPTY;
-        let resa = Self::as_mut_slice(&mut res);
-
-        for i in 0..Self::lanes() {
-            let idx: usize = indices[i].try_into().unwrap_or_else(#[cold] |_| panic!("Invalid index given for lookup"));
-
-            resa[i] = values[idx];
-        }
-
-        res
+        crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
     }
 
     /// Borrow the register's storage as a slice of elements.
@@ -1442,14 +1475,16 @@ pub trait Register:
 
     /// Left-pack (a.k.a. `compress`): gather the lanes where `mask` is set into
     /// the low lanes, preserving their relative order. The unselected lanes are
-    /// *kept* (not zeroed) and packed into the high lanes, also in order - i.e. a
+    /// _kept_ (not zeroed) and packed into the high lanes, also in order, i.e. a
     /// stable partition of the register by `mask`.
     ///
     /// The number of low lanes that came from `mask` equals its population
     /// count. For `value = [a, b, c, d]` and `mask = [T, F, T, F]` the result is
     /// `[a, c, b, d]` (selected `a, c` first, then unselected `b, d`).
     ///
-    /// This maps to AVX-512 `vpcompress*` (merge form). The default is a portable
+    /// No single AVX-512 instruction does this (`vpcompress*` fills the tail with zeros
+    /// or `src`), so the AVX-512 backend pairs a zero-masking `vpcompress*` with a
+    /// masked `vpexpand*` that places the unselected lanes. The default is a portable
     /// scalar stable partition that every register inherits; concrete backend
     /// registers override it with the table / wide / merge polyfills where those
     /// are a win. For the zero-filled tail variant matching AVX-512 zero-masking,
@@ -1465,8 +1500,8 @@ pub trait Register:
     /// For `value = [a, b, c, d]` and `mask = [T, F, T, F]` the result is
     /// `[a, c, 0, 0]`.
     ///
-    /// The default is a single scalar pass - selected lanes to the front, the
-    /// rest left zero - skipping the unselected-lane bookkeeping that
+    /// The default is a single scalar pass (selected lanes to the front, the
+    /// rest left zero), skipping the unselected-lane bookkeeping that
     /// [`compress`](Self::compress) needs. Concrete backend registers override
     /// it (the macros do so alongside `compress`) for the table / wide paths.
     fn compress_z(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
@@ -1504,7 +1539,7 @@ pub trait Register:
 
     /// Inverse left-pack (`expand`): scatter the packed low lanes of `value`
     /// back out to the lanes where `mask` is set, preserving order. Defined as
-    /// the **exact inverse permutation** of [`compress`](Self::compress) - the
+    /// the **exact inverse permutation** of [`compress`](Self::compress). The
     /// unselected lanes read the tail, so for every input
     /// `expand(compress(v, m), m) == v` and `compress(expand(v, m), m) == v`.
     ///
@@ -1512,7 +1547,7 @@ pub trait Register:
     /// `[a, b, c, d]` (lane 0 reads packed `a`, lane 2 reads packed `c`, the
     /// unselected lanes 1/3 read the tail `b, d`).
     ///
-    /// This is the return trip of stream compaction - compact the active lanes,
+    /// This is the return trip of stream compaction: compact the active lanes,
     /// operate, expand the results back to their home lanes. AVX-512
     /// `vpexpand*` defines only the selected lanes (see
     /// [`expand_z`](Self::expand_z) / [`expand_m`](Self::expand_m)); the
@@ -1673,9 +1708,9 @@ pub trait Register:
     /// register reinterpreted as `LANES / GROUP` elements of `GROUP *` the width.
     ///
     /// `GROUP == 1` is exactly [`interleave`](InterleaveRegister::interleave);
-    /// `GROUP == 2` is the pair (complex) interleave -
-    /// `lo == [a.G0, b.G0, a.G1, b.G1, ...]` over the low half of the groups, `hi`
-    /// over the high half - the natural primitive for interleaved-complex SIMD
+    /// `GROUP == 2` is the pair (complex) interleave, with
+    /// `lo == [a.G0, b.G0, a.G1, b.G1, ...]` over the low half of the groups and `hi`
+    /// over the high half. This is the natural primitive for interleaved-complex SIMD
     /// (FFT transposes, complex gather/scatter). `GROUP` must divide `LANES`.
     ///
     /// The default forwards `GROUP == 1` to the required
@@ -1688,7 +1723,7 @@ pub trait Register:
         crate::backend::generic::polyfills::interleave_by_default::<Self, GROUP>(a, b)
     }
 
-    /// The inverse of [`interleave_by`](Self::interleave_by) - group-granularity
+    /// The inverse of [`interleave_by`](Self::interleave_by): group-granularity
     /// de-interleave. `GROUP == 1` forwards to
     /// [`deinterleave`](InterleaveRegister::deinterleave).
     fn deinterleave_by<const GROUP: usize>(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
@@ -1767,7 +1802,7 @@ pub trait Register:
             // Reinterpret the row's leading `LANES` bytes in place rather than
             // staging a copy: the copy is a stack round trip LLVM does NOT
             // elide, and it costs the widening load its table-row memory operand
-            // (measured 27 vs 11 instructions on a `f32x8` compress).
+            // (more than doubling the code of an `f32x8` compress).
             //
             // SAFETY: `GenericArray<u8, N>` is exactly `N` bytes at align 1, so
             // for `LANES <= 8` the row's prefix is a valid instance, and
@@ -1873,9 +1908,9 @@ pub trait Register:
     /// `permutev`s plus a `blendv` with only variable permutes, and a scalar memory
     /// round-trip where [`HAS_PERMUTEV`](Self::HAS_PERMUTEV) is false.
     ///
-    /// Algorithms built out of an `align` ladder - the prefix-scan family in
-    /// `backend::generic::polyfills::scan` - gate on this, since a ladder of spilled
-    /// aligns loses to a scalar loop outright.
+    /// Algorithms built out of an `align` ladder (the prefix-scan family in
+    /// `backend::generic::polyfills::scan`) gate on this, since a ladder of spilled
+    /// aligns is slower than a scalar loop.
     ///
     /// Set by the `impl_*_align*!` macros alongside the `align` body they emit, so
     /// the flag cannot drift from the implementation.
@@ -1888,7 +1923,7 @@ pub trait Register:
     /// `a` into the head of `b`.
     ///
     /// The cross-register sliding window used for multi-byte delimiter /
-    /// substring scanning across a load boundary - the cross-register companion
+    /// substring scanning across a load boundary, and the cross-register companion
     /// to the single-register [`bshli`](BitshiftRegister::bshli)/[`bshri`](BitshiftRegister::bshri).
     /// The default routes through [`swizzle_const`](Self::swizzle_const) with a
     /// compile-time `AlignIndices` pattern (in `crate::swizzle`), so it
@@ -2103,6 +2138,34 @@ pub(crate) fn index_register<R: Register + ?Sized>(idxs: &GenericArray<u32, R::L
     R::Unsigned::new(out)
 }
 
+/// The generic [`pairwise_sum`](NumericRegister::pairwise_sum): route the pairs
+/// of `[lo, hi]` lane by lane into an evens/odds register pair and add those.
+/// `R::add` wraps, where scalar `+` on `Element` panics on integer overflow in
+/// debug builds. An odd lane count pairs `lo`'s last lane with `hi`'s first.
+/// LLVM usually turns the lane routing into shuffles.
+#[inline(always)]
+pub(crate) fn pairwise_sum_lanes<R: NumericRegister>(lo: Storage<R>, hi: Storage<R>) -> Storage<R> {
+    let lanes = const { <R::Lanes as Unsigned>::USIZE };
+
+    let lo = R::as_slice(&lo);
+    let hi = R::as_slice(&hi);
+    let mut evens = R::EMPTY;
+    let mut odds = R::EMPTY;
+    {
+        let e = R::as_mut_slice(&mut evens);
+        let o = R::as_mut_slice(&mut odds);
+        let mut i = 0;
+        while i < lanes {
+            let (a, b) = (2 * i, 2 * i + 1);
+            e[i] = if a < lanes { lo[a] } else { hi[a - lanes] };
+            o[i] = if b < lanes { lo[b] } else { hi[b - lanes] };
+            i += 1;
+        }
+    }
+
+    R::add(evens, odds)
+}
+
 pub trait SwizzleIndices<N: ArrayLength> {
     const INDICES: GenericArray<u32, N>;
 }
@@ -2122,6 +2185,14 @@ impl<HALF: CoreRegister, WIDE: CoreRegister> SplitRegister<WIDE> for HALF where 
 /// Zero-extend a narrower register into a wider register.
 pub trait ExtendRegister<FROM: CoreRegister>: CoreRegister {
     fn extend(value: Storage<FROM>) -> Storage<Self>;
+
+    /// Like [`extend`](Self::extend), but lanes at and above `FROM::Lanes` hold
+    /// unspecified (initialized, arbitrary) values. Free on reduced registers,
+    /// where it is a reinterpret. The default zero-extends.
+    #[inline(always)]
+    fn extend_unspecified(value: Storage<FROM>) -> Storage<Self> {
+        Self::extend(value)
+    }
 
     /// Narrow a wider register into a narrower register, discarding the upper bits.
     fn narrow(value: Storage<Self>) -> Storage<FROM>;
@@ -2149,15 +2220,17 @@ where
 // {
 // }
 
-pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: Register {
+/// Gather/scatter through a register of per-lane element offsets.
+///
+/// Unsigned index registers are element indices (zero-extended), and signed ones
+/// are element offsets from the pointer (sign-extended, may be negative).
+pub trait IndexableRegister<IDX: IntegerRegister<Lanes = Self::Lanes>>: Register {
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and pointing to memory locations that
-    /// can be safely read from based on the register's requirements.
+    /// The pointer must be valid and aligned, and for every lane
+    /// `ptr.offset(index)` must be readable within `ptr`'s allocation.
     #[inline(always)]
     unsafe fn gather(ptr: *const Self::Element, indices: Storage<IDX>) -> Storage<Self> {
-        // let scale = size_of::<Self::Element>();
-
         unsafe {
             let mut result = Self::EMPTY;
 
@@ -2165,7 +2238,7 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
             let indices = IDX::as_slice(&indices);
 
             for i in 0..Self::lanes() {
-                res[i] = ptr.add(indices[i].try_into().unwrap_unchecked()).read();
+                res[i] = ptr.offset(indices[i].to_offset()).read();
             }
 
             result
@@ -2174,8 +2247,8 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
 
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and pointing to memory locations that
-    /// can be safely read from based on the register's requirements.
+    /// As [`gather`](Self::gather), for the lanes where `mask` is set. Masked-off
+    /// lanes are not accessed.
     #[inline(always)]
     unsafe fn gather_m(
         src: Storage<Self>,
@@ -2183,8 +2256,6 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
         ptr: *const Self::Element,
         indices: Storage<IDX>,
     ) -> Storage<Self> {
-        // let scale = size_of::<Self::Element>();
-
         unsafe {
             let mut result = src;
 
@@ -2196,7 +2267,7 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
                     continue;
                 }
 
-                res[i] = ptr.add(indices[i].try_into().unwrap_unchecked()).read();
+                res[i] = ptr.offset(indices[i].to_offset()).read();
             }
 
             result
@@ -2205,8 +2276,7 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
 
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and pointing to memory locations that
-    /// can be safely read from based on the register's requirements.
+    /// As [`gather_m`](Self::gather_m).
     #[inline(always)]
     unsafe fn gather_z(mask: Storage<Self::Mask>, ptr: *const Self::Element, indices: Storage<IDX>) -> Storage<Self> {
         unsafe { Self::gather_m(Self::EMPTY, mask, ptr, indices) }
@@ -2214,8 +2284,8 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
 
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and pointing to memory locations that
-    /// can be safely written to based on the register's requirements.
+    /// The pointer must be valid and aligned, and for every lane
+    /// `ptr.offset(index)` must be writable within `ptr`'s allocation.
     #[inline(always)]
     unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<IDX>) {
         unsafe {
@@ -2223,15 +2293,15 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
             let indices = IDX::as_slice(&indices);
 
             for i in 0..Self::lanes() {
-                ptr.add(indices[i].try_into().unwrap_unchecked()).write(value[i]);
+                ptr.offset(indices[i].to_offset()).write(value[i]);
             }
         }
     }
 
     /// # SAFETY
     ///
-    /// The pointer must be valid, aligned, and pointing to memory locations that
-    /// can be safely written to based on the register's requirements.
+    /// As [`scatter`](Self::scatter), for the lanes where `mask` is set;
+    /// masked-off lanes are not written.
     #[inline(always)]
     unsafe fn scatter_m(
         value: Storage<Self>,
@@ -2248,7 +2318,7 @@ pub trait IndexableRegister<IDX: UnsignedIntegerRegister<Lanes = Self::Lanes>>: 
                     continue;
                 }
 
-                ptr.add(indices[i].try_into().unwrap_unchecked()).write(value[i]);
+                ptr.offset(indices[i].to_offset()).write(value[i]);
             }
         }
     }
@@ -2316,11 +2386,12 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
 
         let inv_shift = lane_width as u16 - shift;
 
+        // Carries between lanes must zero-fill, so right shifts are logical even on signed lanes.
         let shift: Self::Element = Element::from_u16(shift);
-        let inv_shift: Self::Element = Element::from_u16(inv_shift);
+        let inv_shift: <Self::Element as Element>::Unsigned = Element::from_u16(inv_shift);
 
         for i in (skip + 1..lanes).rev() {
-            arr[i] = (arr[i - skip] << shift) | (arr[i - skip - 1] >> inv_shift);
+            arr[i] = (arr[i - skip] << shift) | arr[i - skip - 1].logical_shr(inv_shift);
         }
 
         arr[skip] = arr[0] << shift;
@@ -2362,14 +2433,15 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
 
         let inv_shift = lane_width as u16 - shift;
 
-        let shift: Self::Element = Element::from_u16(shift);
+        // Right shifts are logical even on signed lanes: the register is one unsigned integer.
+        let shift: <Self::Element as Element>::Unsigned = Element::from_u16(shift);
         let inv_shift: Self::Element = Element::from_u16(inv_shift);
 
         for i in 0..(lanes - skip - 1) {
-            arr[i] = (arr[i + skip] >> shift) | (arr[i + skip + 1] << inv_shift);
+            arr[i] = arr[i + skip].logical_shr(shift) | (arr[i + skip + 1] << inv_shift);
         }
 
-        arr[lanes - skip - 1] = arr[lanes - 1] >> shift;
+        arr[lanes - skip - 1] = arr[lanes - 1].logical_shr(shift);
 
         if skip > 0 {
             for i in (lanes - skip)..lanes {
@@ -2387,16 +2459,16 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
     // ## Out-of-range shift counts
     //
     // A lane whose count is `>= the element bit width` produces an
-    // **unspecified value**. Not undefined behaviour (it is always some
+    // **unspecified value**. This is not undefined behaviour (it is always some
     // value, never a fault or a memory-safety problem), but which value
     // depends on the backend, and nothing here promises to make them agree.
     //
     // That is deliberate. Pinning a single answer would mean masking or
     // clamping the count on every variable shift, including the native ones
-    // that already do something sensible on their own, so the cost would land
-    // permanently on the fastest paths in order to tidy up input that callers
-    // are not supposed to supply. Each backend therefore does whatever its
-    // hardware does for free: x86 flushes to zero (sign fill for `srav`), NEON
+    // that already produce a reasonable result, which would add a permanent cost
+    // to the fastest paths to handle input that callers are not supposed to
+    // supply. Each backend therefore does whatever its hardware does with no
+    // extra instructions: x86 flushes to zero (sign fill for `srav`), NEON
     // reads the low 8 bits of the count as a signed value, and the emulated
     // paths generally wrap the count.
     //
@@ -2409,10 +2481,10 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
         // is `srav`, not `shrv`. (Backends with a hardware variable shift override this.)
         //
         // `logical_shr` is a plain `>>`, which PANICS under overflow checks for
-        // an out-of-range count, a debug-only fault on a lane value that a
-        // release build shifts happily. The count is masked first so the result
-        // is merely unspecified, which is all this promises, rather than a
-        // crash that only shows up in one profile.
+        // an out-of-range count. That is a debug-only fault on a lane value that
+        // a release build shifts without error. The count is masked first so the
+        // result is merely unspecified, which is all this promises, rather than
+        // a crash that only shows up in one profile.
         let mask: <Self::Element as Element>::Unsigned =
             Element::from_u16((core::mem::size_of::<Self::Element>() * 8 - 1) as u16);
 
@@ -2447,7 +2519,7 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
     /// [`u32::rotate_left`] (and hence the scalar backend, which *is*
     /// `rotate_left`). Without the mask, `width - shift` underflows for
     /// `shift >= width` and every vector backend returns zeros where the
-    /// scalar oracle returns a rotation - a silent cross-backend divergence.
+    /// scalar oracle returns a rotation, a silent cross-backend divergence.
     /// `shift == 0` is unaffected: `shr(value, width)` is a defined zero on
     /// every backend, and `value | 0 == value`.
     #[conditional] fn rol(value: Storage<Self>, shift: u32) -> Storage<Self> {
@@ -2475,10 +2547,15 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
         Self::ror(value, IMM8 as u32)
     }
 
+    /// Rotate each lane left by its own count, reduced modulo the element bit
+    /// width (see [`Self::rol`]).
     #[masked]
     fn rolv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
         let width = (size_of::<Self::Element>() * 8) as u16;
         let width_vec = Self::Unsigned::splat(Element::from_u16(width));
+        // `width - s` is then in 1..=width, and a shift by `width` gives either
+        // 0 or `value` depending on the backend; OR-ing either in is harmless.
+        let shifts = Self::Unsigned::bitand(shifts, Self::Unsigned::splat(Element::from_u16(width - 1)));
 
         Self::bitor(
             Self::shlv(value, shifts),
@@ -2492,10 +2569,13 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
         Self::rolv(value, <Self::Unsigned as CoreRegister>::zz(mask, shifts))
     }
 
+    /// Rotate each lane right by its own count, reduced modulo the element bit
+    /// width (see [`Self::rol`]).
     #[masked]
     fn rorv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
         let width = (size_of::<Self::Element>() * 8) as u16;
         let width_vec = Self::Unsigned::splat(Element::from_u16(width));
+        let shifts = Self::Unsigned::bitand(shifts, Self::Unsigned::splat(Element::from_u16(width - 1)));
 
         Self::bitor(
             Self::shrv(value, shifts),
@@ -2557,15 +2637,15 @@ pub trait BitshiftRegister: Register<Element: IntegerElement> {
 /// # Implementing
 ///
 /// `cast_from` and `saturating_cast_from` **default to each other**, so a
-/// backend provides whichever ones it has a distinct lowering for and gets the
-/// rest for free. A pair whose hardware conversion is already `as`-exact
+/// backend provides whichever ones it has a distinct lowering for, and the
+/// other defaults to it. A pair whose hardware conversion is already `as`-exact
 /// (AArch64 `FCVTZS`, wasm `trunc_sat`, anything in the scalar backend) needs
-/// only one of them. A pair where they genuinely differ, which on x86 is every
+/// only one of them. A pair where they differ, which on x86 is every
 /// float -> int conversion, provides both.
 ///
 /// **Overriding neither is infinite mutual recursion.** It is not a compile
 /// error, so it shows up as a hang or a stack overflow. The differential cast
-/// suites are what catch it.
+/// suites catch it.
 pub trait CastRegister<FROM: CoreRegister>: CoreRegister {
     /// Cast a register from another register type.
     ///
@@ -2704,36 +2784,44 @@ pub trait NumericRegister:
     #[conditional] fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self>;
     #[conditional] fn max(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self>;
 
-    fn arg_minmax(value: Storage<Self>) -> (usize, usize) {
-        let (min_val, max_val) = Self::min_max_element(value);
+    /// Index of the first lane equal to `x`, or `None` if no lane is. A NaN
+    /// `x` finds the first NaN lane, so the index of a NaN
+    /// [`min_element`](Self::min_element) is still a lane holding it. That
+    /// fallback sits behind a predicted-not-taken branch and compiles out for
+    /// element types without NaN.
+    fn index_of(value: Storage<Self>, x: Self::Element) -> Option<usize> {
+        let hit = Self::eq(Self::splat(x), value);
 
-        let min = Self::splat(min_val);
-        let max = Self::splat(max_val);
-
-        let min = Self::eq(min, value);
-        let max = Self::eq(max, value);
-
-        let min = match <Self::Mask as MaskRegister>::native_bitmask(min) {
-            Some(mask) => mask.trailing_zeros() as usize,
+        match <Self::Mask as MaskRegister>::native_bitmask(hit) {
+            Some(bits) => {
+                if bits != 0 {
+                    return Some(bits.trailing_zeros() as usize);
+                }
+                #[allow(clippy::eq_op, reason = "x != x is the NaN test")]
+                if <Self::Element as Element>::HAS_UNORDERED && x != x {
+                    // `ilog2` of the isolated lowest bit rather than a second
+                    // `trailing_zeros`: LLVM would share one `tzcnt` between
+                    // both paths and pay zero-extends for it on the hot path.
+                    let nan = <Self::Mask as MaskRegister>::native_bitmask(Self::ne(value, value)).unwrap_or(0);
+                    core::num::NonZeroU64::new(nan & nan.wrapping_neg()).map(|low| low.ilog2() as usize)
+                } else {
+                    None
+                }
+            }
 
             #[cfg(feature = "bitvec")]
-            None => <Self::Mask as MaskRegister>::bitmask(min).trailing_zeros(),
+            None => match <Self::Mask as MaskRegister>::bitmask(hit).first_one() {
+                Some(i) => Some(i),
+                #[allow(clippy::eq_op, reason = "x != x is the NaN test")]
+                None if <Self::Element as Element>::HAS_UNORDERED && x != x => {
+                    <Self::Mask as MaskRegister>::bitmask(Self::ne(value, value)).first_one()
+                }
+                None => None,
+            },
 
             #[cfg(not(feature = "bitvec"))]
             None => unreachable!(),
-        };
-
-        let max = match <Self::Mask as MaskRegister>::native_bitmask(max) {
-            Some(mask) => mask.trailing_zeros() as usize,
-
-            #[cfg(feature = "bitvec")]
-            None => <Self::Mask as MaskRegister>::bitmask(max).trailing_zeros(),
-
-            #[cfg(not(feature = "bitvec"))]
-            None => unreachable!(),
-        };
-
-        (min, max)
+        }
     }
 
     /// Sort the lanes of this register in `O` order.
@@ -2741,43 +2829,43 @@ pub trait NumericRegister:
     /// Backed by a sorting network at every lane count up to 16. A register
     /// whose width has a hand-tuned in-lane network gets it via
     /// `sort_via_network!`; everything else gets the default
-    /// [`sort_lanes`](crate::backend::generic::polyfills::sort::sort_lanes) -
-    /// the one-chunk degenerate case of the array sort's widening merge, which
-    /// is depth-minimal and needs no lane-count type equality, so it can serve
-    /// as a default where `sort_8` and friends cannot.
+    /// [`sort_lanes`](crate::backend::generic::polyfills::sort::sort_lanes),
+    /// the one-chunk degenerate case of the array sort's widening merge. It is
+    /// depth-minimal and needs no lane-count type equality, so it can serve as
+    /// a default where `sort_8` and friends cannot.
     ///
     /// Past 16 lanes it is still a scalar compare-and-swap walk over the element
     /// slice, which is branchless and data-independent but quadratic and spills
     /// to memory.
     ///
-    /// The direction is free on the network path: a layer emits the same
-    /// permute + min + max + blend either way, with only the blend operands
+    /// Both directions cost the same on the network path: a layer emits the
+    /// same permute + min + max + blend either way, with only the blend operands
     /// swapped. See [`crate::sort`] for the measurements and for why this is
     /// generic over a marker type rather than parameterized on the register.
     fn sort_by<O: crate::sort::SortOrder>(value: Storage<Self>) -> Storage<Self> {
         crate::backend::generic::polyfills::sort::sort_lanes::<Self, O>(value)
     }
 
-    /// Sort the lanes of a **bitonic** register in `O` order - one that rises
-    /// then falls, or a rotation of one.
+    /// Sort the lanes of a **bitonic** register (one that rises then falls, or
+    /// a rotation of one) in `O` order.
     ///
     /// `log2(LANES)` compare-exchange layers instead of a full sort, which is
     /// what a caller merging two already-sorted registers needs: reverse one,
-    /// compare across the pair, then clean each side. That decomposition is how
-    /// a multi-register sort gets its cross-register stages for free (whole
-    /// register `min`/`max`, no shuffles) and confines shuffles to the cleanup.
+    /// compare across the pair, then clean each side. With that decomposition, a
+    /// multi-register sort's cross-register stages are only whole-register
+    /// `min`/`max` with no shuffles, and shuffles are confined to the cleanup.
     ///
     /// Note that "bitonic" is order-independent: two *descending* runs with the
     /// second reversed form a valley rather than a mountain, which is equally
     /// bitonic and equally cleanable. A merge therefore needs no direction
     /// handling of its own beyond passing `O` down.
     ///
-    /// **Garbage in, garbage out**: on non-bitonic input the result is a
-    /// permutation of the lanes but is not sorted. Use
-    /// [`sort_by`](Self::sort_by) when the input is arbitrary. Past 16 lanes the
-    /// default body *is* a full sort, so it happens to be correct for any input
-    /// there, but that is an accident of the fallback - neither the default at
-    /// 16 lanes and below nor an overriding backend's is.
+    /// **Non-bitonic input is not sorted**: the result is a permutation of the
+    /// lanes but is not in order. Use [`sort_by`](Self::sort_by) when the input
+    /// is arbitrary. Past 16 lanes the default body _is_ a full sort, so it
+    /// happens to be correct for any input there. That is a property of the
+    /// fallback only. Neither the default at 16 lanes and below nor an
+    /// overriding backend's version sorts arbitrary input.
     fn bitonic_clean_by<O: crate::sort::SortOrder>(value: Storage<Self>) -> Storage<Self> {
         crate::backend::generic::polyfills::sort::bitonic_clean_lanes::<Self, O>(value)
     }
@@ -2848,28 +2936,7 @@ pub trait NumericRegister:
     }
 
     fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
-        let half = const { <Self::Lanes as Unsigned>::USIZE / 2 };
-
-        let lo = Self::as_slice(&lo);
-        let hi = Self::as_slice(&hi);
-
-        // Route the pairs into an evens/odds register pair and add THOSE:
-        // `Self::add` wraps, while scalar `+` on `Element` panics on integer
-        // overflow in debug builds.
-        let mut evens = Self::EMPTY;
-        let mut odds = Self::EMPTY;
-        {
-            let e = Self::as_mut_slice(&mut evens);
-            let o = Self::as_mut_slice(&mut odds);
-            for i in 0..half {
-                e[i] = lo[2 * i];
-                o[i] = lo[2 * i + 1];
-                e[i + half] = hi[2 * i];
-                o[i + half] = hi[2 * i + 1];
-            }
-        }
-
-        Self::add(evens, odds)
+        pairwise_sum_lanes::<Self>(lo, hi)
     }
 
     fn relaxed_pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
@@ -2916,18 +2983,40 @@ pub trait SignedRegister: NumericRegister<Element: num_traits::Signed> {
     const NEG_ONE: Storage<Self>;
     const MIN_POSITIVE: Storage<Self>;
 
+    /// Lanes with the sign bit set. For floats that is the IEEE `signbit`: `-0`
+    /// counts, and a NaN goes by its sign bit (hardware-generated NaNs are
+    /// negative on x86 and positive on ARM/wasm). For integers it is `< 0`.
+    ///
+    /// The vector-level [`is_negative`](crate::vector::SignedVector::is_negative)
+    /// additionally excludes NaN under `strict_ieee754`. This layer stays the raw
+    /// sign bit, which e.g. `copysign` needs even for NaN.
+    ///
+    /// The float default reads the sign bit with float ops only (`(x & -0) | 1` is
+    /// `+-1` with `x`'s sign, then `< 0`). Backends override it with one
+    /// instruction. Integers keep the compare.
     fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::lt(value, Self::ZERO)
+        if const { <Self::Element as Element>::IS_FLOAT } {
+            let neg_zero = Self::neg(Self::ZERO);
+            Self::lt(Self::bitor(Self::bitand(value, neg_zero), Self::ONE), Self::ZERO)
+        } else {
+            Self::lt(value, Self::ZERO)
+        }
     }
 
+    /// The complement of [`is_negative`](Self::is_negative): for floats, the sign
+    /// bit is clear (`+0` counts, and a NaN by its sign bit). Integers `>= 0`.
     fn is_positive(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::ge(value, Self::ZERO)
+        if const { <Self::Element as Element>::IS_FLOAT } {
+            <Self::Mask as BitwiseRegister>::not(Self::is_negative(value))
+        } else {
+            Self::ge(value, Self::ZERO)
+        }
     }
 
     /// On platforms where blendv only checks the MSB, this can be optimized to avoid comparisons.
     fn select_negative(value: Storage<Self>, on_neg: Storage<Self>, on_pos: Storage<Self>) -> Storage<Self> {
         // no matter the element type, float or integer, MSB is the sign bit
-        Self::blendv(Self::msb_to_mask(value), on_pos, on_neg)
+        Self::blendv_msb(value, on_pos, on_neg)
     }
 }
 
@@ -2944,7 +3033,7 @@ pub trait IntegerRegister: NumericRegister<Element: IntegerElement> + BitshiftRe
     /// plain scatter would silently drop duplicate writes.
     ///
     /// The default is the portable rotate ladder in
-    /// [`polyfills::conflict`](crate::backend::generic::polyfills::conflict) -
+    /// [`polyfills::conflict`](crate::backend::generic::polyfills::conflict),
     /// `LANES - 1` steps of ~4 vector ops. A backend with real conflict
     /// detection (AVX-512CD, behind `avx512-tier1`) should override it with
     /// `vpconflict` + `vpopcnt`, two instructions at any width.
@@ -2954,6 +3043,17 @@ pub trait IntegerRegister: NumericRegister<Element: IntegerElement> + BitshiftRe
 
     #[conditional] fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self>;
     #[conditional] fn mullo(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self>;
+
+    /// Lane-preserving widening multiply: each lane's low half, zero- or sign-extended per
+    /// signedness, times `rhs`'s, at full lane width. On `u64` lanes that is
+    /// `(a as u32 as u64) * (b as u32 as u64)`, x86 `pmuludq`; 8-bit lanes multiply their low
+    /// nibbles. The high halves are ignored, not required to be zero. Exact.
+    ///
+    /// The default is correct everywhere but uses the full-width `mul`, and backends override it
+    /// with their widening multiply.
+    #[conditional] fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        mul_low_halves_default::<Self>(lhs, rhs)
+    }
 
     #[conditional] fn saturating_add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self>;
     #[conditional] fn saturating_sub(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self>;
@@ -2991,8 +3091,10 @@ pub trait IntegerRegister: NumericRegister<Element: IntegerElement> + BitshiftRe
 }
 
 #[thermite_macros::register_trait]
+// `BitCastRegister<Self::Signed>` restates the `Register::Unsigned` item bound,
+// which the solver does not carry over once `Self::Unsigned` normalizes to `Self`.
 pub trait UnsignedIntegerRegister:
-    IntegerRegister<Unsigned = Self, Element: crate::element::UnsignedIntegerElement>
+    IntegerRegister<Unsigned = Self, Element: crate::element::UnsignedIntegerElement> + BitCastRegister<Self::Signed>
 {
     /// Returns `floor(log2(x)) + 1`
     #[conditional]
@@ -3000,7 +3102,8 @@ pub trait UnsignedIntegerRegister:
         Self::count_ones(Self::next_power_of_two_m1(value))
     }
 
-    /// Next power of two minus 1
+    /// Every bit at or below the highest set bit: the smallest power of two
+    /// strictly greater than `x`, minus 1 (so `4 -> 7`, not `3`). `0 -> 0`.
     #[conditional]
     fn next_power_of_two_m1(mut value: Storage<Self>) -> Storage<Self> {
         let width = (size_of::<Self::Element>() * 8) as u32;
@@ -3029,14 +3132,14 @@ pub trait UnsignedIntegerRegister:
     ///
     /// Uses the branchless `(value - lo) <= (hi - lo)` trick with *wrapping*
     /// subtraction: when `value < lo` the subtraction wraps to a large value
-    /// that fails the `<=` test. The win over the naive `value >= lo & value
-    /// <= hi` is a single unsigned compare instead of two (plus an `and`) -
+    /// that fails the `<=` test. Compared to the naive `value >= lo & value
+    /// <= hi`, this is a single unsigned compare instead of two (plus an `and`),
     /// which matters on ISAs that lack a native unsigned compare. It is two
-    /// subtracts and one compare in general; when `lo`/`hi` are constants
-    /// `hi - lo` folds away, leaving one subtract and one compare - the usual
-    /// byte-classification case (digit/alpha/whitespace ranges).
+    /// subtracts and one compare in general. When `lo`/`hi` are constants,
+    /// `hi - lo` folds away, leaving one subtract and one compare. That is the
+    /// usual byte-classification case (digit/alpha/whitespace ranges).
     ///
-    /// (Note: this needs wrapping, not saturating, sub - with saturating sub
+    /// (Note: this needs wrapping, not saturating, sub. With saturating sub,
     /// `value < lo` would give `0 <= hi - lo` and wrongly test true.)
     fn in_range(value: Storage<Self>, lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self::Mask> {
         Self::le(Self::sub(value, lo), Self::sub(hi, lo))
@@ -3092,6 +3195,49 @@ pub trait UnsignedIntegerRegister:
         Self::bitor(Self::saturating_sub(a, b), Self::saturating_sub(b, a))
     }
 
+    /// Per-lane `lhs + rhs + carry` with carry-in and carry-out, both `0` or `1`
+    /// per lane. Returns `(sum, carry_out)`. A `carry` lane outside `{0, 1}` gives
+    /// unspecified results.
+    ///
+    /// The building block of multi-limb addition. The default needs no compare:
+    /// the carry out of the top bit is the majority of the operands' top bits and
+    /// the carry into it, `maj(a, b, a ^ b ^ s) = (a & b) | ((a | b) & !s)`
+    /// (Hacker's Delight 2-13), shifted down to bit 0. That is one native
+    /// `ternlog` where available, four bitwise ops otherwise.
+    fn carrying_add(lhs: Storage<Self>, rhs: Storage<Self>, carry: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let sum = Self::add(Self::add(lhs, rhs), carry);
+
+        let top = if const { Self::HAS_NATIVE_TERNLOG } {
+            Self::ternlog::<{ crate::ternlog_imm!(A & B | (A | B) & !C) }>(lhs, rhs, sum)
+        } else {
+            Self::bitor(Self::bitand(lhs, rhs), Self::bitandnot(Self::bitor(lhs, rhs), sum))
+        };
+
+        (sum, top_bit_to_lsb::<Self>(top))
+    }
+
+    /// Per-lane `lhs - rhs - borrow` with borrow-in and borrow-out, both `0` or
+    /// `1` per lane. Returns `(difference, borrow_out)`. A `borrow` lane outside
+    /// `{0, 1}` gives unspecified results.
+    ///
+    /// The subtraction counterpart of [`carrying_add`](Self::carrying_add): the
+    /// borrow out of the top bit is `(!a & b) | ((!a | b) & d)`, shifted down.
+    fn borrowing_sub(lhs: Storage<Self>, rhs: Storage<Self>, borrow: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let diff = Self::sub(Self::sub(lhs, rhs), borrow);
+
+        let top = if const { Self::HAS_NATIVE_TERNLOG } {
+            Self::ternlog::<{ crate::ternlog_imm!(!A & B | (!A | B) & C) }>(lhs, rhs, diff)
+        } else {
+            // (!a | b) & d == d & !(a & !b)
+            Self::bitor(
+                Self::bitandnot(rhs, lhs),
+                Self::bitandnot(diff, Self::bitandnot(lhs, rhs)),
+            )
+        };
+
+        (diff, top_bit_to_lsb::<Self>(top))
+    }
+
     /// Per-lane `N`-dimensional Morton code (Z-order curve index): interleave
     /// the low bits of `N` coordinate vectors into a single value, placing the
     /// bits of `values[d]` at output positions `d, d + N, d + 2N, ...`.
@@ -3132,16 +3278,31 @@ pub trait UnsignedIntegerRegister:
     /// [`reverse_morton_cascade`](crate::backend::generic::polyfills::reverse_morton_cascade);
     /// backends override with hardware bit-extract (BMI2 `PEXT`) or GFNI where
     /// available. Note carryless multiply does *not* invert, so the CLMUL
-    /// `morton` fast path has no `reverse_morton` counterpart - de-interleaving
-    /// stays on the cascade.
+    /// `morton` fast path has no `reverse_morton` counterpart, and
+    /// de-interleaving stays on the cascade.
     fn reverse_morton<const N: usize>(code: Storage<Self>) -> [Storage<Self>; N] {
         crate::backend::generic::polyfills::reverse_morton_cascade::<Self, N>(code)
     }
 }
 
+/// Each lane's top bit moved to bit 0, everything else cleared: an immediate
+/// logical shift by `W - 1`.
+#[inline(always)]
+pub(crate) fn top_bit_to_lsb<R: BitshiftRegister>(value: Storage<R>) -> Storage<R> {
+    crate::const_match! { size_of::<R::Element>();
+        1 => R::shri::<7>(value),
+        2 => R::shri::<15>(value),
+        4 => R::shri::<31>(value),
+        8 => R::shri::<63>(value),
+        _ => R::shr(value, (size_of::<R::Element>() * 8 - 1) as u32),
+    }
+}
+
 #[thermite_macros::register_trait]
 pub trait SignedIntegerRegister:
-    IntegerRegister<Signed = Self, Element: crate::element::SignedIntegerElement> + SignedRegister
+    IntegerRegister<Signed = Self, Element: crate::element::SignedIntegerElement>
+    + SignedRegister
+    + BitCastRegister<Self::Unsigned>
 {
     #[conditional]
     fn sra(value: Storage<Self>, shift: u32) -> Storage<Self>;
@@ -3260,7 +3421,7 @@ impl NativeCapability {
 /// The `Bits` and `SignedBits` associated types allow for efficient bitwise manipulation of floating-point values by treating them as integers,
 /// and are notably potentially different from the `Signed` and `Unsigned` associated types from `Register`. Consider a BigFloat register,
 /// which may have `Signed` and `Unsigned` associated types be simple non-BigNum integer registers for shifts and whatnot,
-/// bit `Bits` and `SignedBits` types would be BigInt registers of the same size as the BigFloat register,
+/// but `Bits` and `SignedBits` types would be BigInt registers of the same size as the BigFloat register,
 /// allowing for efficient bitwise manipulation of the BigFloat values. This distinction is important.
 #[rustfmt::skip] #[thermite_macros::register_trait]
 pub trait FloatRegister:
@@ -3328,7 +3489,7 @@ pub trait FloatRegister:
     /// [`FloatElementWithBits::VELTKAMP_SPLITTER`] splatted across every lane.
     ///
     /// `2^ceil(p/2) + 1`, which splits a float into two halves whose products are exact
-    /// (Dekker's `two_prod`). Defaulted via [`reg_splat`] like [`ALT_NEG`](Self::ALT_NEG),
+    /// (Dekker's `two_prod`). Defaulted via `reg_splat` like [`ALT_NEG`](Self::ALT_NEG),
     /// so the emulated widths get it too.
     const VELTKAMP_SPLITTER: Storage<Self> = crate::register::reg_splat::<Self>(
         <Self::Element as FloatElementWithBits>::VELTKAMP_SPLITTER,
@@ -3366,7 +3527,7 @@ pub trait FloatRegister:
     const ALT_NEG: Storage<Self> = crate::register::alt_sign_reg::<Self>(true);
 
     /// Lane-alternating sign-bit mask `[+0.0, -0.0, +0.0, -0.0, ...]` (sign set on
-    /// **odd** lanes) - the opposite parity of [`ALT_NEG`](Self::ALT_NEG), used by
+    /// **odd** lanes), the opposite parity of [`ALT_NEG`](Self::ALT_NEG), used by
     /// [`fmsubadd`](Self::fmsubadd).
     const ALT_POS: Storage<Self> = crate::register::alt_sign_reg::<Self>(false);
 
@@ -3614,7 +3775,7 @@ pub trait FloatRegister:
     }
 
     #[conditional] fn mul_adde(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             Self::mul_add(lhs, rhs, acc)
         } else {
             Self::add(Self::mul(lhs, rhs), acc)
@@ -3622,7 +3783,7 @@ pub trait FloatRegister:
     }
 
     #[conditional] fn mul_sube(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             Self::mul_sub(lhs, rhs, acc)
         } else {
             Self::sub(Self::mul(lhs, rhs), acc)
@@ -3630,7 +3791,7 @@ pub trait FloatRegister:
     }
 
     #[conditional] fn nmul_adde(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             Self::nmul_add(lhs, rhs, acc)
         } else {
             Self::sub(acc, Self::mul(lhs, rhs))
@@ -3638,7 +3799,7 @@ pub trait FloatRegister:
     }
 
     #[conditional] fn nmul_sube(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> {
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             Self::nmul_sub(lhs, rhs, acc)
         } else {
             Self::mul_sube(Self::neg(lhs), rhs, acc)
@@ -3689,9 +3850,9 @@ pub trait FloatRegister:
     ///
     /// Both are exact for every finite input including subnormals.
     ///
-    /// The `FAST` precondition is not checked (`a = 0` is also fine). Violate it and the
-    /// sum is still correct while the error term is quietly garbage, so use `FAST = true`
-    /// only where the ordering is structural. A caller wanting Fast2Sum on unordered
+    /// The `FAST` precondition is not checked (`a = 0` is also fine). If it is violated,
+    /// the sum is still correct but the error term is silently wrong, so use `FAST = true`
+    /// only where the ordering is guaranteed by construction. A caller wanting Fast2Sum on unordered
     /// operands sorts first with a compare and two blends; whether that pays is per call
     /// site, so it is not offered here.
     #[inline(always)]
@@ -3779,7 +3940,7 @@ pub trait FloatRegister:
         // The product uses the original operands; the rebalance preserves it exactly.
         let p = Self::mul(a, b);
 
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             return (p, Self::mul_sub(a, b, p));
         }
 
@@ -3834,13 +3995,36 @@ pub trait FloatRegister:
     fn two_quot(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
         let q = Self::div(a, b);
 
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             return (q, Self::nmul_add(q, b, a));
         }
 
         let (p, e) = Self::two_prod::<false>(q, b);
 
         (q, Self::sub(Self::sub(a, p), e))
+    }
+
+    /// Floating-point remainder `x - n * y`, for the integer `n` that rounds `x / y` per
+    /// the [`RemMode`](crate::rem::RemMode) `M`, with the low `QBITS` bits of `n`.
+    ///
+    /// Covers C's `fmod` ([`Trunc`](crate::rem::Trunc)), `remainder`/`remquo`
+    /// ([`Nearest`](crate::rem::Nearest)), floored modulo ([`Floor`](crate::rem::Floor))
+    /// and `rem_euclid` ([`Euclid`](crate::rem::Euclid)). `Trunc` and `Nearest` are
+    /// exact, bit-identical to libm.
+    ///
+    /// - `QRANGE`: correct while `|x / y| < 2^QRANGE`, `u32::MAX` for every input. It sets
+    ///   a compile-time pass count ([`rem_passes`](crate::rem::rem_passes)). One pass
+    ///   covers `2^p`, each further pass about `p - 2` more bits.
+    /// - `QBITS`: how many low bits of `n` to return, clamped to the mantissa width. The
+    ///   quotient has the sign of `x / y`, as `remquo`'s. `0` compiles its tracking out.
+    ///
+    /// Subnormals are exact at every setting. The portable default is
+    /// [`rem_quot`](crate::backend::generic::polyfills::rem_quot).
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        crate::backend::generic::polyfills::rem_quot::<Self, M, QBITS, QRANGE>(x, y)
     }
 
     /// Lane-alternating subtract/add: **even lanes subtract, odd lanes add**.
@@ -3855,7 +4039,7 @@ pub trait FloatRegister:
     /// for the complex-multiply lowering.
     ///
     /// The portable default flips the sign bit of `b` on even lanes with the
-    /// materialized [`ALT_NEG`](Self::ALT_NEG) constant, then adds - so the even
+    /// materialized [`ALT_NEG`](Self::ALT_NEG) constant, then adds, so the even
     /// lanes compute `a + (-b) == a - b` exactly (single rounding).
     #[conditional] fn addsub(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
         Self::add(a, Self::bitxor(b, Self::ALT_NEG))
@@ -3884,7 +4068,7 @@ pub trait FloatRegister:
         Self::mul_adde(a, b, Self::bitxor(c, Self::ALT_NEG))
     }
 
-    /// Fused multiply then subadd - the opposite parity of [`fmaddsub`](Self::fmaddsub):
+    /// Fused multiply then subadd, the opposite parity of [`fmaddsub`](Self::fmaddsub):
     /// **even lanes add, odd lanes subtract**.
     ///
     /// ```text
@@ -4042,7 +4226,7 @@ where
 
     // Non-finite code points. Only the schemes with an all-ones-exponent escape do anything here;
     // `Finite` and `Unchecked` decode every code point as the finite value computed above (the
-    // latter deliberately, for speed - so `e_is_max` is never even computed for it).
+    // latter deliberately, for speed, so `e_is_max` is never computed for it).
     if const { matches!(S::SPECIAL, spec::SpecialEncoding::Ieee) } {
         let e_is_max = B::eq(e, B::splat(S::EXP_FIELD_MAX));
         // inf when mantissa is zero, quiet NaN (payload carried up) otherwise.
@@ -4070,11 +4254,11 @@ where
 
 /// Generic branchless encode of an `f32` register into a packed float format (`S`),
 /// round-to-nearest-ties-to-even. The mantissa is rounded with a per-lane variable shift
-/// (`shlv`/`shrv`) so normal and subnormal results share one path; overflow / non-finite inputs
+/// (`shlv`/`shrv`) so normal and subnormal results share one path. Overflow / non-finite inputs
 /// become `±inf` (IEEE), saturate (no-inf schemes), or flush to signed zero
-/// ([`Unchecked`](spec::SpecialEncoding::Unchecked)) - all pre-resolved into `S::OVERFLOW_BITS` /
-/// `S::NAN_OUT_BITS` so the body has no per-scheme branch for them - and tiny values flush to
-/// signed zero. Mirrors the scalar [`FloatSpec::pack`] oracle. Hardware paths override `pack`.
+/// ([`Unchecked`](spec::SpecialEncoding::Unchecked)). These outcomes are pre-resolved into
+/// `S::OVERFLOW_BITS` / `S::NAN_OUT_BITS`, so the body has no per-scheme branch for them. Tiny
+/// values flush to signed zero. Mirrors the scalar [`FloatSpec::pack`] oracle. Hardware paths override `pack`.
 #[inline(always)]
 fn pack_packed<S, C, F, B>(values: Storage<F>) -> Storage<C>
 where
@@ -4188,7 +4372,7 @@ pub trait PackedFloatRegister<
 }
 
 // The emulated `ArrayRegister` container (`u16x8`, `u8x16`, ...) has no hardware transcoder, so
-// it just takes the generic branchless defaults - for every format `S` and every width `N` at
+// it just takes the generic branchless defaults, for every format `S` and every width `N` at
 // once. Native backends impl `PackedFloatRegister` for their own concrete register types (which
 // are distinct types, so this blanket does not conflict), overriding `pack`/`unpack` with F16C
 // etc. where the hardware exists.
@@ -4206,12 +4390,12 @@ where
 //
 // `SadN` sums `N / 8` consecutive byte-lanes of `|a - b|` into one `uN` lane, so the
 // output register is always the SAME total width as the input (group bytes * 8 == output
-// bits) and the lane count is `LANES / (N / 8)`. That same-width property is what lets
-// the generic default simply bit-cast and run a SWAR cascade.
+// bits) and the lane count is `LANES / (N / 8)`. Because the widths match, the generic
+// default can simply bit-cast and run a SWAR cascade.
 //
 // The lane-count relation is deliberately NOT expressed in the bounds. Like
 // [`BitCastRegister`], it is "enforced simply by the fact that it will only be
-// implemented for" correctly-shaped pairs - the per-backend stamping macro and the
+// implemented for" correctly-shaped pairs: the per-backend stamping macro and the
 // `Simd` slot bounds pin the exact output register. Encoding `Lanes = Quot<Lanes, U8>`
 // instead would drag a `typenum::Div` obligation through every emulated container and
 // produce an unsatisfiable `U0` for the sub-native widths.
@@ -4225,8 +4409,8 @@ where
 /// Sum `2` consecutive byte-lanes of `|a - b|` into each `u16` lane of `W`.
 ///
 /// Output lanes: `Self::LANES / 2`, same total width. Each result is at most `2 * 255 =
-/// 510`, so no lane can overflow. There is no accumulating form: a `u16` lane saturates
-/// after only ~128 accumulations, so callers that reduce over a long run should widen
+/// 510`, so no lane can overflow. There is no accumulating form: a `u16` lane would overflow
+/// after only ~128 accumulations (`65535 / 510`), so callers that reduce over a long run should widen
 /// deliberately or use [`Sad32Register`] / [`Sad64Register`].
 pub trait Sad16Register<W>: UnsignedIntegerRegister<Unsigned = Self>
 where
@@ -4253,7 +4437,7 @@ where
     }
 }
 
-/// Sum `8` consecutive byte-lanes of `|a - b|` into each `u64` lane of `W` - x86
+/// Sum `8` consecutive byte-lanes of `|a - b|` into each `u64` lane of `W`, with x86
 /// `PSADBW` semantics.
 ///
 /// Output lanes: `Self::LANES / 8`, same total width. Each result is at most `8 * 255 =
@@ -4361,9 +4545,9 @@ impl Sad64Register<u64> for array::ArrayRegister<u16, 2> {
 
 // An `ArrayRegister` composite (`u16x16` = `[u16x8; 2]`, `u32x16` = `[u32x8; 2]`, ...) just
 // applies the inner register's SAD to each half: a group never spans two inner registers,
-// so the result is exact and every emulated width above 128 bits comes for free. The
-// output must be the array of the inner outputs, which is exactly how the wider `Simd`
-// slots are defined.
+// so the result is exact and this one impl covers every emulated width above 128 bits.
+// The output must be the array of the inner outputs, which is how the wider `Simd` slots
+// are defined.
 macro_rules! impl_array_sad {
     ($trait:ident, $method:ident, $elem:ty) => {
         impl<C, W, const N: usize> $trait<array::ArrayRegister<W, N>> for array::ArrayRegister<C, N>
@@ -4425,7 +4609,7 @@ where
 }
 
 /// Generic 8-byte group sum: fold to `u16`, `u32`, then `u64` fields. The final step
-/// needs no pre-mask - the high half is garbage that the trailing mask discards.
+/// needs no pre-mask, because the trailing mask discards the high half.
 #[inline(always)]
 pub(crate) fn sad_cascade_u8_64<C, W>(diffs: Storage<C>) -> Storage<W>
 where

@@ -32,7 +32,7 @@ pub type HalfRegister2<R> = ReducedRegister<R, typenum::U2>;
 /// Wrapper around a real register to emulate reducing it by N number of lanes, where the upper lanes
 /// are either ignored or zeroed out. This is arguably better than double-pumping scalars.
 #[repr(transparent)]
-pub struct ReducedRegister<R: CoreRegister, N>(pub(crate) Storage<R>, PhantomData<N>);
+pub struct ReducedRegister<R: CoreRegister, N>(pub(crate) Storage<R>, PhantomData<fn() -> N>);
 
 impl<R: CoreRegister, N> Clone for ReducedRegister<R, N> {
     fn clone(&self) -> Self {
@@ -114,7 +114,7 @@ where
     }
 }
 
-impl<R: CoreRegister, N: 'static> crate::simd::HasIsa for ReducedRegister<R, N> {
+unsafe impl<R: CoreRegister, N: 'static> crate::simd::HasIsa for ReducedRegister<R, N> {
     type Native = R::Native;
 }
 
@@ -355,7 +355,7 @@ impl<R: Register, N: Unsigned> Register for ReducedRegister<R, N> where R: Reduc
 
     #[inline(always)] fn into_mask(value: Storage<Self>) -> Storage<Self::Mask> { ReducedRegister(R::into_mask(value.0), PhantomData) }
     #[inline(always)] fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> { ReducedRegister(R::into_mask_unchecked(value.0), PhantomData) }
-    #[inline(always)] fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> { ReducedRegister(R::msb_to_mask(value.0), PhantomData) }
+    #[inline(always)] fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> { Self(R::blendv_msb(sel.0, on_clear.0, on_set.0), PhantomData) }
 
     type Unsigned = ReducedRegister<R::Unsigned, N>;
     type Signed = ReducedRegister<R::Signed, N>;
@@ -415,6 +415,25 @@ impl<R: Register, N: Unsigned> Register for ReducedRegister<R, N> where R: Reduc
         }
     }
 
+    // The padded carrier is wider than the live lanes, so N > 0 stays masked.
+    #[inline(always)]
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
+        if const { N::USIZE == 0 } {
+            unsafe { Self(R::load_aligned(ptr), PhantomData) }
+        } else {
+            unsafe { Self(R::load_z(Self::mask(), ptr), PhantomData) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn load_stream(ptr: *const Self::Element) -> Storage<Self> {
+        if const { N::USIZE == 0 } {
+            unsafe { Self(R::load_stream(ptr), PhantomData) }
+        } else {
+            unsafe { Self(R::load_z(Self::mask(), ptr), PhantomData) }
+        }
+    }
+
     #[inline(always)]
     unsafe fn load_m(src: Storage<Self>, mask: Storage<Self::Mask>, ptr: *const Self::Element) -> Storage<Self> {
         if const { N::USIZE == 0 } {
@@ -456,9 +475,28 @@ impl<R: Register, N: Unsigned> Register for ReducedRegister<R, N> where R: Reduc
         res
     }
 
+    #[inline(always)]
     unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
         if const { N::USIZE == 0 } {
             unsafe { R::store(ptr, value.0) }
+        } else {
+            unsafe { R::store_masked(ptr, Self::mask(), value.0) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
+        if const { N::USIZE == 0 } {
+            unsafe { R::store_aligned(ptr, value.0) }
+        } else {
+            unsafe { R::store_masked(ptr, Self::mask(), value.0) }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_stream(ptr: *mut Self::Element, value: Storage<Self>) {
+        if const { N::USIZE == 0 } {
+            unsafe { R::store_stream(ptr, value.0) }
         } else {
             unsafe { R::store_masked(ptr, Self::mask(), value.0) }
         }
@@ -489,7 +527,7 @@ impl<R: Register, N: Unsigned> Register for ReducedRegister<R, N> where R: Reduc
     // The index register passes straight through to the full-width `R`: live
     // (reduced) lanes hold in-range indices by the caller's contract, and the
     // dead upper lanes hold arbitrary values that only produce unspecified
-    // dead-lane results, exactly what the reduced representation permits.
+    // dead-lane results, which the reduced representation permits.
     #[inline(always)]
     fn permutev(value: Storage<Self>, idxs: Storage<Self::Unsigned>) -> Storage<Self> {
         Self(R::permutev(value.0, idxs.0), PhantomData)
@@ -620,10 +658,57 @@ impl<N: Lanes, M: Lanes, I: SwizzleIndices<N>> SwizzleIndices<M> for AdjustedInd
     };
 }
 
+/// Packs the live lanes of two `N`-lane reduced registers (with `2N <= M`)
+/// into one full-width `M`-lane register: `[lo[0..N], hi[0..N], ...]`, as
+/// indices into the full-width `[lo, hi]`. Lanes past `2N` are don't-cares
+/// and keep their own index.
+struct PackIndices<N: Lanes, M: Lanes>(PhantomData<(N, M)>);
+
+impl<N: Lanes, M: Lanes> SwizzleIndices<M> for PackIndices<N, M> {
+    const INDICES: GenericArray<u32, M> = const {
+        let mut indices: GenericArray<u32, M> = unsafe { core::mem::zeroed() };
+        let idxs = indices.as_mut_slice();
+        let (n, m) = (N::USIZE, M::USIZE);
+
+        let mut j = 0;
+        while j < m {
+            idxs[j] = if j < n {
+                j as u32
+            } else if j < 2 * n {
+                (m + j - n) as u32
+            } else {
+                j as u32
+            };
+            j += 1;
+        }
+
+        indices
+    };
+}
+
+/// Lane `i` takes element `2i + P` of the `[lo, hi]` concatenation: the even
+/// (`P = 0`) or odd (`P = 1`) half of a pairwise sum.
+struct PairIndices<N: Lanes, const P: usize>(PhantomData<N>);
+
+impl<N: Lanes, const P: usize> SwizzleIndices<N> for PairIndices<N, P> {
+    const INDICES: GenericArray<u32, N> = const {
+        let mut indices: GenericArray<u32, N> = unsafe { core::mem::zeroed() };
+        let idxs = indices.as_mut_slice();
+
+        let mut i = 0;
+        while i < N::USIZE {
+            idxs[i] = (2 * i + P) as u32;
+            i += 1;
+        }
+
+        indices
+    };
+}
+
 impl<IDX, R: IndexableRegister<IDX>, N: Unsigned> IndexableRegister<ReducedRegister<IDX, N>> for ReducedRegister<R, N>
 where
     R: Reducible<N>,
-    IDX: UnsignedIntegerRegister<Lanes = R::Lanes>,
+    IDX: IntegerRegister<Lanes = R::Lanes>,
 {
     #[inline(always)]
     unsafe fn gather(ptr: *const Self::Element, indices: Storage<ReducedRegister<IDX, N>>) -> Storage<Self> {
@@ -777,8 +862,14 @@ where
 {
     #[inline(always)]
     fn extend(value: Storage<ReducedRegister<R, N>>) -> Storage<Self> {
-        // extend requires the upper lanes are clear
-        Self::zeroupper(value.0)
+        // Zero-extend: clear everything above the reduced width. `Self::zeroupper`
+        // would clear above the FULL width, which is nothing.
+        Self::zeroupper_z::<super::OwnLanes<ReducedRegister<R, N>>>(value.0)
+    }
+
+    #[inline(always)]
+    fn extend_unspecified(value: Storage<ReducedRegister<R, N>>) -> Storage<Self> {
+        value.0
     }
 
     #[inline(always)]
@@ -791,7 +882,7 @@ where
 /// for every scalar element type, satisfying the `Register: ExtendRegister<Self::Element>`
 /// supertrait for every reduced width on every backend at once.
 ///
-/// The inner register `R` stays *generic* -- that is what makes this cover the
+/// The inner register `R` stays _generic_ so that this covers the
 /// `Simd3A`/`Simd3` associated-type defaults (`ReducedRegister<S::f32x4, U1>` and
 /// friends), whose inner is an opaque projection that no concrete stamp could name.
 ///
@@ -808,7 +899,7 @@ macro_rules! impl_reduced_extend_from_scalar {
         {
             #[inline(always)]
             fn extend(value: Storage<$elem>) -> Storage<Self> {
-                // The scalar lands in lane 0 with the rest zeroed, which is exactly
+                // The scalar lands in lane 0 with the rest zeroed, which satisfies
                 // the reduced register's dead-upper-lane invariant.
                 ReducedRegister(R::extend(value), PhantomData)
             }
@@ -821,7 +912,7 @@ macro_rules! impl_reduced_extend_from_scalar {
     )*};
 }
 
-// `usize` needs no entry: `FindUSize` aliases the `usizexN` slots onto `u32`/`u64`.
+// `usize` needs no entry: `FindPointerSize` aliases the `usizexN` slots onto `u32`/`u64`.
 impl_reduced_extend_from_scalar!(f32, f64, i8, i16, i32, i64, u8, u16, u32, u64);
 
 #[rustfmt::skip] #[thermite_macros::reduced_impl]
@@ -932,12 +1023,38 @@ impl<R: NumericRegister, N: Unsigned> NumericRegister for ReducedRegister<R, N> 
         R::prod_elements(R::blendv(Self::inv_mask(), value.0, R::ONE))
     }
 
+    // Forwarding as-is would pair across the dead padding lanes. Three
+    // lowerings, picked per register by llvm-mca:
+    // - no real permute (SSE2), or 32/64-bit lanes that fit twice in one
+    //   register: the generic lane routing, which LLVM turns into shuffles;
+    // - 8/16-bit lanes that fit twice: pack the live lanes of `[lo, hi]`
+    //   contiguously into one register (one const swizzle), then the native
+    //   full-width pairwise sum, whose first `LANES` outputs are the answer;
+    // - otherwise (the 3-of-4 registers): const-swizzled evens and odds, add.
     fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
-        Self(R::pairwise_sum(lo.0, hi.0), PhantomData)
+        if const { N::USIZE == 0 } {
+            Self(R::pairwise_sum(lo.0, hi.0), PhantomData)
+        } else if const {
+            !R::HAS_PERMUTEV
+                || (2 * <Self::Lanes as Unsigned>::USIZE <= <R::Lanes as Unsigned>::USIZE
+                    && core::mem::size_of::<R::Element>() >= 4)
+        } {
+            super::pairwise_sum_lanes::<Self>(lo, hi)
+        } else if const { 2 * <Self::Lanes as Unsigned>::USIZE <= <R::Lanes as Unsigned>::USIZE } {
+            let packed = R::swizzle_const::<PackIndices<Self::Lanes, R::Lanes>>(lo.0, hi.0);
+            Self(R::pairwise_sum(packed, packed), PhantomData)
+        } else {
+            Self::add(
+                Self::swizzle_const::<PairIndices<Self::Lanes, 0>>(lo, hi),
+                Self::swizzle_const::<PairIndices<Self::Lanes, 1>>(lo, hi),
+            )
+        }
     }
 
+    // The full-width relaxed form may move a padding-lane sum into a live
+    // lane, so this takes the strict form.
     fn relaxed_pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
-        Self(R::relaxed_pairwise_sum(lo.0, hi.0), PhantomData)
+        Self::pairwise_sum(lo, hi)
     }
 }
 
@@ -966,6 +1083,7 @@ where
 {
     #[conditional] fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
     #[conditional] fn mullo(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
+    #[conditional] fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
 
     #[conditional] fn saturating_add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
     #[conditional] fn saturating_sub(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
@@ -1023,6 +1141,16 @@ where
     fn avg(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {}
     fn abs_diff(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {}
     fn is_power_of_two(value: Storage<Self>) -> Storage<Self::Mask> {}
+
+    fn carrying_add(a: Storage<Self>, b: Storage<Self>, carry: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let (sum, out) = R::carrying_add(a.0, b.0, carry.0);
+        (Self(sum, PhantomData), Self(out, PhantomData))
+    }
+
+    fn borrowing_sub(a: Storage<Self>, b: Storage<Self>, borrow: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let (diff, out) = R::borrowing_sub(a.0, b.0, borrow.0);
+        (Self(diff, PhantomData), Self(out, PhantomData))
+    }
 
     // Hand-written: [Storage<Self>; D] is not splittable by reduced_impl.
     // Per-lane bit ops, so padding-lane junk stays in its own lanes.
@@ -1107,6 +1235,14 @@ where
     fn two_quot(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
         let (q, r) = R::two_quot(a.0, b.0);
         (Self(q, PhantomData), Self(r, PhantomData))
+    }
+
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        let (r, q) = R::rem_quot::<M, QBITS, QRANGE>(x.0, y.0);
+        (Self(r, PhantomData), ReducedRegister(q, PhantomData))
     }
 
     unsafe fn native_sin_cos<P: Policy>(value: Storage<Self>) -> (Storage<Self>, Storage<Self>) {

@@ -7,11 +7,11 @@
 //! methods once those are stable), which carry every fast-math flag **except**
 //! `nnan`/`ninf`:
 //!
-//! - `reassoc` - reassociation and redistribution across expressions
-//! - `contract` - fusing `a * b + c` into an FMA
-//! - `arcp`  - replacing division with a reciprocal multiply
-//! - `nsz`   - the sign of zero is not observable
-//! - `afn`   - approximate transcendental lowerings are allowed
+//! - `reassoc`: reassociation and redistribution across expressions
+//! - `contract`: fusing `a * b + c` into an FMA
+//! - `arcp`: replacing division with a reciprocal multiply
+//! - `nsz`: the sign of zero is not observable
+//! - `afn`: approximate transcendental lowerings are allowed
 //!
 //! NaN and infinity still behave, so this is meaningfully weaker (and safer)
 //! than C's `-ffast-math`. The point of it is `reassoc`: strict scalar ops stop
@@ -24,8 +24,8 @@
 //! `const` evaluation and bit-exact helpers are unaffected.
 //!
 //! `strict_ieee754` wins over `algebraic-scalar`. The two ask for opposite
-//! things - one for the spec exactly, the other for the optimizer's freedom to
-//! rearrange - and a feature-unified build can easily end up with both when some
+//! things (one for the spec exactly, the other for the optimizer's freedom to
+//! rearrange), and a feature-unified build can easily end up with both when some
 //! other crate in the graph turns one on. Resolving it by precedence rather than
 //! a hard error means asking for strictness always gets strictness, and the
 //! strict arm below is what compiles.
@@ -41,8 +41,7 @@ pub(crate) trait AlgebraicFloat: Copy {
     fn alg_rem(self, rhs: Self) -> Self;
 }
 
-// Feature off (or overridden by `strict_ieee754`): strict IEEE-754, identical to
-// what the backend did before the feature existed.
+// Feature off (or overridden by `strict_ieee754`): plain strict IEEE-754 operators.
 #[cfg(any(not(feature = "algebraic-scalar"), feature = "strict_ieee754"))]
 macro_rules! impl_algebraic_float {
     ($($t:ty),* $(,)?) => {$(
@@ -73,8 +72,8 @@ macro_rules! impl_algebraic_float {
 }
 
 // Feature on, no `nightly`: the `algebraic_*` methods, which stabilize in 1.98.
-// Until that ships this branch is unreachable in practice - anything older is
-// rejected by `algebraic_scalar_version_check` below - but it means the feature
+// Until that ships this branch is unreachable in practice (anything older is
+// rejected by `algebraic_scalar_version_check` below), but it means the feature
 // starts working on stable the day 1.98 lands, with no code change here.
 #[cfg(all(
     feature = "algebraic-scalar",

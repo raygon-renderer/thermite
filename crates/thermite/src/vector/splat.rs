@@ -65,8 +65,8 @@ macro_rules! const_splat {
         const { $crate::vector::const_splat::<_, <$E as $crate::register::FloatElement>::ConstInt<{$n}>>() }
     };
 
-    // The same ratio spelled as a fraction of two literals, `const_splat!(ratio <E>: -1 / 10)`,
-    // which reads as the number it is. Must precede the `expr, expr` arm.
+    // The same ratio written as a fraction of two literals, `const_splat!(ratio <E>: -1 / 10)`,
+    // so the source reads as the number itself. Must precede the `expr, expr` arm.
     (ratio <$E:ty>: $n:literal / $d:literal) => {
         $crate::const_splat!(ratio <$E>: $n, $d)
     };
@@ -253,7 +253,7 @@ pub trait VectorValue<C, V: Sized>: Sized {
 
 /// Simple associated constant splat trait.
 ///
-/// Used with `GenericVector::splat_const` to splat compile-time constant values into vectors.
+/// Used with [`const_splat!`](crate::const_splat) to splat compile-time constant values into vectors.
 ///
 /// This is effectively a workaround for the lack of `const generics` for generic types.
 pub trait SplatConst<E> {

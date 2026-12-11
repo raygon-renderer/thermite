@@ -1,5 +1,5 @@
 //! [`FloatSpec`]: a compile-time description of a *packed* floating-point format
-//! (IEEE binary16, bfloat16, the OCP FP8 variants, ...) - everything the generic
+//! (IEEE binary16, bfloat16, the OCP FP8 variants, ...), with everything the generic
 //! pack/unpack routines need to transcode a value between that format and `f32`.
 //!
 //! A packed value is just the low [`FloatSpec::BITS`] bits of a `u32` working register; the
@@ -10,9 +10,9 @@
 //! The trait is **values only**: each impl states a handful of primitives (bit widths, bias,
 //! special-value scheme) and the rest is derived with provided defaults. The scalar
 //! [`FloatSpec::unpack`] / [`FloatSpec::pack`] reference transcoders are written purely in
-//! terms of those values - they are the canonical definition of "correct" (the oracle the
-//! SIMD backends are differentially tested against), and their existence is the proof that the
-//! value set below is actually complete.
+//! terms of those values. They are the canonical definition of "correct" (the oracle the
+//! SIMD backends are differentially tested against), and the fact that they can be written
+//! from those values alone shows that the value set below is complete.
 
 #![allow(clippy::unusual_byte_groupings)]
 
@@ -29,8 +29,8 @@ pub const F32_QUIET_NAN: u32 = (F32_EXP_FIELD_MAX << F32_MANTISSA_BITS) | (1 << 
 
 /// How a format uses its maximum-exponent code points for the non-finite values.
 ///
-/// This is the one axis where the small float formats genuinely disagree, so it must be part
-/// of the descriptor rather than assumed.
+/// This is the one axis where the small float formats disagree, so it must be part of the
+/// descriptor rather than assumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecialEncoding {
     /// Standard IEEE-754: an all-ones exponent field means `±inf` when the mantissa is zero and
@@ -38,16 +38,16 @@ pub enum SpecialEncoding {
     Ieee,
     /// No infinities. The single code point `S 1..1 1..1` (all-ones exponent **and** all-ones
     /// mantissa) is the only NaN; every other all-ones-exponent pattern is a finite normal.
-    /// (OCP FP8 **E4M3** - largest finite magnitude is 448; values above it saturate.)
+    /// (OCP FP8 **E4M3**: largest finite magnitude is 448, and values above it saturate.)
     FiniteNanOnly,
-    /// No infinities and no NaNs - the whole exponent range encodes finite values, and inputs
+    /// No infinities and no NaNs. The whole exponent range encodes finite values, and inputs
     /// outside the representable range saturate. (range-only / block-scaled mini-floats.)
     Finite,
     /// Fast/unchecked: assume inputs are well-formed and skip all inf/NaN handling, trading
     /// correctness on non-finite values for speed. For performance-critical paths where the data
     /// is known finite.
     ///
-    /// - **unpack** decodes every code point as if finite (no runtime branch) - the all-ones
+    /// - **unpack** decodes every code point as if finite (no runtime branch). The all-ones
     ///   exponent patterns that other schemes treat as inf/NaN are decoded as ordinary large
     ///   normals.
     /// - **pack** flushes any non-finite or out-of-range input (`f32` inf/NaN, or a magnitude that
@@ -64,11 +64,11 @@ pub enum SpecialEncoding {
 /// # The value set, and where each is used
 ///
 /// **Primitives** (every impl specifies these):
-/// - [`BITS`](Self::BITS) - total significant width (the container may be wider).
-/// - [`EXP_BITS`](Self::EXP_BITS) / [`MANTISSA_BITS`](Self::MANTISSA_BITS) - field widths.
-/// - [`EXP_BIAS`](Self::EXP_BIAS) - exponent bias.
-/// - [`SPECIAL`](Self::SPECIAL) - the inf/NaN scheme above.
-/// - [`HAS_SIGN`](Self::HAS_SIGN) - whether a sign bit is present (defaults to `true`).
+/// - [`BITS`](Self::BITS): total significant width (the container may be wider).
+/// - [`EXP_BITS`](Self::EXP_BITS) / [`MANTISSA_BITS`](Self::MANTISSA_BITS): field widths.
+/// - [`EXP_BIAS`](Self::EXP_BIAS): exponent bias.
+/// - [`SPECIAL`](Self::SPECIAL): the inf/NaN scheme above.
+/// - [`HAS_SIGN`](Self::HAS_SIGN): whether a sign bit is present (defaults to `true`).
 ///
 /// **Derived layout** (provided; an impl overrides only for an exotic format):
 /// field shifts/masks, the all-ones exponent value, the mantissa alignment shift to/from
@@ -117,7 +117,7 @@ pub trait FloatSpec: Copy + 'static {
     /// For [`SpecialEncoding::Ieee`] and [`Unchecked`](SpecialEncoding::Unchecked) the all-ones
     /// field is the reserved inf/NaN code point, so this is `EXP_FIELD_MAX - 1`; for the
     /// no-reserved-code-point schemes it is `EXP_FIELD_MAX`. (Note `Unchecked` *unpack* still
-    /// decodes the all-ones exponent as a large normal - it only matters here that an input which
+    /// decodes the all-ones exponent as a large normal. What matters here is that an input which
     /// would round up onto that reserved code point overflows, and so flushes to zero, matching
     /// the hardware `vcvtps2ph` + flush path.)
     const MAX_FINITE_EXP_FIELD: u32 = match Self::SPECIAL {
@@ -125,7 +125,7 @@ pub trait FloatSpec: Copy + 'static {
         SpecialEncoding::FiniteNanOnly | SpecialEncoding::Finite => Self::EXP_FIELD_MAX,
     };
 
-    /// Bit pattern (sign clear) of the largest finite magnitude - the saturation target.
+    /// Bit pattern (sign clear) of the largest finite magnitude, the saturation target.
     const MAX_FINITE_BITS: u32 = match Self::SPECIAL {
         // exp = max - 1, mantissa all ones
         SpecialEncoding::Ieee => ((Self::EXP_FIELD_MAX - 1) << Self::MANTISSA_BITS) | Self::MANTISSA_MASK,
@@ -144,7 +144,7 @@ pub trait FloatSpec: Copy + 'static {
     const NAN_BITS: u32 = match Self::SPECIAL {
         SpecialEncoding::Ieee => Self::EXP_MASK | (1 << (Self::MANTISSA_BITS - 1)),
         SpecialEncoding::FiniteNanOnly => Self::EXP_MASK | Self::MANTISSA_MASK,
-        // no NaN code point (Unchecked never emits NaN - it flushes to zero)
+        // no NaN code point (Unchecked never emits NaN, it flushes to zero)
         SpecialEncoding::Finite | SpecialEncoding::Unchecked => 0,
     };
 
@@ -186,8 +186,8 @@ pub trait FloatSpec: Copy + 'static {
         let f32_sign = sign_bit << 31;
 
         // Non-finite code points.
-        match Self::SPECIAL {
-            SpecialEncoding::Ieee if exp == Self::EXP_FIELD_MAX => {
+        if const { matches!(Self::SPECIAL, SpecialEncoding::Ieee) } {
+            if exp == Self::EXP_FIELD_MAX {
                 let f32_mant = if mant == 0 {
                     0 // inf
                 } else {
@@ -196,10 +196,10 @@ pub trait FloatSpec: Copy + 'static {
                 };
                 return f32::from_bits(f32_sign | (F32_EXP_FIELD_MAX << F32_MANTISSA_BITS) | f32_mant);
             }
-            SpecialEncoding::FiniteNanOnly if exp == Self::EXP_FIELD_MAX && mant == Self::MANTISSA_MASK => {
+        } else if const { matches!(Self::SPECIAL, SpecialEncoding::FiniteNanOnly) } {
+            if exp == Self::EXP_FIELD_MAX && mant == Self::MANTISSA_MASK {
                 return f32::from_bits(f32_sign | F32_QUIET_NAN);
             }
-            _ => {}
         }
 
         // Finite (normal, subnormal, or zero). Reconstruct the exact real value in `f64`
@@ -288,9 +288,10 @@ pub trait FloatSpec: Copy + 'static {
         let magnitude = ((e as u32) << Self::MANTISSA_BITS) | frac;
         // For the no-infinity schemes, a finite input must never land on the reserved NaN
         // code point (E4M3's `S.1111.111`); saturate to the largest finite instead.
-        let magnitude = match Self::SPECIAL {
-            SpecialEncoding::FiniteNanOnly if magnitude > Self::MAX_FINITE_BITS => Self::MAX_FINITE_BITS,
-            _ => magnitude,
+        let magnitude = if const { matches!(Self::SPECIAL, SpecialEncoding::FiniteNanOnly) } {
+            magnitude.min(Self::MAX_FINITE_BITS)
+        } else {
+            magnitude
         };
         psign | magnitude
     }
@@ -317,8 +318,8 @@ impl FloatSpec for Fp16 {
     const SPECIAL: SpecialEncoding = SpecialEncoding::Ieee;
 }
 
-/// Fast, unchecked binary16: same layout as [`Fp16`] but with [`SpecialEncoding::Unchecked`] -
-/// inf/NaN handling is elided for speed. unpack decodes the all-ones-exponent code points as
+/// Fast, unchecked binary16: same layout as [`Fp16`] but with [`SpecialEncoding::Unchecked`],
+/// so inf/NaN handling is elided for speed. unpack decodes the all-ones-exponent code points as
 /// ordinary large normals (no runtime branch); pack flushes non-finite/overflowing inputs to
 /// signed zero. Use only when the data is known to be finite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -331,7 +332,7 @@ impl FloatSpec for Fp16Fast {
     const SPECIAL: SpecialEncoding = SpecialEncoding::Unchecked;
 }
 
-/// bfloat16: 1 sign, 8 exponent, 7 mantissa, bias 127 - exactly the top 16 bits of an `f32`.
+/// bfloat16: 1 sign, 8 exponent, 7 mantissa, bias 127, exactly the top 16 bits of an `f32`.
 /// Has inf and NaN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Bf16;
@@ -355,7 +356,7 @@ impl FloatSpec for Fp8E4M3 {
     const SPECIAL: SpecialEncoding = SpecialEncoding::FiniteNanOnly;
 }
 
-/// OCP FP8 **E5M2**: 1 sign, 5 exponent, 2 mantissa, bias 15. IEEE-style - has inf and NaN.
+/// OCP FP8 **E5M2**: 1 sign, 5 exponent, 2 mantissa, bias 15. IEEE-style, with inf and NaN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fp8E5M2;
 impl FloatSpec for Fp8E5M2 {

@@ -12,7 +12,7 @@ use super::*;
 // to combine many arrays using a provided function.
 // `core::array::map` / `core::array::from_fn` lower through `try_map` /
 // `try_from_fn_erased`, which LLVM will not inline into `#[target_feature]`
-// code: every intrinsic inside the closure ends up behind an out-of-line call
+// code: every intrinsic inside the closure ends up behind an out-of-line call.
 // Plain loops inline.
 macro_rules! decl_array_zips {
     ($($count:literal => ($($part:ident,)+)),* $(,)?) => {paste::paste! {$(
@@ -53,11 +53,7 @@ where
 }
 
 #[inline(always)]
-fn array_map2<T: Copy, U: Copy, A: Copy, B: Copy, F, const N: usize>(
-    x: [T; N],
-    y: [U; N],
-    mut f: F,
-) -> ([A; N], [B; N])
+fn array_map2<T: Copy, U: Copy, A: Copy, B: Copy, F, const N: usize>(x: [T; N], y: [U; N], mut f: F) -> ([A; N], [B; N])
 where
     F: FnMut(T, U) -> (A, B),
 {
@@ -83,6 +79,70 @@ where
         result[i].write(f(i));
     }
     unsafe { MaybeUninit::assume_init(result.into()) }
+}
+
+/// Whether `(S, GROUP)` is a square transpose of `ArrayRegister<R, N>` that
+/// [`square_radix_by`] can decompose: `S * GROUP` equals the full lane count, and a
+/// group fits in one chunk with a power-of-two `K = L / GROUP <= 64` groups per chunk.
+#[inline(always)]
+const fn is_square_radix<R: CoreRegister, const N: usize, const S: usize, const GROUP: usize>() -> bool {
+    let l = <R::Lanes as Unsigned>::USIZE;
+    GROUP != 0 && GROUP <= l && l % GROUP == 0 && S * GROUP == N * l && (l / GROUP).is_power_of_two() && l / GROUP <= 64
+}
+
+/// The square `(S, GROUP)` transpose (`S * GROUP == N * L`) of `ArrayRegister<R, N>`
+/// registers, as an `N x N` grid of inner `K x K` squares, `K = L / GROUP`.
+///
+/// Row `r` of the transpose is input register `r`, column `c` its group `c`. With
+/// `r = mp*K + i` (chunk-row `mp`) and `c = m*K + j` (chunk `m`, inner group `j`),
+/// `out[c].group[r] == inputs[r].group[c]` says chunk `mp` of output `m*K + j` holds
+/// group `i` of chunk `m` of input `mp*K + i`. So block `(m, mp)` is ONE inner square
+/// `R::deinterleave_radix_by::<K, GROUP>` of `{inputs[mp*K + i].0[m]}`, and the block
+/// swap between `(m, mp)` and `(mp, m)` is free register re-slotting. The inner square
+/// is the register's native transpose where it has one (`transpose256_w32` on AVX2).
+///
+/// A square transpose is its own inverse, so both directions use this. `K` cannot be
+/// spelled `S / N` as a const argument on stable, hence the literal ladder. Only the
+/// matching arm is codegenned.
+#[inline(always)]
+fn square_radix_by<R: Register, const N: usize, const S: usize, const GROUP: usize>(
+    inputs: [ArrayRegister<R, N>; S],
+) -> [ArrayRegister<R, N>; S] {
+    macro_rules! ladder {
+        ($($k:literal)*) => {$(
+            if const { S / N == $k } {
+                return square_blocks::<R, N, S, GROUP, $k>(&inputs);
+            }
+        )*};
+    }
+    ladder!(1 2 4 8 16 32 64);
+    unreachable!("is_square_radix admits only power-of-two K <= 64")
+}
+
+/// One [`square_radix_by`] at a literal `K`. The block loop is literal-unrolled so
+/// every chunk index folds and nothing stages through the stack. The `K`-long gather
+/// and scatter are plain moves the unroller takes on its own.
+#[inline(always)]
+fn square_blocks<R: Register, const N: usize, const S: usize, const GROUP: usize, const K: usize>(
+    inputs: &[ArrayRegister<R, N>; S],
+) -> [ArrayRegister<R, N>; S] {
+    let mut out = [ArrayRegister::<R, N>([R::EMPTY; N]); S];
+    __unroll_small!(const for b < (N * N) {
+        let (m, mp) = (b / N, b % N);
+        let mut block = [R::EMPTY; K];
+        let mut i = 0;
+        while i < K {
+            block[i] = inputs[mp * K + i].0[m];
+            i += 1;
+        }
+        let t = R::deinterleave_radix_by::<K, GROUP>(block);
+        let mut j = 0;
+        while j < K {
+            out[m * K + j].0[mp] = t[j];
+            j += 1;
+        }
+    });
+    out
 }
 
 #[repr(transparent)]
@@ -121,7 +181,7 @@ impl<R: CoreRegister, const N: usize> ArrayRegister<R, N> {
     }
 }
 
-impl<R: CoreRegister, const N: usize> crate::simd::HasIsa for ArrayRegister<R, N> {
+unsafe impl<R: CoreRegister, const N: usize> crate::simd::HasIsa for ArrayRegister<R, N> {
     type Native = R::Native;
 }
 
@@ -291,10 +351,10 @@ where
 
     // Hand the whole sub-register array to `R` in one call rather than going
     // through the combined bitmask. That stays correct when the total lane
-    // count exceeds 64 (where `native_bitmask` returns `None`), and it is what
-    // lets a backend see all `N` masks at once - `R::count_set` in particular
-    // merges them with a narrowing pack instead of extracting a bitmask per
-    // register. `R`'s own default still short-circuits the scans.
+    // count exceeds 64 (where `native_bitmask` returns `None`), and lets a
+    // backend see all `N` masks at once. `R::count_set` in particular merges
+    // them with a narrowing pack instead of extracting a bitmask per register.
+    // `R`'s own default still short-circuits the scans.
     fn first_set_one(value: Storage<Self>) -> Option<usize> {
         R::first_set::<N>(value.0)
     }
@@ -409,13 +469,13 @@ where
     };
 }
 
-// Dispatch a runtime within-chunk offset (`off < R::Lanes <= 16`) to a
+// Dispatch a const within-chunk offset (`off < R::Lanes <= 16`) to a
 // const-generic `R::align`. `OFFSET % L` is a const expr of the generic `OFFSET`,
-// which stable rejects in const-generic position - the match turns it into a
-// literal. Arms above the chunk's lane count are dead.
+// which stable rejects in const-generic position, so `const_match!` turns it into a
+// literal. Only the taken arm is instantiated.
 macro_rules! chunk_align {
     ($off:expr, $lo:expr, $hi:expr) => {
-        match $off {
+        $crate::const_match! { $off;
             0 => R::align::<0>($lo, $hi),
             1 => R::align::<1>($lo, $hi),
             2 => R::align::<2>($lo, $hi),
@@ -508,7 +568,16 @@ where
 
     fn into_mask(value: Storage<Self>) -> Storage<Self::Mask> {}
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {}
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {}
+
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        let mut res = [R::EMPTY; N];
+        let mut i = 0;
+        while i < N {
+            res[i] = R::blendv_msb(sel.0[i], on_clear.0[i], on_set.0[i]);
+            i += 1;
+        }
+        Self(res)
+    }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
         let ptr = value.as_ptr() as *const GenericArray<R::Element, R::Lanes>;
@@ -591,11 +660,23 @@ where
         Self(res)
     }
 
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
+        let mut res = [R::EMPTY; N];
+
+        // Each chunk sits at a multiple of R's storage size, so stays R-aligned.
+        for (i, r) in res.iter_mut().enumerate() {
+            *r = unsafe { R::load_aligned(ptr.add(i * R::Lanes::USIZE)) };
+        }
+
+        Self(res)
+    }
+
     unsafe fn load_m(src: Storage<Self>, mask: Storage<Self::Mask>, ptr: *const Self::Element) -> Storage<Self> {
         let mut res = [R::EMPTY; N];
 
         for (i, r) in res.iter_mut().enumerate() {
-            *r = unsafe { R::load_m(src.0[i], mask.0[i], ptr.add(i * R::Lanes::USIZE)) };
+            // `wrapping_add`, as in `store_masked`.
+            *r = unsafe { R::load_m(src.0[i], mask.0[i], ptr.wrapping_add(i * R::Lanes::USIZE)) };
         }
 
         Self(res)
@@ -605,7 +686,8 @@ where
         let mut res = [R::EMPTY; N];
 
         for (i, r) in res.iter_mut().enumerate() {
-            *r = unsafe { R::load_z(mask.0[i], ptr.add(i * R::Lanes::USIZE)) };
+            // `wrapping_add`, as in `store_masked`.
+            *r = unsafe { R::load_z(mask.0[i], ptr.wrapping_add(i * R::Lanes::USIZE)) };
         }
 
         Self(res)
@@ -637,6 +719,12 @@ where
         }
     }
 
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
+        for i in 0..N {
+            unsafe { R::store_aligned(ptr.add(i * R::Lanes::USIZE), value.0[i]) };
+        }
+    }
+
     unsafe fn store_unaligned(ptr: *mut Self::Element, value: Storage<Self>) {
         for i in 0..N {
             unsafe { R::store_unaligned(ptr.add(i * R::Lanes::USIZE), value.0[i]) };
@@ -650,19 +738,21 @@ where
     }
 
     /// De-interleaving an array register decomposes into ONE inner
-    /// de-interleave per chunk, which is what lets the inner register's native
-    /// path do the work (on ARM, an `f32x8` `load_deinterleaved::<3>` becomes
-    /// two `LD3`s rather than a cross-register gather over six registers).
+    /// de-interleave per chunk, so the inner register's native path handles
+    /// each chunk (on ARM, an `f32x8` `load_deinterleaved::<3>` becomes two
+    /// `LD3`s rather than a cross-register gather over six registers).
     ///
     /// Chunk `k` of output stream `j` holds lanes `k * L .. (k+1) * L`, i.e.
-    /// elements `ptr[(k * L + l) * S + j]` = `ptr[k * L * S + (l * S + j)]` -
-    /// exactly the inner de-interleave of the sub-span starting at
-    /// `k * L * S`.
+    /// elements `ptr[(k * L + l) * S + j]` = `ptr[k * L * S + (l * S + j)]`.
+    /// That is the inner de-interleave of the sub-span starting at `k * L * S`.
     unsafe fn load_deinterleaved<const S: usize>(ptr: *const Self::Element) -> [Storage<Self>; S] {
         let l = R::Lanes::USIZE;
 
         let mut out = [Self::EMPTY; S];
 
+        // A plain loop, unlike the register radix ops: unrolling the chunks here
+        // stamps `N` copies of a whole inner stage engine per call, which bloats
+        // the build of every user for a memory-bound op.
         for k in 0..N {
             let inner = unsafe { R::load_deinterleaved::<S>(ptr.add(k * l * S)) };
 
@@ -689,22 +779,25 @@ where
     }
 
     /// Radix-`S` interleave decomposes into ONE inner `interleave_radix::<S>` per
-    /// chunk position - the same per-chunk delegation as
-    /// [`interleave`](InterleaveRegister::interleave), lifted to any radix, so the
-    /// inner register's native radix-`S` (e.g. a single `_mm_interleave3_ps`) does
-    /// the work instead of the default's cross-chunk permute+blend gather over the
-    /// full array width.
+    /// chunk position. This is the per-chunk delegation of
+    /// [`interleave`](InterleaveRegister::interleave) extended to any radix, so the
+    /// inner register's own radix-`S` lowering (e.g. a tuned radix-3 shuffle sequence) runs
+    /// instead of the default's cross-chunk permute+blend gather over the full
+    /// array width.
     ///
-    /// The `S` inputs are `S * N` chunks; treated as one flat chunk span (flat
+    /// The `S` inputs are `S * N` chunks. Treated as one flat chunk span (flat
     /// chunk `c` is `inputs[c / N].0[c % N]`), the radix-`S` interleave sends
-    /// output chunk `i` to flat chunks `S*i .. S*i + S` - and because a chunk is
-    /// `L` lanes, `S*i*L` is always a chunk boundary, so each output chunk is
-    /// exactly one inner `interleave_radix::<S>` of chunk `i` of the `S` inputs.
+    /// output chunk `i` to flat chunks `S*i .. S*i + S`. Since a chunk is `L`
+    /// lanes, `S*i*L` is always a chunk boundary, so each output chunk is exactly
+    /// one inner `interleave_radix::<S>` of chunk `i` of the `S` inputs.
     fn interleave_radix<const S: usize>(inputs: [Storage<Self>; S]) -> [Storage<Self>; S] {
+        if const { is_square_radix::<R, N, S, 1>() } {
+            return square_radix_by::<R, N, S, 1>(inputs);
+        }
+
         let mut out = [Self::EMPTY; S];
 
-        let mut i = 0;
-        while i < N {
+        __unroll_small!(chunks for i < N {
             // Interleave chunk `i` of each of the `S` input streams.
             let mut group = [R::EMPTY; S];
             let mut s = 0;
@@ -722,9 +815,7 @@ where
                 out[c / N].0[c % N] = res[k];
                 k += 1;
             }
-
-            i += 1;
-        }
+        });
 
         out
     }
@@ -733,10 +824,13 @@ where
     /// chunk `i` of each stream is one inner `deinterleave_radix::<S>` of the `S`
     /// consecutive flat chunks `S*i .. S*i + S`.
     fn deinterleave_radix<const S: usize>(inputs: [Storage<Self>; S]) -> [Storage<Self>; S] {
+        if const { is_square_radix::<R, N, S, 1>() } {
+            return square_radix_by::<R, N, S, 1>(inputs);
+        }
+
         let mut out = [Self::EMPTY; S];
 
-        let mut i = 0;
-        while i < N {
+        __unroll_small!(chunks for i < N {
             // Gather the `S` consecutive flat chunks for output-chunk position `i`.
             let mut group = [R::EMPTY; S];
             let mut k = 0;
@@ -754,23 +848,20 @@ where
                 out[s].0[i] = res[s];
                 s += 1;
             }
-
-            i += 1;
-        }
+        });
 
         out
     }
 
     /// Group-granularity interleave is `interleave` on the register reinterpreted
-    /// as `LANES / GROUP` elements of `GROUP *` the width - so when a group fits in
-    /// a chunk (`GROUP` divides `L`) it is exactly the radix-2 chunk-chaining of
+    /// as `LANES / GROUP` elements of `GROUP *` the width. When a group fits in a
+    /// chunk (`GROUP` divides `L`), it is the radix-2 chunk-chaining of
     /// [`interleave`](InterleaveRegister::interleave) with the inner op replaced by
-    /// `R::interleave_by::<GROUP>`, and the inner register's native pair op (e.g.
-    /// `unpcklo_pd`) does the work instead of a lane-wise spill. A group that spans
+    /// `R::interleave_by::<GROUP>`, so the inner register's native pair op (e.g.
+    /// `unpcklo_pd`) runs instead of a lane-wise spill. A group that spans
     /// chunks (`GROUP > L`) falls back to the lane-wise default.
     fn interleave_by<const GROUP: usize>(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
-        let l = R::Lanes::USIZE;
-        if GROUP <= l && l % GROUP == 0 {
+        if const { GROUP <= <R::Lanes as Unsigned>::USIZE && <R::Lanes as Unsigned>::USIZE % GROUP == 0 } {
             let mut lo = [R::EMPTY; N];
             let mut hi = [R::EMPTY; N];
             let mut i = 0;
@@ -799,8 +890,7 @@ where
     /// The exact inverse of [`interleave_by`](Self::interleave_by): the radix-2
     /// chunk de-interleave with the inner op `R::deinterleave_by::<GROUP>`.
     fn deinterleave_by<const GROUP: usize>(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
-        let l = R::Lanes::USIZE;
-        if GROUP <= l && l % GROUP == 0 {
+        if const { GROUP <= <R::Lanes as Unsigned>::USIZE && <R::Lanes as Unsigned>::USIZE % GROUP == 0 } {
             let mut out_a = [R::EMPTY; N];
             let mut out_b = [R::EMPTY; N];
             let mut i = 0;
@@ -828,21 +918,23 @@ where
     /// in a chunk (`GROUP` divides `L`) never straddles a chunk boundary: with `m = L /
     /// GROUP` groups per chunk, output group `q' = i*m + qc` draws flat group
     /// `q'*S + j = i*(m*S) + (qc*S + j)`, and `qc*S + j < m*S` is exactly `S` chunks'
-    /// worth - so output chunk `i` of every stream is one inner
+    /// worth. Output chunk `i` of every stream is therefore one inner
     /// `interleave_radix_by::<S, GROUP>` of the flat chunks `S*i .. S*i + S`, the same
     /// span `interleave_radix` uses. A group spanning chunks (`GROUP > L`) falls back.
     ///
-    /// This is what carries the inner width's `radix_by` work up to the emulated
-    /// widths - `f32x16 = ArrayRegister<F32x8V3, 2>` reaches `F32x8V3`'s native square
-    /// transposes and its certified ladder plans through here, instead of running the
+    /// Through this method the emulated widths use the inner width's `radix_by`
+    /// kernels. For example, `f32x16 = ArrayRegister<F32x8V3, 2>` reaches `F32x8V3`'s
+    /// native square transposes and its certified ladder plans, instead of running the
     /// portable engine at the full array width.
     fn interleave_radix_by<const S: usize, const GROUP: usize>(inputs: [Storage<Self>; S]) -> [Storage<Self>; S] {
-        let l = R::Lanes::USIZE;
-        if GROUP <= l && l % GROUP == 0 {
+        if const { is_square_radix::<R, N, S, GROUP>() } {
+            return square_radix_by::<R, N, S, GROUP>(inputs);
+        }
+
+        if const { GROUP <= <R::Lanes as Unsigned>::USIZE && <R::Lanes as Unsigned>::USIZE % GROUP == 0 } {
             let mut out = [Self::EMPTY; S];
 
-            let mut i = 0;
-            while i < N {
+            __unroll_small!(chunks for i < N {
                 // Interleave chunk `i` of each of the `S` input streams.
                 let mut group = [R::EMPTY; S];
                 let mut s = 0;
@@ -860,9 +952,7 @@ where
                     out[c / N].0[c % N] = res[k];
                     k += 1;
                 }
-
-                i += 1;
-            }
+            });
 
             out
         } else {
@@ -874,12 +964,14 @@ where
     /// chunk `i` of each stream is one inner `deinterleave_radix_by::<S, GROUP>` of the
     /// `S` consecutive flat chunks `S*i .. S*i + S`.
     fn deinterleave_radix_by<const S: usize, const GROUP: usize>(inputs: [Storage<Self>; S]) -> [Storage<Self>; S] {
-        let l = R::Lanes::USIZE;
-        if GROUP <= l && l % GROUP == 0 {
+        if const { is_square_radix::<R, N, S, GROUP>() } {
+            return square_radix_by::<R, N, S, GROUP>(inputs);
+        }
+
+        if const { GROUP <= <R::Lanes as Unsigned>::USIZE && <R::Lanes as Unsigned>::USIZE % GROUP == 0 } {
             let mut out = [Self::EMPTY; S];
 
-            let mut i = 0;
-            while i < N {
+            __unroll_small!(chunks for i < N {
                 // Gather the `S` consecutive flat chunks for output-chunk position `i`.
                 let mut group = [R::EMPTY; S];
                 let mut k = 0;
@@ -897,9 +989,7 @@ where
                     out[s].0[i] = res[s];
                     s += 1;
                 }
-
-                i += 1;
-            }
+            });
 
             out
         } else {
@@ -912,12 +1002,12 @@ where
     /// chunk to the INNER register's op so the inner width picks its own
     /// strategy (structural loads on ARM, the flat shuffle engine on x86).
     ///
-    /// This matters even without structural hardware: running the flat engine at
+    /// This matters even without structural hardware. Running the flat engine at
     /// THIS register's width pairs up chunked stage ops, while per-chunk
-    /// delegation folds each half into the tight inner-width network - an AVX2
-    /// `Compensated<f32x16>` 3-record load measured 155 instructions flat versus
-    /// 105 decomposed, identical to the plain 6-stream `load_deinterleaved` on
-    /// the same data.
+    /// delegation folds each half into the smaller inner-width network. On AVX2 a
+    /// `Compensated<f32x16>` 3-record load compiles to noticeably less code
+    /// decomposed, the same code as the plain 6-stream `load_deinterleaved` on the
+    /// same data.
     ///
     /// The `TAIL`-shaped grouped ops need no override of their own: their default
     /// re-shapes into these, so they inherit the decomposition.
@@ -967,7 +1057,9 @@ where
 
     unsafe fn store_masked(ptr: *mut Self::Element, mask: Storage<Self::Mask>, value: Storage<Self>) {
         for (i, r) in value.0.iter().enumerate() {
-            unsafe { R::store_masked(ptr.add(i * R::Lanes::USIZE), mask.0[i], *r) };
+            // `wrapping_add`: only the masked-on lanes need be in bounds, so a
+            // fully masked-off chunk's pointer may lie past the allocation.
+            unsafe { R::store_masked(ptr.wrapping_add(i * R::Lanes::USIZE), mask.0[i], *r) };
         }
     }
 
@@ -1279,7 +1371,6 @@ where
     fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
         let l = R::Lanes::USIZE;
         let base = OFFSET / l;
-        let off = OFFSET % l;
 
         let src = |q: usize| -> Storage<R> {
             if q < N { a.0[q] } else if q < 2 * N { b.0[q - N] } else { R::EMPTY }
@@ -1288,7 +1379,7 @@ where
         let mut result = [R::EMPTY; N];
         let mut c = 0;
         while c < N {
-            result[c] = chunk_align!(off, src(c + base), src(c + base + 1));
+            result[c] = chunk_align!(OFFSET % <R::Lanes as Unsigned>::USIZE, src(c + base), src(c + base + 1));
             c += 1;
         }
         Self(result)
@@ -1311,10 +1402,10 @@ where
 /// One rung of the literal-`N` sort ladder: when `N` equals the literal, cast
 /// the chunk array to its literal-size twin, run the network, and return.
 ///
-/// The casts are identity reinterprets guarded by `if const { N == $n }`; the
-/// dead arms of other instantiations still monomorphise (which is why this is
-/// a cast and not a type equality - same pattern as `deinterleave_radix`'s
-/// `N == 3` arm), but never execute.
+/// The casts are identity reinterprets guarded by `if const { N == $n }`. The
+/// dead arms of other instantiations still monomorphise but never execute,
+/// which is why this is a cast and not a type equality (the same pattern as
+/// `deinterleave_radix`'s `N == 3` arm).
 macro_rules! sort_arm {
     ($n:literal, $f:ident, $value:ident, $order:ident) => {
         if const { N == $n } {
@@ -1421,17 +1512,17 @@ where
         out
     }
 
-    /// Sort all `N * R::LANES` elements into one ascending run (not N sorted
+    /// Sort all `N * R::LANES` elements into one run in `O` order (not N sorted
     /// chunks, not sorted columns).
     ///
     /// Bitonic decomposition by comparator distance: cross-chunk comparators
-    /// are whole-register `R::min`/`R::max` (columnar, zero shuffles); every
+    /// are whole-register `R::min`/`R::max` (columnar, zero shuffles), and every
     /// within-chunk stage routes through `R::sort`/`R::bitonic_clean`, so this
-    /// body knows no lane count. Power-of-two `N` only, spelled as a literal
-    /// ladder - a const-generic merge-tree loop is the documented shape that
-    /// defeats the unroller. Other `N` (3 exists) keep the scalar fallback:
-    /// bitonic needs a power of two, and padding with `NumericRegister::MAX`
-    /// (finite!) is the +inf trap the prefix-scan ladder already hit once.
+    /// body does not depend on the lane count. Power-of-two `N` only, written as
+    /// a literal ladder because a const-generic merge-tree loop defeats the
+    /// unroller. Other `N` (3 exists) keep the scalar fallback. Bitonic needs a
+    /// power of two, and padding with `NumericRegister::MAX` does not work for
+    /// floats: `MAX` is finite, so it sorts before any `+inf` input.
     fn sort_by<O: crate::sort::SortOrder>(value: Storage<Self>) -> Storage<Self> {
         sort_arm!(2, sort_array_2, value, O);
         sort_arm!(4, sort_array_4, value, O);
@@ -1444,8 +1535,8 @@ where
     /// columnar min/max layers, then `R::bitonic_clean` per chunk. Emitted
     /// alongside [`sort`](Self::sort) under the same ladder (no-drift rule: a
     /// fast `sort` with a defaulted clean would make cross-register merges
-    /// silently quadratic). Garbage in, garbage out on the network arms;
-    /// the fallback happens to fully sort.
+    /// silently quadratic). On the network arms, non-bitonic input is not
+    /// sorted correctly. The scalar fallback sorts any input fully.
     fn bitonic_clean_by<O: crate::sort::SortOrder>(value: Storage<Self>) -> Storage<Self> {
         sort_arm!(2, bitonic_clean_array_2, value, O);
         sort_arm!(4, bitonic_clean_array_4, value, O);
@@ -1475,20 +1566,37 @@ where
     }
 
     fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
-        // Pairs adjacent inner registers within lo first, then within hi.
-        // Works uniformly for 1-lane and multi-lane R.
-        Self(array_from_fn(|i| {
-            if i < const { N / 2 } {
-                R::pairwise_sum(lo.0[2 * i], lo.0[2 * i + 1])
-            } else {
-                let j = i - const { N / 2 };
-                R::pairwise_sum(hi.0[2 * j], hi.0[2 * j + 1])
-            }
-        }))
+        // Pairs adjacent inner registers of the concatenation `[lo, hi]`, so an
+        // odd `N` pairs `lo`'s last register with `hi`'s first. Works uniformly
+        // for 1-lane and multi-lane R.
+        let mut out = lo.0;
+        let mut i = 0;
+        while i < N {
+            let (a, b) = (2 * i, 2 * i + 1);
+            let x = if a < N { lo.0[a] } else { hi.0[a - N] };
+            let y = if b < N { lo.0[b] } else { hi.0[b - N] };
+            out[i] = R::pairwise_sum(x, y);
+            i += 1;
+        }
+        Self(out)
     }
 
     fn relaxed_pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
-        Self(array_zip2(lo.0, hi.0, |lo, hi| R::relaxed_pairwise_sum(lo, hi)))
+        // With an even inner width, each inner register's pairs are whole
+        // pairs of `[lo, hi]`, so chunk-wise relaxed sums are a valid
+        // reordering. An odd width (1-lane R included) would pair `lo[i]`
+        // with `hi[i]` instead, so it takes the strict form.
+        if const { <R::Lanes as Unsigned>::USIZE % 2 != 0 } {
+            return Self::pairwise_sum(lo, hi);
+        }
+
+        let mut out = lo.0;
+        let mut i = 0;
+        while i < N {
+            out[i] = R::relaxed_pairwise_sum(lo.0[i], hi.0[i]);
+            i += 1;
+        }
+        Self(out)
     }
 
     fn offset() -> Storage<Self> {
@@ -1554,7 +1662,7 @@ where
 
 // Dispatch a runtime within-chunk offset (`off < R::Lanes <= 16`) to a
 // const-generic `R::align`. The product `OFFSET % L` is a const expr of the
-// generic `OFFSET`, which stable rejects in const-generic position - the match
+// generic `OFFSET`, which stable rejects in const-generic position. The match
 // turns it into a literal. Arms above the chunk's lane count are dead.
 #[rustfmt::skip] #[thermite_macros::array_impl]
 impl<R: IntegerRegister, const N: usize> IntegerRegister for ArrayRegister<R, N>
@@ -1563,6 +1671,7 @@ where
 {
     #[conditional] fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
     #[conditional] fn mullo(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
+    #[conditional] fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
     #[conditional] fn saturating_add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
     #[conditional] fn saturating_sub(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {}
 
@@ -1636,6 +1745,22 @@ where
     fn avg(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {}
     fn abs_diff(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {}
     fn is_power_of_two(value: Storage<Self>) -> Storage<Self::Mask> {}
+
+    fn carrying_add(a: Storage<Self>, b: Storage<Self>, carry: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let (mut sum, mut out) = (a, a);
+        for i in 0..N {
+            (sum.0[i], out.0[i]) = R::carrying_add(a.0[i], b.0[i], carry.0[i]);
+        }
+        (sum, out)
+    }
+
+    fn borrowing_sub(a: Storage<Self>, b: Storage<Self>, borrow: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let (mut diff, mut out) = (a, a);
+        for i in 0..N {
+            (diff.0[i], out.0[i]) = R::borrowing_sub(a.0[i], b.0[i], borrow.0[i]);
+        }
+        (diff, out)
+    }
 
     // Hand-written: the [Storage<Self>; D] shapes are not splittable by
     // array_impl. Per-chunk delegation reaches the per-backend fast paths
@@ -1732,6 +1857,15 @@ where
         (Self(q), Self(r))
     }
 
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        let (r, q) = array_map2(x.0, y.0, #[inline(always)] |x, y| R::rem_quot::<M, QBITS, QRANGE>(x, y));
+
+        (Self(r), ArrayRegister(q))
+    }
+
     unsafe fn native_frexp(value: Storage<Self>) -> (Storage<Self>, Storage<Self::SignedBits>) {
         let (v, e) = array_unzip2(value.0, |v| unsafe { R::native_frexp(v) });
 
@@ -1825,7 +1959,7 @@ where
 #[rustfmt::skip] #[thermite_macros::array_impl]
 impl<IDX, R: IndexableRegister<IDX>, const N: usize> IndexableRegister<ArrayRegister<IDX, N>> for ArrayRegister<R, N>
 where
-    IDX: UnsignedIntegerRegister<Lanes = R::Lanes>,
+    IDX: IntegerRegister<Lanes = R::Lanes>,
     Const<N>: ToUInt<Output: ArrayLength + Mul<R::Lanes, Output: Lanes>>,
 {
     unsafe fn gather(ptr: *const Self::Element, indices: Storage<ArrayRegister<IDX, N>>) -> Storage<Self> {
@@ -1885,9 +2019,9 @@ where
         let min = const { if N < M { N } else { M } };
 
         // copy the low `min` registers; the rest stay `R::EMPTY`. The
-        // destination subslice must match the source length - `copy_from_slice`
-        // requires equal lengths (writing `result.copy_from_slice` panicked when
-        // M > N).
+        // destination subslice must match the source length, because
+        // `copy_from_slice` requires equal lengths (a whole-array
+        // `result.copy_from_slice` panics when M > N).
         result[..min].copy_from_slice(&value.0[..min]);
 
         Self(result)
@@ -1931,27 +2065,44 @@ where
 {
     #[inline(always)]
     fn concat(lo: Storage<ArrayRegister<R, N>>, hi: Storage<ArrayRegister<R, N>>) -> Storage<Self> {
+        // `[lo, hi]` as one run of 2N registers, truncated or padded to M.
         let mut result = [R::EMPTY; M];
-        let min = const { if N < M { N } else { M } };
+        let n_lo = const { if N < M { N } else { M } };
+        let n_hi = const {
+            if 2 * N <= M {
+                N
+            } else if N < M {
+                M - N
+            } else {
+                0
+            }
+        };
 
-        result[..min].copy_from_slice(&lo.0[..min]);
-        if min < M {
-            result[min..M].copy_from_slice(&hi.0[..(M - min)]);
-        }
+        result[..n_lo].copy_from_slice(&lo.0[..n_lo]);
+        result[n_lo..n_lo + n_hi].copy_from_slice(&hi.0[..n_hi]);
 
         Self(result)
     }
 
     #[inline(always)]
     fn split(value: Storage<Self>) -> (Storage<ArrayRegister<R, N>>, Storage<ArrayRegister<R, N>>) {
+        // The inverse of `concat`: the first N registers go to `lo`, the next N
+        // to `hi`, each padded with empty registers when M runs out.
         let mut lo = [R::EMPTY; N];
         let mut hi = [R::EMPTY; N];
-        let min = const { if N < M { N } else { M } };
+        let n_lo = const { if N < M { N } else { M } };
+        let n_hi = const {
+            if 2 * N <= M {
+                N
+            } else if N < M {
+                M - N
+            } else {
+                0
+            }
+        };
 
-        lo.copy_from_slice(&value.0[..min]);
-        if min < M {
-            hi.copy_from_slice(&value.0[min..M]);
-        }
+        lo[..n_lo].copy_from_slice(&value.0[..n_lo]);
+        hi[..n_hi].copy_from_slice(&value.0[n_lo..n_lo + n_hi]);
 
         (ArrayRegister(lo), ArrayRegister(hi))
     }
@@ -2021,7 +2172,7 @@ where
 
     #[inline(always)]
     fn sum_elements3(value: Storage<Self>) -> Self::Element {
-        let lo = if <R::Lanes as Unsigned>::USIZE == 2 {
+        let lo = if const { <R::Lanes as Unsigned>::USIZE == 2 } {
             R::sum_elements(value.0[0])
         } else {
             let a = Self::extract::<0>(value);
@@ -2037,7 +2188,7 @@ where
 
     #[inline(always)]
     fn prod_elements3(value: Storage<Self>) -> Self::Element {
-        let lo = if <R::Lanes as Unsigned>::USIZE == 2 {
+        let lo = if const { <R::Lanes as Unsigned>::USIZE == 2 } {
             R::prod_elements(value.0[0])
         } else {
             let a = Self::extract::<0>(value);
@@ -2059,7 +2210,11 @@ where
 {
     #[inline(always)]
     fn mask_from(value: Storage<ArrayRegister<FROM, N>>) -> Storage<Self> {
-        Self(array_zip1(value.0, #[inline(always)] |v| INTO::mask_from(v)))
+        Self(array_zip1(
+            value.0,
+            #[inline(always)]
+            |v| INTO::mask_from(v),
+        ))
     }
 }
 
@@ -2070,15 +2225,27 @@ where
     Const<N>: ToUInt<Output: ArrayLength + Mul<FROM::Lanes, Output: Lanes>>,
 {
     fn cast_from(value: Storage<ArrayRegister<FROM, N>>) -> Storage<Self> {
-        Self(array_zip1(value.0, #[inline(always)] |v| INTO::cast_from(v)))
+        Self(array_zip1(
+            value.0,
+            #[inline(always)]
+            |v| INTO::cast_from(v),
+        ))
     }
 
     fn fast_cast_from(value: Storage<ArrayRegister<FROM, N>>) -> Storage<Self> {
-        Self(array_zip1(value.0, #[inline(always)] |v| INTO::fast_cast_from(v)))
+        Self(array_zip1(
+            value.0,
+            #[inline(always)]
+            |v| INTO::fast_cast_from(v),
+        ))
     }
 
     fn saturating_cast_from(value: Storage<ArrayRegister<FROM, N>>) -> Storage<Self> {
-        Self(array_zip1(value.0, #[inline(always)] |v| INTO::saturating_cast_from(v)))
+        Self(array_zip1(
+            value.0,
+            #[inline(always)]
+            |v| INTO::saturating_cast_from(v),
+        ))
     }
 }
 
@@ -2089,7 +2256,11 @@ where
 {
     #[inline(always)]
     fn from_bits(value: Storage<ArrayRegister<FROM, N>>) -> Storage<Self> {
-        Self(array_zip1(value.0, #[inline(always)] |v| INTO::from_bits(v)))
+        Self(array_zip1(
+            value.0,
+            #[inline(always)]
+            |v| INTO::from_bits(v),
+        ))
     }
 }
 
@@ -2123,6 +2294,81 @@ macro_rules! impl_casts {
                     let [lo, hi] = unsafe { generic_array::const_transmute(value.into_array()) };
                     let lo = ArrayRegister::<INTO, $a>::$method(ArrayRegister::<FROM, $b>::from_array(lo));
                     let hi = ArrayRegister::<INTO, $a>::$method(ArrayRegister::<FROM, $b>::from_array(hi));
+                    Self::from_array(unsafe { generic_array::const_transmute([lo, hi]) })
+                }
+            )+}
+        };
+    }};
+
+    // Chunk counts further apart than 2x: `$f` chunks of `FROM` <-> `$i` chunks of `INTO`, split
+    // into halves that are `$fh` <-> `$ih`.
+    (@split $fh:literal $f:literal, $ih:literal $i:literal => $trait:ident :: $($method:ident),+) => {paste::paste! {
+        const _: () = {
+            impl<FROM: CoreRegister, INTO: CoreRegister> $trait<ArrayRegister<FROM, $f>> for ArrayRegister<INTO, $i>
+            where
+                typenum::[<U $fh>]: Mul<FROM::Lanes, Output: Lanes>,
+                typenum::[<U $f>]: Mul<FROM::Lanes, Output: Lanes>,
+                typenum::[<U $ih>]: Mul<INTO::Lanes, Output: Lanes>,
+                typenum::[<U $i>]: Mul<INTO::Lanes, Output: Lanes>,
+                ArrayRegister<INTO, $ih>: $trait<ArrayRegister<FROM, $fh>> + CoreRegister<Storage = ArrayRegister<INTO, $ih>>,
+            {$(
+                #[inline(always)] fn $method(value: Storage<ArrayRegister<FROM, $f>>) -> Storage<Self> {
+                    let [lo, hi] = unsafe { generic_array::const_transmute(value.into_array()) };
+                    let lo = ArrayRegister::<INTO, $ih>::$method(ArrayRegister::<FROM, $fh>::from_array(lo));
+                    let hi = ArrayRegister::<INTO, $ih>::$method(ArrayRegister::<FROM, $fh>::from_array(hi));
+                    Self::from_array(unsafe { generic_array::const_transmute([lo, hi]) })
+                }
+            )+}
+
+            impl<FROM: CoreRegister, INTO: CoreRegister> $trait<ArrayRegister<FROM, $i>> for ArrayRegister<INTO, $f>
+            where
+                typenum::[<U $fh>]: Mul<INTO::Lanes, Output: Lanes>,
+                typenum::[<U $f>]: Mul<INTO::Lanes, Output: Lanes>,
+                typenum::[<U $ih>]: Mul<FROM::Lanes, Output: Lanes>,
+                typenum::[<U $i>]: Mul<FROM::Lanes, Output: Lanes>,
+                ArrayRegister<INTO, $fh>: $trait<ArrayRegister<FROM, $ih>> + CoreRegister<Storage = ArrayRegister<INTO, $fh>>,
+            {$(
+                #[inline(always)] fn $method(value: Storage<ArrayRegister<FROM, $i>>) -> Storage<Self> {
+                    let [lo, hi] = unsafe { generic_array::const_transmute(value.into_array()) };
+                    let lo = ArrayRegister::<INTO, $fh>::$method(ArrayRegister::<FROM, $ih>::from_array(lo));
+                    let hi = ArrayRegister::<INTO, $fh>::$method(ArrayRegister::<FROM, $ih>::from_array(hi));
+                    Self::from_array(unsafe { generic_array::const_transmute([lo, hi]) })
+                }
+            )+}
+        };
+    }};
+
+    // As `@split`, where the `FROM` side's halves are single registers: 2 chunks of `FROM` <->
+    // `$i` chunks of `INTO`, each `FROM` register covering `$ih` of them.
+    (@split_single $ih:literal $i:literal => $trait:ident :: $($method:ident),+) => {paste::paste! {
+        const _: () = {
+            impl<FROM: CoreRegister, INTO: CoreRegister> $trait<ArrayRegister<FROM, 2>> for ArrayRegister<INTO, $i>
+            where
+                typenum::U2: Mul<FROM::Lanes, Output: Lanes>,
+                typenum::[<U $ih>]: Mul<INTO::Lanes, Output: Lanes>,
+                typenum::[<U $i>]: Mul<INTO::Lanes, Output: Lanes>,
+                ArrayRegister<INTO, $ih>: $trait<FROM> + CoreRegister<Storage = ArrayRegister<INTO, $ih>>,
+            {$(
+                #[inline(always)] fn $method(value: Storage<ArrayRegister<FROM, 2>>) -> Storage<Self> {
+                    let [lo, hi] = unsafe { generic_array::const_transmute(value.into_array()) };
+                    let lo = ArrayRegister::<INTO, $ih>::$method(lo).into_array();
+                    let hi = ArrayRegister::<INTO, $ih>::$method(hi).into_array();
+                    Self::from_array(unsafe { generic_array::const_transmute([lo, hi]) })
+                }
+            )+}
+
+            impl<FROM: CoreRegister, INTO: CoreRegister> $trait<ArrayRegister<FROM, $i>> for ArrayRegister<INTO, 2>
+            where
+                typenum::U2: Mul<INTO::Lanes, Output: Lanes>,
+                typenum::[<U $ih>]: Mul<FROM::Lanes, Output: Lanes>,
+                typenum::[<U $i>]: Mul<FROM::Lanes, Output: Lanes>,
+                INTO: $trait<ArrayRegister<FROM, $ih>>,
+                ArrayRegister<FROM, $ih>: CoreRegister<Storage = ArrayRegister<FROM, $ih>>,
+            {$(
+                #[inline(always)] fn $method(value: Storage<ArrayRegister<FROM, $i>>) -> Storage<Self> {
+                    let [lo, hi] = unsafe { generic_array::const_transmute(value.into_array()) };
+                    let lo = INTO::$method(ArrayRegister::<FROM, $ih>::from_array(lo));
+                    let hi = INTO::$method(ArrayRegister::<FROM, $ih>::from_array(hi));
                     Self::from_array(unsafe { generic_array::const_transmute([lo, hi]) })
                 }
             )+}
@@ -2165,6 +2411,11 @@ macro_rules! impl_casts {
         impl_casts!(2 4 8 => $trait::$($method),+);
         impl_casts!(4 8 16 => $trait::$($method),+);
         impl_casts!(8 16 32 => $trait::$($method),+);
+
+        // 4x and 8x apart, for the 32-lane slots (`u16x32` <-> `u64x32`, `u8x32` <-> `u64x32`
+        // on a 128-bit backend). 2 <-> 8 is left to the backends, which write it per register.
+        impl_casts!(@split 2 4, 8 16 => $trait::$($method),+);
+        impl_casts!(@split_single 8 16 => $trait::$($method),+);
     }
 }
 
@@ -2175,9 +2426,9 @@ impl_casts!(CastRegister::cast_from, fast_cast_from, saturating_cast_from);
 macro_rules! impl_indexable {
     ($a:literal $b:literal $c:literal) => {paste::paste! {
         const _: () = {
-            impl<IDX: UnsignedIntegerRegister, R: Register> IndexableRegister<ArrayRegister<IDX, $b>> for ArrayRegister<R, $c>
+            impl<IDX: IntegerRegister, R: Register> IndexableRegister<ArrayRegister<IDX, $b>> for ArrayRegister<R, $c>
             where
-                ArrayRegister<IDX, $a>: UnsignedIntegerRegister<Lanes = <ArrayRegister<R, $b> as CoreRegister>::Lanes>,
+                ArrayRegister<IDX, $a>: IntegerRegister<Lanes = <ArrayRegister<R, $b> as CoreRegister>::Lanes>,
                 ArrayRegister<R, $b>: IndexableRegister<ArrayRegister<IDX, $a>, Element = R::Element>,
                 typenum::[<U $b>]: Mul<R::Lanes, Output: Lanes> + Mul<IDX::Lanes, Output: Lanes>
                     + Mul<<ArrayRegister<R, $b> as CoreRegister>::Lanes, Output: Lanes>,
@@ -2194,10 +2445,10 @@ macro_rules! impl_indexable {
                 }
             }
 
-            impl<IDX: UnsignedIntegerRegister, R: Register> IndexableRegister<ArrayRegister<IDX, $c>> for ArrayRegister<R, $b>
+            impl<IDX: IntegerRegister, R: Register> IndexableRegister<ArrayRegister<IDX, $c>> for ArrayRegister<R, $b>
             where
-                ArrayRegister<IDX, $b>: UnsignedIntegerRegister<Lanes = <ArrayRegister<R, $a> as CoreRegister>::Lanes>,
-                ArrayRegister<IDX, $c>: UnsignedIntegerRegister<Lanes = <ArrayRegister<R, $b> as CoreRegister>::Lanes>,
+                ArrayRegister<IDX, $b>: IntegerRegister<Lanes = <ArrayRegister<R, $a> as CoreRegister>::Lanes>,
+                ArrayRegister<IDX, $c>: IntegerRegister<Lanes = <ArrayRegister<R, $b> as CoreRegister>::Lanes>,
                 ArrayRegister<R, $a>: IndexableRegister<ArrayRegister<IDX, $b>, Element = R::Element>,
                 typenum::[<U $b>]: Mul<R::Lanes, Output: Lanes> + Mul<IDX::Lanes, Output: Lanes>,
                 typenum::[<U $c>]: Mul<R::Lanes, Output: Lanes> + Mul<IDX::Lanes, Output: Lanes>,
@@ -2217,7 +2468,7 @@ macro_rules! impl_indexable {
         // base case
         impl<IDX, R: Register> IndexableRegister<ArrayRegister<IDX, 2>> for ArrayRegister<R, 4>
         where
-            IDX: UnsignedIntegerRegister<Lanes = <ArrayRegister<R, 2> as CoreRegister>::Lanes>,
+            IDX: IntegerRegister<Lanes = <ArrayRegister<R, 2> as CoreRegister>::Lanes>,
             ArrayRegister<R, 2>: IndexableRegister<IDX, Element = R::Element>,
             typenum::U2: Mul<R::Lanes, Output: Lanes> + Mul<IDX::Lanes, Output: Lanes>
                 + Mul<<ArrayRegister<R, 2> as CoreRegister>::Lanes, Output: Lanes>,
@@ -2234,10 +2485,10 @@ macro_rules! impl_indexable {
             }
         }
 
-        impl<IDX: UnsignedIntegerRegister, R: Register> IndexableRegister<ArrayRegister<IDX, 4>> for ArrayRegister<R, 2>
+        impl<IDX: IntegerRegister, R: Register> IndexableRegister<ArrayRegister<IDX, 4>> for ArrayRegister<R, 2>
         where
-            ArrayRegister<IDX, 2>: UnsignedIntegerRegister<Lanes = R::Lanes>,
-            ArrayRegister<IDX, 4>: UnsignedIntegerRegister<Lanes = <ArrayRegister<R, 2> as CoreRegister>::Lanes>,
+            ArrayRegister<IDX, 2>: IntegerRegister<Lanes = R::Lanes>,
+            ArrayRegister<IDX, 4>: IntegerRegister<Lanes = <ArrayRegister<R, 2> as CoreRegister>::Lanes>,
             R: IndexableRegister<ArrayRegister<IDX, 2>>,
             typenum::U2: Mul<R::Lanes, Output: Lanes> + Mul<IDX::Lanes, Output: Lanes>,
             typenum::U4: Mul<R::Lanes, Output: Lanes> + Mul<IDX::Lanes, Output: Lanes>,
@@ -2259,3 +2510,128 @@ macro_rules! impl_indexable {
 }
 
 impl_indexable!();
+
+// Blocks come from the inner register, so `ArrayRegister<F32x8V3, 2>` has the
+// same 4-lane blocks as a native `f32x16`. The array-wide block index `K` is
+// forwarded unchanged, and the inner register reduces it modulo its own `BLOCKS`.
+impl<R: FullBlockRegister, const N: usize> BlockRegister for ArrayRegister<R, N>
+where
+    Const<N>: ToUInt<Output: ArrayLength + Mul<R::Lanes, Output: Lanes> + Mul<R::Blocks, Output: ArrayLength>>,
+{
+    type Block = R::Block;
+    type Blocks = Prod<typenum::U<N>, R::Blocks>;
+
+    #[inline(always)]
+    fn extract_block<const K: usize>(value: Storage<Self>) -> Storage<R::Block> {
+        R::extract_block::<K>(value.0[(K / R::BLOCKS) % N])
+    }
+
+    #[inline(always)]
+    fn insert_block<const K: usize>(mut value: Storage<Self>, block: Storage<R::Block>) -> Storage<Self> {
+        let i = (K / R::BLOCKS) % N;
+        value.0[i] = R::insert_block::<K>(value.0[i], block);
+        value
+    }
+
+    #[inline(always)]
+    fn broadcast_block(block: Storage<R::Block>) -> Storage<Self> {
+        ArrayRegister([R::broadcast_block(block); N])
+    }
+
+    #[inline(always)]
+    fn to_blocks(value: Storage<Self>) -> GenericArray<Storage<R::Block>, Self::Blocks> {
+        let mut out = MaybeUninit::<GenericArray<Storage<R::Block>, Self::Blocks>>::uninit();
+        let dst = out.as_mut_ptr() as *mut Storage<R::Block>;
+
+        __unroll_small!(chunks for i < N {
+            let blocks = R::to_blocks(value.0[i]);
+
+            __unroll_small!(const for j < (R::BLOCKS) {
+                // SAFETY: `i * R::BLOCKS + j < N * R::BLOCKS`, the length of `out`.
+                unsafe { dst.add(i * R::BLOCKS + j).write(blocks[j]) };
+            });
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe { out.assume_init() }
+    }
+
+    #[inline(always)]
+    fn from_blocks(blocks: GenericArray<Storage<R::Block>, Self::Blocks>) -> Storage<Self> {
+        let mut value = Self::EMPTY;
+        let src = blocks.as_ptr();
+
+        __unroll_small!(chunks for i < N {
+            // SAFETY: blocks `i * R::BLOCKS ..` are in bounds, and the array
+            // read is unaligned-safe.
+            let inner = unsafe {
+                (src.add(i * R::BLOCKS) as *const GenericArray<Storage<R::Block>, R::Blocks>).read_unaligned()
+            };
+            value.0[i] = R::from_blocks(inner);
+        });
+
+        value
+    }
+
+    #[inline(always)]
+    fn extract_block_mask<const K: usize>(mask: Storage<Self::Mask>) -> Storage<BlockMask<Self>> {
+        R::extract_block_mask::<K>(mask.0[(K / R::BLOCKS) % N])
+    }
+
+    #[inline(always)]
+    fn insert_block_mask<const K: usize>(
+        mut mask: Storage<Self::Mask>,
+        block: Storage<BlockMask<Self>>,
+    ) -> Storage<Self::Mask> {
+        let i = (K / R::BLOCKS) % N;
+        mask.0[i] = R::insert_block_mask::<K>(mask.0[i], block);
+        mask
+    }
+
+    #[inline(always)]
+    fn broadcast_block_mask(block: Storage<BlockMask<Self>>) -> Storage<Self::Mask> {
+        ArrayRegister([R::broadcast_block_mask(block); N])
+    }
+
+    // Blocks never straddle chunks, so in-block ops are per chunk.
+
+    #[inline(always)]
+    fn permute_in_blocks_const<I: SwizzleIndices<BlockLanes<Self>>>(mut value: Storage<Self>) -> Storage<Self> {
+        __unroll_small!(chunks for i < N {
+            value.0[i] = R::permute_in_blocks_const::<I>(value.0[i]);
+        });
+        value
+    }
+
+    #[inline(always)]
+    fn shuffle_in_blocks_const<I: SwizzleIndices<BlockLanes<Self>>>(
+        mut a: Storage<Self>,
+        b: Storage<Self>,
+    ) -> Storage<Self> {
+        __unroll_small!(chunks for i < N {
+            a.0[i] = R::shuffle_in_blocks_const::<I>(a.0[i], b.0[i]);
+        });
+        a
+    }
+
+    #[inline(always)]
+    fn interleave_lower_in_blocks(mut a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
+        __unroll_small!(chunks for i < N {
+            a.0[i] = R::interleave_lower_in_blocks(a.0[i], b.0[i]);
+        });
+        a
+    }
+
+    #[inline(always)]
+    fn interleave_upper_in_blocks(mut a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
+        __unroll_small!(chunks for i < N {
+            a.0[i] = R::interleave_upper_in_blocks(a.0[i], b.0[i]);
+        });
+        a
+    }
+}
+
+impl<R: FullBlockRegister, const N: usize> FullBlockRegister for ArrayRegister<R, N> where
+    Const<N>: ToUInt<Output: ArrayLength + Mul<R::Lanes, Output: Lanes> + Mul<R::Blocks, Output: ArrayLength>>
+{
+}

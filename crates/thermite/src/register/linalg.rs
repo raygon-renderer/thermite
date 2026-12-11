@@ -73,12 +73,12 @@ pub trait LinAlg3Register: FloatRegister<Lanes: ValidLinAlg3Length<Self>> {
             // (`True` backends, fusing wasm engines) `err` recovers the rounding
             // `c * d` discarded, so the two sides cancel exactly. Where a wasm
             // relaxed madd turns out unfused, `err` computes as fl(cd) - fl(cd) =
-            // exactly 0 and this degrades to the naive form, which keeps the
-            // self-cross-is-zero property for free. Both residual ops stay in the
-            // madd family (`mul_sube`, never `nmul_adde`), so one engine-level
+            // exactly 0 and this degrades to the naive form, in which a vector
+            // crossed with itself is still exactly zero. Both residual ops stay in
+            // the madd family (`mul_sube`, never `nmul_adde`), so one engine-level
             // fusing decision covers the whole arm (see `quat4_product`).
-            // Definitely-unfused backends skip to the fast arm below instead of
-            // paying the dead residual ops.
+            // Definitely-unfused backends take the fast arm below, since the
+            // residual ops would always be zero there.
             let a = Self::permutev_const::<YZXW<Self>>(lhs); // [y, z, x]
             let b = Self::permutev_const::<ZXYW<Self>>(rhs); // [z, x, y]
             let c = Self::permutev_const::<ZXYW<Self>>(lhs); // [z, x, y]
@@ -122,10 +122,16 @@ pub trait LinAlg3Register: FloatRegister<Lanes: ValidLinAlg3Length<Self>> {
             Self::permutev_const::<ZXYW<Self>>(prod),
         );
 
-        // k = 1 - eta^2*(1 - d^2)
+        // k = 1 - eta^2*(1 - d^2), evaluated as (1 - eta^2) + eta^2*d^2. The textbook
+        // form cancels twice: `1 - d^2` as |d| -> 1, and the outer subtraction whenever
+        // eta ~ 1 (similar media, the common case), returning exactly 0 at eta = 1 for
+        // small d. Here both terms are non-negative for eta <= 1, so cancellation only
+        // occurs when k itself is near zero (the total-internal-reflection boundary).
+        // At eta = 1, k = d*d exactly, which makes `refract(i, n, 1) == i` exact for
+        // d <= 0.
         let etav = Self::splat(eta);
-        let omd2 = Self::nmul_adde(d, d, Self::ONE); // 1 - d^2
-        let k = Self::nmul_adde(Self::mul(etav, etav), omd2, Self::ONE); // 1 - eta^2*(1 - d^2)
+        let e2 = Self::mul(etav, etav);
+        let k = Self::mul_adde(e2, Self::mul(d, d), Self::sub(Self::ONE, e2));
 
         // r = eta*i - (eta*d + sqrt(k))*n
         let coef = Self::mul_adde(etav, d, Self::sqrt(k));
@@ -156,7 +162,7 @@ pub trait LinAlg3Register: FloatRegister<Lanes: ValidLinAlg3Length<Self>> {
     /// 3x3 Matrix Transpose
     ///
     /// Each register holds one column (first 3 lanes). On 4-lane registers the
-    /// 4th lane of every output row is **unspecified** - only the first three
+    /// 4th lane of every output row is **unspecified**, and only the first three
     /// lanes are meaningful. Use [`LinAlg3Vector::zero4`](crate::vector::LinAlg3Vector::zero4) if you need it cleared.
     #[inline(always)]
     fn mat3_transpose(cols: &[Storage<Self>; 3]) -> [Storage<Self>; 3] {
@@ -346,8 +352,8 @@ pub trait LinAlg3Register: FloatRegister<Lanes: ValidLinAlg3Length<Self>> {
     ///   it transforms normals to the *same direction*, so it's the cheaper
     ///   choice whenever you re-normalize the result.
     ///
-    /// Either way this is cheaper than [`mat3_inverse`](Self::mat3_inverse), it
-    /// skips that method's transpose step.
+    /// Either way this is cheaper than [`mat3_inverse`](Self::mat3_inverse), since
+    /// it skips that method's transpose step.
     ///
     /// In lieu of a full policy system, `FAST` is used to pick the internal behavior.
     /// It is forwarded to [`cross3`](Self::cross3), which the cofactors are built
@@ -406,26 +412,25 @@ pub trait LinAlg4Register: LinAlg3Register<Lanes = typenum::U4> {
     /// behavior.
     ///
     /// `FAST = true` is the decomposition above with one product of each pair
-    /// fused (5 FP ops). Good enough for almost every case, but the vector lanes
-    /// of `q * conj(q)` retain the rounding error of the products that were
-    /// supposed to cancel, because each cancelling pair compares an exact (fused)
-    /// product against a rounded one. Measured on `f64` with
+    /// fused (5 FP ops). This is accurate enough for almost every case, but the
+    /// vector lanes of `q * conj(q)` retain the rounding error of the products that
+    /// should cancel, because each cancelling pair subtracts a rounded product from
+    /// an exact (fused) one. Measured on `f64` with
     /// `q = (0.1, 0.2, 0.3, 0.927...)`: `(1.5e-19, 0, -5.6e-17, 1.0)`.
     ///
     /// `FAST = false` regroups the terms geometrically (the vector part becomes
     /// `(w1*v2 + w2*v1) + (v1 x v2)`), so that every cancelling pair of the
     /// conjugate identity falls inside one compensated two-product group
     /// (9 FP ops, `cross3::<false>`'s scheme). `q * conj(q)` then comes out as
-    /// exactly `(0, 0, 0, |q|^2)`, and away from cancellation it is
-    /// *also* the more accurate arm: over 200k random f32 pairs, mean error 0.324
-    /// against `FAST`'s 0.337 in units of the natural bound `u * sum|a_i b_i|`
-    /// (p99 1.22 vs 1.23, max 2.20 vs 2.43). Cost on AVX2+FMA: 30 instructions
-    /// against 23.
+    /// exactly `(0, 0, 0, |q|^2)`. Away from cancellation this arm is slightly
+    /// more accurate too: over 200k random f32 pairs, mean error 0.324 against
+    /// `FAST`'s 0.337 in units of the natural bound `u * sum|a_i b_i|` (p99 1.22 vs
+    /// 1.23, max 2.20 vs 2.43), for a few more instructions.
     ///
     /// On backends whose `HAS_NATIVE_FMA` is definitely unfused (`Tribool::False`),
-    /// `FAST = false` routes to the fast arm: its `mul_adde`s degrade to plain
+    /// `FAST = false` routes to the fast arm. Its `mul_adde`s degrade to plain
     /// multiply-adds there, so all products are rounded and the conjugate
-    /// cancels exactly for free. When fusing is only decided at runtime
+    /// cancels exactly with no extra ops. When fusing is only decided at runtime
     /// (`Indeterminate`, the wasm relaxed-madd canary), the fast arm is NOT
     /// safe (a fusing engine makes each cancelling pair one exact product
     /// against one rounded), so it takes the compensated arm instead. That arm
@@ -437,19 +442,20 @@ pub trait LinAlg4Register: LinAlg3Register<Lanes = typenum::U4> {
     /// exactly. Every `_e` op in the arm stays in the madd family (`mul_adde`/
     /// `mul_sube`, which share one wasm instruction) so a single engine-level
     /// fusing decision covers all of them. `nmul_adde` is a different relaxed
-    /// instruction the spec would let an engine fuse differently, which would
-    /// break a cancelling pair. So the identity holds on every backend.
+    /// instruction that the spec allows an engine to fuse differently, which
+    /// would break a cancelling pair. The identity therefore holds on every
+    /// backend.
     ///
-    /// The regrouping is the load-bearing part. In the component-broadcast
+    /// The exactness depends on the regrouping. In the component-broadcast
     /// decomposition the three vector lanes cancel across three *different*
-    /// pairings of its four term-vectors, so exactness there demands treating
-    /// every product identically. All rounded costs 7 ops and forfeits the
-    /// FMAs, and with them the accuracy. All error-free-transformed costs 15
-    /// ops, 41 instrs. Partial fusing and pair-wise Kahan both break a lane
-    /// (the `y` lane surviving `FAST` is an accident of the arrangement).
-    /// Re-shuffling the operands so the cancelling pairings become
-    /// per-lane-local is what lets FMA compensation work at 9 ops. See the
-    /// comments in the body.
+    /// pairings of its four term-vectors, so an exact result there requires
+    /// treating every product identically. Rounding every product costs 7 ops
+    /// and gives up the FMAs along with their accuracy. Applying an error-free
+    /// transform to every product costs 15 ops. Partial fusing
+    /// and pair-wise Kahan both break a lane (the `y` lane coming out exact under
+    /// `FAST` is a coincidence of the arrangement). Re-shuffling the operands so
+    /// each cancelling pairing sits within one lane lets FMA compensation work at
+    /// 9 ops. See the comments in the body.
     #[inline(always)]
     fn quat4_product<const FAST: bool>(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         use crate::{math::FloatConsts as C, register::Element as E};
@@ -509,17 +515,17 @@ pub trait LinAlg4Register: LinAlg3Register<Lanes = typenum::U4> {
             // extended to the w-mixing group.
             //
             // This branch runs unless HAS_NATIVE_FMA is Tribool::False (gated
-            // above), and uses ONLY the estimating madd-family `_e` ops, one
-            // instruction on every backend that reaches it, never the emulated
+            // above). It uses ONLY the estimating madd-family `_e` ops, which are
+            // one instruction on every backend that reaches it, never the emulated
             // FMA. Fused (True backends, fusing wasm engines): residuals exact,
             // full compensation. Unfused relaxed madd: residuals exactly 0, the
             // arm degrades to the regrouped all-rounded sum, and the conjugate
             // still cancels (fl(t) vs fl(-t) within each group). Definitely-
-            // unfused backends skip it entirely: the FAST arm is cheaper, its
-            // all-rounded products already cancel the conjugate exactly, and
-            // away from cancellation the degraded form measured a dead tie on
+            // unfused backends skip it entirely. The FAST arm is cheaper there,
+            // and its all-rounded products already cancel the conjugate exactly.
+            // Away from cancellation, the degraded form measured even with FAST on
             // random inputs (~13% better mean error near cancellation, tails
-            // identical), not worth this arm's extra shuffles.
+            // identical), which does not justify this arm's extra shuffles.
 
             // [ x1,  y1, z1, -x1]
             let a1 = Self::bitxor(
@@ -582,16 +588,16 @@ pub trait LinAlg4Register: LinAlg3Register<Lanes = typenum::U4> {
     /// each is unspecified.
     ///
     /// `COLUMN_MAJOR` selects the storage (the registers are the rotation's
-    /// columns when `true`, its rows when `false`) - i.e. `false` yields the
-    /// transpose. It's free: only the sign masks differ at compile time.
+    /// columns when `true`, its rows when `false`), so `false` yields the
+    /// transpose. Both cost the same, since only the compile-time sign masks differ.
     ///
     /// Trig-free: the entries are pairwise products of `{x, y, z, w}` assembled
-    /// with FMAs - no `sin`/`cos`/`sqrt`. The quaternion is assumed normalized;
+    /// with FMAs, with no `sin`/`cos`/`sqrt`. The quaternion is assumed normalized;
     /// normalize first if unsure.
     ///
     /// For rotating many vectors by one quaternion, prefer converting once here
     /// and batching through [`mat3_vec3_product`](LinAlg3Register::mat3_vec3_product)
-    /// with the matching `COLUMN_MAJOR` - cheaper than a per-vector
+    /// with the matching `COLUMN_MAJOR`, which is cheaper than a per-vector
     /// [`quat4_vec3_product`](Self::quat4_vec3_product) for large `N`.
     #[inline(always)]
     fn quat_to_mat3<const COLUMN_MAJOR: bool>(q: Storage<Self>) -> [Storage<Self>; 3] {
@@ -605,8 +611,8 @@ pub trait LinAlg4Register: LinAlg3Register<Lanes = typenum::U4> {
         let w2 = Self::broadcast::<3>(q2);
 
         // The `2w` terms reuse the three `quat4_product` permutes. Only the sign
-        // masks distinguish column-major (forward R) from row-major (R^T) - the
-        // off-diagonal cross terms flip under transpose - so the choice is free.
+        // masks distinguish column-major (forward R) from row-major (R^T), because
+        // the off-diagonal cross terms flip under transpose. Both layouts cost the same.
         //   column: p0 = ( w,  z, -y, -x)  p1 = (-z,  w,  x, -y)  p2 = ( y, -x,  w, -z)
         //   row:    p0 = ( w, -z,  y, -x)  p1 = ( z,  w, -x, -y)  p2 = (-y,  x,  w, -z)
         let (m0, m1, m2) = if const { COLUMN_MAJOR } {
@@ -660,7 +666,7 @@ pub trait LinAlg4Register: LinAlg3Register<Lanes = typenum::U4> {
         // Two-stage interleave transpose. NOTE: thermite's `interleave` is
         // order-preserving (`interleave(a, b) = ([a0,b0,a1,b1], [a2,b2,a3,b3])`),
         // NOT raw `unpcklps`/`movelh`. With that semantic the stage-1 pairing
-        // must be (r0,r2) and (r1,r3) - pairing (r0,r1)/(r2,r3) instead swaps
+        // must be (r0,r2) and (r1,r3). Pairing (r0,r1)/(r2,r3) instead swaps
         // lanes 1 and 2 of every output row.
         //
         // r0=[00,01,02,03] r2=[20,21,22,23]

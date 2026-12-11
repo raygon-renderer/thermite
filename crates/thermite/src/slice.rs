@@ -27,7 +27,7 @@ use crate::vector::{
 ///   `remainder` is the trailing scalar elements that did not fill a full vector. The
 ///   [`Unaligned`] handle performs unaligned loads/stores on each iteration step.
 ///   Note: the constructor trusts the caller to have truncated the slice to a multiple
-///   of the lane count - no runtime check is performed in `next()`.
+///   of the lane count. No runtime check is performed in `next()`.
 pub trait SimdSlice {
     type Element;
 
@@ -44,7 +44,7 @@ pub trait SimdSlice {
     /// Split the slice into a leading scalar remainder, an iterator of aligned SIMD vectors,
     /// and a trailing scalar remainder.
     ///
-    /// Unlike [`aligned_simd_iter`](SimdSlice::aligned_simd_iter) this never panics - any
+    /// Unlike [`aligned_simd_iter`](SimdSlice::aligned_simd_iter) this never panics. Any
     /// leading bytes needed to reach alignment become the first `&Self`, and any
     /// trailing bytes that don't fill a complete vector become the last `&Self`.
     fn try_aligned_simd_iter<V>(&self) -> (&Self, impl Iterator<Item = &'_ V>, &Self)
@@ -53,7 +53,7 @@ pub trait SimdSlice {
 
     /// Iterate over the slice as aligned SIMD vectors using non-temporal (streaming) loads.
     ///
-    /// Each item is a [`StreamingVector`] - call `.load()` for a non-temporal load or
+    /// Each item is a [`StreamingVector`]. Call `.load()` for a non-temporal load or
     /// `.load_cached()` to bring data into the CPU cache.
     ///
     /// Prefer this over [`aligned_simd_iter`](SimdSlice::aligned_simd_iter) for large
@@ -116,7 +116,7 @@ pub trait SimdSlice {
 
     /// Iterate mutably over the slice as aligned SIMD vectors using non-temporal (streaming) stores.
     ///
-    /// Each item is a [`StreamingVectorMut`] - call `.store(v)` for a non-temporal store
+    /// Each item is a [`StreamingVectorMut`]. Call `.store(v)` for a non-temporal store
     /// that bypasses the cache, or dereference to load via a non-temporal read.
     ///
     /// # Panics
@@ -134,19 +134,18 @@ pub trait SimdSlice {
     ///
     /// # Examples
     ///
-    /// Iteration yields vectors by value, not `&mut V` - an unaligned slice cannot hand
-    /// out references to vectors - so modifying a vector in place is not possible. To
-    /// write results back, pair the iterator with [`enumerate`](Iterator::enumerate) and
-    /// store each result through [`write`](UnalignedMut::write) at the same index:
+    /// An unaligned slice cannot hand out `&mut V`, so iterating yields an
+    /// [`UnalignedVectorMut`](crate::vector::unaligned::UnalignedVectorMut) per vector instead: `load` it, then `store` the result.
+    /// Each one owns its own elements, so this is sound while iterating:
     ///
     /// ```
     /// # use thermite::backend::scalar::prelude::*;
     /// let mut data: Vec<f32> = (0..10).map(|i| i as f32).collect();
     ///
-    /// let (mut iter, remainder) = data.unaligned_simd_iter_mut::<f32x4>();
+    /// let (iter, remainder) = data.unaligned_simd_iter_mut::<f32x4>();
     ///
-    /// for (i, v) in iter.enumerate() {
-    ///     iter.write(i, v * f32x4::splat(2.0));
+    /// for mut v in iter {
+    ///     v.store(v.load() * f32x4::splat(2.0));
     /// }
     ///
     /// // The trailing elements still have to be handled with scalar code.
@@ -158,10 +157,8 @@ pub trait SimdSlice {
     /// assert_eq!(data[9], 18.0);
     /// ```
     ///
-    /// The index passed to `write` is in units of vectors, matching the index from
-    /// `enumerate`, so the vector written is exactly the one that was just read.
-    /// [`read`](Unaligned::read) is the random-access counterpart, if a plain
-    /// `for i in 0..iter.len()` loop reads better than `enumerate`.
+    /// For random access, [`UnalignedMut::read`] and [`UnalignedMut::write`] take an
+    /// index in units of vectors, e.g. in a `for i in 0..iter.len()` loop.
     fn unaligned_simd_iter_mut<V>(&mut self) -> (UnalignedMut<'_, V>, &mut Self)
     where
         V: GenericVector<Element = Self::Element>;

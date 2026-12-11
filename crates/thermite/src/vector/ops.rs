@@ -449,13 +449,13 @@ pub trait AddSubExt: Sized {
     /// The result of the lane-alternating operation.
     type Output;
 
-    /// `[a0 - b0, a1 + b1, a2 - b2, ...]` - even lanes subtract, odd lanes add.
+    /// `[a0 - b0, a1 + b1, a2 - b2, ...]`: even lanes subtract, odd lanes add.
     fn addsub(self, b: Self) -> Self::Output;
 
-    /// `[a0*b0 - c0, a1*b1 + c1, ...]` - fused multiply then [`addsub`](Self::addsub).
+    /// `[a0*b0 - c0, a1*b1 + c1, ...]`: fused multiply then [`addsub`](Self::addsub).
     fn fmaddsub(self, b: Self, c: Self) -> Self::Output;
 
-    /// `[a0*b0 + c0, a1*b1 - c1, ...]` - fused multiply then subadd (opposite parity).
+    /// `[a0*b0 + c0, a1*b1 - c1, ...]`: fused multiply then subadd (opposite parity).
     fn fmsubadd(self, b: Self, c: Self) -> Self::Output;
 }
 
