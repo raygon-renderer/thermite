@@ -344,8 +344,11 @@ impl NumericRegister for I64x2Wasm {
         Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
     }
 
+    // Per lane, like `div`, rather than `a - (a / b) * b`. That form returned `MIN`
+    // for `MIN % -1` in some wasm builds of the test suite (wasmtime, both CI and
+    // local), although its LLVM IR and wasm were correct wherever inspected.
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
+        Self::zip(lhs, rhs, |a, b| if b == 0 { a } else { a.wrapping_rem(b) })
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
