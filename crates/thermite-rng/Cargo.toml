@@ -1,0 +1,19 @@
+[package]
+name = "thermite-rng"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "SIMD random number generation built on the thermite vector traits"
+publish = false # not ready for release yet
+
+[dependencies]
+thermite = { workspace = true }
+
+[dev-dependencies]
+thermite = { workspace = true, features = ["std"] }
+rand = { version = "0.10", default-features = false }
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
