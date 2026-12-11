@@ -12,7 +12,7 @@ pub fn fix_min<R: FloatRegister>(a: Storage<R>, b: Storage<R>, mut min: Storage<
     let is_nan = R::is_nan(b);
 
     // This will copy the negative sign if min(-0.0, +0.0),
-    // since if they are non-zero but the equal, the sign is already identical.
+    // since if they are non-zero but equal, the sign is already identical.
     let same = R::eq(a, b);
     min = R::blendv(same, min, R::bitor(a, b));
 
@@ -28,7 +28,7 @@ pub fn fix_max<R: FloatRegister>(a: Storage<R>, b: Storage<R>, mut max: Storage<
     let is_nan = R::is_nan(b);
 
     // This will remove the negative sign if max(+0.0, -0.0),
-    // since if they are non-zero but the equal, the sign is already identical.
+    // since if they are non-zero but equal, the sign is already identical.
     let same = R::eq(a, b);
     max = R::blendv(same, max, R::bitand(a, b));
 
@@ -62,24 +62,25 @@ pub fn fix_max<R: FloatRegister>(a: Storage<R>, b: Storage<R>, mut max: Storage<
 /// and `s + err == x + y` exactly), via Dekker's 3-op form, whose
 /// `|big| >= |small|` precondition is established by an explicit sort.
 ///
-/// The payoff is the dependency chain, not the op count: the sum is computed
-/// from the original operands (same value in either order), so it issues
-/// immediately while the compare and blends run in parallel beside it. The
-/// error term then needs only two serial subtracts, versus 2Sum's four-deep
-/// tail. Graillat-Muller suggest exactly this trade, which attacks the
-/// measured dependency-bound bottleneck of the emulated FMA.
+/// The gain is a shorter dependency chain, not a lower op count. After the sum,
+/// the error term needs only two serial subtracts, versus 2Sum's four-deep
+/// tail. Graillat-Muller suggest this trade, and the emulated FMA is measured
+/// to be dependency-bound.
 ///
 /// Equal magnitudes may pick either operand as `big` (both orderings satisfy
-/// Dekker's condition), zeros and subnormals are exact as in 2Sum, and
-/// non-finite inputs produce the same NaN/inf garbage classes 2Sum does, and
-/// callers' guards and post-checks are indifferent to which.
-/// The sort stays local - it is a per-call-site trade, not a primitive - but the three
-/// arithmetic operations after it go through [`FloatRegister::two_sum`] with `FAST`, for
-/// the same strictness reason given in the section note above.
+/// Dekker's condition). Zeros and subnormals are exact as in 2Sum. Non-finite
+/// inputs produce the same NaN/inf garbage classes 2Sum does, and the callers'
+/// guards and post-checks do not depend on which one appears.
 ///
-/// One change from the hand-rolled version: the sum now comes from the sorted pair, so it
-/// waits on the blends instead of issuing beside them. Same value, one blend deeper. The
-/// -7..-9% latency figure above was measured on the older form.
+/// The sort stays local because it is a per-call-site trade rather than a
+/// primitive. The three arithmetic operations after it go through
+/// [`FloatRegister::two_sum`] with `FAST`, for the strictness reason given in
+/// the section note above.
+///
+/// The sum comes from the sorted pair, so it waits on the blends instead of
+/// issuing beside them (same value, one blend deeper). The latency win
+/// noted in `odd_round_add_full` was measured with the sum computed from the
+/// original operands and issued beside the blends.
 #[inline(always)]
 fn two_sum_sorted<R: FloatRegister>(x: Storage<R>, y: Storage<R>) -> (Storage<R>, Storage<R>) {
     let x_larger = R::ge(R::abs(x), R::abs(y));
@@ -117,12 +118,11 @@ fn odd_round_add_full<R: FloatRegister, const SORTED: bool>(
     x: Storage<R>,
     y: Storage<R>,
 ) -> (Storage<R>, Storage<R>, Storage<R::Bits>) {
-    // SORTED trades ports for a shorter chain. Measured worthwhile for the
-    // f64 path (this EFT sits on `fmadd_ro`'s critical path: latency -7..-9%
-    // for +2..+8% rthr, llvm-mca znver3) but not for the f32 widen path,
-    // whose doubled ArrayRegister halves pay the sort twice for the same
-    // chain win (+21% rthr), so it passes `false`.
-    let (s, err) = if SORTED {
+    // SORTED trades ports for a shorter chain. Worth it for the f64 path,
+    // where this EFT sits on `fmadd_ro`'s critical path, but not for the f32
+    // widen path, whose doubled ArrayRegister halves pay the sort twice for
+    // the same chain win, so it passes `false`.
+    let (s, err) = if const { SORTED } {
         two_sum_sorted::<R>(x, y)
     } else {
         R::two_sum::<false>(x, y)
@@ -305,7 +305,7 @@ fn bm_core<R: FloatRegister>(a: Storage<R>, b: Storage<R>, c: Storage<R>) -> (St
 }
 
 /// Correctly-rounded fused multiply-add for a register whose
-/// [`ExtendedPrecision`](FloatRegister::ExtendedPrecision) type is genuinely
+/// [`ExtendedPrecision`](FloatRegister::ExtendedPrecision) type is actually
 /// wider: `RN(a*b + c)` bit-identical to a hardware FMA, branch-free, no gate.
 ///
 /// The widened product is exact (2p <= P), so `RO_wide(a*b + c)` followed by
@@ -374,12 +374,13 @@ pub fn fmadd_widen_ro<R: FloatRegister>(a: Storage<R>, b: Storage<R>, c: Storage
 /// non-finite `c` with finite `a`, `b` gets `c` (an overflowing product
 /// cannot beat an infinity, and NaN passes through).
 ///
-/// Dispatched (registers are `HasIsa`), which is what makes outlining this
-/// body sound: the per-backend trampoline carries the `#[target_feature]`
-/// set, so the rescue stays out of the caller's hot block without degrading
-/// its intrinsics to out-of-line calls (the rule-zero trap that previously
-/// forced it `#[inline(always)]`). The callers in [`fmadd_ro`] keep their
-/// `cold_path()` branch hints.
+/// Dispatched (registers are `HasIsa`), so this body can be outlined safely.
+/// The per-backend trampoline carries the `#[target_feature]` set, which keeps
+/// the rescue out of the caller's hot block without degrading its intrinsics
+/// to out-of-line calls. An undispatched outlined fn would lose the target
+/// features and take that hit, which is why everything else is
+/// `#[inline(always)]`. The callers in [`fmadd_ro`] keep their `cold_path()`
+/// branch hints.
 #[thermite_macros::dispatch(R, thermite = "crate")]
 fn fmadd_ro_rescue<R: FloatRegister>(a: Storage<R>, b: Storage<R>, c: Storage<R>) -> Storage<R> {
     type SB<R> = <R as FloatRegister>::SignedBits;

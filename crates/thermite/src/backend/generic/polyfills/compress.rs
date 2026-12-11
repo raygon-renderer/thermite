@@ -33,11 +33,11 @@
 //! - [`compress_permute_wide`] is the remaining fallback, for any multiple of 8
 //!   lanes up to 64: per-8-lane table lookups assembled by a scalar per-lane
 //!   scatter into one global gather index, resolved by one full-width permute.
-//!   Non-zeroing. No native register routes here any more (they take
-//!   [`compress_grouped`]). It survives as the `ArrayRegister` non-zeroing
-//!   `compress`, which has no single-register permute to build a grouped kernel
-//!   on. Branchless, but the index scatter is a long dependency chain, so prefer
-//!   any of the above where the shape allows.
+//!   Non-zeroing. Native registers take [`compress_grouped`] instead, so the
+//!   only user is the `ArrayRegister` non-zeroing `compress`, which has no
+//!   single-register permute to build a grouped kernel on. Branchless, but the
+//!   index scatter is a long dependency chain, so prefer any of the above where
+//!   the shape allows.
 //!
 //! ## The `_n` family (same-mask multi-vector)
 //!
@@ -264,8 +264,8 @@ pub unsafe fn compress_permute8_raw_n<R: Register, const N: usize>(
 /// index writes (8 indices resolved per table lookup).
 ///
 /// The zero-filling variant composes a [`zz`](CoreRegister::zz) beforehand (see
-/// [`Register::compress_z`]): zeroing the
-/// unselected lanes first makes their values fall out as zeros in the tail.
+/// [`Register::compress_z`]): the unselected lanes are zeroed first, so the
+/// tail they are permuted into holds zeros.
 ///
 /// Result for `value = [a, b, c, d, e, f, g, h, ...]` is the selected lanes in
 /// order followed by the unselected lanes in order.
@@ -468,11 +468,10 @@ pub fn compress_z_wide<R: Register>(value: Storage<R>, mask: Storage<R::Mask>) -
 /// lane count / chunk count pair. The `ArrayRegister` routing guards on this so
 /// an unsupported shape falls back to the scalar default instead.
 ///
-/// The `chunk_lanes` list is inherited from the retired count-indexed control
-/// tables. The pairwise merge (`merge_pair`) itself needs no table and only
-/// wants `chunk_lanes * chunks <= 64` (the `native_bitmask` bound
-/// `compress_chunk_z` relies on). Widening it is a separate change, since
-/// every shape it would add is currently unreachable.
+/// The `chunk_lanes` list is stricter than the merge requires. The pairwise
+/// merge (`merge_pair`) needs no table and only wants `chunk_lanes * chunks <= 64`
+/// (the `native_bitmask` bound `compress_chunk_z` relies on). The list is left
+/// as is because every shape a wider list would add is currently unreachable.
 #[inline(always)]
 pub const fn merge_ctrl_supported(chunk_lanes: usize, chunks: usize) -> bool {
     matches!(chunk_lanes, 4 | 8 | 16 | 32) && matches!(chunks, 2 | 4 | 8) && chunk_lanes * chunks <= 64
@@ -554,10 +553,10 @@ fn splat_bit_mask<B: Register>(bit: usize) -> Storage<B::Mask> {
 /// Output chunk `k` reads `ext[k + a]` and `ext[k + a + 1]`, where `ext` holds
 /// the right block at slots `M..2M` and [`EMPTY`](CoreRegister::EMPTY)
 /// everywhere else. Lanes whose global position is below `c` index *before* the
-/// right block (`k + a < M`) and therefore read `EMPTY`, contributing zero to
-/// the OR, so `left`'s live prefix survives untouched. Lanes past the right
-/// block (`k + a >= 2M`) read `EMPTY` too, which is the zero the tail needs.
-/// No range compare and no masking are required: the padding *is* the mask.
+/// right block (`k + a < M`) and read `EMPTY`. They contribute zero to the OR,
+/// so `left`'s live prefix is unchanged. Lanes past the right block
+/// (`k + a >= 2M`) also read `EMPTY`, which gives the zero tail. The `EMPTY`
+/// padding does the job of a mask, so no range compare or masking is needed.
 ///
 /// # Chunk selection
 ///
@@ -731,7 +730,7 @@ static MERGE_CTRL_U8_32: GenericArray<GenericArray<u8, U64>, generic_array::type
 #[inline(always)]
 unsafe fn merge_ctrl_row_u8<const H: usize>(count: usize) -> *const u8 {
     unsafe {
-        match H {
+        crate::const_match! { H;
             8 => MERGE_CTRL_U8_8.get_unchecked(count).as_ptr(),
             16 => MERGE_CTRL_U8_16.get_unchecked(count).as_ptr(),
             _ => MERGE_CTRL_U8_32.get_unchecked(count).as_ptr(),
@@ -770,9 +769,9 @@ pub(super) fn block_base<R: Register + ?Sized, const UNIT: usize>() -> Storage<R
 /// loads/stores (the rows are 8/16/32/64 bytes). The widening to the index
 /// element width happens ONCE afterwards, via
 /// [`Register::widen_index_bytes`], which backends override with a hardware
-/// widening load. An earlier formulation widened per entry straight out of
-/// the table and paid a `movzx` + insert chain per lane on 2-byte elements
-/// (measured 117 vs ~40 instructions on `u16x16`).
+/// widening load. Widening per entry straight out of the table instead pays a
+/// `movzx` + insert chain per lane on 2-byte elements, roughly tripling the code
+/// on `u16x16`.
 ///
 /// Shared with [`super::expand`] (module header: shared items live here).
 ///
@@ -891,13 +890,13 @@ pub(super) const GROUPED_LEVELS: usize = 4;
 /// Depends on the bitmask alone, so `N` data vectors under one mask share
 /// exactly one of these ([`compress_z_grouped_n`] and friends).
 ///
-/// Level 0 stays un-widened on purpose. Widening it in the plan hoists a live
-/// vector register across the whole permute chain, or across *two* chains in
-/// the non-zeroing forms, which measurably lengthened the single-vector lowering
-/// (+10 instructions on `u16x16` expand). Leaving the bytes here keeps the
-/// widening exactly where the pre-split kernels had it, and costs the `_n`
-/// forms nothing: the buffer is loop-invariant, so the widening load is hoisted
-/// by CSE rather than repeated per value.
+/// Level 0 is deliberately left un-widened. Widening it in the plan keeps a
+/// vector register live across the whole permute chain (across _two_ chains in
+/// the non-zeroing forms), which measurably lengthened the single-vector
+/// lowering (`u16x16` expand, for one). With the bytes stored here,
+/// the widening happens at the start of the apply step, next to its first use.
+/// The `_n` forms lose nothing: the buffer is loop-invariant, so CSE hoists the
+/// widening load instead of repeating it per value.
 ///
 /// Which index slots are live is fixed per level and per direction (compress
 /// merges at half-sizes 8/16/32 into slots 1/2/3, expand unmerges at 32/16/8
@@ -912,8 +911,8 @@ pub(super) type GroupedPlan<R> = (
 /// group's [`COMPRESS8`] row and population count, then build the level-0 index
 /// register and every merge level's, in application order.
 ///
-/// This is the majority of the kernel's instruction count, and none of it
-/// touches the data, which is what makes the `_n` family worth having.
+/// This is the majority of the kernel's instruction count. None of it touches
+/// the data, so the `_n` family can pay for it once across `N` values.
 #[inline(always)]
 fn compress_z_grouped_plan<R: Register>(bm: u64) -> GroupedPlan<R> {
     let n = <R::Lanes as Unsigned>::USIZE;
@@ -1163,8 +1162,8 @@ fn compress_chunk_z<B: Register>(chunk: Storage<B>, mask: Storage<B::Mask>) -> (
 /// and merge the two with `merge_pair`, with no scalar gather-index scatter
 /// and no cross-chunk `array_swizzle`.
 ///
-/// Much faster than [`compress_permute_wide`] at 16 lanes (8-lane chunks): the
-/// scalar scatter it replaces is a long data-dependent dependency chain, which
+/// Much faster than [`compress_permute_wide`] at 16 lanes (8-lane chunks): that
+/// function's scalar scatter is a long data-dependent dependency chain, which
 /// costs far more than the extra shuffles. Result is the zeroing
 /// (`compress_z`) partition: selected lanes to the front, rest zeroed.
 ///
@@ -1399,7 +1398,7 @@ mod tests {
             }
             let mask = <R<N>>::into_mask(<R<N>>::new(GenericArray::from_slice(&sel[..N]).clone()));
 
-            // Oracle: stable partition - selected lanes in order, then the
+            // Oracle: stable partition, selected lanes in order, then the
             // unselected lanes in order (non-zeroing).
             let mut expected = [0i32; 16];
             let mut pos = 0;
@@ -1485,7 +1484,7 @@ mod tests {
 
         // N=32 / N=64: exhaustive is infeasible, so sweep structured patterns
         // (none/all/alternating/halves/boundaries) plus a deterministic xorshift
-        // sample - enough to exercise cross-group offset merging.
+        // sample, enough to exercise cross-group offset merging.
         let mut s = 0x9E3779B97F4A7C15u64;
         let mut rng = move || {
             s ^= s << 13;
@@ -1898,7 +1897,7 @@ pub fn compress_z_default<R: Register>(value: Storage<R>, mask: Storage<R::Mask>
     let n = <R::Lanes as Unsigned>::USIZE;
     let src = R::as_slice(&value);
 
-    // `EMPTY` is zero, so the tail is already filled - only place selected.
+    // `EMPTY` is zero, so the tail is already filled. Only place selected.
     let mut result = R::EMPTY;
     let dst = R::as_mut_slice(&mut result);
 

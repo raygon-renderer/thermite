@@ -13,19 +13,20 @@
 //! Concretely, output lane `i` reads `value[rank of i among selected]` when
 //! `mask[i]` is set, and `value[popcount + rank of i among unselected]` when it
 //! is not. AVX-512 `vpexpand*` only defines the selected lanes (merge or zero
-//! elsewhere); making the plain form a full permutation costs nothing - it is
-//! the same single permute - and the merge/zero siblings fall out by composing
-//! a blend or [`zz`](CoreRegister::zz) *after* (where `compress_z` composes its
-//! `zz` *before*).
+//! elsewhere). Making the plain form a full permutation adds no cost, since it
+//! is still a single permute. The merge and zero variants compose a blend or
+//! [`zz`](CoreRegister::zz) _after_ it (where `compress_z` composes its `zz`
+//! _before_).
 //!
-//! This module holds expand-only code. Everything the two directions share -
-//! the [`CompressRow`] row type, the [`CompressTable`] lane-count marker, and
-//! [`COMPRESS8`] - lives in [`super::compress`]; see that header.
+//! This module holds expand-only code. Everything the two directions share (the
+//! [`CompressRow`] row type, the [`CompressTable`] lane-count marker, and
+//! [`COMPRESS8`]) lives in [`super::compress`], see that header.
 //!
 //! The implementation mirrors `compress` ([`EXPAND8`] is [`COMPRESS8`] with each
 //! row inverted, carrying the same population counts):
 //!
-//! - [`expand_permute`] - up to 8 lanes: `movemask` -> table row -> one permute.
+//! - [`expand_permute`] handles up to 8 lanes: `movemask` -> table row -> one
+//!   permute.
 //! - [`expand_z_grouped`] is the *zeroing* inverse left-pack for a native
 //!   16/32/64-lane register: `log2(LANES / 8)` permutes *unmerge* the packed run
 //!   back into per-8-lane-group runs, then one permute scatters each group and a
@@ -40,10 +41,10 @@
 //!   with `!bm`.
 //! - [`expand_permute_wide`] is the remaining fallback, for any multiple of 8
 //!   lanes up to 64: per-8-lane table lookups assembled by a scalar per-lane
-//!   scatter into one global gather index + one full-width permute. No native
-//!   register routes here any more (they take [`expand_grouped`]). It survives
-//!   as the `ArrayRegister` non-zeroing `expand`, which has no single-register
-//!   permute to build a grouped kernel on.
+//!   scatter into one global gather index + one full-width permute. Native
+//!   registers take [`expand_grouped`], so this serves only the `ArrayRegister`
+//!   non-zeroing `expand`, which has no single-register permute to build a
+//!   grouped kernel on.
 //!
 //! The same plan/apply split as the compress side (see that module's header)
 //! backs the `_n` family here: [`expand_permute_n`], [`expand_grouped_n`],
@@ -84,9 +85,10 @@ use super::compress::{CompressRow, CompressTable, GROUPED_LEVELS, GroupedPlan, b
 pub static EXPAND8: GenericArray<CompressRow, U256> = build_expand_table8();
 
 /// Build the expand table at compile time. `build_table8` writes
-/// `row[pos] = i` (position `pos` reads lane `i`); this writes `row[i] = pos`
-/// (lane `i` reads position `pos`) - the same double loop with the assignment
-/// transposed, hence exact mutual inverses by construction.
+/// `row[pos] = i` (position `pos` reads lane `i`), and this writes
+/// `row[i] = pos` (lane `i` reads position `pos`). It is the same double loop
+/// with the assignment transposed, so the two tables are exact mutual inverses
+/// by construction.
 const fn build_expand_table8() -> GenericArray<CompressRow, U256> {
     let lanes = 8;
     let patterns = 256;
@@ -133,8 +135,8 @@ const fn build_expand_table8() -> GenericArray<CompressRow, U256> {
 
 /// Inverse left-pack (`expand`, non-zeroing) via a single
 /// [`permutev`](Register::permutev), with the permutation resolved from the
-/// [`EXPAND8`] table - no runtime loop or branch. The exact mirror of
-/// [`compress_permute`], and its exact inverse.
+/// [`EXPAND8`] table, with no runtime loop or branch. Mirrors
+/// [`compress_permute`] and is its exact inverse.
 ///
 /// For `value = [a, c, b, d]` and `mask = [T, F, T, F]` the result is
 /// `[a, b, c, d]`: lanes 0 and 2 read the packed front (`a`, `c`), lanes 1 and 3
@@ -437,7 +439,7 @@ static UNMERGE_CTRL_U8_32: GenericArray<GenericArray<u8, U64>, generic_array::ty
 #[inline(always)]
 unsafe fn unmerge_ctrl_row_u8<const H: usize>(count: usize) -> *const u8 {
     unsafe {
-        match H {
+        crate::const_match! { H;
             8 => UNMERGE_CTRL_U8_8.get_unchecked(count).as_ptr(),
             16 => UNMERGE_CTRL_U8_16.get_unchecked(count).as_ptr(),
             _ => UNMERGE_CTRL_U8_32.get_unchecked(count).as_ptr(),

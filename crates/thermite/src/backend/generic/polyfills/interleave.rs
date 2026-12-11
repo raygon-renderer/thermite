@@ -21,7 +21,7 @@
 //!   gather per output stream. Only `min(p, LANES)` sources can contribute lanes
 //!   to a given stream, and non-contributors are skipped, so it costs
 //!   `p * min(p, LANES)` permutes (one fewer blend each), not `p^2`.
-//! - **radix-3 stages** via [`Register::deinterleave_radix`] - a real register
+//! - **radix-3 stages** via [`Register::deinterleave_radix`]. That is a register
 //!   primitive, so a backend can give it a native sequence (NEON: three
 //!   `TBL3`s).
 //! - **radix-2 butterfly stages** over [`InterleaveRegister`]'s native 2-way
@@ -32,14 +32,14 @@
 //!   `i32x4_shuffle`), so these are the cheapest stages.
 //!
 //! For a prime `N >= 5` the leftover stage is the entire decomposition (one
-//! group at radix `N`), so it degenerates exactly to [`deinterleave_any`] - the
-//! full-width gather is not a special case, just the limit case.
+//! group at radix `N`), so it reduces to [`deinterleave_any`]. The full-width
+//! gather needs no special case.
 //!
-//! Staging that leftover factor rather than gathering at full width matters a
-//! lot, because a full-width gather needs all `N` sources live at once and past
-//! ~`LANES` registers it spills catastrophically. `f32x8` on AVX2, before -> after:
-//! `N=10` 167 -> 155, `N=15` **875 -> 242**, `N=20` **1001 -> 375**. Nothing
-//! 3-smooth changed by a single instruction.
+//! Staging the leftover factor instead of gathering at full width matters
+//! because a full-width gather needs all `N` sources live at once, and past
+//! ~`LANES` registers it spills heavily. For `N` with a large prime factor
+//! (15, 20) staging cuts the instruction count several-fold. Every 3-smooth `N`
+//! compiles to the same instructions either way.
 //!
 //! The stages leave the streams in mixed-radix *digit-reversed* register order
 //! (the classic transpose artifact; pure bit-reversal when `N = 2^k`). The
@@ -61,13 +61,12 @@
 //! stable, because a const-generic **argument** computed from other generic
 //! parameters needs `generic_const_exprs`.
 //!
-//! The escape is that the engine never needed the product in a *type* - it
-//! needs constant **trip counts**, and `M * (TAIL + 1)` as a *value* is a
-//! perfectly good compile-time constant after monomorphization (a const generic
-//! used in a function body is just an inlined constant; a product of two is no
-//! different). The only places the count appears in a type are the register
-//! buffers and the digit-reversal table, and [`StreamGroup`] fixes those with a
-//! layout identity:
+//! The engine does not need the product in a _type_. It needs constant **trip
+//! counts**, and `M * (TAIL + 1)` as a _value_ is a compile-time constant after
+//! monomorphization (a const generic used in a function body is an inlined
+//! constant, and so is a product of two). The only places the count appears in
+//! a type are the register buffers and the digit-reversal table, and
+//! [`StreamGroup`] fixes those with a layout identity:
 //!
 //! ```text
 //! [StreamGroup<T, TAIL>; M]  ==layout==  [T; M * (TAIL + 1)]
@@ -85,9 +84,9 @@
 //! through `#[inline(always)]` value parameters, never a runtime slice length.
 //! The digit-reversal is a const table rather than a call to `stream_pos`
 //! (recursive and `/`-and-`%`-heavy, so with a runtime argument it does not fold and
-//! alone cost ~200 instructions). Skipping any of those turns a branch-free
-//! straight-line sequence into a spilling loop nest: an `f32x8`
-//! `load_deinterleaved::<4>` measured 668 instructions before, and 31 after.
+//! alone outweighs the butterflies). Skipping any of those turns a branch-free
+//! straight-line sequence into a spilling loop nest over an order of magnitude
+//! larger.
 //!
 //! [`InterleaveRegister`]: crate::register::InterleaveRegister
 //!
@@ -103,12 +102,12 @@ use crate::register::{CoreRegister, MaskRegister, Register, Storage};
 ///
 /// `#[repr(C)]` with no padding possible (the array's alignment is `T`'s, and
 /// `T`'s alignment divides its size), so `[StreamGroup<T, TAIL>; M]` is
-/// layout-identical to `[T; M * (TAIL + 1)]`. That identity is the whole point
-/// of the type: it spells a **product** of const generics in a type position on
-/// stable Rust (see the module docs), which is what lets composite element
-/// types - `Dual` (`TAIL = N`), `Compensated` (`TAIL = 1`) - route their
-/// AoS <-> SoA memory ops through the tuned engine for any stream count `M`
-/// with no dispatch ladder and no scalar fallback.
+/// layout-identical to `[T; M * (TAIL + 1)]`. The type exists for that
+/// identity: it spells a **product** of const generics in a type position on
+/// stable Rust (see the module docs). Composite element types such as `Dual`
+/// (`TAIL = N`) and `Compensated` (`TAIL = 1`) use it to route their AoS <-> SoA
+/// memory ops through the tuned engine for any stream count `M`, with no
+/// dispatch ladder and no scalar fallback.
 ///
 /// The field names are chosen to mirror the composite types it exists to serve:
 /// `head`/`tail` map field-for-field onto `Dual { re, dual }` and
@@ -192,21 +191,21 @@ const fn stream_pos(j: usize, n: usize) -> usize {
 /// `j` is group-flat position `l * p + j`, i.e. lane `(l * p + j) % LANES` of
 /// group register `(l * p + j) / lanes`.
 ///
-/// Gathers with one permute per *contributing* source register - the sources
+/// Gathers with one permute per _contributing_ source register (the sources
 /// hit are a subrange of `[j / LANES, ((LANES-1) * p + j) / LANES]`, at most
-/// `min(p, LANES)` of them - and folds them with blends. The first contributor
+/// `min(p, LANES)` of them) and folds them with blends. The first contributor
 /// is taken whole (no blend into `EMPTY`): every lane it does not own is
 /// overwritten by exactly one later blend, because lane sources are
 /// non-decreasing in `l`.
 ///
-/// `p` must be a **compile-time constant at every call site** - a const generic
-/// or a product of const generics, never a slice length. From a runtime radix,
+/// `p` must be a **compile-time constant at every call site**: a const generic
+/// or a product of const generics, never a slice length. With a runtime radix,
 /// `first`/`last`/the skip test never fold, the `k` loop stays a real loop, and
-/// the whole gather keeps its divisions and branches - 309 instructions for an
-/// `f32x8` `load_deinterleaved::<5>`, versus 51 with a constant. (It was once a
-/// const generic to enforce that; it is a value parameter now so the grouped
-/// entry points can pass `M * (TAIL + 1)`, which cannot be spelled as a
-/// const-generic argument on stable. Post-inlining the two are identical.)
+/// the gather keeps its divisions and branches, several times the code of the
+/// constant case. (It is a value
+/// parameter rather than a const generic so the grouped entry points can pass
+/// `M * (TAIL + 1)`, which cannot be spelled as a const-generic argument on
+/// stable. Post-inlining the two are identical.)
 #[inline(always)]
 fn gather_deinterleaved<R: Register>(group: &[Storage<R>], off: usize, j: usize, p: usize) -> Storage<R> {
     let lanes = R::lanes();
@@ -294,8 +293,8 @@ fn gather_interleaved<R: Register>(
     acc
 }
 
-/// The non-{2,3}-smooth leftover of `n` - the radix of the single gather stage
-/// (1 when `n` is 3-smooth, i.e. no gather stage at all).
+/// The non-{2,3}-smooth leftover of `n`, which is the radix of the single
+/// gather stage (1 when `n` is 3-smooth, i.e. no gather stage at all).
 #[inline(always)]
 const fn leftover(n: usize) -> usize {
     let mut m = n;
@@ -308,49 +307,11 @@ const fn leftover(n: usize) -> usize {
     m
 }
 
-/// Emit `$body` once per literal, each guarded by `if $lit < N` - a
-/// force-unrolled `for $i in 0..N` for `N` up to the literal count.
-///
-/// A plain `while` loop here defeats every gather: one iteration per output
-/// register is too large a body for LLVM's full unroller (index arrays, mask
-/// materialization, the permute+blend chain), so the loop survives, the
-/// induction variable stays runtime, and nothing derived from it folds - the
-/// masks are rebuilt lane by lane with scalar compares on every iteration (an
-/// `f32x8` `load_deinterleaved::<5>` measured 277 instructions and 10 branches
-/// that way, 72 and none this way). With a literal index the guards are
-/// compile-time constants and every mask and index array folds no matter what
-/// the unroller thinks of the body size.
-///
-/// This applies to the leftover STAGE as much as to the full-width gather: driving
-/// it from a runtime `while` variable cost `ld5` 67 -> 184 and `ld10` 167 -> 342.
-/// Hence the stage flattens its `(group, stream)` nest into one literal-indexed
-/// loop over the `n` outputs, recovering both indices by `/` and `%` against
-/// compile-time constants.
-///
-/// `crunchy::unroll!` (already a dependency) is the same trick, but its range
-/// end must be a literal too, so it cannot consume the const-generic `N`
-/// directly and would still need the `if $lit < $n` guards plus a `limit_*`
-/// feature to reach 32.
-macro_rules! unroll {
-    (for $i:ident < $n:ident $body:block) => {
-        unroll!(@emit $i $n $body
-            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
-            16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
-
-        // Runtime tail for an exotic `N` beyond the emitted literals.
-        let mut $i = 32;
-        while $i < $n {
-            $body
-            $i += 1;
-        }
-    };
-    (@emit $i:ident $n:ident $body:block $($lit:literal)*) => {
-        $(if $lit < $n {
-            let $i = $lit;
-            $body
-        })*
-    };
-}
+// The literal-indexed `__unroll_small!` used throughout this file lives in
+// `internal_macros.rs`. Driving the leftover STAGE from a runtime `while` variable
+// instead raised the instruction count two to three times of `ld5` and `ld10`, which is why the
+// stage flattens its `(group, stream)` nest into one literal-indexed loop over the `n`
+// outputs, recovering both indices by `/` and `%` against compile-time constants.
 
 /// Run the de-interleave stages over `buf` top-down, leaving the streams in
 /// digit-reversed register order. `n` (the register count, `== buf.len()`) must
@@ -360,49 +321,62 @@ macro_rules! unroll {
 /// leftover (at most once, first), then every 3, then every 2. Each radix gets
 /// its OWN loop, with only that radix's code in the body.
 ///
-/// That split is not cosmetic. With one loop carrying a `match p`
-/// over all radices, the body is large enough that LLVM's unroller gives up,
-/// `size` never const-folds, and even a pure power-of-two `n` drags the whole
-/// gather path (permutes, blends, mask materialization) into the output and
-/// spills: an `f32x8` `load_deinterleaved::<4>` measured **668 instructions**
-/// that way, versus **31** for a butterfly-only body.
+/// The split affects codegen. With one loop carrying a `match p` over all
+/// radices, the body is large enough that LLVM's unroller gives up, `size`
+/// never const-folds, and even a pure power-of-two `n` pulls the whole gather
+/// path (permutes, blends, mask materialization) into the output and spills,
+/// many times the size of a butterfly-only body.
 ///
+/// Copy the first `n` registers of `src` into `dst`, as literal-indexed moves.
+///
+/// The stage engines ping-pong between two staging arrays. `copy_from_slice` lowers
+/// to a `memcpy` between them, and a plain copy loop is turned back into one by
+/// LLVM's idiom recognizer. When the stage loops only unroll in LLVM's late pipeline
+/// (after its last SROA pass, which happens once the engine is inlined into a large
+/// caller such as an `ArrayRegister` chunk loop), that `memcpy` survives as a store,
+/// copy and reload through the stack per stage. Individual moves are forwarded by the
+/// late cleanup passes instead.
+#[inline(always)]
+fn copy_regs<R: CoreRegister>(dst: &mut [Storage<R>], src: &[Storage<R>], n: usize) {
+    __unroll_small!(for j < n {
+        // SAFETY: callers pass `n <= dst.len()` and `n <= src.len()`.
+        unsafe { *dst.get_unchecked_mut(j) = *src.get_unchecked(j) };
+    });
+}
+
 /// The leftover stage is why the gathers take their radix as a *value* rather
 /// than a const generic. Its radix is `leftover(n)`, and
 /// `gather::<{ leftover(N) }>` cannot be spelled as a const-generic argument on
-/// stable - which is why this stage did not exist before, and every `n` with a
-/// prime factor >= 5 took a single full-width gather instead. That gather needs
-/// all `n` sources live at once, so past ~8 registers it spills catastrophically
-/// (`f32x8` `load_deinterleaved::<20>`: **1001 instructions**). Staged, the
-/// gather only ever sees `leftover(n)` registers at a time and the rest is
-/// butterflies (**205**). A value radix folds exactly like a const generic once
-/// inlined, so nothing else pays for it.
+/// stable. Without this stage, every `n` with a prime factor >= 5 would take a
+/// single full-width gather. That gather needs all `n` sources live at once, so
+/// past ~8 registers it spills heavily. Staged, the gather only sees
+/// `leftover(n)` registers at a time and the rest is butterflies. A value radix folds the
+/// same way as a const generic once inlined, so other shapes see no cost.
 #[inline(always)]
 fn stages_deinterleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storage<R>], n: usize, lo: usize) {
     let mut size = n;
 
     // --- the leftover gather stage, at most once, over the single top block ---
     //
-    // The STREAM loop is force-unrolled (see `unroll!`) but the GROUP loop is
-    // not, and the split is deliberate. Everything the gather derives from its
-    // radix - the lane index array, the source range, the blend masks - depends
-    // on the stream `r` and on `lo`, so a literal `r` folds all of it; the group
-    // `i` only shifts the source offset. Driving BOTH from runtime variables
-    // leaves the masks unfolded (`ld5` 67 -> 184, `ld10` 167 -> 342), while
-    // unrolling both emits `n` whole gathers and blows up register pressure at
-    // wide `n` (`ld20` 265 -> 318). Unrolling the inner one only gets both.
+    // The STREAM loop is force-unrolled (see `__unroll_small!`) but the GROUP loop is
+    // deliberately not. Everything the gather derives from its radix (the lane
+    // index array, the source range, the blend masks) depends on the stream `r`
+    // and on `lo`, so a literal `r` folds all of it. The group `i` only shifts
+    // the source offset. Driving BOTH from runtime variables leaves the masks
+    // unfolded, while unrolling both emits `n` whole gathers and raises register
+    // pressure at wide `n`. Unrolling only the inner loop avoids both costs.
     //
     // `lo` is passed in from a `const { leftover(N) }` at the call site rather
-    // than recomputed here: from a plain value argument the guard is a real
-    // branch that LLVM keeps, and a 3-smooth `n` - which never enters this stage
-    // at all - still pays for it (an 18-stream `Compensated` load measured 288
+    // than recomputed here. From a plain value argument the guard is a real
+    // branch that LLVM keeps, and a 3-smooth `n` still pays for it even though
+    // it never enters this stage (an 18-stream `Compensated` load measured 288
     // instructions that way versus 239).
     if lo > 1 {
         let sub = size / lo;
 
         let mut i = 0;
         while i < sub {
-            unroll!(for r < lo {
+            __unroll_small!(for r < lo {
                 // SAFETY: the group spans `lo * i .. lo * i + lo <= n`, and
                 // `r * sub + i < lo * sub == size == n`.
                 unsafe { *tmp.get_unchecked_mut(r * sub + i) = gather_deinterleaved::<R>(buf, lo * i, r, lo) };
@@ -410,7 +384,7 @@ fn stages_deinterleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Stor
             i += 1;
         }
 
-        buf.copy_from_slice(tmp);
+        copy_regs::<R>(buf, tmp, n);
         size = sub;
     }
 
@@ -442,7 +416,7 @@ fn stages_deinterleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Stor
             base += size;
         }
 
-        buf.copy_from_slice(tmp);
+        copy_regs::<R>(buf, tmp, n);
         size = sub;
     }
 
@@ -455,7 +429,7 @@ fn stages_deinterleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Stor
             let mut i = 0;
             while i < sub {
                 let g = base + 2 * i;
-                // SAFETY: as above - `g + 1 < base + size <= n`.
+                // SAFETY: as above, `g + 1 < base + size <= n`.
                 unsafe {
                     let (evens, odds) = R::deinterleave(*buf.get_unchecked(g), *buf.get_unchecked(g + 1));
                     *tmp.get_unchecked_mut(base + i) = evens;
@@ -466,12 +440,12 @@ fn stages_deinterleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Stor
             base += size;
         }
 
-        buf.copy_from_slice(tmp);
+        copy_regs::<R>(buf, tmp, n);
         size = sub;
     }
 }
 
-/// Run the interleave stages bottom-up - the exact inverse of
+/// Run the interleave stages bottom-up, as the exact inverse of
 /// [`stages_deinterleave_flat`], expecting the streams already digit-reversed.
 /// `n` must be a compile-time constant, as there.
 ///
@@ -482,8 +456,8 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
     // The de-interleave ran `leftover`, then 3s, then 2s over blocks that shrank
     // from `n` to 1. Replay it backwards: the 2s and 3s rebuild blocks up to the
     // 3-smooth part, and the leftover gather closes at full width. The 2/3 stages
-    // are therefore bounded by `smooth`, NOT by `n` - with a leftover factor
-    // those are different, and bounding by `n` would run a bogus extra stage.
+    // are therefore bounded by `smooth`, NOT by `n`. With a leftover factor the
+    // two differ, and bounding by `n` would run a bogus extra stage.
     //
     // `lo` comes from a `const { leftover(N) }` at the call site; see
     // `stages_deinterleave_flat` for why it is not recomputed here.
@@ -500,7 +474,7 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
             let mut i = 0;
             while i < sub {
                 let g = base + 2 * i;
-                // SAFETY: as in the de-interleave stages - `g + 1 < base + size <= n`.
+                // SAFETY: as in the de-interleave stages, `g + 1 < base + size <= n`.
                 unsafe {
                     let (lo, hi) = R::interleave(*buf.get_unchecked(base + i), *buf.get_unchecked(base + sub + i));
                     *tmp.get_unchecked_mut(g) = lo;
@@ -511,7 +485,7 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
             base += size;
         }
 
-        buf.copy_from_slice(tmp);
+        copy_regs::<R>(buf, tmp, n);
         size *= 2;
     }
 
@@ -525,7 +499,7 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
             let mut i = 0;
             while i < sub {
                 let g = base + 3 * i;
-                // SAFETY: as above - `g + 2 < base + size <= n`.
+                // SAFETY: as above, `g + 2 < base + size <= n`.
                 unsafe {
                     let [r0, r1, r2] = R::interleave_radix::<3>([
                         *buf.get_unchecked(base + i),
@@ -541,7 +515,7 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
             base += size;
         }
 
-        buf.copy_from_slice(tmp);
+        copy_regs::<R>(buf, tmp, n);
         size *= 3;
     }
 
@@ -554,7 +528,7 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
 
         let mut i = 0;
         while i < sub {
-            unroll!(for t < lo {
+            __unroll_small!(for t < lo {
                 // SAFETY: `lo * i + t < lo * sub == n`, and the gather reads
                 // `r * sub + i < lo * sub == n`.
                 unsafe { *tmp.get_unchecked_mut(lo * i + t) = gather_interleaved::<R>(buf, 0, sub, i, t, lo) };
@@ -562,7 +536,7 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
             i += 1;
         }
 
-        buf.copy_from_slice(tmp);
+        copy_regs::<R>(buf, tmp, n);
     }
 }
 
@@ -571,27 +545,27 @@ fn stages_interleave_flat<R: Register>(buf: &mut [Storage<R>], tmp: &mut [Storag
 /// (`== src.len() == out.len()`); the wrappers guarantee it.
 #[inline(always)]
 fn deinterleave_any_flat<R: Register>(src: &[Storage<R>], out: &mut [Storage<R>], p: usize) {
-    unroll!(for j < p {
+    __unroll_small!(for j < p {
         // SAFETY: `j < p == out.len()`.
         unsafe { *out.get_unchecked_mut(j) = gather_deinterleaved::<R>(src, 0, j, p) };
     });
 }
 
-/// [`interleave_any`] over flat slices - the exact inverse of
-/// [`deinterleave_any_flat`], same constant-`p` requirement.
+/// [`interleave_any`] over flat slices. The exact inverse of
+/// [`deinterleave_any_flat`], with the same constant-`p` requirement.
 #[inline(always)]
 fn interleave_any_flat<R: Register>(values: &[Storage<R>], out: &mut [Storage<R>], p: usize) {
-    unroll!(for t < p {
+    __unroll_small!(for t < p {
         // SAFETY: `t < p == out.len()`.
         unsafe { *out.get_unchecked_mut(t) = gather_interleaved::<R>(values, 0, 1, 0, t, p) };
     });
 }
 
 /// De-interleave `N` contiguous registers into `N` streams with a single
-/// permute+blend gather round - no stage decomposition. This is the leftover
+/// permute+blend gather round and no stage decomposition. This is the leftover
 /// path of [`deinterleave_n`] applied at full width, and the default body of
-/// [`Register::deinterleave_radix`]; it needs only `GenericArray<_, LANES>` index
-/// arrays, so `N` is genuinely unbounded.
+/// [`Register::deinterleave_radix`]. It needs only `GenericArray<_, LANES>`
+/// index arrays, so `N` is unbounded.
 #[inline(always)]
 pub fn deinterleave_any<R: Register, const N: usize>(src: [Storage<R>; N]) -> [Storage<R>; N] {
     let mut out = [R::EMPTY; N];
@@ -610,11 +584,12 @@ pub fn interleave_any<R: Register, const N: usize>(values: [Storage<R>; N]) -> [
 
 /// The non-native body of [`Register::deinterleave_radix`]: forward `N == 2` to
 /// the required [`InterleaveRegister::deinterleave`](crate::register::InterleaveRegister::deinterleave)
-/// primitive and send every
-/// other `N` to the single-round [`deinterleave_any`] gather.
+/// primitive, `N >= 4` to the register's own
+/// [`deinterleave_radix_by::<N, 1>`](Register::deinterleave_radix_by), and `N == 3`
+/// (plus the trivial `N == 1`) to the single-round [`deinterleave_any`] gather.
 ///
 /// Backends that add a native radix (e.g. radix-3) call this for the arms they
-/// do not handle, so the `N == 2` forward and the gather fallback live in one
+/// do not handle, so the forwards and the gather fallback live in one
 /// place. `N` is a compile-time constant at every call site, so the `if` folds.
 #[inline(always)]
 pub fn deinterleave_radix_default<R: Register, const N: usize>(inputs: [Storage<R>; N]) -> [Storage<R>; N] {
@@ -629,15 +604,22 @@ pub fn deinterleave_radix_default<R: Register, const N: usize>(inputs: [Storage<
             *out.get_unchecked_mut(1) = r1;
         }
         out
+    } else if const { N >= 4 } {
+        // The register's `(N, 1)` op: its native square transposes, the strided-square
+        // split, or the staged engine, never worse than the one-round gather (far fewer
+        // shuffles on AVX2 `f32x8` at radix 8 and 16). Radix 3 stays below: the stage engine's radix-3 rounds
+        // call this method, so routing it to the engine would recurse.
+        R::deinterleave_radix_by::<N, 1>(inputs)
     } else {
         deinterleave_any::<R, N>(inputs)
     }
 }
 
-/// The non-native body of [`Register::interleave_radix`] - the exact inverse of
-/// [`deinterleave_radix_default`]: `N == 2` forwards to
+/// The non-native body of [`Register::interleave_radix`], and the exact inverse
+/// of [`deinterleave_radix_default`]: `N == 2` forwards to
 /// [`InterleaveRegister::interleave`](crate::register::InterleaveRegister::interleave),
-/// any other `N` uses [`interleave_any`].
+/// `N >= 4` to [`interleave_radix_by::<N, 1>`](Register::interleave_radix_by), and
+/// `N == 3` uses [`interleave_any`].
 #[inline(always)]
 pub fn interleave_radix_default<R: Register, const N: usize>(inputs: [Storage<R>; N]) -> [Storage<R>; N] {
     if const { N == 2 } {
@@ -651,30 +633,54 @@ pub fn interleave_radix_default<R: Register, const N: usize>(inputs: [Storage<R>
             *out.get_unchecked_mut(1) = r1;
         }
         out
+    } else if const { N >= 4 } {
+        // The register's `(N, 1)` op, as in `deinterleave_radix_default`.
+        R::interleave_radix_by::<N, 1>(inputs)
     } else {
         interleave_any::<R, N>(inputs)
     }
 }
 
-/// Group-granularity 2-way interleave - the default body of
+/// Run `$body` for every lane index `$e` of `$R`, as two literal-unrolled batches of
+/// up to 32 lanes (see [`interleave_by`]).
+macro_rules! unroll_lanes_64 {
+    ($R:ty, $e:ident, $body:block) => {
+        __unroll_small!(const for lane < ({
+            let l = <<$R as CoreRegister>::Lanes as Unsigned>::USIZE;
+            if l < 32 { l } else { 32 }
+        }) {
+            let $e = lane;
+            $body
+        });
+        __unroll_small!(const for lane < (<<$R as CoreRegister>::Lanes as Unsigned>::USIZE.saturating_sub(32)) {
+            let $e = lane + 32;
+            $body
+        });
+    };
+}
+
+/// Group-granularity 2-way interleave, the default body of
 /// [`crate::register::Register::interleave_by`].
 ///
-/// Blocks of `group` consecutive elements move as a unit, never split: it is the
+/// Blocks of `GROUP` consecutive elements move as a unit, never split: it is the
 /// element-granularity [`InterleaveRegister::interleave`](crate::register::InterleaveRegister::interleave)
 /// on the register
-/// reinterpreted as `LANES / group` elements of `group *` the width. `group == 1`
-/// is exactly `interleave`; `group == 2` is pair (complex) interleave, so
+/// reinterpreted as `LANES / GROUP` elements of `GROUP *` the width. `GROUP == 1`
+/// is exactly `interleave`; `GROUP == 2` is pair (complex) interleave, so
 /// `lo == [a.G0, b.G0, a.G1, b.G1, ...]` over the low half of the groups and `hi`
-/// over the high half. `group` must divide `LANES`.
+/// over the high half. `GROUP` must divide `LANES`.
 ///
-/// A correct lane-wise fallback; backends override
-/// [`crate::register::Register::interleave_by`] for the
-/// group sizes they can do natively (the doubled-element `unpacklo_pd` +
-/// `permute2f128` for `group == 2` on AVX2, `zip` on NEON).
+/// The lane loop is literal-unrolled (`__unroll_small!`), so every index is a
+/// constant and the lane moves fold into the backend's own shuffles (`unpck` /
+/// `shufps`, `zip`/`uzp`, one `i8x16.shuffle`) with no per-backend arm. A runtime
+/// lane loop is not unrolled at 16 lanes and moves one element at a time through
+/// the stack. The indexing stays checked: with constant indices the checks fold.
+///
+/// Lanes are unrolled in two literal batches of 32 (`__unroll_small!` stops at 32), so
+/// 64-lane byte registers fold too. Past 64 the remainder is a runtime loop.
 #[inline(always)]
-pub fn interleave_by<R: Register>(a: Storage<R>, b: Storage<R>, group: usize) -> (Storage<R>, Storage<R>) {
-    let lanes = R::lanes();
-    let groups = lanes / group;
+pub fn interleave_by<R: Register, const GROUP: usize>(a: Storage<R>, b: Storage<R>) -> (Storage<R>, Storage<R>) {
+    let groups = <R::Lanes as Unsigned>::USIZE / GROUP;
     let mut lo = R::EMPTY;
     let mut hi = R::EMPTY;
     {
@@ -683,33 +689,26 @@ pub fn interleave_by<R: Register>(a: Storage<R>, b: Storage<R>, group: usize) ->
         let dlo = R::as_mut_slice(&mut lo);
         let dhi = R::as_mut_slice(&mut hi);
         // The interleaved group sequence is `[a.G0, b.G0, a.G1, b.G1, ...]` (`2*groups` groups);
-        // `lo` is its first `groups`, `hi` the rest. Output group `k` (element `e = k*group + sub`)
+        // `lo` is its first `groups`, `hi` the rest. Output group `k` (element `e = k*GROUP + sub`)
         // is source group `k/2` of `a` (k even) or `b` (k odd); `hi`'s group `k` is `groups + k`.
-        for e in 0..lanes {
-            let k = e / group;
-            let sub = e % group;
-            dlo[e] = if k % 2 == 0 {
-                sa[(k / 2) * group + sub]
-            } else {
-                sb[(k / 2) * group + sub]
-            };
+        unroll_lanes_64!(R, e, {
+            let k = e / GROUP;
+            let sub = e % GROUP;
             let kh = groups + k;
-            dhi[e] = if kh % 2 == 0 {
-                sa[(kh / 2) * group + sub]
-            } else {
-                sb[(kh / 2) * group + sub]
-            };
-        }
+            let s0 = if k % 2 == 0 { sa } else { sb };
+            let s1 = if kh % 2 == 0 { sa } else { sb };
+            dlo[e] = s0[(k / 2) * GROUP + sub];
+            dhi[e] = s1[(kh / 2) * GROUP + sub];
+        });
     }
     (lo, hi)
 }
 
-/// The exact inverse of [`interleave_by`] - group-granularity de-interleave.
+/// Group-granularity de-interleave, the exact inverse of [`interleave_by`].
 /// Default body of [`crate::register::Register::deinterleave_by`].
 #[inline(always)]
-pub fn deinterleave_by<R: Register>(a: Storage<R>, b: Storage<R>, group: usize) -> (Storage<R>, Storage<R>) {
-    let lanes = R::lanes();
-    let groups = lanes / group;
+pub fn deinterleave_by<R: Register, const GROUP: usize>(a: Storage<R>, b: Storage<R>) -> (Storage<R>, Storage<R>) {
+    let groups = <R::Lanes as Unsigned>::USIZE / GROUP;
     let mut o0 = R::EMPTY;
     let mut o1 = R::EMPTY;
     {
@@ -719,9 +718,9 @@ pub fn deinterleave_by<R: Register>(a: Storage<R>, b: Storage<R>, group: usize) 
         let d1 = R::as_mut_slice(&mut o1);
         // Invert `interleave_by`: `a.Gm` was placed at sequence group `2m`, `b.Gm` at `2m + 1`; the
         // first `groups` of the sequence live in `a` (the lo input), the rest in `b` (hi).
-        for e in 0..lanes {
-            let m = e / group;
-            let sub = e % group;
+        unroll_lanes_64!(R, e, {
+            let m = e / GROUP;
+            let sub = e % GROUP;
             let (s0, p0) = if 2 * m < groups {
                 (sa, 2 * m)
             } else {
@@ -732,9 +731,9 @@ pub fn deinterleave_by<R: Register>(a: Storage<R>, b: Storage<R>, group: usize) 
             } else {
                 (sb, 2 * m + 1 - groups)
             };
-            d0[e] = s0[p0 * group + sub];
-            d1[e] = s1[p1 * group + sub];
-        }
+            d0[e] = s0[p0 * GROUP + sub];
+            d1[e] = s1[p1 * GROUP + sub];
+        });
     }
     (o0, o1)
 }
@@ -752,12 +751,12 @@ pub fn interleave_by_default<R: Register, const GROUP: usize>(
     if const { GROUP == 1 } {
         R::interleave(a, b)
     } else {
-        interleave_by::<R>(a, b, GROUP)
+        interleave_by::<R, GROUP>(a, b)
     }
 }
 
-/// The non-native body of [`Register::deinterleave_by`] - the exact inverse of
-/// [`interleave_by_default`].
+/// The non-native body of [`Register::deinterleave_by`], and the exact inverse
+/// of [`interleave_by_default`].
 #[inline(always)]
 pub fn deinterleave_by_default<R: Register, const GROUP: usize>(
     a: Storage<R>,
@@ -766,7 +765,7 @@ pub fn deinterleave_by_default<R: Register, const GROUP: usize>(
     if const { GROUP == 1 } {
         R::deinterleave(a, b)
     } else {
-        deinterleave_by::<R>(a, b, GROUP)
+        deinterleave_by::<R, GROUP>(a, b)
     }
 }
 
@@ -777,11 +776,11 @@ pub fn deinterleave_by_default<R: Register, const GROUP: usize>(
 /// blocks that halve, then the free bit-reversal register re-slot (`digit_reversal`
 /// is pure bit reversal when every stage is radix 2).
 ///
-/// This is what a genuine group-radix case (`N > 2`, `GROUP > 1`) with no native arm
-/// should compile to. It composes the backend's own `deinterleave_by::<GROUP>` - a
-/// single `unpck`/`zip`/pair-transpose on the backends that have it - instead of the
-/// lane-wise scalar copy [`deinterleave_radix_by_lanewise`] falls back to, which
-/// stores both registers to the stack and shuffles elements one at a time.
+/// This is the intended lowering for a group-radix case (`N > 2`, `GROUP > 1`)
+/// with no native arm. It composes the backend's own `deinterleave_by::<GROUP>`
+/// (a single `unpck`/`zip`/pair-transpose on the backends that have it) instead of
+/// the lane-wise scalar copy in [`deinterleave_radix_by_lanewise`], which stores
+/// both registers to the stack and shuffles elements one at a time.
 ///
 /// Note this does NOT beat a hand-written native *square* transpose (e.g.
 /// `transpose_8x8` for `(8, 1)`): each radix-2 stage still uses the full-register
@@ -789,6 +788,10 @@ pub fn deinterleave_by_default<R: Register, const GROUP: usize>(
 /// native sequence defers all lane crossings to one round. The generic vocabulary has
 /// no within-128 sublane op to express that, so the hot square cases keep their native
 /// arms; this raises the floor for every *other* `(N, GROUP)`.
+///
+/// The stage loops stay runtime loops on purpose. Literal-unrolled, LLVM merges the
+/// shuffles across stages into general byte shuffles that lower worse than the
+/// per-stage ones (AVX2 `u8x32` at `(4, 2)`, SSE2 `u8x16` at `(8, 2)`).
 #[inline(always)]
 fn deinterleave_radix_by_pow2<R: Register, const N: usize, const GROUP: usize>(
     inputs: [Storage<R>; N],
@@ -815,7 +818,7 @@ fn deinterleave_radix_by_pow2<R: Register, const N: usize, const GROUP: usize>(
             }
             base += size;
         }
-        buf.copy_from_slice(&tmp);
+        copy_regs::<R>(&mut buf, &tmp, N);
         size = sub;
     }
 
@@ -831,7 +834,7 @@ fn deinterleave_radix_by_pow2<R: Register, const N: usize, const GROUP: usize>(
     out
 }
 
-/// Lane-wise group-granularity radix-`N` de-interleave - the correctness-floor
+/// Lane-wise group-granularity radix-`N` de-interleave, the correctness-floor
 /// fallback when `N` is not a power of two (the staged [`deinterleave_radix_by_pow2`]
 /// needs radix-2 stages). Stores each register to a stack slice and shuffles elements
 /// one group at a time.
@@ -870,11 +873,11 @@ fn deinterleave_radix_by_lanewise<R: Register, const N: usize, const GROUP: usiz
 /// permutes; lane-wise costs `O(N)` block moves that LLVM vectorizes for `GROUP >= 2`.
 /// So staged wins while its stage count stays low (small `N`) **or** the group spans at
 /// least a 128-bit sublane (`GROUP >= LANES/2`), where each `deinterleave_by` is a single
-/// permute; past that its `O(N log N)` permutes lose. Measured on AVX2 `f32x8`: `(16, 2)`
-/// lane-wise 18 ns vs staged 24; `(8, 4)`/`(16, 4)` staged 8/13 ns vs lane-wise 11/22.
-/// `GROUP == 1` never reaches here - [`deinterleave_radix_by_default`] sends it to the
-/// [`deinterleave_n`] staged engine; native square transposes ((4,2)/(8,1)) intercept in
-/// the register impls before the default.
+/// permute. Past that its `O(N log N)` permutes lose. On AVX2 `f32x8`, `(16, 2)` favors
+/// lane-wise while `(8, 4)` and `(16, 4)` favor staged.
+/// `GROUP == 1` never reaches here, because [`deinterleave_radix_by_default`] sends it to
+/// the [`deinterleave_n`] staged engine. Native square transposes ((4,2)/(8,1)) intercept
+/// in the register impls before the default.
 #[inline(always)]
 pub fn deinterleave_radix_by<R: Register, const N: usize, const GROUP: usize>(
     inputs: [Storage<R>; N],
@@ -925,13 +928,13 @@ fn interleave_radix_by_pow2<R: Register, const N: usize, const GROUP: usize>(
             }
             base += size;
         }
-        buf.copy_from_slice(&tmp);
+        copy_regs::<R>(&mut buf, &tmp, N);
         size *= 2;
     }
     buf
 }
 
-/// Lane-wise group-granularity radix-`N` interleave - the non-power-of-two
+/// Lane-wise group-granularity radix-`N` interleave, the non-power-of-two
 /// correctness floor (inverse of [`deinterleave_radix_by_lanewise`]). The
 /// concatenated output group `c = out_reg * groups + lg` is group `c / N` of input
 /// register `c % N`.
@@ -957,7 +960,7 @@ fn interleave_radix_by_lanewise<R: Register, const N: usize, const GROUP: usize>
     out
 }
 
-/// The group-radix interleave fallback dispatcher - the exact inverse of
+/// The group-radix interleave fallback dispatcher. The exact inverse of
 /// [`deinterleave_radix_by`], with the same staged-vs-lane-wise choice.
 #[inline(always)]
 pub fn interleave_radix_by<R: Register, const N: usize, const GROUP: usize>(
@@ -970,13 +973,91 @@ pub fn interleave_radix_by<R: Register, const N: usize, const GROUP: usize>(
     }
 }
 
+/// Whether `R` holds one lane. Every (de)interleave of one-lane registers is the
+/// identity (stream `j` is input `j`), so the engine entry points return early: the
+/// scalar backend's emulated widths otherwise instantiate whole stage engines for
+/// nothing, which dominated test build times once the chunk loops were unrolled.
+#[inline(always)]
+const fn single_lane<R: CoreRegister>() -> bool {
+    <R::Lanes as Unsigned>::USIZE == 1
+}
+
+/// Whether radix `(N, GROUP)` on `R` splits into [`strided_squares`]: `K = LANES /
+/// GROUP` groups per register is a power of two `<= 64` and `N` a multiple of it
+/// above it. (`N == K` is the square itself, which a register handles directly.)
+#[inline(always)]
+const fn is_strided_squares<R: CoreRegister, const N: usize, const GROUP: usize>() -> bool {
+    let l = <R::Lanes as Unsigned>::USIZE;
+    if GROUP == 0 || GROUP > l || l % GROUP != 0 {
+        return false;
+    }
+    let k = l / GROUP;
+    k.is_power_of_two() && k <= 64 && N > k && N % k == 0
+}
+
+/// Radix `(N, GROUP)` with `N = q * K` (`K = LANES / GROUP`) as `q` independent
+/// `K x K` square transposes over registers spaced `q` apart.
+///
+/// De-interleave: `out[r].group[s]` is flat group `s*N + r`, which lives in register
+/// `(s*N + r) / K = s*q + r / K` at group `r % K`. With `r = b*K + j` that reads
+/// `out[b*K + j].group[s] == inputs[s*q + b].group[j]`: the square transpose of
+/// `{inputs[s*q + b]}_s`, landing in `out[b*K .. b*K + K]`. Interleave is the inverse,
+/// the same squares read from `inputs[b*K ..]` and written back strided. Each square
+/// is `R`'s own `(K, GROUP)` op, so a native transpose arm runs where one exists.
+///
+/// Staged rounds pass over every register `log2(N)` times. This costs one square
+/// (`log2(K)` rounds, or one native transpose) per `K` registers, which saves shuffles
+/// on SSE `f32x4` radix 8. `K` takes a literal ladder because `LANES / GROUP` is
+/// not a const argument on stable, and only the matching arm is codegenned.
+#[inline(always)]
+fn strided_squares<R: Register, const N: usize, const GROUP: usize, const INTERLEAVE: bool>(
+    inputs: [Storage<R>; N],
+) -> [Storage<R>; N] {
+    macro_rules! ladder {
+        ($($k:literal)*) => {$(
+            if const { <R::Lanes as Unsigned>::USIZE / GROUP == $k } {
+                return strided_squares_k::<R, N, GROUP, INTERLEAVE, $k>(&inputs);
+            }
+        )*};
+    }
+    ladder!(1 2 4 8 16 32 64);
+    unreachable!("is_strided_squares admits only power-of-two K <= 64")
+}
+
+/// One [`strided_squares`] at a literal `K`. The square loop is literal-unrolled so
+/// every register index folds, and the `K`-long gather and scatter are plain moves.
+#[inline(always)]
+fn strided_squares_k<R: Register, const N: usize, const GROUP: usize, const INTERLEAVE: bool, const K: usize>(
+    inputs: &[Storage<R>; N],
+) -> [Storage<R>; N] {
+    let q = N / K;
+    let mut out = [R::EMPTY; N];
+    __unroll_small!(const for b < (N / K) {
+        let mut block = [R::EMPTY; K];
+        let mut i = 0;
+        while i < K {
+            // SAFETY: `b < q` and `i < K`, so both `b*K + i` and `i*q + b` are `< q*K <= N`.
+            block[i] = unsafe { *inputs.get_unchecked(if INTERLEAVE { b * K + i } else { i * q + b }) };
+            i += 1;
+        }
+        let t = R::deinterleave_radix_by::<K, GROUP>(block);
+        let mut j = 0;
+        while j < K {
+            // SAFETY: as above, with `j < K`.
+            unsafe { *out.get_unchecked_mut(if INTERLEAVE { j * q + b } else { b * K + j }) = t[j] };
+            j += 1;
+        }
+    });
+    out
+}
+
 /// The non-native body of [`Register::deinterleave_radix_by`]: route each axis to its
 /// best generic path. `GROUP == 1` is an `N`-way de-interleave, so it goes to the
-/// mixed-radix [`deinterleave_n`] stage engine - NOT [`Register::deinterleave_radix`],
-/// whose default is a single full-width gather that spills catastrophically past `~LANES`
-/// registers (measured AVX2 `f32x8`: a `(16, 1)` gather is 690 instrs / 242 ns, vs 24 ns
-/// staged; `(32, 1)` 747 ns vs 74). `N == 2` is the [`Register::deinterleave_by`]
-/// primitive; the genuine group-radix case (`N > 2`, `GROUP >= 2`) goes to
+/// mixed-radix [`deinterleave_n`] stage engine, NOT [`Register::deinterleave_radix`],
+/// whose default is a single full-width gather that spills heavily past `~LANES`
+/// registers (on AVX2 `f32x8`, an order of magnitude slower than staged at `(16, 1)`
+/// and `(32, 1)`). `N == 2` is the [`Register::deinterleave_by`]
+/// primitive. The group-radix case (`N > 2`, `GROUP >= 2`) goes to
 /// [`deinterleave_radix_by`]'s staged-vs-lane-wise dispatch. Native square transposes
 /// (the `(4, 2)` / `(8, 1)` AVX2 arms) intercept in the register impls before this.
 /// Every `N`/`GROUP` is a compile-time constant, so the `if`s fold.
@@ -984,6 +1065,13 @@ pub fn interleave_radix_by<R: Register, const N: usize, const GROUP: usize>(
 pub fn deinterleave_radix_by_default<R: Register, const N: usize, const GROUP: usize>(
     inputs: [Storage<R>; N],
 ) -> [Storage<R>; N] {
+    if const { single_lane::<R>() && GROUP == 1 } {
+        return inputs;
+    }
+    if const { is_strided_squares::<R, N, GROUP>() } {
+        return strided_squares::<R, N, GROUP, false>(inputs);
+    }
+
     if const { GROUP == 1 } {
         deinterleave_n::<R, N>(inputs)
     } else if const { N == 2 } {
@@ -1002,7 +1090,7 @@ pub fn deinterleave_radix_by_default<R: Register, const N: usize, const GROUP: u
     }
 }
 
-/// The non-native body of [`Register::interleave_radix_by`] - the exact inverse of
+/// The non-native body of [`Register::interleave_radix_by`], and the exact inverse of
 /// [`deinterleave_radix_by_default`]: `GROUP == 1` to the [`interleave_n`] stage engine
 /// (not the single-gather `Register::interleave_radix`), `N == 2` to `interleave_by`, the
 /// group-radix case to [`interleave_radix_by`].
@@ -1010,6 +1098,13 @@ pub fn deinterleave_radix_by_default<R: Register, const N: usize, const GROUP: u
 pub fn interleave_radix_by_default<R: Register, const N: usize, const GROUP: usize>(
     inputs: [Storage<R>; N],
 ) -> [Storage<R>; N] {
+    if const { single_lane::<R>() && GROUP == 1 } {
+        return inputs;
+    }
+    if const { is_strided_squares::<R, N, GROUP>() } {
+        return strided_squares::<R, N, GROUP, true>(inputs);
+    }
+
     if const { GROUP == 1 } {
         interleave_n::<R, N>(inputs)
     } else if const { N == 2 } {
@@ -1032,11 +1127,10 @@ pub fn interleave_radix_by_default<R: Register, const N: usize, const GROUP: usi
 /// `DIGIT_REVERSAL[j]` is the buffer slot stream `j` ends up in.
 ///
 /// This MUST be a const table rather than a call to [`stream_pos`] in the loop.
-/// `stream_pos` is recursive and full of `/` and `%`; with a runtime `j` it does
+/// `stream_pos` is recursive and full of `/` and `%`. With a runtime `j` it does
 /// not fold, and the loop keeps its divisions, its branches, and a
 /// `panic_bounds_check` (the compiler cannot prove `stream_pos(j, N) < N`). That
-/// alone cost ~200 instructions in an `f32x8` `load_deinterleaved::<4>` - more
-/// than the entire butterfly it was permuting.
+/// alone is more code than the butterfly whose output it permutes.
 #[inline(always)]
 const fn digit_reversal<const N: usize>() -> [usize; N] {
     let mut t = [0usize; N];
@@ -1083,16 +1177,19 @@ const fn digit_reversal_grouped<const M: usize, const TAIL: usize>() -> [StreamG
 /// then the free digit-reversal un-permutation.
 ///
 /// For a prime `N >= 5` the leftover stage IS the whole decomposition (radix
-/// `N`, one group), so this degenerates exactly to [`deinterleave_any`] - no
-/// special case needed.
+/// `N`, one group), so this reduces to [`deinterleave_any`] with no special
+/// case.
 #[inline(always)]
 pub fn deinterleave_n<R: Register, const N: usize>(src: [Storage<R>; N]) -> [Storage<R>; N] {
+    if const { single_lane::<R>() } {
+        return src;
+    }
     let mut buf = src;
     let mut tmp = [R::EMPTY; N];
     stages_deinterleave_flat::<R>(&mut buf, &mut tmp, N, const { leftover(N) });
 
-    // Undo the digit reversal the stages leave behind - a pure register
-    // re-slotting, free once the table is a constant.
+    // Undo the digit reversal the stages leave behind. This only re-slots
+    // registers, which costs nothing once the table is a constant.
     let perm = const { digit_reversal::<N>() };
 
     let mut j = 0;
@@ -1109,6 +1206,9 @@ pub fn deinterleave_n<R: Register, const N: usize>(src: [Storage<R>; N]) -> [Sto
 /// The exact inverse of [`deinterleave_n`].
 #[inline(always)]
 pub fn interleave_n<R: Register, const N: usize>(values: [Storage<R>; N]) -> [Storage<R>; N] {
+    if const { single_lane::<R>() } {
+        return values;
+    }
     // Scatter into digit-reversed order, then replay the stages backwards.
     let perm = const { digit_reversal::<N>() };
 
@@ -1125,8 +1225,8 @@ pub fn interleave_n<R: Register, const N: usize>(values: [Storage<R>; N]) -> [St
     buf
 }
 
-/// The flat view of `[[T; C]; M]` as `[T; M * C]` - the array form of
-/// [`flat_groups`], needing no wrapper type because nested arrays are already
+/// The flat view of `[[T; C]; M]` as `[T; M * C]`. This is the array form of
+/// [`flat_groups`], and needs no wrapper type because nested arrays are already
 /// contiguous.
 #[inline(always)]
 pub fn flat_arrays<T, const C: usize, const M: usize>(records: &[[T; C]; M]) -> &[T] {
@@ -1165,13 +1265,16 @@ const fn digit_reversal_arrays<const M: usize, const C: usize>() -> [[usize; C];
 /// neither `C = TAIL + 1` nor `TAIL = C - 1` as a const-generic argument, so a
 /// caller can only use whichever one its own const generic already spells:
 /// `Dual<V, N>` has `N` derivative parts and reaches for `TAIL = N`, while a
-/// geometric `Vector<V, N>` has `N` components and reaches for `C = N`. Same
-/// engine, same cost - only the spelling differs.
+/// geometric `Vector<V, N>` has `N` components and reaches for `C = N`. Both run
+/// the same engine at the same cost.
 #[inline(always)]
 pub fn deinterleave_arrays<R: Register, const M: usize, const C: usize>(
     src: [[Storage<R>; C]; M],
 ) -> [[Storage<R>; C]; M] {
     const { assert!(M >= 1 && C >= 1) };
+    if const { single_lane::<R>() } {
+        return src;
+    }
 
     let n = M * C;
 
@@ -1207,6 +1310,9 @@ pub fn interleave_arrays<R: Register, const M: usize, const C: usize>(
     values: [[Storage<R>; C]; M],
 ) -> [[Storage<R>; C]; M] {
     const { assert!(M >= 1 && C >= 1) };
+    if const { single_lane::<R>() } {
+        return values;
+    }
 
     let n = M * C;
 
@@ -1236,9 +1342,9 @@ pub fn interleave_arrays<R: Register, const M: usize, const C: usize>(
     buf
 }
 
-/// [`deinterleave_n`] for `M * (TAIL + 1)` streams - the grouped form that a
-/// composite element type cannot spell as a plain const-generic count (see the
-/// module docs). `src` is the flat AoS span typed as groups; the output's
+/// [`deinterleave_n`] for `M * (TAIL + 1)` streams, the grouped form for a
+/// composite element type that cannot spell its stream count as a plain
+/// const-generic argument (see the module docs). `src` is the flat AoS span typed as groups. The output's
 /// group `j`, component `c` is stream `j * (TAIL + 1) + c`, i.e. group `j` IS
 /// composite stream `j`, de-interleaved, with its components split out.
 #[inline(always)]
@@ -1246,6 +1352,9 @@ pub fn deinterleave_grouped<R: Register, const M: usize, const TAIL: usize>(
     src: [StreamGroup<Storage<R>, TAIL>; M],
 ) -> [StreamGroup<Storage<R>, TAIL>; M] {
     const { assert!(M >= 1) };
+    if const { single_lane::<R>() } {
+        return src;
+    }
 
     let n = M * (TAIL + 1);
 
@@ -1287,6 +1396,9 @@ pub fn interleave_grouped<R: Register, const M: usize, const TAIL: usize>(
     values: [StreamGroup<Storage<R>, TAIL>; M],
 ) -> [StreamGroup<Storage<R>, TAIL>; M] {
     const { assert!(M >= 1) };
+    if const { single_lane::<R>() } {
+        return values;
+    }
 
     let n = M * (TAIL + 1);
 

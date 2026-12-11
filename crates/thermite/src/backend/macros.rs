@@ -34,11 +34,212 @@ macro_rules! impl_bit_casts_transmute {
     };
 }
 
+/// Implement [`WideningMulRegister`](crate::register::WideningMulRegister) on
+/// `narrow => wide` pairs of the same total width:
+///
+/// - `@native Layout: narrow => wide: (evenodd_fn, lohi_fn)`: hand-tuned `arch::`
+///   functions returning each layout's product pair. `Layout` is what `Native` means here.
+/// - `@lanes`: the lane-wise body, for sub-native registers and the scalar oracle. `Native`
+///   means `EvenOdd`.
+macro_rules! impl_widening_mul {
+    (@native $layout:ident: $($narrow:ty => $wide:ty: ($evenodd:ident, $lohi:ident)),* $(,)?) => {$(
+        impl $crate::register::WideningMulRegister<$wide> for $narrow {
+            const NATIVE_WIDENING: $crate::widening::WideningLayout = $crate::widening::WideningLayout::$layout;
+
+            #[inline(always)]
+            fn widening_mul<M: $crate::widening::WideningMode>(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<Self>,
+            ) -> ($crate::register::Storage<$wide>, $crate::register::Storage<$wide>) {
+                if const { $crate::widening::is_lo_hi(M::LAYOUT, Self::NATIVE_WIDENING) } {
+                    unsafe { arch::$lohi(a, b) }
+                } else {
+                    unsafe { arch::$evenodd(a, b) }
+                }
+            }
+        }
+    )*};
+    (@lanes $($narrow:ty => $wide:ty),* $(,)?) => {$(
+        impl $crate::register::WideningMulRegister<$wide> for $narrow {
+            const NATIVE_WIDENING: $crate::widening::WideningLayout = $crate::widening::WideningLayout::EvenOdd;
+
+            #[inline(always)]
+            fn widening_mul<M: $crate::widening::WideningMode>(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<Self>,
+            ) -> ($crate::register::Storage<$wide>, $crate::register::Storage<$wide>) {
+                $crate::register::widening_mul_lanes::<Self, $wide, M>(a, b)
+            }
+        }
+    )*};
+}
+
+/// Implement [`DotAddRegister`](crate::register::DotAddRegister) on the four signedness mixes
+/// of each `u, i => au, ai` row (lhs/rhs registers, then the accumulators, all the same
+/// total width): `u x u -> au`, `u x i`, `i x u`, `i x i -> ai`.
+///
+/// - `@lanes`: the `i128` lane loop, for sub-native registers and the scalar oracle.
+/// - `@generic`: the register-op polyfill in `generic::polyfills::dot`, needs
+///   `au: BitCastRegister<u>`.
+/// - `@native bytes` / `@native words`: `arch::` functions generic over the operands'
+///   signedness (`<SA, SB>`, `true` = signed), each taking `(src, a, b)` as the storage of
+///   `au`, `u`, `u`: `(exact, saturating, relaxed)` for bytes and `(exact, saturating)` for
+///   words. The saturating function returns `None` where it has no native form. Bytes then
+///   saturate the exact sum (which fits the accumulator), words take the generic polyfill.
+macro_rules! impl_dot_add {
+    (@native bytes $($u:ty, $i:ty => $au:ty, $ai:ty: ($dp:ident, $dps:ident, $rel:ident));* $(;)?) => {$(
+        impl_dot_add!(@native_one bytes $u, $u => $au: [$u, $au, false, false] ($dp, $dps, $rel));
+        impl_dot_add!(@native_one bytes $u, $i => $ai: [$u, $au, false, true] ($dp, $dps, $rel));
+        impl_dot_add!(@native_one bytes $i, $u => $ai: [$u, $au, true, false] ($dp, $dps, $rel));
+        impl_dot_add!(@native_one bytes $i, $i => $ai: [$u, $au, true, true] ($dp, $dps, $rel));
+    )*};
+    (@native words $($u:ty, $i:ty => $au:ty, $ai:ty: ($dp:ident, $dps:ident));* $(;)?) => {$(
+        impl_dot_add!(@native_one words $u, $u => $au: [$u, $au, false, false] ($dp, $dps, $dp));
+        impl_dot_add!(@native_one words $u, $i => $ai: [$u, $au, false, true] ($dp, $dps, $dp));
+        impl_dot_add!(@native_one words $i, $u => $ai: [$u, $au, true, false] ($dp, $dps, $dp));
+        impl_dot_add!(@native_one words $i, $i => $ai: [$u, $au, true, true] ($dp, $dps, $dp));
+    )*};
+    (@native_one $kind:ident $l:ty, $r:ty => $acc:ty: [$u:ty, $au:ty, $sa:literal, $sb:literal] ($dp:ident, $dps:ident, $rel:ident)) => {
+        impl $crate::register::DotAddRegister<$r, $acc> for $l {
+            #[inline(always)]
+            fn widening_dot_add(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                impl_dot_add!(@native_call $dp(acc, a, b): $l, $r => $acc: [$u, $au, $sa, $sb])
+            }
+
+            #[inline(always)]
+            fn widening_dot_add_sat(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                use $crate::register::BitCastRegister;
+                let native = unsafe {
+                    arch::$dps::<$sa, $sb>(
+                        <$au as BitCastRegister<$acc>>::from_bits(acc),
+                        <$u as BitCastRegister<$l>>::from_bits(a),
+                        <$u as BitCastRegister<$r>>::from_bits(b),
+                    )
+                };
+                match native {
+                    Some(r) => <$acc as BitCastRegister<$au>>::from_bits(r),
+                    None => impl_dot_add!(@native_sat $kind a, b, acc: $l, $r => $acc: [$u, $au, $sa, $sb, $dp]),
+                }
+            }
+
+            #[inline(always)]
+            fn widening_dot_add_relaxed(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                impl_dot_add!(@native_call $rel(acc, a, b): $l, $r => $acc: [$u, $au, $sa, $sb])
+            }
+        }
+    };
+    // Operands as the unsigned register `$u`, the accumulator as `$au` (identity casts on
+    // x86 and wasm, `vreinterpretq` on NEON).
+    (@native_call $f:ident($acc_v:expr, $a:expr, $b:expr): $l:ty, $r:ty => $acc:ty: [$u:ty, $au:ty, $sa:literal, $sb:literal]) => {{
+        use $crate::register::BitCastRegister;
+        <$acc as BitCastRegister<$au>>::from_bits(unsafe {
+            arch::$f::<$sa, $sb>(
+                <$au as BitCastRegister<$acc>>::from_bits($acc_v),
+                <$u as BitCastRegister<$l>>::from_bits($a),
+                <$u as BitCastRegister<$r>>::from_bits($b),
+            )
+        })
+    }};
+    (@native_sat bytes $a:ident, $b:ident, $acc_v:ident: $l:ty, $r:ty => $acc:ty: [$u:ty, $au:ty, $sa:literal, $sb:literal, $dp:ident]) => {
+        <$acc as $crate::register::IntegerRegister>::saturating_add(
+            $acc_v,
+            impl_dot_add!(@native_call $dp(<$acc as $crate::register::Register>::splat(0), $a, $b): $l, $r => $acc: [$u, $au, $sa, $sb]),
+        )
+    };
+    (@native_sat words $a:ident, $b:ident, $acc_v:ident: $l:ty, $r:ty => $acc:ty: [$u:ty, $au:ty, $sa:literal, $sb:literal, $dp:ident]) => {
+        impl_dot_add!(@generic_call $a, $b, $acc_v: $l, $r => $acc: [$u, $au, $sa, $sb, true])
+    };
+
+    (@lanes $($u:ty, $i:ty => $au:ty, $ai:ty);* $(;)?) => {$(
+        impl_dot_add!(@lanes_one $u, $u => $au);
+        impl_dot_add!(@lanes_one $u, $i => $ai);
+        impl_dot_add!(@lanes_one $i, $u => $ai);
+        impl_dot_add!(@lanes_one $i, $i => $ai);
+    )*};
+    (@lanes_one $l:ty, $r:ty => $acc:ty) => {
+        impl $crate::register::DotAddRegister<$r, $acc> for $l {
+            #[inline(always)]
+            fn widening_dot_add(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                $crate::register::dot_add_lanes::<Self, $r, $acc, false>(a, b, acc)
+            }
+
+            #[inline(always)]
+            fn widening_dot_add_sat(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                $crate::register::dot_add_lanes::<Self, $r, $acc, true>(a, b, acc)
+            }
+        }
+    };
+
+    (@generic $($u:ty, $i:ty => $au:ty, $ai:ty);* $(;)?) => {$(
+        impl_dot_add!(@generic_one $u, $u => $au: [$u, $au, false, false]);
+        impl_dot_add!(@generic_one $u, $i => $ai: [$u, $au, false, true]);
+        impl_dot_add!(@generic_one $i, $u => $ai: [$u, $au, true, false]);
+        impl_dot_add!(@generic_one $i, $i => $ai: [$u, $au, true, true]);
+    )*};
+    (@generic_one $l:ty, $r:ty => $acc:ty: [$u:ty, $au:ty, $sa:literal, $sb:literal]) => {
+        impl $crate::register::DotAddRegister<$r, $acc> for $l {
+            #[inline(always)]
+            fn widening_dot_add(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                impl_dot_add!(@generic_call a, b, acc: $l, $r => $acc: [$u, $au, $sa, $sb, false])
+            }
+
+            #[inline(always)]
+            fn widening_dot_add_sat(
+                a: $crate::register::Storage<Self>,
+                b: $crate::register::Storage<$r>,
+                acc: $crate::register::Storage<$acc>,
+            ) -> $crate::register::Storage<$acc> {
+                impl_dot_add!(@generic_call a, b, acc: $l, $r => $acc: [$u, $au, $sa, $sb, true])
+            }
+        }
+    };
+    (@generic_call $a:ident, $b:ident, $acc_v:ident: $l:ty, $r:ty => $acc:ty: [$u:ty, $au:ty, $sa:literal, $sb:literal, $sat:literal]) => {{
+        use $crate::register::BitCastRegister;
+        <$acc as BitCastRegister<$au>>::from_bits(
+            $crate::backend::generic::polyfills::dot::dot_add_bits::<
+                $au,
+                { 8 * core::mem::size_of::<<$u as $crate::register::Register>::Element>() as u32 },
+                $sa,
+                $sb,
+                $sat,
+            >(
+                <$au as BitCastRegister<$u>>::from_bits(<$u as BitCastRegister<$l>>::from_bits($a)),
+                <$au as BitCastRegister<$u>>::from_bits(<$u as BitCastRegister<$r>>::from_bits($b)),
+                <$au as BitCastRegister<$acc>>::from_bits($acc_v),
+            ),
+        )
+    }};
+}
+
 /// Attach the generic-default SAD impls ([`Sad16Register`](crate::register::Sad16Register)
 /// / [`Sad32Register`](crate::register::Sad32Register) /
 /// [`Sad64Register`](crate::register::Sad64Register)) on one or more
 /// `u8 register => (u16, u32, u64 register)` groups. The three output registers must have
-/// the same total width as the `u8` register - that shape is what the traits rely on
+/// the same total width as the `u8` register. The traits rely on that shape
 /// instead of a lane-count bound. Backends override individual methods where hardware
 /// wins (x86 `psadbw`, NEON `vpaddl`, wasm `extadd_pairwise`); this macro is the wiring
 /// that opts every register into the SWAR defaults.
@@ -196,13 +397,14 @@ macro_rules! impl_sad_scalar {
 /// As [`impl_sad`], but overriding the `u64` grouping with a native sum-of-absolute-
 /// differences instruction (x86 `PSADBW` via `_mm_sad_epu8` / `_mm256_sad_epu8`), which
 /// does the absolute difference AND the 8-byte horizontal sum in one op. Available on
-/// every x86 tier - `psadbw` is SSE2 - so all three take this path. The 16/32 groupings
+/// every x86 tier (`psadbw` is SSE2), so all three take this path. The 16/32 groupings
 /// have no single-instruction x86 form and keep the SWAR defaults.
 macro_rules! impl_sad_native_u64 {
     // SSSE3+ variant: the narrow groupings also get native forms. `pmaddubsw` against a
     // vector of ones sums adjacent byte pairs into `u16` (max 510, so the instruction's
     // saturation never triggers), and `pmaddwd` against ones sums adjacent `u16` pairs
-    // into `u32` - the 2- and 4-byte groupings in one instruction each past `abs_diff`.
+    // into `u32`. That covers the 2- and 4-byte groupings in one instruction each
+    // after `abs_diff`.
     (@ssse3 $($u8:ty => ($u16:ty, $u32:ty, $u64:ty) via $sad:ident),* $(,)?) => {$(
         impl $crate::register::Sad16Register<$u16> for $u8 {
             #[inline(always)]
@@ -263,8 +465,8 @@ macro_rules! impl_sad_native_u64 {
 
 /// Stamp `ExtendRegister<$elem>` (extend-from-scalar) on one or more concrete
 /// native register types. Zero-extend places the scalar in lane 0 and zeros the
-/// rest -- exactly `Register::single` -- and narrow reads lane 0 back with
-/// `extract::<0>`. This is what satisfies the `Register: ExtendRegister<Self::Element>`
+/// rest (exactly `Register::single`), and narrow reads lane 0 back with
+/// `extract::<0>`. This satisfies the `Register: ExtendRegister<Self::Element>`
 /// supertrait for every native (non-emulated) register width. Invoked from each
 /// backend's `registers/mod.rs`, once per `(register, element)` pair.
 ///
@@ -289,8 +491,8 @@ macro_rules! impl_native_extend_from_scalar {
 /// Emit an optimal `Register::extract<const I>` method body for an x86 register,
 /// overriding the generic `as_slice[I]` default. Placed INSIDE the `impl Register`
 /// block (like `impl_native_radix3!`). Intrinsic paths are absolute
-/// (`core::arch::x86_64::*`) - a `:path` fragment can't take a `::<I>` turbofish,
-/// and definition-site hygiene would break an unqualified `arch::`. The `as _`
+/// (`core::arch::x86_64::*`), because a `:path` fragment can't take a `::<I>`
+/// turbofish and definition-site hygiene would break an unqualified `arch::`. The `as _`
 /// casts adapt the intrinsic's `i32`/`i64` result to signed OR unsigned
 /// `Self::Element`, so one tag serves both. Shapes are named by element/width:
 /// `epi8x16`/`epi16x8`/`epi32x4`/`epi64x2` (128-bit int), their `x32`/`x16`/`x8`/`x4`
@@ -307,7 +509,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 2, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi64::<0>(value) as _,
                     _ => core::arch::x86_64::_mm_extract_epi64::<1>(value) as _,
                 }
@@ -321,7 +523,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 4, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi32::<0>(value) as _,
                     1 => core::arch::x86_64::_mm_extract_epi32::<1>(value) as _,
                     2 => core::arch::x86_64::_mm_extract_epi32::<2>(value) as _,
@@ -337,7 +539,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 8, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi16::<0>(value) as _,
                     1 => core::arch::x86_64::_mm_extract_epi16::<1>(value) as _,
                     2 => core::arch::x86_64::_mm_extract_epi16::<2>(value) as _,
@@ -357,7 +559,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 16, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi8::<0>(value) as _,
                     1 => core::arch::x86_64::_mm_extract_epi8::<1>(value) as _,
                     2 => core::arch::x86_64::_mm_extract_epi8::<2>(value) as _,
@@ -380,8 +582,8 @@ macro_rules! impl_native_extract {
     };
     // ===== SSE2-only (x86_v1) counterparts =====
     // `_mm_extract_epi32`/`_mm_extract_epi64`/`_mm_extract_epi8`/`_mm_extract_ps` are all
-    // SSE4.1, so v1 reaches lane 0 with a `cvt` (free -- the value is already in the low
-    // element) and every other lane with one shuffle/unpack first. `@epi16x8` and `@pd128`
+    // SSE4.1, so v1 reaches lane 0 with a `cvt` (free, since the value is already in the
+    // low element) and every other lane with one shuffle/unpack first. `@epi16x8` and `@pd128`
     // are already SSE2-legal, so v1 uses those arms directly rather than getting `_v1` twins.
     (@epi64x2_v1) => {
         #[inline(always)]
@@ -390,7 +592,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 2, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtsi128_si64(value) as _,
                     _ => {
                         core::arch::x86_64::_mm_cvtsi128_si64(core::arch::x86_64::_mm_unpackhi_epi64(value, value)) as _
@@ -406,14 +608,14 @@ macro_rules! impl_native_extract {
                 assert!(I < 4, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtsi128_si32(value) as _,
                     1 => core::arch::x86_64::_mm_cvtsi128_si32(core::arch::x86_64::_mm_shuffle_epi32::<0b01_01_01_01>(
                         value,
                     )) as _,
                     2 => {
                         core::arch::x86_64::_mm_cvtsi128_si32(core::arch::x86_64::_mm_unpackhi_epi64(value, value)) as _
-                    }
+                    },
                     _ => core::arch::x86_64::_mm_cvtsi128_si32(core::arch::x86_64::_mm_shuffle_epi32::<0b11_11_11_11>(
                         value,
                     )) as _,
@@ -430,7 +632,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 16, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                let word = match I / 2 {
+                let word = $crate::const_match! { I / 2;
                     0 => core::arch::x86_64::_mm_extract_epi16::<0>(value),
                     1 => core::arch::x86_64::_mm_extract_epi16::<1>(value),
                     2 => core::arch::x86_64::_mm_extract_epi16::<2>(value),
@@ -451,7 +653,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 4, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtss_f32(value),
                     1 => core::arch::x86_64::_mm_cvtss_f32(core::arch::x86_64::_mm_shuffle_ps::<0b01_01_01_01>(
                         value, value,
@@ -472,7 +674,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 4, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi64::<0>(core::arch::x86_64::_mm256_extracti128_si256::<0>(
                         value,
                     )) as _,
@@ -500,7 +702,7 @@ macro_rules! impl_native_extract {
                     core::arch::x86_64::_mm256_extracti128_si256::<0>(value),
                     core::arch::x86_64::_mm256_extracti128_si256::<1>(value),
                 );
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi32::<0>(lo) as _,
                     1 => core::arch::x86_64::_mm_extract_epi32::<1>(lo) as _,
                     2 => core::arch::x86_64::_mm_extract_epi32::<2>(lo) as _,
@@ -524,7 +726,7 @@ macro_rules! impl_native_extract {
                     core::arch::x86_64::_mm256_extracti128_si256::<0>(value),
                     core::arch::x86_64::_mm256_extracti128_si256::<1>(value),
                 );
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi16::<0>(lo) as _,
                     1 => core::arch::x86_64::_mm_extract_epi16::<1>(lo) as _,
                     2 => core::arch::x86_64::_mm_extract_epi16::<2>(lo) as _,
@@ -556,7 +758,7 @@ macro_rules! impl_native_extract {
                     core::arch::x86_64::_mm256_extracti128_si256::<0>(value),
                     core::arch::x86_64::_mm256_extracti128_si256::<1>(value),
                 );
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_extract_epi8::<0>(lo) as _,
                     1 => core::arch::x86_64::_mm_extract_epi8::<1>(lo) as _,
                     2 => core::arch::x86_64::_mm_extract_epi8::<2>(lo) as _,
@@ -601,7 +803,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 4, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtss_f32(value),
                     1 => f32::from_bits(core::arch::x86_64::_mm_extract_ps::<1>(value) as u32),
                     2 => f32::from_bits(core::arch::x86_64::_mm_extract_ps::<2>(value) as u32),
@@ -621,7 +823,7 @@ macro_rules! impl_native_extract {
                     core::arch::x86_64::_mm256_extractf128_ps::<0>(value),
                     core::arch::x86_64::_mm256_extractf128_ps::<1>(value),
                 );
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtss_f32(lo),
                     1 => f32::from_bits(core::arch::x86_64::_mm_extract_ps::<1>(lo) as u32),
                     2 => f32::from_bits(core::arch::x86_64::_mm_extract_ps::<2>(lo) as u32),
@@ -641,7 +843,7 @@ macro_rules! impl_native_extract {
                 assert!(I < 2, "Index out of bounds for register lane extraction");
             }
             unsafe {
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtsd_f64(value),
                     _ => core::arch::x86_64::_mm_cvtsd_f64(core::arch::x86_64::_mm_unpackhi_pd(value, value)),
                 }
@@ -659,7 +861,7 @@ macro_rules! impl_native_extract {
                     core::arch::x86_64::_mm256_extractf128_pd::<0>(value),
                     core::arch::x86_64::_mm256_extractf128_pd::<1>(value),
                 );
-                match I {
+                $crate::const_match! { I;
                     0 => core::arch::x86_64::_mm_cvtsd_f64(lo),
                     1 => core::arch::x86_64::_mm_cvtsd_f64(core::arch::x86_64::_mm_unpackhi_pd(lo, lo)),
                     2 => core::arch::x86_64::_mm_cvtsd_f64(hi),
@@ -676,10 +878,10 @@ macro_rules! impl_native_extract {
 /// `align::<OFFSET>(a, b)` is the `LANES`-lane window at lane `OFFSET` of the
 /// concatenation `[a, b]` with `a` as the low half. `_mm_alignr_epi8::<n>(hi, lo)`
 /// yields `concat(lo:hi)[n..]` in BYTES, so we pass `(b, a)` and key the match on
-/// the byte offset `ob = OFFSET * size_of::<Element>()` - which makes this work
-/// for i32x4/u64x2/... and not just the byte registers. The immediate cannot be a
-/// const expression of `OFFSET` on stable, hence the (verbose) match supplying
-/// each literal; `ob` const-folds to exactly one arm. `ob > 16` means
+/// the byte offset `ob = OFFSET * size_of::<Element>()`, so this works for
+/// i32x4/u64x2/... and not just the byte registers. The immediate cannot be a
+/// const expression of `OFFSET` on stable, hence the (verbose) `const_match!` supplying
+/// each literal, and only the arm for `ob` is instantiated. `ob > 16` means
 /// `OFFSET > LANES` (out of range) and falls back to the generic `swizzle_const`
 /// default.
 macro_rules! impl_byte_align_alignr {
@@ -688,7 +890,7 @@ macro_rules! impl_byte_align_alignr {
 
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
-            match const { OFFSET * core::mem::size_of::<Self::Element>() } {
+            $crate::const_match! { OFFSET * core::mem::size_of::<Self::Element>();
                 0 => unsafe { arch::_mm_alignr_epi8::<0>(b, a) },
                 1 => unsafe { arch::_mm_alignr_epi8::<1>(b, a) },
                 2 => unsafe { arch::_mm_alignr_epi8::<2>(b, a) },
@@ -715,54 +917,19 @@ macro_rules! impl_byte_align_alignr {
 /// Native two-register element align for a 256-bit register (AVX2). Drop into an
 /// `impl IntegerRegister` block for an i8x32/i16x16/i32x8/i64x4-shaped register.
 ///
-/// A full 256-bit align is two instructions: `mid = permute2x128(a, b, 0x21)`
-/// (`[a.hi, b.lo]`), then a single `_mm256_alignr_epi8` (which aligns per
-/// 128-bit lane). For byte offset `ob = OFFSET * size_of::<Element>()` in
-/// `0..=16` the window is `alignr::<ob>(mid, a)`; in `16..=32` it is
-/// `alignr::<ob-16>(b, mid)`. The match is keyed on `ob` so the immediate is a
-/// literal (stable rejects a const expr of `OFFSET`); `ob` const-folds to one arm.
+/// A full 256-bit align is two instructions (`permute2x128` + `alignr_epi8`), see
+/// `_mm256_alignr_si256x_v3`. Byte offsets past 32 mean `OFFSET > LANES` and fall
+/// back to the generic `swizzle_const`.
 macro_rules! impl_byte_align_alignr256 {
     () => {
         const HAS_NATIVE_ALIGN: bool = true;
 
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
-            let mid = unsafe { arch::_mm256_permute2x128_si256::<0x21>(a, b) };
-            match OFFSET * core::mem::size_of::<Self::Element>() {
-                0 => unsafe { arch::_mm256_alignr_epi8::<0>(mid, a) },
-                1 => unsafe { arch::_mm256_alignr_epi8::<1>(mid, a) },
-                2 => unsafe { arch::_mm256_alignr_epi8::<2>(mid, a) },
-                3 => unsafe { arch::_mm256_alignr_epi8::<3>(mid, a) },
-                4 => unsafe { arch::_mm256_alignr_epi8::<4>(mid, a) },
-                5 => unsafe { arch::_mm256_alignr_epi8::<5>(mid, a) },
-                6 => unsafe { arch::_mm256_alignr_epi8::<6>(mid, a) },
-                7 => unsafe { arch::_mm256_alignr_epi8::<7>(mid, a) },
-                8 => unsafe { arch::_mm256_alignr_epi8::<8>(mid, a) },
-                9 => unsafe { arch::_mm256_alignr_epi8::<9>(mid, a) },
-                10 => unsafe { arch::_mm256_alignr_epi8::<10>(mid, a) },
-                11 => unsafe { arch::_mm256_alignr_epi8::<11>(mid, a) },
-                12 => unsafe { arch::_mm256_alignr_epi8::<12>(mid, a) },
-                13 => unsafe { arch::_mm256_alignr_epi8::<13>(mid, a) },
-                14 => unsafe { arch::_mm256_alignr_epi8::<14>(mid, a) },
-                15 => unsafe { arch::_mm256_alignr_epi8::<15>(mid, a) },
-                16 => unsafe { arch::_mm256_alignr_epi8::<16>(mid, a) },
-                17 => unsafe { arch::_mm256_alignr_epi8::<1>(b, mid) },
-                18 => unsafe { arch::_mm256_alignr_epi8::<2>(b, mid) },
-                19 => unsafe { arch::_mm256_alignr_epi8::<3>(b, mid) },
-                20 => unsafe { arch::_mm256_alignr_epi8::<4>(b, mid) },
-                21 => unsafe { arch::_mm256_alignr_epi8::<5>(b, mid) },
-                22 => unsafe { arch::_mm256_alignr_epi8::<6>(b, mid) },
-                23 => unsafe { arch::_mm256_alignr_epi8::<7>(b, mid) },
-                24 => unsafe { arch::_mm256_alignr_epi8::<8>(b, mid) },
-                25 => unsafe { arch::_mm256_alignr_epi8::<9>(b, mid) },
-                26 => unsafe { arch::_mm256_alignr_epi8::<10>(b, mid) },
-                27 => unsafe { arch::_mm256_alignr_epi8::<11>(b, mid) },
-                28 => unsafe { arch::_mm256_alignr_epi8::<12>(b, mid) },
-                29 => unsafe { arch::_mm256_alignr_epi8::<13>(b, mid) },
-                30 => unsafe { arch::_mm256_alignr_epi8::<14>(b, mid) },
-                31 => unsafe { arch::_mm256_alignr_epi8::<15>(b, mid) },
-                32 => unsafe { arch::_mm256_alignr_epi8::<16>(b, mid) },
-                _ => Self::swizzle_const::<$crate::swizzle::AlignIndices<OFFSET, Self::Lanes>>(a, b),
+            if const { OFFSET * core::mem::size_of::<Self::Element>() <= 32 } {
+                unsafe { arch::_mm256_alignr_si256x_v3(b, a, OFFSET * core::mem::size_of::<Self::Element>()) }
+            } else {
+                Self::swizzle_const::<$crate::swizzle::AlignIndices<OFFSET, Self::Lanes>>(a, b)
             }
         }
     };
@@ -774,19 +941,19 @@ macro_rules! impl_byte_align_alignr256 {
 /// Drop into an `impl Register` block.
 ///
 /// `align::<OFFSET>(a, b)` is `(a >> ob) | (b << (16 - ob))` in bytes, where
-/// `ob = OFFSET * size_of::<Element>()`. The match is keyed on `ob` so each
+/// `ob = OFFSET * size_of::<Element>()`. The `const_match!` is keyed on `ob` so each
 /// arm's shift counts are literals (stable rejects a const expr of `OFFSET` in
-/// const-generic position); `ob` const-folds to one arm. `ob > 16` means
+/// const-generic position), and only the arm for `ob` is instantiated. `ob > 16` means
 /// `OFFSET > LANES` (out of range) and falls back to the generic default.
 ///
-/// NOTE: 128-bit only - AVX2 `_mm256_bslli/bsrli_epi128` shift per 128-bit lane.
+/// NOTE: 128-bit only. AVX2 `_mm256_bslli/bsrli_epi128` shift per 128-bit lane.
 macro_rules! impl_byteshift_align {
     () => {
         const HAS_NATIVE_ALIGN: bool = true;
 
         #[inline(always)]
         fn align<const OFFSET: usize>(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
-            match const { OFFSET * core::mem::size_of::<Self::Element>() } {
+            $crate::const_match! { OFFSET * core::mem::size_of::<Self::Element>();
                 0 => Self::bitor(Self::bshri::<0>(a), Self::bshli::<16>(b)),
                 1 => Self::bitor(Self::bshri::<1>(a), Self::bshli::<15>(b)),
                 2 => Self::bitor(Self::bshri::<2>(a), Self::bshli::<14>(b)),
@@ -821,8 +988,8 @@ macro_rules! impl_byteshift_align {
 /// on x86 `_mm_castps_si128` and friends emit no instruction.
 ///
 /// The integer registers carry native `align` overrides (`palignr`,
-/// `pslldq`/`psrldq`, the AVX2 256-bit sequence); the float registers would
-/// otherwise fall through to the generic `swizzle_const` default - two `permutev`s
+/// `pslldq`/`psrldq`, the AVX2 256-bit sequence). The float registers would
+/// otherwise fall through to the generic `swizzle_const` default: two `permutev`s
 /// plus a `blendv` at best, and on SSE2 (`HAS_PERMUTEV == false`) a scalar memory
 /// round-trip.
 macro_rules! impl_float_align_via_bits {
@@ -932,6 +1099,132 @@ macro_rules! impl_bit_casts_identity {
     };
 }
 
+/// The group-granular (de)interleave family of a narrow-element register, inside its
+/// `impl Register`, by forwarding to the same-width register whose element is exactly
+/// one group: `u8` groups of 2/4/8 are `u16`/`u32`/`u64` elements. Covers
+/// `interleave_by`/`deinterleave_by` and `interleave_radix_by`/`deinterleave_radix_by`
+/// for those `GROUP`s. Every other `GROUP` takes the generic default.
+///
+/// Each entry is `bytes => Wide: to, from`, where `arch::to` reinterprets `Self`'s
+/// storage as `Wide`'s and `arch::from` back (`identity` on x86 and wasm).
+///
+/// The forward is about the element type LLVM sees, not just the single op: the
+/// generic lane-wise fallback for one `interleave_by` folds to the right shuffle, but
+/// a radix network of byte shuffles is merged into general byte shuffles that lower
+/// worse than the wide element's own unpack/zip network.
+///
+/// An optional leading `@square interleave;` (or `@square deinterleave;`) routes the
+/// other direction of a square shape (`N * GROUP == LANES`, a group transpose, which
+/// is its own inverse) through the named one. x86 takes `interleave`: its narrow
+/// unpacks are one instruction while the matching de-interleaves are shift+pack or
+/// `pshufb` pairs. NEON takes `deinterleave` (its `uzp` stages fold tighter than
+/// `zip`), wasm bytes take `interleave`.
+///
+/// An optional `@lane_split EB => viable, engine;` sends `GROUP == 1` radix shapes for
+/// which `arch::viable(N, EB)` holds to `arch::engine::<N, EB, DEINT>` (x86: the
+/// half-splitting engines in `x86_v3`/`x86_v4` `polyfills::lane_split`), ahead of
+/// everything else.
+macro_rules! impl_interleave_by_via_wider {
+    (@sq_de interleave, $inputs:ident) => {
+        if const { N * GROUP == <<Self as $crate::register::CoreRegister>::Lanes as $crate::generic_array::typenum::Unsigned>::USIZE } {
+            return <Self as $crate::register::Register>::interleave_radix_by::<N, GROUP>($inputs);
+        }
+    };
+    (@sq_de deinterleave, $inputs:ident) => {};
+    (@sq_il deinterleave, $inputs:ident) => {
+        if const { N * GROUP == <<Self as $crate::register::CoreRegister>::Lanes as $crate::generic_array::typenum::Unsigned>::USIZE } {
+            return <Self as $crate::register::Register>::deinterleave_radix_by::<N, GROUP>($inputs);
+        }
+    };
+    (@sq_il interleave, $inputs:ident) => {};
+    (@split $deint:literal, $inputs:ident, $eb:literal => $viable:ident, $engine:ident) => {
+        if const { GROUP == 1 && arch::$viable(N, $eb) } {
+            // SAFETY: the backend's target features are enabled for this register.
+            return unsafe { arch::$engine::<N, $eb, $deint>($inputs) };
+        }
+    };
+    (
+        $(@square $dir:ident;)?
+        $(@lane_split $eb:literal => $viable:ident, $engine:ident;)?
+        $($bytes:literal => $wide:ty: $to:ident, $from:ident);* $(;)?
+    ) => {
+        // `#[inline_always]` on the enclosing impl cannot see into this macro's output.
+        #[inline(always)]
+        fn interleave_by<const GROUP: usize>(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+            $(if const { GROUP * size_of::<Self::Element>() == $bytes } {
+                #[allow(unused_unsafe)]
+                return unsafe {
+                    let (lo, hi) = <$wide as $crate::register::InterleaveRegister>::interleave(arch::$to(a), arch::$to(b));
+                    (arch::$from(lo), arch::$from(hi))
+                };
+            })*
+            $crate::backend::generic::polyfills::interleave_by_default::<Self, GROUP>(a, b)
+        }
+
+        #[inline(always)]
+        fn deinterleave_by<const GROUP: usize>(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+            $(if const { GROUP * size_of::<Self::Element>() == $bytes } {
+                #[allow(unused_unsafe)]
+                return unsafe {
+                    let (o0, o1) = <$wide as $crate::register::InterleaveRegister>::deinterleave(arch::$to(a), arch::$to(b));
+                    (arch::$from(o0), arch::$from(o1))
+                };
+            })*
+            $crate::backend::generic::polyfills::deinterleave_by_default::<Self, GROUP>(a, b)
+        }
+
+        #[inline(always)]
+        fn deinterleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
+            $(impl_interleave_by_via_wider!(@split true, inputs, $eb => $viable, $engine);)?
+            $(if const { GROUP * size_of::<Self::Element>() == $bytes } {
+                let mut w = [<$wide as $crate::register::CoreRegister>::EMPTY; N];
+                let mut i = 0;
+                while i < N {
+                    #[allow(unused_unsafe)]
+                    { w[i] = unsafe { arch::$to(inputs[i]) }; }
+                    i += 1;
+                }
+                let w = <$wide as $crate::register::Register>::deinterleave_radix_by::<N, 1>(w);
+                let mut out = [Self::EMPTY; N];
+                let mut i = 0;
+                while i < N {
+                    #[allow(unused_unsafe)]
+                    { out[i] = unsafe { arch::$from(w[i]) }; }
+                    i += 1;
+                }
+                return out;
+            })*
+            $(impl_interleave_by_via_wider!(@sq_de $dir, inputs);)?
+            $crate::backend::generic::polyfills::deinterleave_radix_by_default::<Self, N, GROUP>(inputs)
+        }
+
+        #[inline(always)]
+        fn interleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
+            $(impl_interleave_by_via_wider!(@split false, inputs, $eb => $viable, $engine);)?
+            $(if const { GROUP * size_of::<Self::Element>() == $bytes } {
+                let mut w = [<$wide as $crate::register::CoreRegister>::EMPTY; N];
+                let mut i = 0;
+                while i < N {
+                    #[allow(unused_unsafe)]
+                    { w[i] = unsafe { arch::$to(inputs[i]) }; }
+                    i += 1;
+                }
+                let w = <$wide as $crate::register::Register>::interleave_radix_by::<N, 1>(w);
+                let mut out = [Self::EMPTY; N];
+                let mut i = 0;
+                while i < N {
+                    #[allow(unused_unsafe)]
+                    { out[i] = unsafe { arch::$from(w[i]) }; }
+                    i += 1;
+                }
+                return out;
+            })*
+            $(impl_interleave_by_via_wider!(@sq_il $dir, inputs);)?
+            $crate::backend::generic::polyfills::interleave_radix_by_default::<Self, N, GROUP>(inputs)
+        }
+    };
+}
+
 macro_rules! impl_type_casts {
     ($($from:ty as $to:ty => $conv:ident $(| $fast_conv:ident)?),* $(,)?) => {
         const _: () = {$(
@@ -995,10 +1288,26 @@ macro_rules! impl_float_to_int_casts {
 /// direct `as`: saturation is idempotent across nested ranges, so clamping at
 /// `$mid` and again at `$to` lands where clamping once at `$to` would.
 ///
-/// `cast_from` composes the fast legs and inherits their contract, matching what
-/// the hand-written float -> narrow-int impls used to spell out (a same-width
-/// `cvtt` followed by an integer narrow).
+/// `cast_from` composes the fast legs and inherits their contract. For float ->
+/// narrow-int that is a same-width `cvtt` followed by an integer narrow.
 macro_rules! impl_cast_via {
+    // `saturating_cast_from` composed as below, `cast_from` given by the backend.
+    (@cast $($from:ty as $to:ty => via $mid:ty, cast($v:ident) $body:block),* $(,)?) => {
+        const _: () = {$(
+            impl $crate::register::CastRegister<$from> for $to {
+                #[inline(always)]
+                fn cast_from($v: Storage<$from>) -> Storage<Self> $body
+
+                #[inline(always)]
+                fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
+                    <Self as $crate::register::CastRegister<$mid>>::saturating_cast_from(
+                        <$mid as $crate::register::CastRegister<$from>>::saturating_cast_from(value),
+                    )
+                }
+            }
+        )*};
+    };
+
     ($($from:ty as $to:ty => via $mid:ty),* $(,)?) => {
         const _: () = {$(
             impl $crate::register::CastRegister<$from> for $to {
@@ -1018,6 +1327,254 @@ macro_rules! impl_cast_via {
             }
         )*};
     };
+}
+
+/// Float -> narrow unsigned casts through the signed integer `$imid`, for backends with no
+/// native float -> unsigned conversion (x86 below AVX-512). `$umid` is the same register
+/// reinterpreted as unsigned, which holds the unsigned narrow to `$to`.
+///
+/// The saturating form clamps negatives to zero while still signed, so the unsigned narrow
+/// only has the upper bound left to clamp. The result matches `as` on every input: NaN and
+/// negatives give 0, anything above the destination's range its maximum.
+macro_rules! impl_cast_via_signed {
+    // `saturating_cast_from` composed as below, `cast_from` given by the backend.
+    (@cast $($from:ty as $to:ty => via $imid:ty as $umid:ty, cast($v:ident) $body:block),* $(,)?) => {
+        const _: () = {$(
+            impl $crate::register::CastRegister<$from> for $to {
+                #[inline(always)]
+                fn cast_from($v: Storage<$from>) -> Storage<Self> $body
+
+                #[inline(always)]
+                fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
+                    let signed = <$imid as $crate::register::CastRegister<$from>>::saturating_cast_from(value);
+                    let positive = <$imid as $crate::register::NumericRegister>::max(
+                        signed,
+                        <$imid as $crate::register::NumericRegister>::ZERO,
+                    );
+                    <Self as $crate::register::CastRegister<$umid>>::saturating_cast_from(
+                        <$umid as $crate::register::BitCastRegister<$imid>>::from_bits(positive),
+                    )
+                }
+            }
+        )*};
+    };
+
+    ($($from:ty as $to:ty => via $imid:ty as $umid:ty),* $(,)?) => {
+        const _: () = {$(
+            impl $crate::register::CastRegister<$from> for $to {
+                #[inline(always)]
+                fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                    <Self as $crate::register::CastRegister<$umid>>::cast_from(
+                        <$umid as $crate::register::BitCastRegister<$imid>>::from_bits(
+                            <$imid as $crate::register::CastRegister<$from>>::cast_from(value),
+                        ),
+                    )
+                }
+
+                #[inline(always)]
+                fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
+                    let signed = <$imid as $crate::register::CastRegister<$from>>::saturating_cast_from(value);
+                    let positive = <$imid as $crate::register::NumericRegister>::max(
+                        signed,
+                        <$imid as $crate::register::NumericRegister>::ZERO,
+                    );
+                    <Self as $crate::register::CastRegister<$umid>>::saturating_cast_from(
+                        <$umid as $crate::register::BitCastRegister<$imid>>::from_bits(positive),
+                    )
+                }
+            }
+        )*};
+    };
+}
+
+/// `CastRegister` both ways between `ArrayRegister<$a, 2>` and `ArrayRegister<$b, 8>`, the
+/// 4x chunk-count gap `register/array.rs` leaves to the backend. Each `$a` register goes
+/// through its own casts to and from `ArrayRegister<$b, 4>`.
+macro_rules! impl_cast_array_2_8 {
+    ($($a:ty),+ => $b:tt) => {$( impl_cast_array_2_8!(@with $a => $b); )+};
+
+    (@with $a:ty => [$($b:ty),+ $(,)?]) => {$(
+        const _: () = {
+            use $crate::register::{CastRegister, Storage, array::ArrayRegister};
+
+            type Single = $a;
+            type Narrow = ArrayRegister<$a, 2>;
+            type Half = ArrayRegister<$b, 4>;
+            type Wide = ArrayRegister<$b, 8>;
+
+            impl CastRegister<Narrow> for Wide {
+                impl_cast_array_2_8!(@widen cast_from, fast_cast_from, saturating_cast_from);
+            }
+
+            impl CastRegister<Wide> for Narrow {
+                impl_cast_array_2_8!(@narrow cast_from, fast_cast_from, saturating_cast_from);
+            }
+        };
+    )+};
+
+    (@widen $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<Narrow>) -> Storage<Self> {
+            let [lo, hi] = value.0;
+            let lo = <Half as CastRegister<Single>>::$method(lo).0;
+            let hi = <Half as CastRegister<Single>>::$method(hi).0;
+            ArrayRegister([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]])
+        }
+    )+};
+
+    (@narrow $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<Wide>) -> Storage<Self> {
+            let v = value.0;
+            ArrayRegister([
+                <Single as CastRegister<Half>>::$method(ArrayRegister([v[0], v[1], v[2], v[3]])),
+                <Single as CastRegister<Half>>::$method(ArrayRegister([v[4], v[5], v[6], v[7]])),
+            ])
+        }
+    )+};
+}
+
+/// `CastRegister` both ways between a native register `$wide` (two `$half` registers wide) and
+/// `ArrayRegister<$t, N>` for N of 2, 4 or 8. Each half goes through `$half`'s own casts to and
+/// from the half-size target (`$t`, `ArrayRegister<$t, 2>` or `ArrayRegister<$t, 4>`).
+///
+/// ```ignore
+/// impl_cast_native_halves!(I8x32V3 = 2 * I8x16V3 => { 2: [I16x16V3]; 4: [I32x8V3]; 8: [I64x4V3] });
+/// ```
+macro_rules! impl_cast_native_halves {
+    ($($wide:ty = 2 * $half:ty),+ => $targets:tt) => {$(
+        impl_cast_native_halves!(@each $wide, $half => $targets);
+    )+};
+
+    (@each $wide:ty, $half:ty => { $($n:tt: [$($t:ty),+ $(,)?]);+ $(;)? }) => {$($(
+        const _: () = {
+            use $crate::register::{CastRegister, ConcatRegister, Storage, array::ArrayRegister};
+
+            type Wide = $wide;
+            type Half = $half;
+            type Chunk = $t;
+
+            impl CastRegister<Wide> for ArrayRegister<Chunk, $n> {
+                impl_cast_native_halves!(@from_native $n: cast_from, fast_cast_from, saturating_cast_from);
+            }
+
+            impl CastRegister<ArrayRegister<Chunk, $n>> for Wide {
+                impl_cast_native_halves!(@to_native $n: cast_from, fast_cast_from, saturating_cast_from);
+            }
+        };
+    )+)+};
+
+    (@from_native 2: $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<Wide>) -> Storage<Self> {
+            let (lo, hi) = <Wide as ConcatRegister<Half>>::split(value);
+            ArrayRegister([<Chunk as CastRegister<Half>>::$method(lo), <Chunk as CastRegister<Half>>::$method(hi)])
+        }
+    )+};
+    (@from_native 4: $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<Wide>) -> Storage<Self> {
+            let (lo, hi) = <Wide as ConcatRegister<Half>>::split(value);
+            let lo = <ArrayRegister<Chunk, 2> as CastRegister<Half>>::$method(lo).0;
+            let hi = <ArrayRegister<Chunk, 2> as CastRegister<Half>>::$method(hi).0;
+            ArrayRegister([lo[0], lo[1], hi[0], hi[1]])
+        }
+    )+};
+    (@from_native 8: $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<Wide>) -> Storage<Self> {
+            let (lo, hi) = <Wide as ConcatRegister<Half>>::split(value);
+            let lo = <ArrayRegister<Chunk, 4> as CastRegister<Half>>::$method(lo).0;
+            let hi = <ArrayRegister<Chunk, 4> as CastRegister<Half>>::$method(hi).0;
+            ArrayRegister([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]])
+        }
+    )+};
+
+    (@to_native 2: $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<ArrayRegister<Chunk, 2>>) -> Storage<Self> {
+            let [lo, hi] = value.0;
+            <Wide as ConcatRegister<Half>>::concat(
+                <Half as CastRegister<Chunk>>::$method(lo),
+                <Half as CastRegister<Chunk>>::$method(hi),
+            )
+        }
+    )+};
+    (@to_native 4: $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<ArrayRegister<Chunk, 4>>) -> Storage<Self> {
+            let v = value.0;
+            <Wide as ConcatRegister<Half>>::concat(
+                <Half as CastRegister<ArrayRegister<Chunk, 2>>>::$method(ArrayRegister([v[0], v[1]])),
+                <Half as CastRegister<ArrayRegister<Chunk, 2>>>::$method(ArrayRegister([v[2], v[3]])),
+            )
+        }
+    )+};
+    (@to_native 8: $($method:ident),+) => {$(
+        #[inline(always)]
+        fn $method(value: Storage<ArrayRegister<Chunk, 8>>) -> Storage<Self> {
+            let v = value.0;
+            <Wide as ConcatRegister<Half>>::concat(
+                <Half as CastRegister<ArrayRegister<Chunk, 4>>>::$method(ArrayRegister([v[0], v[1], v[2], v[3]])),
+                <Half as CastRegister<ArrayRegister<Chunk, 4>>>::$method(ArrayRegister([v[4], v[5], v[6], v[7]])),
+            )
+        }
+    )+};
+}
+
+/// Same-width `BitCastRegister` between 2-chunk arrays of registers with different lane counts
+/// (`u8x32` viewed as `u32x8` on a 128-bit backend), each chunk through `$to: BitCastRegister<$from>`.
+/// The element-wise array bitcast in `register/array.rs` only relates equal lane counts.
+macro_rules! impl_bit_casts_array_halves {
+    ($($from:ty as $to:ty),* $(,)?) => {$(
+        impl $crate::register::BitCastRegister<$crate::register::array::ArrayRegister<$from, 2>>
+            for $crate::register::array::ArrayRegister<$to, 2>
+        {
+            #[inline(always)]
+            fn from_bits(
+                value: $crate::register::Storage<$crate::register::array::ArrayRegister<$from, 2>>,
+            ) -> $crate::register::Storage<Self> {
+                let [lo, hi] = value.0;
+                $crate::register::array::ArrayRegister([
+                    <$to as $crate::register::BitCastRegister<$from>>::from_bits(lo),
+                    <$to as $crate::register::BitCastRegister<$from>>::from_bits(hi),
+                ])
+            }
+        }
+    )*};
+}
+
+/// `PackedFloatRegister<$spec, _>` for `ArrayRegister<$half, 2>` against
+/// `ArrayRegister<$f, 4>`: each half goes through `$half`'s own transcoder to and from
+/// `ArrayRegister<$f, 2>`, so a hardware path on the half carries over.
+macro_rules! impl_packed_float_halves {
+    ($($spec:ty),+ : $half:ty => $f:ty) => {$(
+        const _: () = {
+            use $crate::register::{PackedFloatRegister, Storage, array::ArrayRegister};
+
+            type Halves = ArrayRegister<$half, 2>;
+            type Float = ArrayRegister<$f, 4>;
+
+            impl PackedFloatRegister<$spec, Float> for Halves {
+                #[inline(always)]
+                fn pack(values: Storage<Float>) -> Storage<Self> {
+                    let v = values.0;
+                    ArrayRegister([
+                        <$half as PackedFloatRegister<$spec, ArrayRegister<$f, 2>>>::pack(ArrayRegister([v[0], v[1]])),
+                        <$half as PackedFloatRegister<$spec, ArrayRegister<$f, 2>>>::pack(ArrayRegister([v[2], v[3]])),
+                    ])
+                }
+
+                #[inline(always)]
+                fn unpack(values: Storage<Self>) -> Storage<Float> {
+                    let [lo, hi] = values.0;
+                    let lo = <$half as PackedFloatRegister<$spec, ArrayRegister<$f, 2>>>::unpack(lo).0;
+                    let hi = <$half as PackedFloatRegister<$spec, ArrayRegister<$f, 2>>>::unpack(hi).0;
+                    ArrayRegister([lo[0], lo[1], hi[0], hi[1]])
+                }
+            }
+        };
+    )+};
 }
 
 /// f32 -> 64-bit int casts: widen exactly to f64 (`$mid`), then the same-width
@@ -1055,11 +1612,11 @@ macro_rules! impl_cast_via_widen {
 /// - **sign-changing integer**, composed as a same-signedness width change
 ///   (`$mid`, the source's signedness at the destination's width) then the free
 ///   same-width sign reinterpret. Scalar has no saturating lowering for these
-///   either - `impl_nontrivial_casts!` stamps one `value as _` body and lets the
-///   default do the rest - so `as` semantics are the whole contract.
+///   either (`impl_nontrivial_casts!` stamps one `value as _` body and lets the
+///   default do the rest), so the contract is exactly `as` semantics.
 /// - **int -> float**, which cannot go out of range, only lose precision, so
-///   `cast_from` is already exact and a separate saturating body would be dead
-///   weight.
+///   `cast_from` is already exact and a separate saturating body would be
+///   unused code.
 ///
 /// Threading both strengths through the legs, as [`impl_cast_via`] does, would
 /// pick up the clamp from a same-signedness narrow leg and disagree with the
@@ -1070,6 +1627,26 @@ macro_rules! impl_cast_from_via {
             impl $crate::register::CastRegister<$from> for $to {
                 #[inline(always)]
                 fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                    <Self as $crate::register::CastRegister<$mid>>::cast_from(
+                        <$mid as $crate::register::CastRegister<$from>>::cast_from(value),
+                    )
+                }
+            }
+        )*};
+    };
+}
+
+/// 64-bit int -> f32 through f64, for backends with no direct instruction. The
+/// input is first rounded to odd (`int64_round_to_odd_for_f32`) so the two legs
+/// round once between them, as `as` does. `cast_from` only, like
+/// [`impl_cast_from_via`]: an int -> float cast cannot leave the range.
+macro_rules! impl_cast_int64_to_f32_via {
+    ($($from:ty as $to:ty => via $mid:ty),* $(,)?) => {
+        const _: () = {$(
+            impl $crate::register::CastRegister<$from> for $to {
+                #[inline(always)]
+                fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                    let value = $crate::backend::generic::polyfills::int64_round_to_odd_for_f32::<$from>(value);
                     <Self as $crate::register::CastRegister<$mid>>::cast_from(
                         <$mid as $crate::register::CastRegister<$from>>::cast_from(value),
                     )
@@ -1193,15 +1770,56 @@ macro_rules! impl_sign_cast_matrix_8_16 {
 /// everything here is composed from them (or from the exact f32 -> f64 widen for
 /// the 64-bit destinations).
 ///
-/// Row layout: `[f32, f64, i32, u32, i64, u64, i16, u16, i8, u8]` - the
+/// Row layout: `[f32, f64, i32, u32, i64, u64, i16, u16, i8, u8]`, the
 /// backend's concrete types for one lane count.
+///
+/// A leading `@via_signed` routes `f32 -> u16/u8` through `i32` instead of `u32`
+/// ([`impl_cast_via_signed`]), for backends whose `f32 -> u32` is emulated.
+///
+/// A leading `@via_i32` does that and also routes `f64 -> i16/i8` through `i32` and
+/// `f64 -> u16/u8` through `i32` as in `@via_signed`, for backends with a native
+/// `f64 -> i32` but an emulated `f64 -> i64`. The backend states `f64 -> i32` and
+/// `f64 -> u32` itself.
 macro_rules! impl_float_cast_matrix {
-    ($([$f32:ty, $f64:ty, $i32:ty, $u32:ty, $i64:ty, $u64:ty, $i16:ty, $u16:ty, $i8:ty, $u8:ty]),* $(,)?) => {$(
+    (@via_i32 $([$f32:ty, $f64:ty, $i32:ty, $u32:ty, $i64:ty, $u64:ty, $i16:ty, $u16:ty, $i8:ty, $u8:ty]),* $(,)?) => {$(
         impl_cast_via! {
             $f32 as $i16 => via $i32,
             $f32 as $i8 => via $i32,
+            $f64 as $i16 => via $i32,
+            $f64 as $i8 => via $i32,
+        }
+        impl_cast_via_signed! {
+            $f32 as $u16 => via $i32 as $u32,
+            $f32 as $u8 => via $i32 as $u32,
+            $f64 as $u16 => via $i32 as $u32,
+            $f64 as $u8 => via $i32 as $u32,
+        }
+        impl_cast_via_widen! {
+            $f32 as $i64 => via $f64,
+            $f32 as $u64 => via $f64,
+        }
+    )*};
+
+    (@via_signed $([$f32:ty, $f64:ty, $i32:ty, $u32:ty, $i64:ty, $u64:ty, $i16:ty, $u16:ty, $i8:ty, $u8:ty]),* $(,)?) => {$(
+        impl_float_cast_matrix!(@common [$f32, $f64, $i32, $u32, $i64, $u64, $i16, $u16, $i8, $u8]);
+        impl_cast_via_signed! {
+            $f32 as $u16 => via $i32 as $u32,
+            $f32 as $u8 => via $i32 as $u32,
+        }
+    )*};
+
+    ($([$f32:ty, $f64:ty, $i32:ty, $u32:ty, $i64:ty, $u64:ty, $i16:ty, $u16:ty, $i8:ty, $u8:ty]),* $(,)?) => {$(
+        impl_float_cast_matrix!(@common [$f32, $f64, $i32, $u32, $i64, $u64, $i16, $u16, $i8, $u8]);
+        impl_cast_via! {
             $f32 as $u16 => via $u32,
             $f32 as $u8 => via $u32,
+        }
+    )*};
+
+    (@common [$f32:ty, $f64:ty, $i32:ty, $u32:ty, $i64:ty, $u64:ty, $i16:ty, $u16:ty, $i8:ty, $u8:ty]) => {
+        impl_cast_via! {
+            $f32 as $i16 => via $i32,
+            $f32 as $i8 => via $i32,
             $f64 as $i32 => via $i64,
             $f64 as $i16 => via $i64,
             $f64 as $i8 => via $i64,
@@ -1213,7 +1831,7 @@ macro_rules! impl_float_cast_matrix {
             $f32 as $i64 => via $f64,
             $f32 as $u64 => via $f64,
         }
-    )*};
+    };
 }
 
 macro_rules! impl_mask_casts {
@@ -1267,9 +1885,229 @@ macro_rules! impl_concat_bool_register2 {
 /// and what lets `#[thermite::dispatch(R)]` work over bare register types.
 macro_rules! impl_has_isa {
     ($isa:ty: $($r:ty),* $(,)?) => {$(
-        impl $crate::simd::HasIsa for $r {
+        unsafe impl $crate::simd::HasIsa for $r {
             type Native = $isa;
         }
+    )*};
+}
+
+/// Implement [`BlockRegister`](crate::register::BlockRegister) for registers that
+/// are exactly one block (`Block = Self`): every 128-bit native register, and
+/// with `@partial`, the scalar backend's 1-lane registers, which are one partial
+/// block and so not [`FullBlockRegister`](crate::register::FullBlockRegister).
+macro_rules! impl_block_register_single {
+    (@impl $r:ty) => {
+        impl $crate::register::BlockRegister for $r {
+            type Block = Self;
+            type Blocks = generic_array::typenum::U1;
+
+            #[inline(always)]
+            fn extract_block<const K: usize>(value: $crate::register::Storage<Self>) -> $crate::register::Storage<Self> {
+                value
+            }
+
+            #[inline(always)]
+            fn insert_block<const K: usize>(
+                _value: $crate::register::Storage<Self>,
+                block: $crate::register::Storage<Self>,
+            ) -> $crate::register::Storage<Self> {
+                block
+            }
+
+            #[inline(always)]
+            fn broadcast_block(block: $crate::register::Storage<Self>) -> $crate::register::Storage<Self> {
+                block
+            }
+
+            #[inline(always)]
+            fn to_blocks(
+                value: $crate::register::Storage<Self>,
+            ) -> generic_array::GenericArray<$crate::register::Storage<Self>, generic_array::typenum::U1> {
+                generic_array::GenericArray::from_array([value])
+            }
+
+            #[inline(always)]
+            fn from_blocks(
+                blocks: generic_array::GenericArray<$crate::register::Storage<Self>, generic_array::typenum::U1>,
+            ) -> $crate::register::Storage<Self> {
+                blocks[0]
+            }
+
+            #[inline(always)]
+            fn extract_block_mask<const K: usize>(
+                mask: $crate::register::Storage<Self::Mask>,
+            ) -> $crate::register::Storage<$crate::register::BlockMask<Self>> {
+                mask
+            }
+
+            #[inline(always)]
+            fn insert_block_mask<const K: usize>(
+                _mask: $crate::register::Storage<Self::Mask>,
+                block: $crate::register::Storage<$crate::register::BlockMask<Self>>,
+            ) -> $crate::register::Storage<Self::Mask> {
+                block
+            }
+
+            #[inline(always)]
+            fn broadcast_block_mask(
+                block: $crate::register::Storage<$crate::register::BlockMask<Self>>,
+            ) -> $crate::register::Storage<Self::Mask> {
+                block
+            }
+        }
+    };
+    (@partial $($r:ty),* $(,)?) => {$(
+        impl_block_register_single!(@impl $r);
+    )*};
+    ($($r:ty),* $(,)?) => {$(
+        impl_block_register_single!(@impl $r);
+        impl $crate::register::FullBlockRegister for $r {}
+    )*};
+}
+
+/// Implement [`BlockRegister`](crate::register::BlockRegister) for 256-bit (`@256`)
+/// and 512-bit (`@512`) x86 registers over their 128-bit sibling, using the
+/// extract/insert intrinsics of the register's domain.
+///
+/// `vec` registers are their own mask, so the mask methods reuse the data ones.
+/// `kmask` registers keep the bitmask defaults.
+#[allow(unused_macros)]
+macro_rules! impl_block_register_x86 {
+    (@mask vec) => {
+        #[inline(always)]
+        fn extract_block_mask<const K: usize>(
+            mask: $crate::register::Storage<Self::Mask>,
+        ) -> $crate::register::Storage<$crate::register::BlockMask<Self>> {
+            <Self as $crate::register::BlockRegister>::extract_block::<K>(mask)
+        }
+
+        #[inline(always)]
+        fn insert_block_mask<const K: usize>(
+            mask: $crate::register::Storage<Self::Mask>,
+            block: $crate::register::Storage<$crate::register::BlockMask<Self>>,
+        ) -> $crate::register::Storage<Self::Mask> {
+            <Self as $crate::register::BlockRegister>::insert_block::<K>(mask, block)
+        }
+
+        #[inline(always)]
+        fn broadcast_block_mask(
+            block: $crate::register::Storage<$crate::register::BlockMask<Self>>,
+        ) -> $crate::register::Storage<Self::Mask> {
+            <Self as $crate::register::BlockRegister>::broadcast_block(block)
+        }
+    };
+    (@mask kmask) => {};
+
+    (@256 $m:ident: $($r:ty => $half:ty: $lo:ident, $hi:ident, $ins:ident, $up:ident);* $(;)?) => {$(
+        impl $crate::register::BlockRegister for $r {
+            type Block = $half;
+            type Blocks = generic_array::typenum::U2;
+
+            #[inline(always)]
+            fn extract_block<const K: usize>(value: $crate::register::Storage<Self>) -> $crate::register::Storage<$half> {
+                if const { K % 2 == 0 } { unsafe { arch::$lo(value) } } else { unsafe { arch::$hi::<1>(value) } }
+            }
+
+            #[inline(always)]
+            fn insert_block<const K: usize>(
+                value: $crate::register::Storage<Self>,
+                block: $crate::register::Storage<$half>,
+            ) -> $crate::register::Storage<Self> {
+                if const { K % 2 == 0 } {
+                    unsafe { arch::$ins::<0>(value, block) }
+                } else {
+                    unsafe { arch::$ins::<1>(value, block) }
+                }
+            }
+
+            #[inline(always)]
+            fn broadcast_block(block: $crate::register::Storage<$half>) -> $crate::register::Storage<Self> {
+                unsafe { arch::$ins::<1>(arch::$up(block), block) }
+            }
+
+            #[inline(always)]
+            fn to_blocks(
+                value: $crate::register::Storage<Self>,
+            ) -> generic_array::GenericArray<$crate::register::Storage<$half>, generic_array::typenum::U2> {
+                unsafe { generic_array::GenericArray::from_array([arch::$lo(value), arch::$hi::<1>(value)]) }
+            }
+
+            #[inline(always)]
+            fn from_blocks(
+                blocks: generic_array::GenericArray<$crate::register::Storage<$half>, generic_array::typenum::U2>,
+            ) -> $crate::register::Storage<Self> {
+                unsafe { arch::$ins::<1>(arch::$up(blocks[0]), blocks[1]) }
+            }
+
+            impl_block_register_x86!(@mask $m);
+        }
+
+        impl $crate::register::FullBlockRegister for $r {}
+    )*};
+
+    (@512 $m:ident: $($r:ty => $quarter:ty: $lo:ident, $ext:ident, $ins:ident, $up:ident, $bcast:ident);* $(;)?) => {$(
+        impl $crate::register::BlockRegister for $r {
+            type Block = $quarter;
+            type Blocks = generic_array::typenum::U4;
+
+            #[inline(always)]
+            fn extract_block<const K: usize>(value: $crate::register::Storage<Self>) -> $crate::register::Storage<$quarter> {
+                $crate::const_match! { K % 4;
+                    0 => unsafe { arch::$lo(value) },
+                    1 => unsafe { arch::$ext::<1>(value) },
+                    2 => unsafe { arch::$ext::<2>(value) },
+                    _ => unsafe { arch::$ext::<3>(value) },
+                }
+            }
+
+            #[inline(always)]
+            fn insert_block<const K: usize>(
+                value: $crate::register::Storage<Self>,
+                block: $crate::register::Storage<$quarter>,
+            ) -> $crate::register::Storage<Self> {
+                $crate::const_match! { K % 4;
+                    0 => unsafe { arch::$ins::<0>(value, block) },
+                    1 => unsafe { arch::$ins::<1>(value, block) },
+                    2 => unsafe { arch::$ins::<2>(value, block) },
+                    _ => unsafe { arch::$ins::<3>(value, block) },
+                }
+            }
+
+            #[inline(always)]
+            fn broadcast_block(block: $crate::register::Storage<$quarter>) -> $crate::register::Storage<Self> {
+                unsafe { arch::$bcast(block) }
+            }
+
+            #[inline(always)]
+            fn to_blocks(
+                value: $crate::register::Storage<Self>,
+            ) -> generic_array::GenericArray<$crate::register::Storage<$quarter>, generic_array::typenum::U4> {
+                unsafe {
+                    generic_array::GenericArray::from_array([
+                        arch::$lo(value),
+                        arch::$ext::<1>(value),
+                        arch::$ext::<2>(value),
+                        arch::$ext::<3>(value),
+                    ])
+                }
+            }
+
+            #[inline(always)]
+            fn from_blocks(
+                blocks: generic_array::GenericArray<$crate::register::Storage<$quarter>, generic_array::typenum::U4>,
+            ) -> $crate::register::Storage<Self> {
+                unsafe {
+                    let v = arch::$up(blocks[0]);
+                    let v = arch::$ins::<1>(v, blocks[1]);
+                    let v = arch::$ins::<2>(v, blocks[2]);
+                    arch::$ins::<3>(v, blocks[3])
+                }
+            }
+
+            impl_block_register_x86!(@mask $m);
+        }
+
+        impl $crate::register::FullBlockRegister for $r {}
     )*};
 }
 
@@ -1412,7 +2250,7 @@ macro_rules! compress_via_table {
 /// multiple of 8 in `16..=64` (the 16/32-lane byte and short vectors). Emits
 /// both directions, same as [`compress_via_table!`].
 ///
-/// All four arms are now grouped-kernel based, so branchless, table-fed, and
+/// All four arms are grouped-kernel based, so branchless, table-fed, and
 /// free of the per-lane gather-index scatter:
 ///
 /// - `compress_z` -> [`compress_z_grouped`] (grouped rows + `log2` merges),
@@ -1426,7 +2264,7 @@ macro_rules! compress_via_table {
 ///   and combined with a single `bitor` (exact, because each operand is all-zero
 ///   bits exactly where the other is live). Both trees share one `movemask`.
 ///
-/// The older per-lane scatters [`compress_permute_wide`] /
+/// The per-lane scatters [`compress_permute_wide`] /
 /// [`expand_permute_wide`] remain for the `ArrayRegister` routing, which has no
 /// single-register permute to build the grouped kernels on.
 macro_rules! compress_via_wide {
@@ -1523,7 +2361,7 @@ macro_rules! compress_via_wide {
 /// / [`deinterleave_radix_default`](crate::backend::generic::polyfills::deinterleave_radix_default)),
 /// so the `N == 2` forward and the permute+blend gather live in one place. `N` is
 /// a compile-time constant at every call site, so the `if N == 3` folds and the
-/// array plumbing evaporates (verified equal to the old tuple `interleave3` asm).
+/// array plumbing compiles away (the asm matches calling the tuple intrinsic directly).
 ///
 /// `$ilv3`/`$dilv3` are `unsafe fn(a, b, c) -> (x, y, z)` register intrinsics,
 /// e.g. `arch::_mm256_interleave3_ps`.
@@ -1591,32 +2429,30 @@ macro_rules! impl_native_radix3 {
 ///
 /// Only 2 and 4 have dedicated arms. Everything else falls through to the trait
 /// defaults, which are a real `sort_lanes` network up to 16 lanes (scalar walk
-/// only past that). See the paragraph below and the note in the body for why
-/// the old `(8)` arm was removed.
+/// only past that). See the note in the body for why 8 has no arm.
 ///
 /// Both methods are emitted together on purpose. A cross-register merge needs
-/// `bitonic_clean` to be the cheap `log2(LANES)`-layer form; if a register had a
-/// fast `sort` and a defaulted `bitonic_clean`, the merge would silently pay a
-/// full scalar sort per chunk with every test still green. Same no-drift rule as
-/// `compress_via_table!`.
+/// `bitonic_clean` to be the cheap `log2(LANES)`-layer form. If a register had a
+/// fast `sort` and a defaulted `bitonic_clean`, the merge would silently pay for a
+/// full scalar sort per chunk while every test still passed. Same no-drift rule
+/// as `compress_via_table!`.
+///
 /// Lane counts with no arm here (8, 16, 32, ...) keep the trait defaults, so a
 /// macro-stamped backend can pass its lane count straight through without the
-/// caller filtering widths. Since the defaults became a real network
-/// (`sort_lanes`) rather than a scalar walk, falling through is no longer a
-/// silent de-optimization at any width up to 16 - and at 8 lanes it is a 21%
-/// latency *win*, which is why that arm was removed. See the note in the body.
+/// caller filtering widths. The defaults are a real network (`sort_lanes`), so
+/// falling through costs nothing at any width up to 16, and at 8 lanes it has
+/// lower latency.
 macro_rules! sort_via_network {
     (2) => { sort_via_network!(@emit sort_2, bitonic_clean_2); };
     (4) => { sort_via_network!(@emit sort_4, bitonic_clean_4); };
 
-    // NOTE there is deliberately no `(8)` arm. It used to select `sort_8`, and
-    // the trait default beat it: measured identical (30 insns, 31 uOps, 9.0
-    // RThroughput) and **34 cycles latency against 43**, which is the metric a
-    // lane sort pays. Both are depth-6 bitonic; the default fuses the "reverse
-    // the second half" shuffle into a comparator's partner permutation instead
-    // of issuing it standalone, so its critical path is 6 serial shuffles rather
-    // than 7. `bitonic_clean` at 8 lanes is unaffected - the default's halving
-    // strides generate `bitonic_clean_8`'s exact indices and keep-masks.
+    // NOTE there is deliberately no `(8)` arm. The trait default beats `sort_8`:
+    // same throughput, lower latency, and latency is the metric a lane sort pays.
+    // Both are depth-6 bitonic. The default fuses the "reverse the second half" shuffle
+    // into a comparator's partner permutation instead of issuing it standalone,
+    // so its critical path is 6 serial shuffles rather than 7. `bitonic_clean`
+    // at 8 lanes is unaffected, because the default's halving strides generate
+    // `bitonic_clean_8`'s exact indices and keep-masks.
     //
     // Widths with no arm fall through to the trait defaults, which are a real
     // network up to 16 lanes and the scalar walk past that.

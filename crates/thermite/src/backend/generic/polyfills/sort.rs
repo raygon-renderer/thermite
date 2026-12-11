@@ -8,25 +8,23 @@ use crate::swizzle::SwizzleIndices;
 /// the pair's first and last under `O`, then keep the first in the low lane of
 /// every pair and the last in the high one.
 ///
-/// `I` is the partner permutation (an involution - each lane's partner's partner
-/// is itself, and lanes with no partner in this layer map to themselves).
-/// `KEEP_MAX` is a lane bitmask: bit `i` set means lane `i` receives the *last*
-/// of its pair (the max, ascending), clear means the *first*.
+/// `I` is the partner permutation. It is an involution (each lane's partner's
+/// partner is itself), and lanes with no partner in this layer map to
+/// themselves. `KEEP_MAX` is a lane bitmask: bit `i` set means lane `i` receives
+/// the _last_ of its pair (the max, ascending), clear means the _first_.
 ///
-/// `O` is what makes the direction free: [`Ascending`](crate::sort::Ascending)
+/// `O` sets the direction at no extra cost. [`Ascending`](crate::sort::Ascending)
 /// resolves `first`/`last` to `min`/`max` and
 /// [`Descending`](crate::sort::Descending) to `max`/`min`, so the emitted layer
 /// is the same permute + min + max + blend either way, with only the blend
 /// operands swapped. See [`crate::sort`] for the measurements.
 ///
 /// Built from [`permutev_const`](Register::permutev_const) and
-/// [`blendv`](CoreRegister::blendv), both of which every register has.
-/// The earlier version used `PermuteRegister::permute::<IMM8>` +
-/// `BlendRegister::blend::<IMM8>`, which stranded the whole file: `BlendRegister`
-/// is implemented for three registers, so `sort_2` and `sort_8` had no valid
-/// instantiation at all. `permute::<IMM8>`'s bit packing is also per-backend and
-/// per-width (1/2/3 bits per lane), which the old immediates got wrong at 8
-/// lanes; explicit indices have one meaning everywhere.
+/// [`blendv`](CoreRegister::blendv), both of which every register has, rather
+/// than `PermuteRegister::permute::<IMM8>` + `BlendRegister::blend::<IMM8>`.
+/// `BlendRegister` is implemented for only three registers, and
+/// `permute::<IMM8>`'s bit packing is per-backend and per-width (1/2/3 bits per
+/// lane). Explicit indices have one meaning everywhere.
 #[inline(always)]
 fn cmp_merge<R, O, I, const KEEP_MAX: u64>(v: Storage<R>) -> Storage<R>
 where
@@ -64,10 +62,10 @@ macro_rules! layer_indices {
 //
 // A *bitonic* sequence rises then falls (or is a rotation of one). Any bitonic
 // sequence of L lanes is sorted by `log2(L)` compare-exchange layers at halving
-// strides L/2, L/4, .., 1 - no data-dependent work, the same layers every time.
+// strides L/2, L/4, .., 1. The layers are fixed, with no data-dependent work.
 //
-// This is the back half of every bitonic sort, and it is also what a caller
-// merging two already-sorted registers needs: reverse one, compare across, then
+// This is the back half of every bitonic sort. A caller merging two
+// already-sorted registers needs it too: reverse one, compare across, then
 // clean each side. Factored out so `sort_8` and any cross-register merge share
 // one copy of the layers rather than re-deriving the strides.
 // ---------------------------------------------------------------------------
@@ -136,9 +134,10 @@ where
 /// Sort the 4 lanes of a register ascending. Three layers, which is the minimum
 /// depth for 4 inputs.
 ///
-/// Depth is the cost here, not comparator count: a layer is one permute + min +
-/// max + blend whatever it compares, so the two extra comparators a wider layer
-/// carries are free. See [`sort_8`] for where that distinction decides things.
+/// Depth is the cost here, not comparator count. A layer is one permute + min +
+/// max + blend however many pairs it compares, so the two extra comparators a
+/// wider layer carries add no instructions. See [`sort_8`] for a case where
+/// this decides between two networks.
 #[inline(always)]
 pub fn sort_4<R, O>(v: Storage<R>) -> Storage<R>
 where
@@ -159,42 +158,35 @@ where
 /// merge.
 ///
 /// Six layers, the minimum depth for 8 inputs. It carries 24 comparators where
-/// the size-minimal network for 8 inputs carries 19, and that costs nothing:
-/// **depth is what a SIMD lane sort pays, size is free.** A layer is one permute
-/// + min + max + blend regardless of how many pairs it compares, so both shapes
-/// issue exactly 12 `min`/`max`.
+/// the size-minimal network for 8 inputs carries 19, at no extra cost: a SIMD
+/// lane sort pays for **depth**, not size. A layer is one permute + min + max +
+/// blend regardless of how many pairs it compares, so both shapes issue exactly
+/// 12 `min`/`max`.
 ///
-/// What the extra comparators buy is *regularity*. Every shuffle here but one
+/// The extra comparators give _regular_ partner sets. Every shuffle here but one
 /// stays within a 128-bit half, which x86 lowers to an immediate
-/// `vshufps`/`vshufpd`/`vpermilps` at 1-cycle latency. Squeezing down to 19
-/// comparators forces irregular partner sets - its last two layers pair lanes
-/// across the half boundary - and AVX2 has no immediate form for those: two
-/// `vpermps`, 3-4 cycles each, each fed by a `.rodata` load. Minimizing
-/// comparator count is if anything anti-correlated with cheap machine code.
+/// `vshufps`/`vshufpd`/`vpermilps`, all low-latency. The 19-comparator network
+/// needs irregular partner sets (its last two layers pair lanes across the half
+/// boundary), and AVX2 has no immediate form for those: two cross-lane
+/// `vpermps`, each fed by a `.rodata` load. Fewer comparators can therefore
+/// mean more expensive machine code.
 ///
-/// llvm-mca, znver3, f32x8 (`crates/sortasm` probe):
+/// Under llvm-mca the two tie on throughput (both saturate the same FP pipes)
+/// and bitonic wins on latency. Lane-sort callers (a BVH child sort on the
+/// pop-to-descend critical path) are latency-bound.
 ///
-/// | | uOps | RThroughput | latency |
-/// |---|---|---|---|
-/// | bitonic (this) | 30 | 9.0 | **43 cyc** |
-/// | 19-comparator network | 34 | 9.0 | 52 cyc |
+/// # Not wired to any register
 ///
-/// Throughput ties because both pin the same FP pipes, so the extra uOps are
-/// free; the 17% latency gap is the whole difference, and lane-sort callers
-/// (a BVH child sort on the pop-to-descend critical path) are latency-bound.
+/// `sort_via_network!` has no `(8)` arm. 8-lane registers take the trait
+/// default, [`sort_lanes`], which has lower latency at the same instruction
+/// count and throughput. Both are depth-6
+/// bitonic. The difference is the reversal at the end of phase 1 below. Here it
+/// is a standalone shuffle between the two phases, so the critical path is 7
+/// serial shuffles. `sort_lanes` folds the same reversal into a comparator's
+/// partner permutation (`RevPairs<8>`) and needs 6.
 ///
-/// # Superseded - nothing wires this any more
-///
-/// `sort_via_network!` has no `(8)` arm; 8-lane registers take the trait
-/// default, [`sort_lanes`], which measured **34 cycles against this one's 43**
-/// at identical instruction count, uOp count and RThroughput. Both are depth-6
-/// bitonic. The difference is the reversal at the end of phase 1 below: here it
-/// is a standalone shuffle sitting between the two phases, so the critical path
-/// is 7 serial shuffles; `sort_lanes` folds the same reversal into a
-/// comparator's partner permutation (`RevPairs<8>`) and needs 6.
-///
-/// Kept because the reasoning above is still the right reasoning - a
-/// size-minimal network still loses, for the reason given - and because
+/// The function is kept because the size-vs-depth argument above still holds
+/// (a size-minimal network still loses, for the reason given), and because
 /// `crates/sortasm` and `tests/sort.rs` both compare against it.
 /// Re-measure before preferring the other shape on a backend with a cheap
 /// cross-lane permute (AVX-512's `vpermt2ps`, SVE).
@@ -216,35 +208,36 @@ where
     let v = cmp_merge::<R, O, H3<R::Lanes>, 0b0100_0100>(v);
 
     // Phase 2: reversing the upper half leaves an ascending run followed by a
-    // descending one - a bitonic sequence, which the cleanup layers finish.
+    // descending one. That is a bitonic sequence, which the cleanup layers finish.
     let v = R::permutev_const::<RevHi<R::Lanes>>(v);
 
     bitonic_clean_8::<R, O>(v)
 }
 
 // ---------------------------------------------------------------------------
-// Array sorts - one ascending run across the chunks of an ArrayRegister
+// Array sorts: one ascending run across the chunks of an ArrayRegister
 //
-// `[Storage<R>; N]` holds `N * <R::Lanes as Unsigned>::USIZE` elements; these produce a single fully
-// sorted run, not N sorted chunks and not sorted columns. The construction is
-// the bitonic sort over all `N * LANES` elements, split by comparator distance:
+// `[Storage<R>; N]` holds `N * <R::Lanes as Unsigned>::USIZE` elements. These
+// produce a single fully sorted run, not N sorted chunks and not sorted columns.
+// The construction is the bitonic sort over all `N * LANES` elements, split by
+// comparator distance:
 //
 // - distance >= LANES: comparators land between *different* chunks, lane i
-//   against lane i - a whole-register `R::min`/`R::max` pair. That is the
-//   columnar cost model: comparators are what you pay, zero shuffles.
-// - distance < LANES: comparators stay *within* one chunk - `R::sort` and
-//   `R::bitonic_clean`, the lane cost model, where depth is what you pay.
+//   against lane i, as a whole-register `R::min`/`R::max` pair. This is the
+//   columnar cost model: each comparator costs a min/max pair and no shuffles.
+// - distance < LANES: comparators stay _within_ one chunk (`R::sort` and
+//   `R::bitonic_clean`). This is the lane cost model, where depth is the cost.
 //
-// Nothing here names a lane count: `sort_8`-style networks require `Lanes` as a
+// Nothing here names a lane count. `sort_8`-style networks require `Lanes` as a
 // type equality that generic code cannot satisfy, so everything width-specific
 // stays behind the two register methods. Chunk counts are literal (2/4/8/16)
-// rather than const-generic on purpose - a `for i in 0..N` merge tree has a
+// rather than const-generic on purpose. A `for i in 0..N` merge tree has a
 // large per-stage body, which is the documented shape that defeats LLVM's
-// unroller and forfeits const-folding.
+// unroller and prevents const-folding.
 //
-// The recursion is plain merge sort: sort each half, then `merge_runs_*` -
-// lane-reverse the second half (chunk order flips for free in the array
-// literal; `R::reverse` flips lanes) so the concatenation is bitonic, then
+// The recursion is plain merge sort: sort each half, then `merge_runs_*`
+// lane-reverses the second half (chunk order flips at no cost in the array
+// literal, and `R::reverse` flips lanes) so the concatenation is bitonic, then
 // `bitonic_clean_array_*` finishes. The clean is public because it is also
 // `ArrayRegister::bitonic_clean`: chunk-stride min/max layers are exactly the
 // element-level halving strides down to LANES, after which each chunk is
@@ -252,7 +245,7 @@ where
 // ---------------------------------------------------------------------------
 
 /// Compare-exchange two whole chunks: the low chunk keeps per-lane minima, the
-/// high chunk per-lane maxima. One columnar comparator - no shuffles.
+/// high chunk per-lane maxima. One columnar comparator, with no shuffles.
 macro_rules! ce_chunks {
     ($c:ident: $(($i:tt, $j:tt))+) => {$(
         {
@@ -370,62 +363,46 @@ fn merge_runs_8<R: NumericRegister, O: SortOrder>(a: [Storage<R>; 8], b: [Storag
 // ---------------------------------------------------------------------------
 // The fast array sort: columnar network + Blacher's widening merge
 //
-// The bitonic tree above is at the *bitonic* floor - no comparator in it is
-// wasted - and is still the slower construction, because the bitonic floor is
-// not the achievable floor. This is Highway vqsort's decomposition
+// The bitonic tree above wastes no comparator by bitonic standards, but it is
+// still the slower construction, since a non-bitonic network can do better.
+// This is Highway vqsort's decomposition
 // (`hwy/contrib/sort/sorting_networks-inl.h`), which is not bitonic:
 //
-//   1. sort the chunks *columnwise* with a size-minimal network - whole-chunk
-//      `first`/`last`, zero shuffles, the free axis
+//   1. sort the chunks _columnwise_ with a size-minimal network (whole-chunk
+//      `first`/`last`, zero shuffles)
 //   2. widen the sorted column groups 2 -> 4 -> 8 -> .. -> LANES, after which
 //      the block is one sorted run read chunk-major
 //
-// The point is where the work happens. The bitonic tree runs a full LANES-lane
-// network *inside* every chunk at every level, and an in-chunk layer costs a
-// permute + first + last + blend for LANES/2 comparators. Here the only
-// in-chunk work is `log2` tail layers per widening stage. Comparators migrate
-// from the expensive axis to the free one.
+// The two differ in where the comparators run. The bitonic tree runs a full
+// LANES-lane network _inside_ every chunk at every level, and an in-chunk
+// layer costs a permute + first + last + blend for LANES/2 comparators. Here
+// the only in-chunk work is `log2` tail layers per widening stage. Most
+// comparators move to the columnar axis, where they need no shuffles.
 //
-// Measured, `crates/sortasm` probes + llvm-mca 22.1.8, znver3, `f32` chunks.
-// `-iterations=1` Total Cycles for latency, 10000 for RThroughput:
+// Measured with llvm-mca on `f32` chunks, this construction beats the bitonic
+// tree on instruction count, throughput and latency at every chunk count.
 //
-// | chunks | construction | insns | min/max | shuf | blend | RThr | latency |
-// |---|---|---|---|---|---|---|---|
-// | 2 (`f32x16`) | bitonic | 89 | 38 | 23 | 17 | 27.5 | 68 |
-// | 2 | **this** | 70 | 32 | 20 | 10 | **21.0** | **55** |
-// | 4 (`f32x32`) | bitonic | 243 | 108 | 64 | 44 | 76.0 | 136 |
-// | 4 | **this** | 166 | 82 | 50 | 20 | **51.0** | **87** |
-// | 16 (`f32x128`) | bitonic | 1581 | 736 | 400 | 256 | 496.0 | 752 |
-// | 16 | **this** | 1027 | 504 | 272 | 80 | **292.0** | **378** |
-//
-// **Latency was the number that had to be checked, not throughput.** Depth, not
-// size, is what a lane sort pays (see `crate::sort` and `sort_8`), and the
+// **Latency is the number that matters here, not throughput.** A lane sort
+// pays for depth, not size (see `crate::sort` and `sort_8`), and the
 // register-layer caller this exists for is a BVH child sort on a pop-to-descend
-// dependency chain - a construction that won on op count and lost on depth
-// would have been the wrong trade, exactly as the size-minimal 8-lane network
-// was. It wins on both, and the latency margin *grows* with the chunk count
-// (1.24x at N=2, 1.99x at N=16): the per-chunk tails belong to independent
-// chunks and overlap, while the bitonic tree serializes a full LANES-lane
-// network per chunk per level.
+// dependency chain. A construction that won on op count but lost on depth would
+// be the wrong trade, as the size-minimal 8-lane network is. This one wins on
+// both, and the latency margin _grows_ with the chunk count, since the
+// per-chunk tails belong to independent chunks and overlap, while the bitonic
+// tree serializes a full LANES-lane network per chunk per level.
 //
-// Bottleneck attribution at N=16 says the two are limited by different things:
+// The two are also limited by different things. The bitonic tree spends a
+// large share of its time waiting on its own critical path. This one is almost
+// entirely issue-limited on FP0/FP1, so further op
+// reduction here should convert to time roughly one for one. FP1 (shared by
+// `min`/`max` and the shuffles) is the pipe to reduce pressure on.
 //
-// | | resource pressure | data dependencies |
-// |---|---|---|
-// | bitonic | 63.8% (FP0 57.7 / FP1 57.4) | 45.8% |
-// | this | **99.4%** (FP0 77.0 / FP1 93.8) | 35.7% |
-//
-// So the bitonic tree spent nearly half its time waiting on its own critical
-// path, and this one is essentially pure issue-limited work on FP0/FP1 - which
-// means further op reduction here converts to time roughly one for one, and
-// FP1 (shared by `min`/`max` and the shuffles) is the pipe to attack.
-//
-// Covers `LANES <= MERGE_MAX_LANES`; `sort_array_*` keeps the bitonic tree for
+// Covers `LANES <= MERGE_MAX_LANES`. `sort_array_*` keeps the bitonic tree for
 // anything wider.
 //
 // NOTE this is a second transcription of the network `thermite_sort::merge`
-// runs at the vector layer. They cannot share code - `NumericVector` exposes no
-// associated register type - but they do share the index math, in `crate::sort`.
+// runs at the vector layer. They cannot share code (`NumericVector` exposes no
+// associated register type), but they do share the index math, in `crate::sort`.
 // ---------------------------------------------------------------------------
 
 /// Widest chunk the widening stages here cover, in lanes.
@@ -458,10 +435,10 @@ where
 /// Sort the chunks *columnwise*: lane `i` of every chunk is an independent
 /// column.
 ///
-/// A comparator here is one `first` + one `last` on whole chunks - no permute,
-/// no blend, no cross-lane traffic - so the size-minimal networks from the
-/// standard tables genuinely are optimal, which is the opposite of the lane-sort
-/// case. Same networks as `thermite_sort::columns`.
+/// A comparator here is one `first` + one `last` on whole chunks, with no
+/// permute, blend or cross-lane traffic. The size-minimal networks from the
+/// standard tables are therefore optimal here, unlike in the lane-sort case.
+/// Same networks as `thermite_sort::columns`.
 macro_rules! columnar_chunks {
     ($name:ident, $n:literal; $([$(($a:literal, $b:literal)),* $(,)?])*) => {
         #[inline(always)]
@@ -546,25 +523,25 @@ tail_fn!(tail_c16, 16, [4, 2, 1]);
 // groups of 2, then 4, then 8, then the whole register.
 //
 // That is Batcher's bitonic sort with the "reverse the second half" shuffle
-// *fused into the partner permutation* rather than issued separately -
+// _fused into the partner permutation_ rather than issued separately.
 // `RevPairs<C>` pairs lane `i` with its mirror in its group of `C`, which is
-// what comparing a run against its reversed neighbour amounts to. So it is
+// equivalent to comparing a run against its reversed neighbour. So it is
 // depth-minimal at every power-of-two width (1+2+3+4 = 10 layers at 16 lanes)
 // and spends exactly one shuffle per layer.
 //
-// This is what makes it a usable trait *default*: it needs no `Lanes` type
-// equality, so unlike `sort_8` it can be called from code generic over
-// `R: NumericRegister`, and a register with no `sort_via_network!` override
-// gets a real network instead of the quadratic `sort_any`.
+// It works as a trait _default_ because it needs no `Lanes` type equality.
+// Unlike `sort_8` it can be called from code generic over `R: NumericRegister`,
+// so a register with no `sort_via_network!` override gets a real network
+// instead of the quadratic `sort_any`.
 // ---------------------------------------------------------------------------
 
 /// Sort the lanes of any register of at most `MERGE_MAX_LANES` lanes; wider
 /// registers fall through to [`sort_any`].
 ///
 /// The default body of [`NumericRegister::sort_by`]. A register whose lane count
-/// has a hand-tuned network overrides it via `sort_via_network!`; the ones that
-/// do not - every 16-lane register - used to get a scalar insertion sort with a
-/// memory round-trip and now get 10 branchless layers.
+/// has a hand-tuned network overrides it via `sort_via_network!`. The ones that
+/// do not (every 16-lane register) get 10 branchless layers here instead of a
+/// scalar insertion sort with a memory round-trip.
 #[inline(always)]
 pub fn sort_lanes<R: NumericRegister, O: SortOrder>(v: Storage<R>) -> Storage<R> {
     if const { <R::Lanes as Unsigned>::USIZE > MERGE_MAX_LANES } {
@@ -597,9 +574,9 @@ pub fn sort_lanes<R: NumericRegister, O: SortOrder>(v: Storage<R>) -> Storage<R>
 /// Sort the lanes of a **bitonic** register of at most `MERGE_MAX_LANES`
 /// lanes: the halving compare-exchange strides `LANES/2 .. 1`.
 ///
-/// The default body of [`NumericRegister::bitonic_clean_by`]. Garbage in,
-/// garbage out - see that method. Wider registers fall through to [`sort_any`],
-/// which is a full sort and therefore happens to be correct for any input.
+/// The default body of [`NumericRegister::bitonic_clean_by`]. Non-bitonic input
+/// gives unsorted output, see that method. Wider registers fall through to
+/// [`sort_any`], which is a full sort and so is correct for any input.
 #[inline(always)]
 pub fn bitonic_clean_lanes<R: NumericRegister, O: SortOrder>(v: Storage<R>) -> Storage<R> {
     if const { <R::Lanes as Unsigned>::USIZE > MERGE_MAX_LANES } {
@@ -855,24 +832,25 @@ array_sort_fn!(
 /// The portable fallback: a scalar compare-and-swap walk over the element
 /// slice, for registers with no network at their lane count.
 ///
-/// Correct for every width and branchless, but quadratic and it round-trips
-/// through memory. Any register that grows a network should be wired up in
+/// Correct for every width. Sizes 2 and 4 use a small branchless network, and
+/// every other size an insertion sort, which is quadratic, data-dependent, and
+/// round-trips through memory. Any register that grows a network should be wired up in
 /// `sort_via_network!` instead.
 ///
 /// Sorts ascending and reverses when `O` is descending, rather than threading a
-/// scalar comparator through [`SortOrder`] for the sake of the slow path - see
-/// [`SortOrder::IS_ASCENDING`]. One permute against a quadratic body is noise.
+/// scalar comparator through [`SortOrder`] for the sake of the slow path (see
+/// [`SortOrder::IS_ASCENDING`]). One permute is negligible next to a quadratic
+/// body.
 #[inline(always)]
 pub fn sort_any<R: NumericRegister, O: SortOrder>(mut value: Storage<R>) -> Storage<R> {
     let s = R::as_mut_slice(&mut value);
 
-    /// Compare-and-Swap: The atomic primitive of sorting networks.
-    /// LLVM optimizes this to `cmp` + `cmov` (Conditional Move), which is branchless.
+    /// Compare-and-swap, the basic step of a sorting network. LLVM lowers it to a
+    /// branchless `cmp` + `cmov`.
     #[inline(always)]
     fn cas<T: PartialOrd>(s: &mut [T], i: usize, j: usize) {
-        // Note: slice indexing checks bounds.
-        // For maximal performance, you could use `get_unchecked` if unsafe is permitted,
-        // but the optimizer often elides checks in fixed-size networks anyway.
+        // Slice indexing checks bounds. `get_unchecked` would avoid that, but the
+        // optimizer usually elides the checks in fixed-size networks anyway.
         if s[i] > s[j] {
             s.swap(i, j);
         }
@@ -886,7 +864,7 @@ pub fn sort_any<R: NumericRegister, O: SortOrder>(mut value: Storage<R>) -> Stor
             cas(s, 0, 2); cas(s, 1, 3); // Layer 2
             cas(s, 1, 2);               // Layer 3
         },
-        // For N=8 or others, Insertion Sort is compact and very fast for N < 20
+        // N=8 and other sizes: insertion sort, which is compact and fast for N < 20
         _ => {
             for i in 1..s.len() {
                 let mut j = i;

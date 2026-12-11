@@ -1,29 +1,29 @@
 //! Duplicate-value detection across lanes.
 //!
 //! [`count_conflicts_default`] answers, per lane, *how many earlier lanes hold
-//! my value* - `out[i] == |{ j < i : v[j] == v[i] }|`, i.e. AVX-512CD's
-//! `conflict(v).count_ones()`. Two things fall out of it:
+//! my value*: `out[i] == |{ j < i : v[j] == v[i] }|`, i.e. AVX-512CD's
+//! `conflict(v).count_ones()`. It has two uses:
 //!
 //! - `count_conflicts(v) == 0` is the **first-occurrence** mask.
 //! - The count is the round number for a conflicting read-modify-write. A lane
 //!   of rank `r` is safe to process in round `r`, since every earlier duplicate
-//!   has a strictly smaller rank and goes first. That is what makes a vectorized
-//!   histogram or SAH-bin increment correct where a plain scatter silently drops
-//!   duplicate writes.
+//!   has a strictly smaller rank and goes first. This lets a vectorized
+//!   histogram or SAH-bin increment stay correct where a plain scatter silently
+//!   drops duplicate writes.
 //!
 //! # The ladder
 //!
-//! Step `j` compares each lane against the one `LANES - j` positions earlier -
-//! [`align::<j>(v, v)`](crate::register::Register::align) is exactly that rotate - and
-//! `suffix_mask(j)` is the set of lanes where the rotate did not wrap. Running
-//! `j` over `1..LANES` visits every ordered pair `(i, j < i)` exactly once.
+//! Step `j` compares each lane against the one `LANES - j` positions earlier,
+//! which is the rotate [`align::<j>(v, v)`](crate::register::Register::align)
+//! produces. `suffix_mask(j)` is the set of lanes where the rotate did not wrap.
+//! Running `j` over `1..LANES` visits every ordered pair `(i, j < i)` exactly once.
 //!
-//! Indexing by `j` rather than by the distance is what keeps every offset a
-//! *literal*: `align`'s offset is a const-generic argument and stable Rust has
-//! no const arithmetic in that position. So one `if const` chain serves every
-//! width, including non-powers-of-two, with no per-width offset table - unlike
-//! the forward prefix-scan ladder, which needs `LANES - j` and therefore a
-//! match on the lane count.
+//! Indexing by `j` rather than by the distance keeps every offset a _literal_.
+//! `align`'s offset is a const-generic argument, and stable Rust has no const
+//! arithmetic in that position. So one `if const` chain serves every width,
+//! including non-powers-of-two, with no per-width offset table. The forward
+//! prefix-scan ladder, by contrast, needs `LANES - j` and therefore a match on
+//! the lane count.
 //!
 //! `LANES - 1` steps of ~4 vector ops: more than the single instruction
 //! AVX-512CD needs, hence a *default* on [`IntegerRegister::count_conflicts`]

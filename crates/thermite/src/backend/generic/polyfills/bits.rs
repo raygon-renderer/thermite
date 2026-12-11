@@ -60,7 +60,7 @@ pub fn morton_cascade<R: UnsignedIntegerRegister, const N: usize>(values: [Stora
 /// shape `reverse_morton` must return. A backend 2D-decode fast path produces
 /// exactly two columns (`x`, `y`); this places them as `out[0]`/`out[1]` so the
 /// `N == 2` override can return the generic array type. (`N != 2` never reaches
-/// this - those dimensions use [`reverse_morton_cascade`].)
+/// this. Those dimensions use [`reverse_morton_cascade`].)
 #[inline(always)]
 pub fn morton_pack2<R: UnsignedIntegerRegister, const N: usize>(x: Storage<R>, y: Storage<R>) -> [Storage<R>; N] {
     let cols = [x, y];

@@ -26,7 +26,7 @@
 //!
 //! For `sum` that is [`ZERO`](NumericRegister::ZERO), exact and free.
 //!
-//! For `min`/`max` the obvious choice is [`MAX`](NumericRegister::MAX) /
+//! For `min`/`max` the natural choice is [`MAX`](NumericRegister::MAX) /
 //! [`MIN`](NumericRegister::MIN), but those are `f32::MAX`/`f32::MIN` on float
 //! registers, **not** `+/-inf`. A lane holding `+inf` would come back as `f32::MAX`
 //! (`min(inf, f32::MAX) == f32::MAX`). Instead the fill is a broadcast of the *edge
@@ -55,7 +55,7 @@ use generic_array::typenum::Unsigned;
 
 use crate::register::{CoreRegister, NumericRegister, Register, Storage};
 
-/// Lane count as a `usize`, for the `if const` / `match const` gates below.
+/// Lane count as a `usize`, for the `if const` gates below.
 macro_rules! lanes {
     ($r:ty) => {
         <<$r as CoreRegister>::Lanes as Unsigned>::USIZE
@@ -78,7 +78,7 @@ macro_rules! use_ladder {
 /// `i - s`, and for `i < s` it lands back in `fill`.
 ///
 /// `OFFSET` is a const-generic argument and so must be a literal, and `LANES - s` is not
-/// expressible on stable. Hence the match on the (compile-time) lane count with a
+/// expressible on stable. Hence the `const_match!` on the lane count with a
 /// precomputed offset list per width; exactly one arm survives monomorphization, and
 /// `use_ladder!` has already excluded every width without an arm.
 #[rustfmt::skip]
@@ -86,33 +86,33 @@ macro_rules! forward_ladder {
     ($r:ty, $v:expr, $fill:expr, $op:path) => {{
         let mut v = $v;
         let f = $fill;
-        let () = match const { lanes!($r) } {
-            0 | 1 => {}
-            2  => { v = $op(v, <$r as Register>::align::<1>(f, v)); }
+        crate::const_match! { lanes!($r);
+            0 | 1 => {},
+            2  => { v = $op(v, <$r as Register>::align::<1>(f, v)); },
             4  => { v = $op(v, <$r as Register>::align::<3>(f, v));
-                    v = $op(v, <$r as Register>::align::<2>(f, v)); }
+                    v = $op(v, <$r as Register>::align::<2>(f, v)); },
             8  => { v = $op(v, <$r as Register>::align::<7>(f, v));
                     v = $op(v, <$r as Register>::align::<6>(f, v));
-                    v = $op(v, <$r as Register>::align::<4>(f, v)); }
+                    v = $op(v, <$r as Register>::align::<4>(f, v)); },
             16 => { v = $op(v, <$r as Register>::align::<15>(f, v));
                     v = $op(v, <$r as Register>::align::<14>(f, v));
                     v = $op(v, <$r as Register>::align::<12>(f, v));
-                    v = $op(v, <$r as Register>::align::<8>(f, v)); }
+                    v = $op(v, <$r as Register>::align::<8>(f, v)); },
             32 => { v = $op(v, <$r as Register>::align::<31>(f, v));
                     v = $op(v, <$r as Register>::align::<30>(f, v));
                     v = $op(v, <$r as Register>::align::<28>(f, v));
                     v = $op(v, <$r as Register>::align::<24>(f, v));
-                    v = $op(v, <$r as Register>::align::<16>(f, v)); }
+                    v = $op(v, <$r as Register>::align::<16>(f, v)); },
             64 => { v = $op(v, <$r as Register>::align::<63>(f, v));
                     v = $op(v, <$r as Register>::align::<62>(f, v));
                     v = $op(v, <$r as Register>::align::<60>(f, v));
                     v = $op(v, <$r as Register>::align::<56>(f, v));
                     v = $op(v, <$r as Register>::align::<48>(f, v));
-                    v = $op(v, <$r as Register>::align::<32>(f, v)); }
+                    v = $op(v, <$r as Register>::align::<32>(f, v)); },
             // unreachable: `use_ladder!` gates on a power-of-two width <= 64. Panicking
             // is the right failure mode if a new width ever slips past that guard.
             _ => unreachable!(),
-        };
+        }
         v
     }};
 }
@@ -148,20 +148,20 @@ macro_rules! reverse_ladder {
 /// operand on NaN" semantics line up with the fallback as closely as a
 /// tree-vs-sequential reassociation allows.
 macro_rules! scalar_scan {
-    ($name:ident, forward, $combine:expr) => {
+    ($name:ident, forward, $combine:ident) => {
         #[inline(always)]
         pub fn $name<R: NumericRegister>(mut value: Storage<R>) -> Storage<R> {
             let s = R::as_mut_slice(&mut value);
             let mut i = 1;
             while i < s.len() {
                 let acc = s[i - 1];
-                s[i] = $combine(s[i], acc);
+                s[i] = $combine::<R>(s[i], acc);
                 i += 1;
             }
             value
         }
     };
-    ($name:ident, reverse, $combine:expr) => {
+    ($name:ident, reverse, $combine:ident) => {
         #[inline(always)]
         pub fn $name<R: NumericRegister>(mut value: Storage<R>) -> Storage<R> {
             let s = R::as_mut_slice(&mut value);
@@ -169,27 +169,37 @@ macro_rules! scalar_scan {
             while i > 0 {
                 i -= 1;
                 let acc = s[i + 1];
-                s[i] = $combine(s[i], acc);
+                s[i] = $combine::<R>(s[i], acc);
             }
             value
         }
     };
 }
 
-scalar_scan!(scalar_prefix_sum, forward, |cur, acc| cur + acc);
-scalar_scan!(scalar_prefix_min, forward, |cur, acc| if cur < acc { cur } else { acc });
-scalar_scan!(scalar_prefix_max, forward, |cur, acc| if cur > acc { cur } else { acc });
-scalar_scan!(scalar_reverse_prefix_sum, reverse, |cur, acc| cur + acc);
-scalar_scan!(scalar_reverse_prefix_min, reverse, |cur, acc| if cur < acc {
-    cur
-} else {
-    acc
-});
-scalar_scan!(scalar_reverse_prefix_max, reverse, |cur, acc| if cur > acc {
-    cur
-} else {
-    acc
-});
+/// One lane's sum through the register's own `add`, so it wraps for integers
+/// like the ladder does. The element's `+` panics on overflow in debug builds.
+#[inline(always)]
+fn lane_add<R: NumericRegister>(cur: R::Element, acc: R::Element) -> R::Element {
+    let sum = R::add(R::splat(cur), R::splat(acc));
+    R::as_slice(&sum)[0]
+}
+
+#[inline(always)]
+fn lane_min<R: NumericRegister>(cur: R::Element, acc: R::Element) -> R::Element {
+    if cur < acc { cur } else { acc }
+}
+
+#[inline(always)]
+fn lane_max<R: NumericRegister>(cur: R::Element, acc: R::Element) -> R::Element {
+    if cur > acc { cur } else { acc }
+}
+
+scalar_scan!(scalar_prefix_sum, forward, lane_add);
+scalar_scan!(scalar_prefix_min, forward, lane_min);
+scalar_scan!(scalar_prefix_max, forward, lane_max);
+scalar_scan!(scalar_reverse_prefix_sum, reverse, lane_add);
+scalar_scan!(scalar_reverse_prefix_min, reverse, lane_min);
+scalar_scan!(scalar_reverse_prefix_max, reverse, lane_max);
 
 /// Inclusive forward prefix sum: `out[i] = v[0] + .. + v[i]`.
 #[inline(always)]
