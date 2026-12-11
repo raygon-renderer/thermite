@@ -1,8 +1,8 @@
 //! Structure detection: is this range already ordered?
 //!
 //! [`is_ordered`] compares whole vectors of adjacent pairs and returns at the
-//! first violation, so on unstructured input it exits after about one vector -
-//! the very first adjacent pair is out of order half the time. A full scan
+//! first violation, so on unstructured input it exits after about one vector.
+//! The very first adjacent pair is out of order half the time. A full scan
 //! costs a fraction of a cycle per element and finishes the range outright,
 //! skipping every level of recursion beneath it.
 //!
@@ -35,7 +35,11 @@ where
     while i + n < len {
         // SAFETY: the guard keeps both windows inside `keys`.
         let (a, b) = unsafe { (V::load_unaligned(ptr.add(i)), V::load_unaligned(ptr.add(i + 1))) };
-        let ok = if const { O::IS_ASCENDING } { a.cmp_le(b) } else { a.cmp_ge(b) };
+        let ok = if const { O::IS_ASCENDING } {
+            a.cmp_le(b)
+        } else {
+            a.cmp_ge(b)
+        };
         if !ok.all() {
             return false;
         }
@@ -61,14 +65,14 @@ where
     true
 }
 
-/// Does `keys` contain a value unordered under `PartialOrd` - float NaN?
+/// Does `keys` contain a value unordered under `PartialOrd`, i.e. float NaN?
 ///
 /// A value is unordered iff it does not equal itself, so the test is
 /// `v.cmp_eq(v)` per vector with no per-type code; on integer vectors it can
 /// never fire (and the caller gates on `Element::HAS_UNORDERED`, so this is
 /// not even emitted for them).
 ///
-/// Runs *after* the run detectors on purpose: an adjacent NaN fails both
+/// Runs _after_ the run detectors on purpose: an adjacent NaN fails both
 /// `cmp_le` and `cmp_gt`, so `is_ordered` returning `true` already proves the
 /// slice NaN-free (any NaN makes both its adjacent pairs unordered) and
 /// sorted input never pays this scan. Unrolled by 4 with the `any` test
@@ -113,7 +117,7 @@ pub fn has_unordered<V: NumericVector>(keys: &[V::Element]) -> bool {
     false
 }
 
-/// Is `keys` in exactly the *opposite* of `O` order, strictly?
+/// Is `keys` in exactly the _opposite_ of `O` order, strictly?
 ///
 /// Strict on purpose: a run of equal keys is both ascending and descending, so
 /// admitting ties here would let the caller "reverse" an all-equal range and
@@ -136,7 +140,11 @@ where
     while i + n < len {
         // SAFETY: the guard keeps both windows inside `keys`.
         let (a, b) = unsafe { (V::load_unaligned(ptr.add(i)), V::load_unaligned(ptr.add(i + 1))) };
-        let ok = if const { O::IS_ASCENDING } { a.cmp_gt(b) } else { a.cmp_lt(b) };
+        let ok = if const { O::IS_ASCENDING } {
+            a.cmp_gt(b)
+        } else {
+            a.cmp_lt(b)
+        };
         if !ok.all() {
             return false;
         }

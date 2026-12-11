@@ -1,7 +1,7 @@
 //! The recursion driver: partition down to a block, then sort with networks.
 //!
-//! Structurally vqsort - [`crate::partition`] splits and [`crate::base`]
-//! finishes - with a depth budget falling back to heapsort so adversarial
+//! Structurally vqsort ([`crate::partition`] splits and [`crate::base`]
+//! finishes), with a depth budget falling back to heapsort so adversarial
 //! input degrades to `O(n log n)` rather than quadratic. Two things vqsort
 //! does not have are taken from ipnsort: run detection at entry, and the
 //! `ancestor_pivot` treatment of duplicate runs.
@@ -15,12 +15,13 @@ use thermite::sort::SortOrder;
 
 use crate::base::{base_case, max_len};
 use crate::merge::MergeVector;
-use crate::partition::{partition, partition_equal, partition_unordered_last};
+use crate::partition::{partition, partition_equal_uniform, partition_unordered_last};
 use crate::runs::{has_unordered, is_ordered, is_reverse_ordered};
+use crate::stats::bump;
 
 /// Sort `keys` in `O` order using vectors of type `V`.
 ///
-/// Not public on its own - callers go through [`crate::sort_by`], which picks
+/// Not public on its own. Callers go through [`crate::sort_by`], which picks
 /// `V` for the element type.
 #[thermite::dispatch(V)]
 pub(crate) fn quicksort<V: MergeVector, O: SortOrder>(keys: &mut [V::Element])
@@ -32,7 +33,7 @@ where
     // Per level it loses: after partitioning structured input the left region
     // is ordered for most of its length with a violation near the end, so the
     // scan reads nearly everything and then fails, wasting a pass at every
-    // level. pdqsort can afford it there because its check *sorts* within a
+    // level. pdqsort can afford it there because its check _sorts_ within a
     // bounded budget, so the work is never wasted; this one is pure detection
     // and cannot make progress. ipnsort places it at entry for the same
     // reason.
@@ -62,8 +63,8 @@ where
         // SAFETY: a partition returns a split point within its range.
         unsafe { assume_split(ordered, keys.len()) };
         keys = &mut keys[..ordered];
-        // The sweep can expose structure the entry check could not see -
-        // sorted data with NaNs sprinkled through it - and the re-check is
+        // The sweep can expose structure the entry check could not see,
+        // sorted data with NaNs sprinkled through it, and the re-check is
         // cheap next to the sweep just paid for.
         if is_ordered::<V, O>(keys) {
             return;
@@ -81,11 +82,8 @@ where
 }
 
 #[thermite::dispatch(V)]
-fn recurse<V: MergeVector, O: SortOrder>(
-    keys: &mut [V::Element],
-    ancestor_pivot: Option<V::Element>,
-    depth: usize,
-) where
+fn recurse<V: MergeVector, O: SortOrder>(keys: &mut [V::Element], ancestor_pivot: Option<V::Element>, depth: usize)
+where
     V::Element: PartialOrd,
 {
     let mut keys = keys;
@@ -93,6 +91,8 @@ fn recurse<V: MergeVector, O: SortOrder>(
     let mut ancestor_pivot = ancestor_pivot;
     loop {
         if keys.len() <= max_len::<V>() {
+            bump!(BASE_CASES, 1);
+            bump!(BASE_CASE_KEYS, keys.len());
             base_case::<V, O>(keys);
             return;
         }
@@ -100,6 +100,7 @@ fn recurse<V: MergeVector, O: SortOrder>(
         if depth == 0 {
             // Pivot quality has failed; fall back to something with a
             // guaranteed bound rather than risk quadratic behaviour.
+            bump!(DEPTH_EXHAUSTED, 1);
             heapsort::<V, O>(keys);
             return;
         }
@@ -111,7 +112,7 @@ fn recurse<V: MergeVector, O: SortOrder>(
         // ipnsort's duplicate handling. If this pivot does not sort strictly
         // after the pivot the parent split on, every key here is at or after
         // that value, so this pivot is the minimum of the range. Partitioning
-        // with equals sent *left* then consumes the whole run of duplicates in
+        // with equals sent _left_ then consumes the whole run of duplicates in
         // one pass, making a k-distinct input `O(n * k)` instead of letting it
         // degrade.
         //
@@ -124,7 +125,10 @@ fn recurse<V: MergeVector, O: SortOrder>(
         };
 
         if equal_run {
-            let num_le = partition_equal::<V, O>(keys, pivot);
+            bump!(PARTITIONS, 1);
+            bump!(KEYS_PARTITIONED, keys.len());
+            bump!(EQUAL_RUNS, 1);
+            let (num_le, right_uniform) = partition_equal_uniform::<V, O>(keys, pivot);
             // SAFETY: a partition returns a split point within the range it was
             // given. See `assume_split` for why this is stated rather than
             // relied on implicitly.
@@ -132,11 +136,21 @@ fn recurse<V: MergeVector, O: SortOrder>(
             if num_le == keys.len() {
                 return; // the whole range is one value
             }
+            if right_uniform {
+                // The remainder is a single run of one value: sorted where it
+                // stands. This is the harvested fact that saves the two
+                // discovery passes (a no-op `partition` + another
+                // `partition_equal`) per value transition. Handoff 8r.
+                bump!(UNIFORM_SKIPS, 1);
+                return;
+            }
             keys = &mut keys[num_le..];
             ancestor_pivot = None;
             continue;
         }
 
+        bump!(PARTITIONS, 1);
+        bump!(KEYS_PARTITIONED, keys.len());
         let split = partition::<V, O>(keys, pivot);
         // SAFETY: as above.
         unsafe { assume_split(split, keys.len()) };
@@ -144,10 +158,18 @@ fn recurse<V: MergeVector, O: SortOrder>(
         if split == 0 {
             // The pivot is the minimum. Same remedy, and it guarantees progress:
             // at least the pivot's own copies are consumed.
-            let num_le = partition_equal::<V, O>(keys, pivot);
+            bump!(PARTITIONS, 1);
+            bump!(KEYS_PARTITIONED, keys.len());
+            bump!(DEGENERATE, 1);
+            let (num_le, right_uniform) = partition_equal_uniform::<V, O>(keys, pivot);
             // SAFETY: as above.
             unsafe { assume_split(num_le, keys.len()) };
             if num_le == keys.len() {
+                return;
+            }
+            if right_uniform {
+                // As in the equal-run branch above.
+                bump!(UNIFORM_SKIPS, 1);
                 return;
             }
             keys = &mut keys[num_le..];
@@ -187,7 +209,7 @@ fn recurse<V: MergeVector, O: SortOrder>(
 ///
 /// `split <= len` must hold.
 #[inline(always)]
-unsafe fn assume_split(split: usize, len: usize) {
+pub(crate) unsafe fn assume_split(split: usize, len: usize) {
     debug_assert!(split <= len, "partition returned {split} for a range of {len}");
     // SAFETY: the caller guarantees the bound.
     unsafe { core::hint::assert_unchecked(split <= len) };
@@ -195,7 +217,7 @@ unsafe fn assume_split(split: usize, len: usize) {
 
 /// Strict "`a` sorts before `b`" under `O`.
 #[inline(always)]
-fn sorts_strictly_before<V: NumericVector, O: SortOrder>(a: &V::Element, b: &V::Element) -> bool
+pub(crate) fn sorts_strictly_before<V: NumericVector, O: SortOrder>(a: &V::Element, b: &V::Element) -> bool
 where
     V::Element: PartialOrd,
 {
@@ -205,7 +227,7 @@ where
 /// Choose a pivot: the recursive pseudomedian used by ipnsort.
 ///
 /// Above [`PSEUDO_MEDIAN_REC_THRESHOLD`] each of the three samples is itself a
-/// pseudomedian of three, so the sample grows with the input - `f(n) =
+/// pseudomedian of three, so the sample grows with the input: `f(n) =
 /// 3f(n/8)`, giving `O(n^0.528)` samples at logarithmic depth. A sample that
 /// strong is what lets the recursion stay deterministic, with no
 /// shuffle-on-a-bad-partition step.
@@ -215,15 +237,15 @@ where
 /// and writes them in processing order, so structured input comes out
 /// block-scrambled: the keys at the start, middle and end of a sub-range stop
 /// being spread through its value range, and on sorted input they land near
-/// the same extreme. A weak pivot rule therefore makes *structured* input the
-/// worst case - splits of a few keys at a time, and enough of them to exhaust
-/// the depth budget into heapsort - which is the opposite of what a caller
+/// the same extreme. A weak pivot rule therefore makes _structured_ input the
+/// worst case (splits of a few keys at a time, and enough of them to exhaust
+/// the depth budget into heapsort), which is the opposite of what a caller
 /// expects.
 ///
 /// Sample offsets are 0, `4n/8` and `7n/8`, asymmetric so they do not line up
 /// with periodic structure the way evenly spaced samples can.
 #[inline(always)]
-fn choose_pivot<V: NumericVector, O: SortOrder>(keys: &[V::Element]) -> V::Element
+pub(crate) fn choose_pivot<V: NumericVector, O: SortOrder>(keys: &[V::Element]) -> V::Element
 where
     V::Element: PartialOrd,
 {
@@ -240,7 +262,7 @@ where
     };
     debug_assert!(i < n);
     // SAFETY: every index the sampler produces is a section start, and each
-    // section lies inside `keys` - see `median3_rec`.
+    // section lies inside `keys`. See `median3_rec`.
     unsafe { *keys.get_unchecked(i) }
 }
 
@@ -291,8 +313,8 @@ where
 ///
 /// Unchecked loads: the sampler runs `O(n^0.528)` times per partition, which
 /// sums to a substantial count across the recursion tree, and the bounds checks
-/// were showing up in the emitted code. Callers guarantee the indices - see
-/// [`median3_rec`] - and `debug_assert` re-checks them in the test builds.
+/// were showing up in the emitted code. Callers guarantee the indices (see
+/// [`median3_rec`]), and `debug_assert` re-checks them in the test builds.
 #[inline(always)]
 fn median3_idx<V: NumericVector, O: SortOrder>(keys: &[V::Element], a: usize, b: usize, c: usize) -> usize
 where
@@ -319,7 +341,7 @@ where
 /// which keeps this crate `no_std`.
 ///
 /// `inline(never)` on purpose: this sits in the hot loop of [`recurse`] but is
-/// the unlikely branch - with the sampled pivot it does not fire on realistic
+/// the unlikely branch. With the sampled pivot it does not fire on realistic
 /// input at all. Inlining pulls its scalar indexing and bounds checks into
 /// `recurse` for work that never runs.
 #[inline(never)]

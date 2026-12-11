@@ -1,4 +1,4 @@
-//! Columnar sorting networks: sort *across* a group of vectors, not within one.
+//! Columnar sorting networks: sort _across_ a group of vectors, not within one.
 //!
 //! Given `[v0, v1, .., v_{N-1}]`, lane `i` of every vector forms a column, and
 //! each of the `LANES` columns is sorted independently and simultaneously. The
@@ -9,8 +9,8 @@
 //! # Why this is the cheap axis
 //!
 //! A compare-exchange between two whole vectors is a `min` and a `max` and
-//! nothing else - no permute, no blend, no immediate encoding, no cross-lane
-//! traffic. Contrast a lane sort *within* one vector, where every layer pays a
+//! nothing else: no permute, no blend, no immediate encoding, no cross-lane
+//! traffic. Contrast a lane sort _within_ one vector, where every layer pays a
 //! shuffle to bring lanes to face their partners.
 //!
 //! That inverts which sorting network is the best one, which is worth stating
@@ -18,17 +18,17 @@
 //!
 //! | | unit of cost | minimize |
 //! |---|---|---|
-//! | lane sort (within one vector) | layers, each a shuffle + min + max + blend | **depth** - extra comparators inside a layer are free |
-//! | columnar (this module) | comparators, each a min + max | **size** - a layer is not a unit of anything |
+//! | lane sort (within one vector) | layers, each a shuffle + min + max + blend | **depth** (extra comparators inside a layer are free) |
+//! | columnar (this module) | comparators, each a min + max | **size** (a layer is not a unit of anything) |
 //!
-//! So these use the size-minimal networks - 1, 5, 19 and 60 comparators for 2,
-//! 4, 8 and 16 vectors - where a lane sort is right to spend 24 comparators
+//! So these use the size-minimal networks (1, 5, 19 and 60 comparators for 2,
+//! 4, 8 and 16 vectors), where a lane sort is right to spend 24 comparators
 //! on 8 inputs rather than the minimal 19, to keep its shuffles in-lane.
 //!
 //! # What this is not
 //!
 //! Column-sorted is not sorted. Sorting `N * LANES` elements into one
-//! ascending run needs these networks *plus* a merge phase, and that merge is
+//! ascending run needs these networks _plus_ a merge phase, and that merge is
 //! where the shuffles come back; see [`crate::merge`]. This module is the
 //! cheap half only.
 //!
@@ -43,7 +43,7 @@ use thermite::sort::{Ascending, SortOrder};
 use thermite::vector::NumericVector;
 
 /// Define a columnar sort from a sorting network in the standard comparator-list
-/// notation - one bracketed layer per line, exactly as the published tables give
+/// notation, one bracketed layer per line, exactly as the published tables give
 /// it, so a network can be pasted in without hand-translation:
 ///
 /// ```ignore
@@ -60,16 +60,16 @@ use thermite::vector::NumericVector;
 /// ```
 ///
 /// Emits two functions: `<name>_by<V, O>` taking the order as a parameter, and
-/// `<name><V>` as the ascending shorthand. They are the same code - `Ascending`
+/// `<name><V>` as the ascending shorthand. They are the same code, since `Ascending`
 /// resolves `first`/`last` straight back to `min`/`max`.
 ///
 /// Each `(a, b)` becomes one compare-exchange on whole vectors. The layer
-/// brackets are documentation only - comparators run in written order, and
+/// brackets are documentation only. Comparators run in written order, and
 /// grouping them into layers just records which are independent, which is an ILP
 /// hint to the reader and to the scheduler, not a semantic difference. That is
 /// the opposite of the lane sort, where a layer is the literal unit of cost.
 ///
-/// Every pair must be `(lo, hi)` with `lo < hi` - the convention the tables use,
+/// Every pair must be `(lo, hi)` with `lo < hi`, the convention the tables use,
 /// and what puts the first-in-order element at the lower index. Both that and
 /// the index range are checked at compile time.
 ///
@@ -84,7 +84,7 @@ macro_rules! columnar_network {
     ) => {
         $(#[$attr])*
         ///
-        /// Ordered by `O`; see [`SortOrder`]. The direction is free - a
+        /// Ordered by `O` (see [`SortOrder`]). The direction is free, since a
         /// comparator is a `min` and a `max` either way, and only which result
         /// lands at which index changes.
         #[inline(always)]
@@ -120,7 +120,7 @@ columnar_network! {
 }
 
 columnar_network! {
-    /// Sort 4 vectors columnwise. 5 comparators, 3 layers - the minimum size for
+    /// Sort 4 vectors columnwise. 5 comparators, 3 layers, the minimum size for
     /// 4 inputs.
     pub fn sort_columns_4, sort_columns_4_by, inputs = 4;
     [(0,2),(1,3)]
@@ -129,7 +129,7 @@ columnar_network! {
 }
 
 columnar_network! {
-    /// Sort 8 vectors columnwise. 19 comparators, 6 layers - the minimum size for
+    /// Sort 8 vectors columnwise. 19 comparators, 6 layers, the minimum size for
     /// 8 inputs.
     pub fn sort_columns_8, sort_columns_8_by, inputs = 8;
     [(0,2),(1,3),(4,6),(5,7)]
@@ -141,7 +141,7 @@ columnar_network! {
 }
 
 columnar_network! {
-    /// Sort 16 vectors columnwise. 60 comparators, 10 layers - the smallest
+    /// Sort 16 vectors columnwise. 60 comparators, 10 layers, the smallest
     /// network known for 16 inputs.
     ///
     /// This holds 16 live vectors, the entire ymm register file on AVX2, so
@@ -161,9 +161,9 @@ columnar_network! {
     ///   saturated resource, so that trade runs backwards, and at 60 for 16
     ///   inputs this is already at the known floor.
     /// - The shallower published alternative (61 comparators, 9 layers) is a
-    ///   wash. The block is nowhere near depth-bound - `min` and `max` are
+    ///   wash. The block is nowhere near depth-bound. `min` and `max` are
     ///   1-cycle, so the whole 10-layer chain is a ~10-cycle critical path
-    ///   against an order of magnitude more throughput-limited work - so one
+    ///   against an order of magnitude more throughput-limited work, so one
     ///   fewer layer buys about a cycle while the extra comparator costs
     ///   roughly a third of one.
     ///

@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 description = "SIMD sorting algorithms built on Thermite"
-keywords = ["simd", "sort", "quicksort", "vectorized", "no_std"]
+keywords = ["simd", "sort", "quicksort", "vectorized", "no-std"]
 categories = ["algorithms", "no-std", "hardware-support"]
 publish = false                                                  # not ready for release yet
 
@@ -20,7 +20,43 @@ thermite = { workspace = true }
 
 [dev-dependencies]
 thermite = { workspace = true, features = ["std"] }
+# Self-dependency so tests and doctests see the `std` surface (the allocating
+# `cached_key::sort_by_cached_key`) without every invocation passing
+# `--features std`.
+thermite-sort = { path = ".", features = ["std"] }
 
 [features]
 default = []
 std = ["thermite/std"]
+# Structural counters compiled into the shipped recursion (see src/stats.rs).
+stats = []
+
+# Forward thermite's AVX-512 tier ladder so the x86-v4 test rows compile.
+# One tier per build, and the highest requested wins.
+avx512-tier1 = ["thermite/avx512-tier1"]
+avx512-tier2 = ["avx512-tier1", "thermite/avx512-tier2"]
+avx512-tier3 = ["avx512-tier2", "thermite/avx512-tier3"]
+
+[[example]]
+name = "bench"
+required-features = ["std"]
+
+[[example]]
+name = "bench_k"
+required-features = ["std"]
+
+[[example]]
+name = "bench_kv"
+required-features = ["std"]
+
+[[example]]
+name = "counts"
+required-features = ["std", "stats"]
+
+[[example]]
+name = "diagnose"
+required-features = ["std"]
+
+[[example]]
+name = "diagnose_u64"
+required-features = ["std"]

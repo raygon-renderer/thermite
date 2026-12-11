@@ -7,19 +7,19 @@
 //!
 //! # Two block sorts, and which one runs
 //!
-//! [`crate::merge`] is the fast one - a columnar network followed by a hybrid
-//! bitonic/odd-even merge - and covers registers up to 16 lanes.
+//! [`crate::merge`] is the fast one, a columnar network followed by a hybrid
+//! bitonic/odd-even merge, and covers registers up to 16 lanes.
 //!
 //! Wider registers fall back to the bitonic merge tree kept below
 //! (`bitonic_block_16` and friends): sort each vector's lanes, reverse one
-//! side, clean. That construction wastes no comparator - it sits exactly at
-//! the bitonic floor - but the bitonic floor is not the achievable floor, and
+//! side, clean. That construction wastes no comparator, sitting exactly at
+//! the bitonic floor, but the bitonic floor is not the achievable floor, and
 //! [`crate::merge`] beats it on comparators, shuffles and blends alike.
 //!
 //! Core carries the same bitonic tree at the register layer
 //! (`backend::generic::polyfills::sort`), where it implements
-//! `ArrayRegister::sort_by` for one *logical register* built from N chunks.
-//! This one sorts N *separate vectors* held by a slice-sorting caller. Same
+//! `ArrayRegister::sort_by` for one _logical register_ built from N chunks.
+//! This one sorts N _separate vectors_ held by a slice-sorting caller. Same
 //! algorithm, different clients, and they cannot share code: `NumericVector`
 //! exposes no associated register type, so vector-layer code cannot reach the
 //! register-layer networks.
@@ -27,7 +27,7 @@
 //! # Padding and NaN
 //!
 //! The sentinel is [`SortOrder::last_value`], which on floats is `+inf` rather
-//! than `MAX` - a finite pad would sort *below* a real infinity and silently
+//! than `MAX`, since a finite pad would sort _below_ a real infinity and silently
 //! misorder it. NaN is a separate problem no sentinel can solve, since nothing
 //! sorts past NaN; [`crate::sort_by`] removes NaN before the recursion starts.
 
@@ -66,7 +66,7 @@ const MAX_LANES: usize = 64;
 ///
 /// Only the ragged tail is staged through scratch. Whole vectors load and
 /// store straight against `keys`, and chunks past the end of the data are
-/// sentinel *splats* that never touch memory at all. Staging the whole block
+/// sentinel _splats_ that never touch memory at all. Staging the whole block
 /// instead costs a scratch fill plus two full copies per leaf, paid even for a
 /// leaf of twenty keys, and that dominates the network it feeds.
 #[thermite::dispatch(V)]
@@ -91,11 +91,7 @@ pub fn base_case<V: MergeVector, O: SortOrder>(keys: &mut [V::Element]) {
         let mut tail = [core::mem::MaybeUninit::<V::Element>::uninit(); MAX_LANES];
         // SAFETY: `rem < n <= MAX_LANES`, and `full * n + rem == len`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                ptr.add(full * n),
-                tail.as_mut_ptr() as *mut V::Element,
-                rem,
-            );
+            core::ptr::copy_nonoverlapping(ptr.add(full * n), tail.as_mut_ptr() as *mut V::Element, rem);
             let pad = sentinel.extractv(0);
             for slot in tail.iter_mut().take(n).skip(rem) {
                 slot.write(pad);
@@ -109,7 +105,7 @@ pub fn base_case<V: MergeVector, O: SortOrder>(keys: &mut [V::Element]) {
     macro_rules! run {
         ($count:literal, $f:ident) => {
             if chunks <= $count {
-                // Chunks beyond the data are sentinel splats - no memory touched.
+                // Chunks beyond the data are sentinel splats, no memory touched.
                 let mut c = [sentinel; $count];
                 let mut i = 0;
                 while i < $count {
@@ -136,11 +132,7 @@ pub fn base_case<V: MergeVector, O: SortOrder>(keys: &mut [V::Element]) {
                         // SAFETY: `n <= MAX_LANES`; `rem < n`; `full * n + rem == len`.
                         unsafe {
                             c[i].store_unaligned(tail.as_mut_ptr() as *mut V::Element);
-                            core::ptr::copy_nonoverlapping(
-                                tail.as_ptr() as *const V::Element,
-                                ptr.add(full * n),
-                                rem,
-                            );
+                            core::ptr::copy_nonoverlapping(tail.as_ptr() as *const V::Element, ptr.add(full * n), rem);
                         }
                     }
                     i += 1;
@@ -203,7 +195,7 @@ block_dispatch!(
 // The merge tree. `sort_block_N` sorts N vectors into one run of `N * LANES`;
 // `clean_N` finishes an already-bitonic block.
 //
-// Cross-chunk comparators are whole-vector `first`/`last` - the columnar cost
+// Cross-chunk comparators are whole-vector `first`/`last`, the columnar cost
 // model, zero shuffles. Within-chunk work is confined to `sort_by` and
 // `bitonic_clean_by`, so nothing here knows a lane count.
 // ---------------------------------------------------------------------------

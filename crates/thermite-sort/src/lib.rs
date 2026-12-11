@@ -1,18 +1,26 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 //! SIMD sorting algorithms built on [`thermite`]'s vector traits.
 //!
 //! The entry points are [`sort`] and [`sort_by`], a vectorized quicksort over
 //! a slice. Underneath, and usable on their own:
 //!
-//! - [`partition`] - in-place branchless partition around a pivot.
-//! - [`columns`] - columnar sorting networks, which sort *across* a group of
+//! - [`partition`]: in-place branchless partition around a pivot.
+//! - [`columns`]: columnar sorting networks, which sort _across_ a group of
 //!   vectors (lane `i` of each forms an independent column).
-//! - [`merge`] - the block sort that turns column-sorted vectors into one
+//! - [`merge`]: the block sort that turns column-sorted vectors into one
 //!   sorted run.
-//! - [`base`] - the recursion's base case, sorting a short slice entirely in
+//! - [`base`]: the recursion's base case, sorting a short slice entirely in
 //!   registers.
-//! - [`runs`] - SIMD scans for already-ordered input.
+//! - [`runs`]: SIMD scans for already-ordered input.
+//! - [`cached_key`]: sort arbitrary objects by a `u32` key computed once per
+//!   object (the K32V32 packing idiom), stable, via [`sort_by`] over the
+//!   packed words, or by a full `u64` key via the key-value sort.
+//! - [`kv`]: key-value sort over two parallel slices. Integer keys decide
+//!   the order, a payload of independent width (K64V32 / K64V64) moves with
+//!   them. [`kv_base`] is its in-register block sort.
 //!
-//! ```
+//! ```no_run
 //! use thermite_sort::sort;
 //! # #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
 //! # {
@@ -24,15 +32,22 @@
 //! # }
 //! ```
 //!
+//! (Doctests here are `no_run`: rustdoc compiles doctest bodies unoptimized,
+//! and at `opt-level = 0` the sort's aggressively-inlined kernel becomes one
+//! stack frame of roughly 1 MiB with no slot reuse, which overflows the
+//! Windows main thread's default 1 MiB reserve. The same caveat applies to
+//! any fully-unoptimized downstream build calling the sort from a small
+//! stack. At `opt-level = 1` the frame already brings the frame under 32 KiB.)
+//!
 //! # What lives here, and what stays in core
 //!
-//! Core `thermite` owns the *primitives*: `NumericRegister::sort_by` and
+//! Core `thermite` owns the _primitives_: `NumericRegister::sort_by` and
 //! `bitonic_clean_by` are trait methods, so a backend can override either with
 //! a bespoke instruction sequence, and the networks behind them sit with the
 //! other polyfills. The order markers ([`Ascending`], [`Descending`]) are in
 //! core too, because the register-trait signatures name them.
 //!
-//! Algorithms *over* those primitives live here - free functions generic over
+//! Algorithms _over_ those primitives live here, as free functions generic over
 //! `V: NumericVector`, with nothing per-backend to hang anywhere. The dividing
 //! line: if a backend could plausibly want to override it, it is a trait
 //! method and belongs in core.
@@ -40,7 +55,7 @@
 //! # Order genericity
 //!
 //! Everything here is generic over [`SortOrder`], so one body serves both
-//! directions at identical cost - see [`thermite::sort`] for why the direction
+//! directions at identical cost. See [`thermite::sort`] for why the direction
 //! is free rather than a post-hoc reverse. The unparameterized names
 //! ([`sort_columns_4`] and friends) are ascending shorthands for the `_by`
 //! forms.
@@ -48,16 +63,21 @@
 #![no_std]
 
 pub mod base;
+pub mod cached_key;
 pub mod columns;
+pub mod kv;
+pub mod kv_base;
 pub mod merge;
 pub mod partition;
 mod quicksort;
 pub mod runs;
+pub mod stats;
 
 pub use columns::{
     sort_columns_2, sort_columns_2_by, sort_columns_4, sort_columns_4_by, sort_columns_8, sort_columns_8_by,
     sort_columns_16, sort_columns_16_by,
 };
+pub use kv::{sort_kv, sort_kv_by};
 pub use thermite::sort::{Ascending, Descending, SortOrder};
 
 /// Sort a slice in `O` order, using vectors of type `V`.
@@ -66,13 +86,13 @@ pub use thermite::sort::{Ascending, Descending, SortOrder};
 /// finishes short ranges, and a depth budget falls back to heapsort so
 /// adversarial input stays `O(n log n)`. Already-ordered and reverse-ordered
 /// input is detected at entry and costs one scan. Unstable, and allocation-free
-/// - the scratch is a fixed stack buffer.
+/// (the scratch is a fixed stack buffer).
 ///
 /// # Choosing `V`
 ///
 /// Use the widest **native** vector for the target ISA: `i32x8` on AVX2,
 /// `i32x4` on SSE4.2, NEON and wasm. Do not reach for a wider `ArrayRegister`
-/// composite - the hot operations here are `compress` and the merge swizzles,
+/// composite. The hot operations here are `compress` and the merge swizzles,
 /// neither of which scales across sub-registers the way `min`/`max` does, so a
 /// two-chunk composite sorts slower than the native width it is built from.
 ///
@@ -84,8 +104,8 @@ pub use thermite::sort::{Ascending, Descending, SortOrder};
 ///
 /// # NaN
 ///
-/// NaN keys are swept to the **back of the slice** - for both sort orders,
-/// bit patterns preserved, in unspecified relative order - and the remaining
+/// NaN keys are swept to the **back of the slice** (for both sort orders, bit
+/// patterns preserved, in unspecified relative order), and the remaining
 /// keys are sorted in `O` order in front of them. The output is always a
 /// permutation of the input, on every code path.
 ///
@@ -129,10 +149,10 @@ where
 /// ISAs where the vector path is slower than `core`'s scalar sort, and
 /// [`sort_by`] defers to that instead. See its docs for the reasoning.
 #[inline(always)]
-const fn vector_sort_loses(isa: thermite::isa::InstructionSet) -> bool {
+pub(crate) const fn vector_sort_loses(isa: thermite::isa::InstructionSet) -> bool {
     use thermite::isa::InstructionSet;
     match isa {
-        InstructionSet::Scalar | InstructionSet::Unknown => true,
+        InstructionSet::Scalar | InstructionSet::Unknown { .. } => true,
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         InstructionSet::X86V1 => true,
         _ => false,
