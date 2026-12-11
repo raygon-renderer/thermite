@@ -4,5 +4,14 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+# Passthroughs so `backend_selection` can assert the AVX-512 width. Without one
+# of these the v4 registers are not compiled and V4 hardware runs x86-v3.
+# These chain exactly like thermite's, so `feature = "avx512-tier1"` is the single
+# "a tier is compiled" gate regardless of which tier was requested.
+avx512-tier1 = ["thermite/avx512-tier1"]
+avx512-tier2 = ["avx512-tier1", "thermite/avx512-tier2"]
+avx512-tier3 = ["avx512-tier2", "thermite/avx512-tier3"]
+
 [dependencies]
 thermite = { workspace = true }

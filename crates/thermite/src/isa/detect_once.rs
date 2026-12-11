@@ -31,8 +31,9 @@ pub struct DetectOnce<T: 'static> {
 
 // SAFETY: `value` is written exactly once, by whichever thread wins the CAS to
 // `BUSY`, and is only ever read after an `Acquire` load observes `READY`,
-// which synchronizes with that writer's `Release` store.
-unsafe impl<T: Send> Sync for DetectOnce<T> {}
+// which synchronizes with that writer's `Release` store. `get` hands out
+// `&T` to every thread, so `T` must be `Sync` too.
+unsafe impl<T: Send + Sync> Sync for DetectOnce<T> {}
 
 impl<T> DetectOnce<T> {
     /// An unpublished cell. `placeholder` is never observable: it only exists so

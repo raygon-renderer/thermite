@@ -4,7 +4,6 @@
 
 /// Enum of supported instruction sets
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
 #[non_exhaustive]
 pub enum InstructionSet {
     /// Scalar (no SIMD)
@@ -14,9 +13,28 @@ pub enum InstructionSet {
     #[cfg(feature = "std_simd")]
     StdSimd,
 
-    /// Unknown ISA, usually the result of register emulation,
-    /// such as with Glam vectors as registers.
-    Unknown,
+    /// An ISA Thermite has no backend for, usually the result of register
+    /// emulation.
+    ///
+    /// `#[thermite::dispatch]` runs these on the `Scalar` path: the generic body
+    /// with no target features enabled. The fields answer the property methods
+    /// ([`num_registers`](Self::num_registers), [`is_simd`](Self::is_simd), ...)
+    /// so value-level codegen heuristics can be steered. They do not change the
+    /// type-level [`NativeIsa`](crate::simd::NativeIsa) of the implementing type.
+    Unknown {
+        /// See [`num_registers`](Self::num_registers).
+        registers: usize,
+        /// See [`is_simd`](Self::is_simd).
+        simd: bool,
+        /// See [`unaligned_is_cheap`](Self::unaligned_is_cheap).
+        unaligned_cheap: bool,
+        /// See [`unroll_factor`](Self::unroll_factor).
+        unroll: usize,
+        /// See [`has_masked_operations`](Self::has_masked_operations).
+        masked: bool,
+        /// See [`has_instruction_level_parallelism`](Self::has_instruction_level_parallelism).
+        ilp: bool,
+    },
 
     /// x86/x86_64 SIMD instruction set level 1 (SSE2)
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -107,8 +125,8 @@ impl InstructionSet {
     /// Fallback for targets with no SIMD backend compiled in: an unlisted
     /// architecture, or wasm without its opt-in feature. Without this the method
     /// would not exist on those targets, so anything calling it
-    /// (including `dispatch_dyn!`) failed to compile rather than falling back to
-    /// scalar.
+    /// (including `dispatch_dyn!`) would fail to compile rather than falling back
+    /// to scalar.
     #[cfg(not(any(
         any(target_arch = "x86", target_arch = "x86_64"),
         target_arch = "aarch64",
@@ -119,6 +137,34 @@ impl InstructionSet {
         InstructionSet::Scalar
     }
 
+    /// Declaration index, matching the derived `Ord`. `as u8` is unavailable
+    /// because `Unknown` carries fields.
+    #[inline(always)]
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Scalar => 0,
+            #[cfg(feature = "std_simd")]
+            Self::StdSimd => 1,
+            Self::Unknown { .. } => 2,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::X86V1 => 3,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::X86V2 => 4,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::X86V3 => 5,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::X86V4 => 6,
+            #[cfg(target_arch = "aarch64")]
+            Self::NEON => 7,
+            #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+            Self::WASM32 => 8,
+            #[cfg(all(feature = "wasm", target_arch = "wasm64"))]
+            Self::WASM64 => 9,
+            #[cfg(all(feature = "spirv", target_arch = "spirv"))]
+            Self::SPIRV => 10,
+        }
+    }
+
     /// Order two sets by capability, returning the weaker.
     ///
     /// Ordering is the enum's declaration order, which ascends by capability
@@ -127,20 +173,21 @@ impl InstructionSet {
     /// coexist, since each is `cfg`-gated to its own target.
     #[inline(always)]
     pub const fn min(a: InstructionSet, b: InstructionSet) -> InstructionSet {
-        if (a as u8) < (b as u8) { a } else { b }
+        if a.rank() < b.rank() { a } else { b }
     }
 
     /// Order two sets by capability, returning the stronger. See [`min`](Self::min).
     #[inline(always)]
     pub const fn max(a: InstructionSet, b: InstructionSet) -> InstructionSet {
-        if (a as u8) > (b as u8) { a } else { b }
+        if a.rank() > b.rank() { a } else { b }
     }
 
-    /// Assert two sets are the same, returning it. Compares discriminants
-    /// because `PartialEq` is not callable in a `const fn`.
+    /// Assert two sets are the same variant, returning the first. Compares
+    /// variants only (not `Unknown`'s fields), because `PartialEq` is not
+    /// callable in a `const fn`.
     #[inline(always)]
     pub const fn assert_eq(a: InstructionSet, b: InstructionSet) -> InstructionSet {
-        assert!((a as u8) == (b as u8), "InstructionSet equality assertion failed");
+        assert!(a.rank() == b.rank(), "InstructionSet equality assertion failed");
 
         a
     }
@@ -150,24 +197,28 @@ impl InstructionSet {
     ///
     /// A property of the hardware, not of the instruction set: a superscalar CPU
     /// reorders scalar code just as happily as SIMD code, so this does not vary
-    /// by variant. SIMT targets (SPIR-V) hide latency with occupancy instead and
-    /// gain nothing from extra accumulators.
+    /// by variant, except for `Unknown`, which states its own. SIMT targets
+    /// (SPIR-V) hide latency with occupancy instead and gain nothing from extra
+    /// accumulators.
     #[inline(always)]
     pub const fn has_instruction_level_parallelism(self) -> bool {
-        cfg!(any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "arm",
-            target_arch = "aarch64"
-        ))
+        match self {
+            Self::Unknown { ilp, .. } => ilp,
+            _ => cfg!(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64"
+            )),
+        }
     }
 }
 
 /// Per-ISA properties, one row per variant.
 ///
 /// Written as a table because the alternative (a separate `match` per property)
-/// repeated the same three `#[cfg]` predicates on every arm, roughly
-/// `variants x properties` times, and scattered one ISA's characteristics across
+/// would repeat the same three `#[cfg]` predicates on every arm, roughly
+/// `variants x properties` times, and scatter one ISA's characteristics across
 /// the whole file. Here each variant carries its `cfg` once and all of its
 /// properties are visible together.
 ///
@@ -178,7 +229,6 @@ macro_rules! isa_properties {
         $(#[cfg $cfg:tt])?
         $variant:ident {
             registers: $registers:expr,
-            fma: $fma:expr,
             simd: $simd:expr,
             unaligned_cheap: $unaligned:expr,
             unroll: $unroll:expr,
@@ -193,34 +243,40 @@ macro_rules! isa_properties {
             /// [`NativeIsa::Registers`]: crate::simd::NativeIsa::Registers
             #[inline(always)]
             pub const fn num_registers(self) -> usize {
-                match self { $( $(#[cfg $cfg])? Self::$variant => $registers, )* }
+                match self {
+                    Self::Unknown { registers, .. } => registers,
+                    $( $(#[cfg $cfg])? Self::$variant => $registers, )*
+                }
             }
 
-            /// Whether the ISA has a true fused multiply-add (one rounding).
-            #[inline(always)]
-            pub const fn has_fma(self) -> bool {
-                match self { $( $(#[cfg $cfg])? Self::$variant => $fma, )* }
-            }
-
-            /// Whether the ISA is actually SIMD. False for `Scalar`, `Unknown`,
-            /// and SPIR-V (which is SIMT: one lane per invocation).
+            /// Whether the ISA is actually SIMD. False for `Scalar` and SPIR-V
+            /// (which is SIMT: one lane per invocation).
             #[inline(always)]
             pub const fn is_simd(self) -> bool {
-                match self { $( $(#[cfg $cfg])? Self::$variant => $simd, )* }
+                match self {
+                    Self::Unknown { simd, .. } => simd,
+                    $( $(#[cfg $cfg])? Self::$variant => $simd, )*
+                }
             }
 
             /// Whether unaligned loads/stores cost about the same as aligned
             /// ones, so an unaligned iterator need not be avoided.
             #[inline(always)]
             pub const fn unaligned_is_cheap(self) -> bool {
-                match self { $( $(#[cfg $cfg])? Self::$variant => $unaligned, )* }
+                match self {
+                    Self::Unknown { unaligned_cheap, .. } => unaligned_cheap,
+                    $( $(#[cfg $cfg])? Self::$variant => $unaligned, )*
+                }
             }
 
             /// Suggested unroll factor for bulk loops, scaled to the register
             /// file: more registers allow more accumulators in flight.
             #[inline(always)]
             pub const fn unroll_factor(self) -> usize {
-                match self { $( $(#[cfg $cfg])? Self::$variant => $unroll, )* }
+                match self {
+                    Self::Unknown { unroll, .. } => unroll,
+                    $( $(#[cfg $cfg])? Self::$variant => $unroll, )*
+                }
             }
 
             /// Whether the ISA has first-class masked operations (AVX-512
@@ -228,7 +284,10 @@ macro_rules! isa_properties {
             /// single instruction instead of a blend.
             #[inline(always)]
             pub const fn has_masked_operations(self) -> bool {
-                match self { $( $(#[cfg $cfg])? Self::$variant => $masked, )* }
+                match self {
+                    Self::Unknown { masked, .. } => masked,
+                    $( $(#[cfg $cfg])? Self::$variant => $masked, )*
+                }
             }
         }
     };
@@ -236,64 +295,60 @@ macro_rules! isa_properties {
 
 isa_properties! {
     Scalar {
-        registers: 1, fma: false, simd: false, unaligned_cheap: true, unroll: 4, masked: false,
+        registers: 1, simd: false, unaligned_cheap: true, unroll: 4, masked: false,
     }
 
     #[cfg(feature = "std_simd")]
     StdSimd {
-        registers: 1, fma: false, simd: true, unaligned_cheap: false, unroll: 1, masked: false,
-    }
-
-    Unknown {
-        registers: 1, fma: false, simd: false, unaligned_cheap: false, unroll: 1, masked: false,
+        registers: 1, simd: true, unaligned_cheap: false, unroll: 1, masked: false,
     }
 
     // 8 XMM registers on legacy SSE, 16 from SSE4.2/AVX2, 32 with AVX-512.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     X86V1 {
-        registers: 8, fma: false, simd: true, unaligned_cheap: false, unroll: 4, masked: false,
+        registers: 8, simd: true, unaligned_cheap: false, unroll: 4, masked: false,
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     X86V2 {
-        registers: 16, fma: false, simd: true, unaligned_cheap: false, unroll: 4, masked: false,
+        registers: 16, simd: true, unaligned_cheap: false, unroll: 4, masked: false,
     }
 
     // Unaligned access stops being penalised around AVX2.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     X86V3 {
-        registers: 16, fma: true, simd: true, unaligned_cheap: true, unroll: 4, masked: false,
+        registers: 16, simd: true, unaligned_cheap: true, unroll: 4, masked: false,
     }
 
     // Twice the registers, so twice the unroll, and the only ISA here with real
     // masked operations.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     X86V4 {
-        registers: 32, fma: true, simd: true, unaligned_cheap: true, unroll: 8, masked: true,
+        registers: 32, simd: true, unaligned_cheap: true, unroll: 8, masked: true,
     }
 
     #[cfg(target_arch = "aarch64")]
     NEON {
-        registers: 32, fma: true, simd: true, unaligned_cheap: true, unroll: 4, masked: false,
+        registers: 32, simd: true, unaligned_cheap: true, unroll: 4, masked: false,
     }
 
     // TODO: verify the wasm register count and unaligned cost. The engine's JIT
     // decides both, so these are conservative guesses.
     #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
     WASM32 {
-        registers: 16, fma: false, simd: true, unaligned_cheap: false, unroll: 2, masked: false,
+        registers: 16, simd: true, unaligned_cheap: false, unroll: 2, masked: false,
     }
 
     #[cfg(all(feature = "wasm", target_arch = "wasm64"))]
     WASM64 {
-        registers: 16, fma: false, simd: true, unaligned_cheap: false, unroll: 2, masked: false,
+        registers: 16, simd: true, unaligned_cheap: false, unroll: 2, masked: false,
     }
 
     // SIMT: one lane per invocation, FMA via `OpFma`, no alignment penalty, and
     // extra unrolling only raises register pressure and hurts occupancy.
     #[cfg(all(feature = "spirv", target_arch = "spirv"))]
     SPIRV {
-        registers: 1, fma: true, simd: false, unaligned_cheap: true, unroll: 1, masked: false,
+        registers: 1, simd: false, unaligned_cheap: true, unroll: 1, masked: false,
     }
 }
 
@@ -301,11 +356,20 @@ isa_properties! {
 mod tests {
     use super::InstructionSet;
 
+    const UNKNOWN: InstructionSet = InstructionSet::Unknown {
+        registers: 1,
+        simd: false,
+        unaligned_cheap: false,
+        unroll: 1,
+        masked: false,
+        ilp: false,
+    };
+
     /// Every variant compiled on this target.
     fn all() -> &'static [InstructionSet] {
         &[
             InstructionSet::Scalar,
-            InstructionSet::Unknown,
+            UNKNOWN,
             #[cfg(feature = "std_simd")]
             InstructionSet::StdSimd,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -340,13 +404,32 @@ mod tests {
         }
 
         assert!(!InstructionSet::Scalar.is_simd());
-        assert!(!InstructionSet::Unknown.is_simd());
-        assert!(!InstructionSet::Scalar.has_fma());
+    }
+
+    /// `Unknown` answers every property from its own fields.
+    #[test]
+    fn unknown_reads_its_fields() {
+        let isa = InstructionSet::Unknown {
+            registers: 7,
+            simd: true,
+            unaligned_cheap: true,
+            unroll: 3,
+            masked: true,
+            ilp: !InstructionSet::Scalar.has_instruction_level_parallelism(),
+        };
+
+        assert_eq!(isa.num_registers(), 7);
+        assert!(isa.is_simd() && isa.unaligned_is_cheap() && isa.has_masked_operations());
+        assert_eq!(isa.unroll_factor(), 3);
+        assert_eq!(
+            isa.has_instruction_level_parallelism(),
+            !InstructionSet::Scalar.has_instruction_level_parallelism()
+        );
     }
 
     /// Pins the x86 rows of the table. These feed real codegen decisions
-    /// (`unroll_factor` in the transform loops, `has_fma` in the math kernels),
-    /// so changing one should be deliberate.
+    /// (`unroll_factor` in the transform loops), so changing one should be
+    /// deliberate.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn x86_rows() {
@@ -354,9 +437,6 @@ mod tests {
 
         assert_eq!((X86V1.num_registers(), X86V2.num_registers()), (8, 16));
         assert_eq!((X86V3.num_registers(), X86V4.num_registers()), (16, 32));
-
-        // FMA arrives with AVX2 (v3).
-        assert!(!X86V1.has_fma() && !X86V2.has_fma() && X86V3.has_fma() && X86V4.has_fma());
 
         // Unaligned access stops being penalised at v3.
         assert!(!X86V1.unaligned_is_cheap() && !X86V2.unaligned_is_cheap());
@@ -380,16 +460,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "InstructionSet equality assertion failed")]
     fn assert_eq_rejects_mismatch() {
-        InstructionSet::assert_eq(InstructionSet::Scalar, InstructionSet::Unknown);
+        InstructionSet::assert_eq(InstructionSet::Scalar, UNKNOWN);
     }
 
-    /// ILP is a property of the host, not of the ISA variant. Previously this
-    /// was a `match` whose first arm was a `_` wildcard, making every later arm
-    /// dead code.
+    /// ILP is a property of the host, not of the ISA variant (`Unknown` aside,
+    /// which states its own).
     #[test]
     fn ilp_does_not_vary_by_variant() {
         let expected = InstructionSet::Scalar.has_instruction_level_parallelism();
-        for &isa in all() {
+        for &isa in all()
+            .iter()
+            .filter(|isa| !matches!(isa, InstructionSet::Unknown { .. }))
+        {
             assert_eq!(isa.has_instruction_level_parallelism(), expected, "{isa:?}");
         }
         assert_eq!(

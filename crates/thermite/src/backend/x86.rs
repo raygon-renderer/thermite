@@ -284,10 +284,10 @@ pub mod avx2 {
     }
 
     // 128-bit carry-less multiply (PCLMULQDQ). Strictly a separate CPU feature from AVX2,
-    // but present on every AVX2 CPU (it shipped with Westmere, 2010). The `avx2-pclmul`
+    // but present on every AVX2 CPU (it shipped with Westmere, 2010). The `x86v3_full`
     // feature adds `pclmulqdq` to the dispatched `#[target_feature]` set so this is callable;
     // it powers the CLMUL-based 2D Morton fast path.
-    #[cfg(feature = "avx2-pclmul")]
+    #[cfg(feature = "x86v3_full")]
     import_intrinsics! { _mm_clmulepi64_si128 }
 }
 
@@ -310,22 +310,22 @@ pub mod avx512f {
 
         /// Every real AVX-512 CPU (Skylake-SP and later)
         ///
-        /// F + CD + BW + DQ + **VL**, the ladder's floor. Skylake-SP
-        /// introduced them together and no CPU has BW/DQ without VL, so they
-        /// form one rung. The F+CD-only shape (Knights Landing) is deliberately
-        /// below the floor: extinct hardware, 512-bit-or-nothing.
+        /// F + CD + BW + DQ + **VL**, the lowest tier. Skylake-SP introduced all
+        /// five together and no CPU has BW/DQ without VL, so they form one tier.
+        /// The F+CD-only shape (Knights Landing) is deliberately excluded. That
+        /// hardware is extinct and supports only 512-bit operations.
         ///
-        /// VL contributes no module of its own: it is not new operations but the
-        /// EVEX encodings (masking, zero-masking, embedded broadcast, registers
-        /// 16-31) applied to XMM/YMM instead of ZMM only. In practice that means
-        /// the 128/256-bit masked intrinsics, which `core::arch` gates on
-        /// `avx512vl,avx512f` -- so a backend built on this tier MUST put
-        /// `avx512vl` in its `#[target_feature]` set, and importing those
-        /// intrinsics here without it will not compile.
+        /// VL has no module of its own because it adds no new operations. It
+        /// applies the EVEX encodings (masking, zero-masking, embedded broadcast,
+        /// registers 16-31) to XMM/YMM as well as ZMM. In practice that means the
+        /// 128/256-bit masked intrinsics, which `core::arch` gates on
+        /// `avx512vl,avx512f`. A backend built on this tier must therefore put
+        /// `avx512vl` in its `#[target_feature]` set. Importing those intrinsics
+        /// here without it will not compile.
         ///
-        /// This is the rung that matters most for this crate: it is what turns
-        /// the `_c`/`_m`/`_z` variants into single masked instructions at the
-        /// register widths thermite already uses.
+        /// This tier matters most for this crate because it lowers the
+        /// `_c`/`_m`/`_z` variants to single masked instructions at the register
+        /// widths thermite already uses.
         pub mod tier1 {
             pub use super::*;
             pub use super::avx512cd::*;

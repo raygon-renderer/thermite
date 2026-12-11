@@ -10,34 +10,27 @@ pub fn detect() -> InstructionSet {
     // the OS must save YMM/ZMM state, not just the CPU implement it.
     let features = crate::isa::x86::features();
 
-    let mut best = InstructionSet::Scalar;
+    // Each rung is chosen only if the CPU supports every feature its
+    // `#[dispatch]` trampolines are compiled with. `target_features!` reads that
+    // list from the same table the trampolines use, so the two cannot drift. A
+    // hypervisor masking one feature (F16C, BMI2, ...) drops to the next rung
+    // instead of executing encodings the CPU lacks.
+    //
+    // X86V4 is also gated on AVX512F. Without an `avx512-tier*` feature there
+    // is no v4 backend and the dispatch table runs x86-v3 code for the X86V4
+    // rung, so its list is the v3 one, but `InstructionSet` consumers still see
+    // the wider-register, masked-ops rung.
+    use thermite_macros::target_features;
 
-    // Which hardware earns the X86V4 rung depends on what the build did
-    // with it. With an `avx512-tier*` feature, the v4 backend's
-    // `#[target_feature]` trampolines assume the compiled tier's whole
-    // set, so hardware below `COMPILED_TIER` must not select it (it would
-    // execute encodings the CPU lacks) and falls through to the v3 arm.
-    // Without a tier feature there is no v4 backend. The dispatch table
-    // maps `X86V4` onto x86-v3, so reporting it on bare AVX512F is both
-    // safe and informative (`InstructionSet` consumers still see the
-    // wider-register, masked-ops rung).
-    #[cfg(feature = "avx512-tier1")]
-    let v4 = features.avx512_tier() >= Some(crate::backend::x86_v4::COMPILED_TIER);
-    #[cfg(not(feature = "avx512-tier1"))]
-    let v4 = features.avx512f;
-
-    if v4 {
-        best = InstructionSet::X86V4;
-    } else if features.avx2 && features.fma && features.popcnt {
-        // POPCNT predates AVX2 by five years (Nehalem, 2008) and is present on
-        // every AVX2 CPU. Checking it here lets dispatched code assume it, the
-        // same way the V2 level already does.
-        best = InstructionSet::X86V3;
-    } else if features.sse42 && features.popcnt {
-        best = InstructionSet::X86V2;
-    } else if features.sse2 {
-        best = InstructionSet::X86V1;
+    if features.avx512f && features.supports(target_features!(X86V4)) {
+        InstructionSet::X86V4
+    } else if features.supports(target_features!(X86V3)) {
+        InstructionSet::X86V3
+    } else if features.supports(target_features!(X86V2)) {
+        InstructionSet::X86V2
+    } else if features.supports(target_features!(X86V1)) {
+        InstructionSet::X86V1
+    } else {
+        InstructionSet::Scalar
     }
-
-    best
 }

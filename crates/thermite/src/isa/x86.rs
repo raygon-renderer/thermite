@@ -10,14 +10,14 @@
 //! | `7`:0 | AVX2, the `avx512*` alphabet, GFNI/VAES/VPCLMULQDQ |
 //! | `7`:1 `EAX[5]` | AVX512-BF16 |
 //! | `7`:1 `EDX[19]` | AVX10 enumerated (leaf `0x24` is valid) |
-//! | `0x24` `EBX[7:0]` | AVX10 converged version ([`features`]) |
+//! | `0x24` `EBX[7:0]` | AVX10 converged version (`features()`) |
 //!
 //! Plus `xgetbv` for `XCR0`: every AVX-class flag means **usable**, folding in
 //! whether the OS saves the YMM/ZMM/opmask state.
 //!
 //! `cpuid` is serializing (100-250 cycles bare metal, a VM exit under a
 //! hypervisor), which is why every caller caches the result behind a
-//! [`DetectOnce`](crate::isa::DetectOnce).
+//! [`isa::DetectOnce`](crate::isa::DetectOnce).
 
 /// How much of AVX-512 the CPU implements, in the rungs this crate's
 /// `avx512-tier1..3` crate features and `backend::x86::avx512f::tiers` intrinsic
@@ -166,6 +166,9 @@ pub fn family_model() -> (u32, u32) {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Features {
     pub sse2: bool,
+    pub sse3: bool,
+    pub ssse3: bool,
+    pub sse41: bool,
     pub sse42: bool,
     pub popcnt: bool,
     pub pclmulqdq: bool,
@@ -173,6 +176,17 @@ pub struct Features {
     pub avx2: bool,
     pub fma: bool,
     pub f16c: bool,
+    /// General-purpose-register bit manipulation (`andn`, `blsr`, `tzcnt`, ...), so
+    /// it needs no OS state. Part of x86-64-v3.
+    pub bmi1: bool,
+    /// General-purpose-register bit manipulation (`pdep`/`pext`, `shlx`, `bzhi`,
+    /// ...), so it needs no OS state. Part of x86-64-v3; the x86-v4 opmask
+    /// interleave uses `pdep`.
+    pub bmi2: bool,
+    /// `lzcnt` (AMD's ABM bit, extended leaf `0x80000001`). Part of x86-64-v3.
+    pub lzcnt: bool,
+    /// Byte-swapping load / store. Part of x86-64-v3.
+    pub movbe: bool,
 
     // AVX-512. `avx512f` gates every `avx512*` flag below: they are all `false`
     // unless the foundation itself is usable, so one sub-feature can be tested
@@ -218,9 +232,58 @@ pub struct Features {
 }
 
 impl Features {
+    /// Whether every feature in a comma-separated `#[target_feature]` list is
+    /// usable, e.g. `thermite_macros::target_features!(X86V3)`. A name this
+    /// struct does not track counts as unsupported, so an unrecognized list
+    /// fails safe (a lower rung) rather than open.
+    pub fn supports(&self, target_features: &str) -> bool {
+        target_features
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .all(|name| self.has(name) == Some(true))
+    }
+
+    /// One `#[target_feature]` name, or `None` if this struct does not track it.
+    fn has(&self, name: &str) -> Option<bool> {
+        Some(match name {
+            "sse2" => self.sse2,
+            "sse3" => self.sse3,
+            "ssse3" => self.ssse3,
+            "sse4.1" => self.sse41,
+            "sse4.2" => self.sse42,
+            "popcnt" => self.popcnt,
+            "pclmulqdq" => self.pclmulqdq,
+            "avx" => self.avx,
+            "avx2" => self.avx2,
+            "fma" => self.fma,
+            "f16c" => self.f16c,
+            "bmi1" => self.bmi1,
+            "bmi2" => self.bmi2,
+            "lzcnt" => self.lzcnt,
+            "movbe" => self.movbe,
+            "avx512f" => self.avx512f,
+            "avx512cd" => self.avx512cd,
+            "avx512bw" => self.avx512bw,
+            "avx512dq" => self.avx512dq,
+            "avx512vl" => self.avx512vl,
+            "avx512vbmi" => self.avx512vbmi,
+            "avx512vbmi2" => self.avx512vbmi2,
+            "avx512vnni" => self.avx512vnni,
+            "avx512bitalg" => self.avx512bitalg,
+            "avx512vpopcntdq" => self.avx512vpopcntdq,
+            "avx512ifma" => self.avx512ifma,
+            "avx512bf16" => self.avx512bf16,
+            "avx512fp16" => self.avx512fp16,
+            "gfni" => self.gfni,
+            "vaes" => self.vaes,
+            "vpclmulqdq" => self.vpclmulqdq,
+            _ => return None,
+        })
+    }
+
     /// The highest AVX-512 tier this CPU satisfies, matching the `avx512-tier1..3`
     /// crate features and the `arch::tiers::tierN` intrinsic modules in
-    /// `backend/x86.rs` **exactly** -- the tier ladder is defined there, and this
+    /// `backend/x86.rs` **exactly**. The tier ladder is defined there, and this
     /// only reports which rung the hardware reaches.
     ///
     /// F+CD-only hardware (Knights Landing) reports `None`, below the ladder's
@@ -271,7 +334,7 @@ impl Features {
 pub fn features() -> Features {
     let mut f = Features::default();
 
-    let (max_basic, _) = max_leaves();
+    let (max_basic, max_ext) = max_leaves();
     if max_basic < 1 {
         return f;
     }
@@ -279,9 +342,16 @@ pub fn features() -> Features {
     let leaf1 = cpuid(1, 0);
 
     f.sse2 = bit(leaf1.edx, 26);
+    f.sse3 = bit(leaf1.ecx, 0);
+    f.ssse3 = bit(leaf1.ecx, 9);
+    f.sse41 = bit(leaf1.ecx, 19);
     f.sse42 = bit(leaf1.ecx, 20);
     f.popcnt = bit(leaf1.ecx, 23);
     f.pclmulqdq = bit(leaf1.ecx, 1);
+    f.movbe = bit(leaf1.ecx, 22);
+    if max_ext >= 0x8000_0001 {
+        f.lzcnt = bit(cpuid(0x8000_0001, 0).ecx, 5);
+    }
 
     // XMM | YMM_Hi128, and the three AVX-512 state components.
     const XCR0_AVX: u64 = 0b110;
@@ -308,6 +378,8 @@ pub fn features() -> Features {
         let leaf7_1 = (leaf7.eax >= 1).then(|| cpuid(7, 1));
 
         f.avx2 = f.avx && bit(leaf7.ebx, 5);
+        f.bmi1 = bit(leaf7.ebx, 3);
+        f.bmi2 = bit(leaf7.ebx, 8);
 
         f.avx512f = f.avx && os_saves_zmm && bit(leaf7.ebx, 16);
 
@@ -342,10 +414,9 @@ pub fn features() -> Features {
         // (Zen 3): VAES + VPCLMULQDQ present, GFNI absent, no AVX-512 at all.
         //
         // Their dependencies differ, so they are gated individually:
-        //   * VAES / VPCLMULQDQ  -- need AVX for the VEX encodings.
-        //   * GFNI               -- needs nothing. The legacy SSE form runs
-        //                           without AVX; only the wider forms scale with
-        //                           AVX / AVX-512.
+        //   * VAES / VPCLMULQDQ: need AVX for the VEX encodings.
+        //   * GFNI: needs nothing. The legacy SSE form runs without AVX, and only
+        //     the wider forms scale with AVX / AVX-512.
         f.gfni = bit(leaf7.ecx, 8);
         f.vaes = f.avx && bit(leaf7.ecx, 9);
         f.vpclmulqdq = f.avx && bit(leaf7.ecx, 10);
@@ -430,15 +501,20 @@ mod tests {
         use crate::isa::InstructionSet;
         let isa = InstructionSet::get();
         match isa {
-            InstructionSet::X86V3 => assert!(f.avx2 && f.fma && f.popcnt),
-            InstructionSet::X86V2 => assert!(f.sse42 && f.popcnt),
+            InstructionSet::X86V3 => {
+                assert!(f.avx2 && f.fma && f.popcnt);
+                if cfg!(feature = "x86v3_full") {
+                    assert!(f.f16c && f.bmi1 && f.bmi2 && f.lzcnt && f.movbe && f.pclmulqdq);
+                }
+            }
+            InstructionSet::X86V2 => assert!(f.sse3 && f.ssse3 && f.sse41 && f.sse42 && f.popcnt),
             InstructionSet::X86V1 => assert!(f.sse2),
             _ => {}
         }
     }
 
-    /// The oracle for the hand-rolled detection that replaced `core_detect`:
-    /// `std`'s `std_detect` is the reference implementation, and it applies the
+    /// The oracle for the hand-rolled detection: `std`'s `std_detect` is the
+    /// reference implementation, and it applies the
     /// same `XCR0` rules. Any disagreement means dispatch could pick a backend
     /// the OS or CPU cannot actually run, so this is checked bit for bit.
     #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
@@ -447,7 +523,13 @@ mod tests {
         let f = features();
 
         assert_eq!(f.sse2, std::is_x86_feature_detected!("sse2"), "sse2");
+        assert_eq!(f.sse3, std::is_x86_feature_detected!("sse3"), "sse3");
+        assert_eq!(f.ssse3, std::is_x86_feature_detected!("ssse3"), "ssse3");
+        assert_eq!(f.sse41, std::is_x86_feature_detected!("sse4.1"), "sse4.1");
         assert_eq!(f.sse42, std::is_x86_feature_detected!("sse4.2"), "sse4.2");
+        assert_eq!(f.bmi1, std::is_x86_feature_detected!("bmi1"), "bmi1");
+        assert_eq!(f.lzcnt, std::is_x86_feature_detected!("lzcnt"), "lzcnt");
+        assert_eq!(f.movbe, std::is_x86_feature_detected!("movbe"), "movbe");
         assert_eq!(f.popcnt, std::is_x86_feature_detected!("popcnt"), "popcnt");
         assert_eq!(f.pclmulqdq, std::is_x86_feature_detected!("pclmulqdq"), "pclmulqdq");
         assert_eq!(f.avx, std::is_x86_feature_detected!("avx"), "avx");
@@ -486,6 +568,91 @@ mod tests {
         assert_eq!(f.gfni, std::is_x86_feature_detected!("gfni"), "gfni");
         assert_eq!(f.vaes, std::is_x86_feature_detected!("vaes"), "vaes");
         assert_eq!(f.vpclmulqdq, std::is_x86_feature_detected!("vpclmulqdq"), "vpclmulqdq");
+        assert_eq!(f.bmi2, std::is_x86_feature_detected!("bmi2"), "bmi2");
+    }
+
+    /// Every name in every dispatch rung's `#[target_feature]` list must be one
+    /// `Features` tracks: an unknown name makes `supports` false, which would
+    /// silently demote that rung on every CPU.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn dispatch_feature_lists_are_all_tracked() {
+        let lists = [
+            ("X86V1", thermite_macros::target_features!(X86V1)),
+            ("X86V2", thermite_macros::target_features!(X86V2)),
+            ("X86V3", thermite_macros::target_features!(X86V3)),
+            ("X86V4", thermite_macros::target_features!(X86V4)),
+        ];
+        let all = Features {
+            sse2: true,
+            sse3: true,
+            ssse3: true,
+            sse41: true,
+            sse42: true,
+            popcnt: true,
+            pclmulqdq: true,
+            avx: true,
+            avx2: true,
+            fma: true,
+            f16c: true,
+            bmi1: true,
+            bmi2: true,
+            lzcnt: true,
+            movbe: true,
+            avx512f: true,
+            avx512cd: true,
+            avx512bw: true,
+            avx512dq: true,
+            avx512vl: true,
+            avx512vbmi: true,
+            avx512vbmi2: true,
+            avx512vnni: true,
+            avx512bitalg: true,
+            avx512vpopcntdq: true,
+            avx512ifma: true,
+            avx512bf16: true,
+            avx512fp16: true,
+            gfni: true,
+            vaes: true,
+            vpclmulqdq: true,
+            avx10_version: 0,
+        };
+        for (isa, list) in lists {
+            for name in list.split(',').filter(|n| !n.is_empty()) {
+                assert_eq!(all.has(name), Some(true), "{isa}: `{name}` is not tracked by Features");
+            }
+            assert!(all.supports(list), "{isa}");
+            assert!(
+                !Features::default().supports(list) || list.is_empty(),
+                "{isa} supported by nothing"
+            );
+        }
+        // Missing any single feature of a rung drops it.
+        for (isa, list) in [
+            ("X86V2", thermite_macros::target_features!(X86V2)),
+            ("X86V3", thermite_macros::target_features!(X86V3)),
+        ] {
+            for name in list.split(',') {
+                let mut f = all;
+                match name {
+                    "sse3" => f.sse3 = false,
+                    "ssse3" => f.ssse3 = false,
+                    "sse4.1" => f.sse41 = false,
+                    "sse4.2" => f.sse42 = false,
+                    "avx2" => f.avx2 = false,
+                    "fma" => f.fma = false,
+                    "popcnt" => f.popcnt = false,
+                    "f16c" => f.f16c = false,
+                    "bmi1" => f.bmi1 = false,
+                    "bmi2" => f.bmi2 = false,
+                    "lzcnt" => f.lzcnt = false,
+                    "movbe" => f.movbe = false,
+                    "pclmulqdq" => f.pclmulqdq = false,
+                    other => panic!("update this test for `{other}`"),
+                }
+                assert!(!f.supports(list), "{isa} without `{name}`");
+            }
+        }
     }
 
     /// The tier ladder must match `backend::x86::avx512f::tiers` exactly, and be
@@ -497,8 +664,8 @@ mod tests {
 
         // No tier and no `avx512*` sub-feature without the foundation.
         // Deliberately NOT asserted for gfni/vaes/vpclmulqdq: those are separate
-        // features that exist on AVX2-only parts (Zen 3+), and asserting
-        // otherwise is the bug this test caught in the first place.
+        // features that exist on AVX2-only parts (Zen 3+), and gating them on
+        // `avx512f` is the bug this test guards against.
         if !f.avx512f {
             assert_eq!(f.avx512_tier(), None, "a tier without AVX512F");
             assert!(!f.avx512cd && !f.avx512bw && !f.avx512dq && !f.avx512vl);

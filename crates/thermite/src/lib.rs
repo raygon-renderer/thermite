@@ -25,6 +25,10 @@
 // #![cfg_attr(feature = "nightly", allow(incomplete_features))]
 // Enable wasm64 simd on nightly
 #![cfg_attr(all(feature = "nightly", target_arch = "wasm64"), feature(simd_wasm64))]
+#![cfg_attr(
+    all(feature = "nightly", target_arch = "aarch64", target_feature = "i8mm"),
+    feature(stdarch_neon_i8mm)
+)]
 // Scalar WASM float intrinsics (f32_sqrt, f32_floor, etc.) are still unstable
 #![cfg_attr(
     all(
@@ -51,25 +55,6 @@ fn spirv_readiness_check() {
          from git and build with RUSTFLAGS='--cfg thermite_unstable_spirv'."
     );
 }
-
-/// Pre-`main` initializer for the wasm backend's relaxed-FMA detection: the
-/// linker collects `.init_array` entries into `__wasm_call_ctors`, which
-/// wasi-libc's `_start`/`_initialize` runs before user code. Running the
-/// canaries here (instead of lazily on first use) keeps the flag read path
-/// call-free, so the load is loop-invariant and hoistable out of hot loops.
-///
-/// Embedders that never invoke `__wasm_call_ctors` leave the flags
-/// zeroed: `mul_add` then takes the (bit-identical, slower) emulation on
-/// every call.
-#[cfg(all(feature = "wasm", any(target_arch = "wasm32", target_arch = "wasm64")))]
-#[used]
-#[unsafe(link_section = ".init_array")]
-static INIT_WASM_RELAXED_FMA: extern "C" fn() = {
-    extern "C" fn init() {
-        crate::backend::wasm::polyfills::math::detect_relaxed_fma();
-    }
-    init
-};
 
 /// Inventory of the crate features Thermite was built with, so that downstream
 /// crates and algorithms can vary behavior based on them.
@@ -104,32 +89,27 @@ pub mod features {
     /// cancellation (double-double arithmetic, error-free transformations) can reject
     /// the combination with a `const` assertion.
     ///
-    /// [`STRICT_IEEE754`] overrides this: asking for the spec exactly always wins over
-    /// asking the optimizer to rearrange, so the two together yield strict arithmetic
-    /// rather than a build error.
+    /// [`STRICT_IEEE754`] overrides this. With both features enabled, arithmetic is
+    /// strict IEEE-754 and the build does not fail.
     pub const ALGEBRAIC_SCALAR: bool = cfg!(feature = "algebraic-scalar") && !STRICT_IEEE754;
 
     /// Whether the `disable_dispatch` feature is enabled, replacing every static
     /// ISA dispatch with a plain `#[inline(always)]` signature.
     ///
-    /// Only correct for builds that pin the target ISA at compile time. If a
-    /// dispatched function then fails to inline, it loses its target features and
-    /// gets dramatically slower, which is the whole problem dispatch exists to solve.
+    /// Only correct for builds that pin the target ISA at compile time. Otherwise a
+    /// dispatched function that fails to inline loses its target features and gets
+    /// dramatically slower, which is the problem dispatch exists to prevent.
     pub const DISABLE_DISPATCH: bool = cfg!(feature = "disable_dispatch");
 
     /// Whether the `outline_all_math` feature is enabled, emitting every math forwarder as
     /// `#[inline(never)]` so each function has its own symbol. Diagnostic only.
     pub const OUTLINE_ALL_MATH: bool = cfg!(feature = "outline_all_math");
 
-    /// Whether the `avx2-f16c` feature is enabled, assuming `f16c` is present
-    /// whenever AVX2 is (true of every AVX2 CPU) so half-precision conversion needs
-    /// no separate runtime check. No effect off x86.
-    pub const AVX2_F16C: bool = cfg!(feature = "avx2-f16c");
-
-    /// Whether the `avx2-pclmul` feature is enabled, assuming `pclmulqdq` is present
-    /// whenever AVX2 is, which enables the CLMUL 2D-Morton fast path on `u64` lanes.
-    /// No effect off x86.
-    pub const AVX2_PCLMUL: bool = cfg!(feature = "avx2-pclmul");
+    /// Whether the `x86v3_full` feature is enabled: the x86-v3 backend targets the full
+    /// x86-64-v3 level (AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE) plus PCLMULQDQ, which
+    /// enables F16C half-precision conversion and the CLMUL 2D-Morton fast path on `u64`
+    /// lanes. Otherwise base AVX2 + FMA. No effect off x86.
+    pub const X86V3_FULL: bool = cfg!(feature = "x86v3_full");
 }
 
 #[cfg(feature = "bitvec")]
@@ -138,7 +118,7 @@ pub extern crate const_default;
 pub extern crate generic_array;
 pub extern crate tribool;
 
-pub use thermite_macros::{HasIsa, dispatch, dispatch_dyn};
+pub use thermite_macros::{ComponentVector, ErrorNorm, HasIsa, Promote, Unwrap, dispatch, dispatch_dyn};
 
 // Re-exported for the sibling crates that declare math-trait families of
 // their own (thermite-special).
@@ -219,6 +199,7 @@ pub mod prelude {
     pub use crate::{
         divider::{BranchfreeDivider, Divider},
         element::{Element, FloatElement},
+        into_vector::IntoVector,
         mask::{CastMask, GenericMask},
         math::{
             CoreMath as _, CoreMathWithPolicy as _, FloatMath as _, FloatMathWithPolicy as _, RealMath as _,
@@ -244,11 +225,14 @@ pub mod prelude {
             SubAssignMasked as _, SubMasked as _,
         },
         vector::{
-            BitCastVector, BitshiftVector, BitwiseVector, CastVector, ConcatVector, ExtendVector, FloatVector,
-            FloatVectorWithBits, GenericVector, GenericVector2 as _, GenericVector3 as _, GenericVector4 as _,
-            IndexableVector, IntegerVector, Interleave, LinAlg3Vector, LinAlg4Vector, NumericVector, PackedFloatVector,
-            PartialOrdVector, SignedIntegerVector, SignedVector, SplatConst, StreamGroup, Swizzle3 as _, Swizzle4 as _,
-            SwizzleVector, UnsignedIntegerVector, VectorIndices, VectorWithRegister as _,
+            BitCastVector, BitshiftBlockVector, BitshiftVector, BitwiseBlockVector, BitwiseVector, BlockVector,
+            CastVector, ComponentVector, ConcatVector, ExtendVector, FloatBlockVector, FloatBlockVectorWithBits,
+            FloatVector, FloatVectorWithBits, GenericVector, GenericVector2 as _, GenericVector3 as _,
+            GenericVector4 as _, IndexableVector, IntegerBlockVector, IntegerVector, Interleave, LinAlg3Vector,
+            LinAlg4Vector, NumericBlockVector, NumericVector, PackedFloatVector, PartialOrdVector, SignedBlockVector,
+            SignedIntegerBlockVector, SignedIntegerVector, SignedVector, SplatConst, StreamGroup, Swizzle3 as _,
+            Swizzle4 as _, SwizzleVector, UnsignedIntegerBlockVector, UnsignedIntegerVector, VectorIndices,
+            VectorWithRegister as _,
         },
     };
 }
@@ -265,11 +249,15 @@ pub mod backend;
 pub mod compat;
 pub mod divider;
 pub mod element;
+pub mod into_vector;
+pub mod map;
 pub mod mask;
 pub mod math;
 pub mod register;
+pub mod rem;
 pub mod slice;
 pub mod sort;
+pub mod widening;
 
 #[doc(hidden)]
 pub mod swizzle;

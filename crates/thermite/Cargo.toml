@@ -19,11 +19,11 @@ include = ["/src", "/README.md", "/GUIDE.md", "/katex-header.html", "/LICENSE-AP
 workspace = true
 
 [package.metadata.docs.rs]
-features = ["document_registers", "std", "avx2-f16c"]
+features = ["document_registers", "std", "x86v3_full"]
 rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
 
 [features]
-default = ["document_registers", "bitvec", "avx2-f16c", "avx2-pclmul"]
+default = ["document_registers", "bitvec", "x86v3_full"]
 bitvec = ["dep:bitvec", "generic-array/bitvec"]
 
 document_registers = [] # Whether to document individual register abstractions
@@ -91,9 +91,10 @@ strict_ieee754 = ["preserve_denormals"]
 # These ops carry all fast-math flags EXCEPT `nnan`/`ninf`, so NaN and infinity
 # still behave; the optimizer may reassociate, contract into FMA, turn division
 # into a reciprocal multiply, and ignore the sign of zero. What it costs is exact
-# cancellation: `thermite-compensated` is incompatible outright (reassociation
-# zeroes the error terms of `two_sum`/`two_prod`) and rejects this at compile
-# time, and hand-written extended-precision splits elsewhere lose their guarantee.
+# cancellation: hand-written extended-precision splits lose their guarantee, since
+# reassociation zeroes the error terms of a naive `two_sum`/`two_prod`. The scalar
+# backend overrides its own error-free transformations strict, so
+# `thermite-compensated` stays exact under this feature.
 #
 # `strict_ieee754` overrides this feature rather than conflicting with it: the two
 # ask for opposite things, and a feature-unified build can pick up both from
@@ -136,20 +137,13 @@ partial-ord = []         # Implements PartialOrd for Vector, only if all lanes a
 # AArch64, so the backend is gated on `target_arch = "aarch64"` and is always
 # compiled there -- nothing to opt into.
 
-# Assume the `f16c` CPU feature is available whenever AVX2 is (the x86-v3 backend).
-# F16C shipped one generation before AVX2 (Ivy Bridge vs. Haswell), so any AVX2-capable
-# CPU also has F16C. This adds `f16c` to the `#[target_feature(enable = ...)]` set the
-# dispatch macros emit for the AVX2 backend, so half-precision conversion intrinsics are
-# available in dispatched code without a separate runtime check. No effect off x86.
-avx2-f16c = ["thermite-macros/avx2-f16c"]
-
-# Assume the `pclmulqdq` (carry-less multiply) CPU feature is available whenever AVX2 is
-# (the x86-v3 backend). PCLMULQDQ shipped with Westmere (2010), well before AVX2 (Haswell,
-# 2013), so any AVX2-capable CPU also has it. This adds `pclmulqdq` to the
-# `#[target_feature(enable = ...)]` set the dispatch macros emit for the AVX2 backend, and
-# enables the CLMUL-based 2D Morton (`morton::<2>`) fast path on u64-lane registers. No
-# effect off x86.
-avx2-pclmul = ["thermite-macros/avx2-pclmul"]
+# The x86-v3 backend targets the full x86-64-v3 level: AVX2 and FMA plus F16C, BMI1,
+# BMI2, LZCNT and MOVBE, and also PCLMULQDQ (not part of the level, but present on every
+# AVX2 CPU since Westmere). Every AVX2 CPU has all of them; a hypervisor that masks one
+# off makes runtime dispatch fall back to x86-v2 instead. Enables F16C half-precision
+# conversion and the CLMUL 2D Morton fast path on u64 lanes. Without it the backend is
+# base AVX2 + FMA. No effect off x86.
+x86v3_full = ["thermite-macros/x86v3_full"]
 
 # Uses wasm32 or wasm64 backend, where wasm64 is only available on nightly (with "nightly" feature)
 wasm = []
