@@ -11,7 +11,7 @@
 #define KERNEL_FUNC sin_cosf_vv
 #define SCALAR_FUNC sinf
 
-const M_PI_F = 3.14159265358979323846f;
+const float M_PI_F = 3.14159265358979323846f;
 
 // Two-level stringification macros
 #define STR_HELPER(x) #x
@@ -58,7 +58,7 @@ int main() {
     Thermite* vtable = (Thermite*)malloc(sizeof(Thermite));
     thermite_init_vtable(vtable, HighPerformance);
 
-    int res = vtable->disable_denormals();
+    int res = 0; //vtable->disable_denormals();
 
     printf("Using Thermite backend: %s\n", vtable->name);
     printf("Benchmarking `%s` against `%s` from math.h\n", STR(KERNEL_FUNC), STR(SCALAR_FUNC));
@@ -67,10 +67,10 @@ int main() {
     size_t alloc_size = array_elements * sizeof(float);
 
     // source_data holds pristine values so we can reset before each benchmark iteration
-    float *source_data = (float *)_aligned_malloc(alloc_size, vtable->alignment);
-    float *data = (float *)_aligned_malloc(alloc_size, vtable->alignment);
-    float *data2 = (float *)_aligned_malloc(alloc_size, vtable->alignment);
-    float *data3 = (float *)_aligned_malloc(alloc_size, vtable->alignment); // for sin_cos outputs
+    float *source_data = (float *)malloc(alloc_size);
+    float *data = (float *)malloc(alloc_size);
+    float *data2 = (float *)malloc(alloc_size);
+    float *data3 = (float *)malloc(alloc_size); // for sin_cos outputs
 
     if (!source_data || !data || !data2) {
         fprintf(stderr, "Memory allocation failed\n");
