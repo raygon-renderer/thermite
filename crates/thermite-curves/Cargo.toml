@@ -1,0 +1,35 @@
+[package]
+name = "thermite-curves"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "SIMD parametric curves in D dimensions: a Curve trait plus frames, arc length and Frenet quantities for any curve, built on Thermite"
+publish = false                                                                                              # not ready for release yet
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
+
+[features]
+std = ["thermite/std", "thermite-jet/std", "thermite-special/std", "thermite-quadrature/std"]
+wasm = ["thermite/wasm", "thermite-special/wasm", "thermite-quadrature/wasm"]
+
+[dependencies]
+thermite = { workspace = true }
+thermite-jet = { path = "../thermite-jet" }
+thermite-special = { workspace = true }
+thermite-quadrature = { workspace = true }
+thermite-geometry = { workspace = true }
+hexf = "0.2.1"
+
+[dev-dependencies]
+thermite = { workspace = true, features = ["std"] }
+thermite-dual = { workspace = true, features = ["std", "special"] }
+# `Dual` as a jet value, so composites reach `AnalyticCurve` formulas (`CurveNumber`).
+thermite-jet = { path = "../thermite-jet", features = ["dual"] }
+
+[lints]
+workspace = true
