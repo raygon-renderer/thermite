@@ -62,10 +62,10 @@ impl Register for [<u $width>] {
     type Unsigned = [<u $width>];
 
     fn into_mask(value: Self) -> bool { value.to_bool() }
-    fn msb_to_mask(value: Self) -> bool {
+    fn blendv_msb(sel: Self, on_clear: Self, on_set: Self) -> Self {
         // Reinterpret as signed then arithmetic-shift to propagate the MSB
-        let signed = unsafe { arch::op_opbitcast::<[<i $width>], Self>(value) };
-        <[<i $width>]>::into_mask(signed >> (<$u>::BITS - 1))
+        let signed = unsafe { arch::op_opbitcast::<[<i $width>], Self>(sel) };
+        Self::blendv(<[<i $width>]>::into_mask(signed >> (<$u>::BITS - 1)), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Self { value[0] }
@@ -86,7 +86,7 @@ impl Register for [<u $width>] {
 }
 
 #[thermite_macros::inline_always]
-impl<I: UnsignedIntegerRegister<Lanes = Self::Lanes>> IndexableRegister<I> for [<u $width>] {}
+impl<I: IntegerRegister<Lanes = Self::Lanes>> IndexableRegister<I> for [<u $width>] {}
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for [<u $width>] {
@@ -106,7 +106,7 @@ impl BitshiftRegister for [<u $width>] {
     fn ror (value: Self, shift: u32) -> Self { value.rotate_right(shift) }
     fn rolv(value: Self, shifts: $u) -> Self { Self::rol(value, shifts as _) }
     fn rorv(value: Self, shifts: $u) -> Self { Self::ror(value, shifts as _) }
-        // OpBitReverse: native SPIR-V instruction - override the default swap+shift chain.
+        // OpBitReverse: native SPIR-V instruction, overriding the default swap+shift chain.
     fn reverse_bits(value: Self) -> Self { unsafe { arch::op_opbitreverse::<Self>(value) } }
 }
 
@@ -151,8 +151,9 @@ impl NumericRegister for [<u $width>] {
     fn add(lhs: Self, rhs: Self) -> Self { lhs.wrapping_add(rhs) }
     fn sub(lhs: Self, rhs: Self) -> Self { lhs.wrapping_sub(rhs) }
     fn mul(lhs: Self, rhs: Self) -> Self { lhs.wrapping_mul(rhs) }
-    fn div(lhs: Self, rhs: Self) -> Self { lhs.wrapping_div(rhs) }
-    fn rem(lhs: Self, rhs: Self) -> Self { lhs.wrapping_rem(rhs) }
+    // `x / 0 == 0` and `x % 0 == x`, like the SIMD backends.
+    fn div(lhs: Self, rhs: Self) -> Self { if rhs == 0 { 0 } else { lhs.wrapping_div(rhs) } }
+    fn rem(lhs: Self, rhs: Self) -> Self { if rhs == 0 { lhs } else { lhs.wrapping_rem(rhs) } }
     fn sort(value: Self) -> Self { value }
     fn min(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::U_MIN}, false>(lhs, rhs) } }
     fn max(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::U_MAX}, false>(lhs, rhs) } }
@@ -217,11 +218,9 @@ impl IntegerRegister for [<u $width>] {
 #[thermite_macros::inline_always]
 impl UnsignedIntegerRegister for [<u $width>] {
     fn next_power_of_two_m1(value: Self) -> Self {
-        if value == 0 {
-            return 0;
-        }
-        // Fill all bits below and including the MSB: MAX >> leading_zeros(value - 1)
-        let lz = Self::leading_zeros(value.wrapping_sub(1));
+        // Fill all bits below and including the MSB. A zero input shifts by
+        // the full width and gives 0.
+        let lz = Self::leading_zeros(value);
         <$u>::MAX.unbounded_shr(lz as u32)
     }
 

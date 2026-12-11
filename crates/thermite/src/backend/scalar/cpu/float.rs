@@ -4,9 +4,9 @@ use generic_array::{
 };
 
 use crate::register::{
-    BitwiseRegister, CoreRegister, FloatElement, FloatRegister, IndexableRegister, InterleaveRegister, MaskElement,
-    NativeCapability, NumericRegister, PartialOrdRegister, PermuteRegister, Register, ShuffleRegister, SignedRegister,
-    Storage, UnsignedIntegerRegister, ZeroUpper,
+    BitwiseRegister, CoreRegister, FloatElement, FloatRegister, IndexableRegister, IntegerRegister, InterleaveRegister,
+    MaskElement, NativeCapability, NumericRegister, PartialOrdRegister, PermuteRegister, Register, ShuffleRegister,
+    SignedRegister, Storage, ZeroUpper,
 };
 
 use crate::element::float::algebraic::AlgebraicFloat;
@@ -80,10 +80,8 @@ impl Register for [<f $width>] {
 
     fn into_mask(value: Storage<Self>) -> Storage<Self::Mask> { value.to_bool() }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        // scalars don't use MSB for mask conversion, but we can use NEG_ZERO to extract the sign bit
-        // and convert to a mask
-        Self::into_mask(Self::bitand(value, Self::NEG_ZERO))
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        if sel.is_sign_negative() { on_set } else { on_clear }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> { value[0] }
@@ -110,7 +108,7 @@ impl Register for [<f $width>] {
 #[thermite_macros::inline_always]
 impl<I> IndexableRegister<I> for [<f $width>]
 where
-    I: UnsignedIntegerRegister<Lanes = Self::Lanes>,
+    I: IntegerRegister<Lanes = Self::Lanes>,
 {
 }
 
@@ -213,6 +211,8 @@ impl SignedRegister for [<f $width>] {
     fn abs(value: Storage<Self>) -> Storage<Self> { value.abs() }
     fn signum(value: Storage<Self>) -> Storage<Self> { value.signum() }
     fn copysign(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.copysign(rhs) }
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> { value.is_sign_negative() }
+    fn is_positive(value: Storage<Self>) -> Storage<Self::Mask> { value.is_sign_positive() }
 
     fn neg_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
         if mask { -value } else { value }
@@ -292,7 +292,7 @@ impl FloatRegister for [<f $width>] {
 
         let p = a * b;
 
-        if matches!(<Self as FloatRegister>::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(<Self as FloatRegister>::HAS_NATIVE_FMA, tribool::True) } {
             return (p, MulAddExt::mul_sub(a, b, p));
         }
 
@@ -312,12 +312,12 @@ impl FloatRegister for [<f $width>] {
 
     // Mostly used for its high word. `Self::div` here is `alg_div`, whose `arcp` rewrites
     // `x / c` for a constant `c` into `x * RN(1/c)` (two roundings, up to 1.204 ulp
-    // measured). Plain `/` is strict, so `two_quot(a, b).0` is a free correctly-rounded
-    // division.
+    // measured). Plain `/` is strict, so `two_quot(a, b).0` is a correctly-rounded
+    // division at no extra cost.
     fn two_quot(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
         let q = a / b;
 
-        if matches!(<Self as FloatRegister>::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(<Self as FloatRegister>::HAS_NATIVE_FMA, tribool::True) } {
             return (q, MulAddExt::nmul_add(q, b, a));
         }
 
@@ -338,7 +338,7 @@ impl FloatRegister for [<f $width>] {
     // 76 ulp on `exp(-302)`. A strict multiply alone fixes `exp` (two terms, LLVM declined
     // the rewrite) but not `sin` (three or four terms); the accumulate is what matters.
     //
-    // Cost: an FMA-shaped reduction loop no longer reassociates on this backend, so it is
+    // Cost: an FMA-shaped reduction loop does not reassociate on this backend, so it is
     // harder to autovectorize. Accepted, since a true FMA cannot be algebraic anyway.
     // Plain `add`/`sub`/`mul` loops still reassociate freely.
     fn mul_adde(lhs: Storage<Self>, rhs: Storage<Self>, acc: Storage<Self>) -> Storage<Self> { MulAddExt::mul_adde(lhs, rhs, acc) }

@@ -27,7 +27,7 @@ macro_rules! decl_u32xN {
             $(pub $i: u32,)*
         }
 
-        impl crate::simd::HasIsa for $name {
+        unsafe impl crate::simd::HasIsa for $name {
             type Native = crate::backend::spirv::SPIRV;
         }
 
@@ -54,7 +54,7 @@ macro_rules! decl_u32xN {
             }
         }
 
-        // Integer types support bitwise ops directly - no need to bitcast through another type.
+        // Integer types support bitwise ops directly, so there is no need to bitcast through another type.
         #[thermite_macros::inline_always]
         impl BitwiseRegister for $name {
             fn bitxor(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -93,9 +93,10 @@ macro_rules! decl_u32xN {
             }
 
             // Treat bit 31 as a sign bit: bitcast to I32xN and check for negative.
-            fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-                let signed = unsafe { arch::op_opbitcast::<super::[<I32x $N>], Self>(value) };
-                unsafe { arch::op_opslessthan::<super::[<Mx $N>], super::[<I32x $N>]>(signed, <super::[<I32x $N>]>::EMPTY) }
+            fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+                let signed = unsafe { arch::op_opbitcast::<super::[<I32x $N>], Self>(sel) };
+                let mask = unsafe { arch::op_opslessthan::<super::[<Mx $N>], super::[<I32x $N>]>(signed, <super::[<I32x $N>]>::EMPTY) };
+                Self::blendv(mask, on_clear, on_set)
             }
 
             fn new(value: GenericArray<u32, Self::Lanes>) -> Storage<Self> {
@@ -242,7 +243,7 @@ macro_rules! decl_u32xN {
                 unsafe { arch::glsl_op2::<Self, Self, Self, { arch::glsl::U_MAX }, false>(lhs, rhs) }
             }
 
-            // Scalar reductions via direct field access - no permutes needed on GPU.
+            // Scalar reductions via direct field access, with no permutes needed on GPU.
             fn min_element(value: Storage<Self>) -> u32 {
                 Self::reduce(value, |a, b| if a < b { a } else { b })
             }
@@ -322,7 +323,7 @@ macro_rules! decl_u32xN {
             fn shrv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
                 unsafe { arch::op_opshiftrightlogical::<Self, Self>(value, shifts) }
             }
-            // OpBitReverse: native SPIR-V instruction - override the default swap+shift chain.
+            // OpBitReverse: native SPIR-V instruction, overriding the default swap+shift chain.
             fn reverse_bits(value: Storage<Self>) -> Storage<Self> {
                 unsafe { arch::op_opbitreverse::<Self>(value) }
             }
@@ -336,7 +337,7 @@ macro_rules! decl_u32xN {
                 hi
             }
 
-            // Low 32 bits of the product - same instruction as mul.
+            // Low 32 bits of the product, the same instruction as mul.
             fn mullo(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
                 unsafe { arch::op_opimul::<Self>(lhs, rhs) }
             }

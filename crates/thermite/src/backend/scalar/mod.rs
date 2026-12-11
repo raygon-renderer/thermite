@@ -1,7 +1,7 @@
 #![allow(clippy::useless_transmute, unnecessary_transmutes)]
 
 use crate::{
-    element::USize,
+    element::{ISize, USize},
     register::{ExtendRegister, Storage, array::ArrayRegister},
     simd::{NativeIsa, NativeSimd, Simd, Simd3},
 };
@@ -54,6 +54,18 @@ impl NativeIsa for Scalar {
     unsafe fn enable_denormals() -> Result<(), crate::simd::UnsupportedError> {
         unsafe { Ok(crate::backend::x86::sse2::enable_denormals()) }
     }
+
+    // FPCR covers scalar floating point too.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn disable_denormals() -> Result<bool, crate::simd::UnsupportedError> {
+        unsafe { Ok(crate::backend::neon::arch::disable_denormals()) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[allow(clippy::unit_arg)]
+    unsafe fn enable_denormals() -> Result<(), crate::simd::UnsupportedError> {
+        unsafe { Ok(crate::backend::neon::arch::enable_denormals()) }
+    }
 }
 
 impl NativeSimd for Scalar {
@@ -72,62 +84,15 @@ impl NativeSimd for Scalar {
     type u8xN = u8;
 }
 
+#[thermite_macros::simd_grid_impl]
 impl Simd for Scalar {
-    type usizex2 = ArrayRegister<USize, 2>;
-    type usizex4 = ArrayRegister<USize, 4>;
-    type usizex8 = ArrayRegister<USize, 8>;
-    type usizex16 = ArrayRegister<USize, 16>;
-
-    type f32x2 = ArrayRegister<f32, 2>;
-    type i32x2 = ArrayRegister<i32, 2>;
-    type u32x2 = ArrayRegister<u32, 2>;
-
-    type f32x4 = ArrayRegister<f32, 4>;
-    type i32x4 = ArrayRegister<i32, 4>;
-    type u32x4 = ArrayRegister<u32, 4>;
-
-    type f32x8 = ArrayRegister<f32, 8>;
-    type i32x8 = ArrayRegister<i32, 8>;
-    type u32x8 = ArrayRegister<u32, 8>;
-
-    type f64x2 = ArrayRegister<f64, 2>;
-    type i64x2 = ArrayRegister<i64, 2>;
-    type u64x2 = ArrayRegister<u64, 2>;
-
-    type f64x4 = ArrayRegister<f64, 4>;
-    type i64x4 = ArrayRegister<i64, 4>;
-    type u64x4 = ArrayRegister<u64, 4>;
-
-    type f64x8 = ArrayRegister<f64, 8>;
-    type i64x8 = ArrayRegister<i64, 8>;
-    type u64x8 = ArrayRegister<u64, 8>;
-
-    type f32x16 = ArrayRegister<f32, 16>;
-    type i32x16 = ArrayRegister<i32, 16>;
-    type u32x16 = ArrayRegister<u32, 16>;
-
-    type f64x16 = ArrayRegister<f64, 16>;
-    type i64x16 = ArrayRegister<i64, 16>;
-    type u64x16 = ArrayRegister<u64, 16>;
-
-    type i16x2 = ArrayRegister<i16, 2>;
-    type u16x2 = ArrayRegister<u16, 2>;
-    type i16x4 = ArrayRegister<i16, 4>;
-    type u16x4 = ArrayRegister<u16, 4>;
-    type i16x8 = ArrayRegister<i16, 8>;
-    type u16x8 = ArrayRegister<u16, 8>;
-    type i16x16 = ArrayRegister<i16, 16>;
-    type u16x16 = ArrayRegister<u16, 16>;
-
-    type i8x16 = ArrayRegister<i8, 16>;
-    type u8x16 = ArrayRegister<u8, 16>;
-
-    type i8x2 = ArrayRegister<i8, 2>;
-    type u8x2 = ArrayRegister<u8, 2>;
-    type i8x4 = ArrayRegister<i8, 4>;
-    type u8x4 = ArrayRegister<u8, 4>;
-    type i8x8 = ArrayRegister<i8, 8>;
-    type u8x8 = ArrayRegister<u8, 8>;
+    // Every multi-lane slot is an `ArrayRegister` over these.
+    type f32x1 = f32;
+    type i32x1 = i32;
+    type u32x1 = u32;
+    type f64x1 = f64;
+    type i64x1 = i64;
+    type u64x1 = u64;
 }
 
 // Same-width, different-lane-count reinterprets of the 16-byte scalar byte register, so
@@ -144,9 +109,13 @@ impl_bit_casts_transmute! {
     ArrayRegister<u16, 2> as u32,
     ArrayRegister<u16, 4> as u64,
     ArrayRegister<u32, 2> as u64,
+    // The 32-byte family.
+    ArrayRegister<u8, 32> as ArrayRegister<u32, 8>,
+    ArrayRegister<u8, 32> as ArrayRegister<u64, 4>,
 }
 
 impl_sad!(ArrayRegister<u8, 16> => (ArrayRegister<u16, 8>, ArrayRegister<u32, 4>, ArrayRegister<u64, 2>));
+impl_sad!(ArrayRegister<u8, 32> => (ArrayRegister<u16, 16>, ArrayRegister<u32, 8>, ArrayRegister<u64, 4>));
 
 // Sub-native byte ladder: lane-wise (see `impl_sad_scalar!`).
 impl_sad_scalar! {
@@ -155,7 +124,7 @@ impl_sad_scalar! {
 }
 
 // Wider-element SAD. The scalar backend is the differential oracle, so every rung takes
-// the obvious lane-wise path rather than a reinterpret + SWAR cascade.
+// the plain lane-wise path rather than a reinterpret + SWAR cascade.
 impl_sad_u16! {
     @scalar
     ArrayRegister<u16, 8> => (ArrayRegister<u32, 4>, ArrayRegister<u64, 2>),
@@ -168,11 +137,13 @@ impl_sad_u32! {
     ArrayRegister<u32, 2> => u64,
     ArrayRegister<u32, 8> => ArrayRegister<u64, 4>,
     ArrayRegister<u32, 16> => ArrayRegister<u64, 8>,
+    ArrayRegister<u32, 32> => ArrayRegister<u64, 16>,
 }
 
 impl_sad_u16! {
     @scalar
     ArrayRegister<u16, 16> => (ArrayRegister<u32, 8>, ArrayRegister<u64, 4>),
+    ArrayRegister<u16, 32> => (ArrayRegister<u32, 16>, ArrayRegister<u64, 8>),
 }
 
 // The scalar backend's `xN` slots are the bare 1-lane elements, so every grouping is
@@ -182,8 +153,77 @@ impl_sad_scalar!(u8 => (u16, u32, u64));
 impl_sad_u16!(@scalar u16 => (u32, u64));
 impl_sad_u32!(@scalar u32 => u64);
 
+// Widening multiply. The oracle takes the lane-wise path on every rung. The 1-lane `xN`
+// slots have no odd/high product, so that half is zero.
+impl_widening_mul! {
+    @lanes
+    u8 => u16, i8 => i16, u16 => u32, i16 => i32, u32 => u64, i32 => i64,
+
+    ArrayRegister<u8, 4> => ArrayRegister<u16, 2>,
+    ArrayRegister<u8, 8> => ArrayRegister<u16, 4>,
+    ArrayRegister<u8, 16> => ArrayRegister<u16, 8>,
+    ArrayRegister<i8, 4> => ArrayRegister<i16, 2>,
+    ArrayRegister<i8, 8> => ArrayRegister<i16, 4>,
+    ArrayRegister<i8, 16> => ArrayRegister<i16, 8>,
+
+    ArrayRegister<u16, 4> => ArrayRegister<u32, 2>,
+    ArrayRegister<u16, 8> => ArrayRegister<u32, 4>,
+    ArrayRegister<u16, 16> => ArrayRegister<u32, 8>,
+    ArrayRegister<i16, 4> => ArrayRegister<i32, 2>,
+    ArrayRegister<i16, 8> => ArrayRegister<i32, 4>,
+    ArrayRegister<i16, 16> => ArrayRegister<i32, 8>,
+
+    ArrayRegister<u32, 2> => u64,
+    ArrayRegister<u32, 4> => ArrayRegister<u64, 2>,
+    ArrayRegister<u32, 8> => ArrayRegister<u64, 4>,
+    ArrayRegister<u32, 16> => ArrayRegister<u64, 8>,
+    ArrayRegister<i32, 2> => i64,
+    ArrayRegister<i32, 4> => ArrayRegister<i64, 2>,
+    ArrayRegister<i32, 8> => ArrayRegister<i64, 4>,
+    ArrayRegister<i32, 16> => ArrayRegister<i64, 8>,
+
+    ArrayRegister<u8, 32> => ArrayRegister<u16, 16>,
+    ArrayRegister<i8, 32> => ArrayRegister<i16, 16>,
+    ArrayRegister<u16, 32> => ArrayRegister<u32, 16>,
+    ArrayRegister<i16, 32> => ArrayRegister<i32, 16>,
+    ArrayRegister<u32, 32> => ArrayRegister<u64, 16>,
+    ArrayRegister<i32, 32> => ArrayRegister<i64, 16>,
+}
+
+// Dot-accumulate: the oracle takes the `i128` lane loop on every rung.
+impl_dot_add! {
+    @lanes
+    u8, i8 => u32, i32;
+    ArrayRegister<u8, 4>, ArrayRegister<i8, 4> => u32, i32;
+    ArrayRegister<u8, 8>, ArrayRegister<i8, 8> => ArrayRegister<u32, 2>, ArrayRegister<i32, 2>;
+    ArrayRegister<u8, 16>, ArrayRegister<i8, 16> => ArrayRegister<u32, 4>, ArrayRegister<i32, 4>;
+
+    u16, i16 => u32, i32;
+    ArrayRegister<u16, 2>, ArrayRegister<i16, 2> => u32, i32;
+    ArrayRegister<u16, 4>, ArrayRegister<i16, 4> => ArrayRegister<u32, 2>, ArrayRegister<i32, 2>;
+    ArrayRegister<u16, 8>, ArrayRegister<i16, 8> => ArrayRegister<u32, 4>, ArrayRegister<i32, 4>;
+    ArrayRegister<u16, 16>, ArrayRegister<i16, 16> => ArrayRegister<u32, 8>, ArrayRegister<i32, 8>;
+
+    u16, i16 => u64, i64;
+    ArrayRegister<u16, 4>, ArrayRegister<i16, 4> => u64, i64;
+    ArrayRegister<u16, 8>, ArrayRegister<i16, 8> => ArrayRegister<u64, 2>, ArrayRegister<i64, 2>;
+    ArrayRegister<u16, 16>, ArrayRegister<i16, 16> => ArrayRegister<u64, 4>, ArrayRegister<i64, 4>;
+
+    u32, i32 => u64, i64;
+    ArrayRegister<u32, 2>, ArrayRegister<i32, 2> => u64, i64;
+    ArrayRegister<u32, 4>, ArrayRegister<i32, 4> => ArrayRegister<u64, 2>, ArrayRegister<i64, 2>;
+    ArrayRegister<u32, 8>, ArrayRegister<i32, 8> => ArrayRegister<u64, 4>, ArrayRegister<i64, 4>;
+    ArrayRegister<u32, 16>, ArrayRegister<i32, 16> => ArrayRegister<u64, 8>, ArrayRegister<i64, 8>;
+
+    ArrayRegister<u8, 32>, ArrayRegister<i8, 32> => ArrayRegister<u32, 8>, ArrayRegister<i32, 8>;
+    ArrayRegister<u16, 32>, ArrayRegister<i16, 32> => ArrayRegister<u32, 16>, ArrayRegister<i32, 16>;
+    ArrayRegister<u16, 32>, ArrayRegister<i16, 32> => ArrayRegister<u64, 8>, ArrayRegister<i64, 8>;
+    ArrayRegister<u32, 32>, ArrayRegister<i32, 32> => ArrayRegister<u64, 16>, ArrayRegister<i64, 16>;
+}
+
 impl Simd3 for Scalar {
     type usizex3 = ArrayRegister<USize, 3>;
+    type isizex3 = ArrayRegister<ISize, 3>;
 
     type f32x3 = ArrayRegister<f32, 3>;
     type i32x3 = ArrayRegister<i32, 3>;
@@ -218,3 +258,77 @@ impl_has_isa!(Scalar: f32, f64, i8, i16, i32, i64, u8, u16, u32, u64, bool);
 impl_newregister!(f32, i32, u32, f64, i64, u64);
 
 impl_newregister!(u8, u16, i8, i16); // extra integers
+
+// The bare 1-lane `xN` registers are each one partial block.
+impl_block_register_single!(@partial f32, f64, i8, i16, i32, i64, u8, u16, u32, u64);
+
+// Arrays of bare scalars cannot take their blocks from the inner register (a
+// partial block), so the 16-byte block is named directly: one block at
+// exactly 16 bytes, `N / B` blocks of `ArrayRegister<E, B>` above that.
+// Arrays under 16 bytes have no block structure, matching the `ReducedRegister`
+// slots of the SIMD backends.
+impl_block_register_single!(
+    ArrayRegister<f32, 4>, ArrayRegister<i32, 4>, ArrayRegister<u32, 4>,
+    ArrayRegister<f64, 2>, ArrayRegister<i64, 2>, ArrayRegister<u64, 2>,
+    ArrayRegister<i16, 8>, ArrayRegister<u16, 8>,
+    ArrayRegister<i8, 16>, ArrayRegister<u8, 16>,
+);
+
+// The block moves reinterpret the whole array by value: the slice-based
+// defaults borrow the register, which pins it to a stack copy.
+macro_rules! impl_block_register_scalar_array {
+    ($($e:ty: $b:literal => [$($n:literal),*]);* $(;)?) => {$($(
+        impl crate::register::BlockRegister for ArrayRegister<$e, $n> {
+            type Block = ArrayRegister<$e, $b>;
+            type Blocks = generic_array::typenum::U<{ $n / $b }>;
+
+            #[inline(always)]
+            fn extract_block<const K: usize>(value: Self) -> ArrayRegister<$e, $b> {
+                // SAFETY: same size and element layout.
+                let blocks: [ArrayRegister<$e, $b>; $n / $b] = unsafe { core::mem::transmute(value) };
+                blocks[K % ($n / $b)]
+            }
+
+            #[inline(always)]
+            fn insert_block<const K: usize>(value: Self, block: ArrayRegister<$e, $b>) -> Self {
+                // SAFETY: same size and element layout.
+                let mut blocks: [ArrayRegister<$e, $b>; $n / $b] = unsafe { core::mem::transmute(value) };
+                blocks[K % ($n / $b)] = block;
+                unsafe { core::mem::transmute(blocks) }
+            }
+
+            #[inline(always)]
+            fn broadcast_block(block: ArrayRegister<$e, $b>) -> Self {
+                // SAFETY: same size and element layout.
+                unsafe { core::mem::transmute([block; $n / $b]) }
+            }
+
+            #[inline(always)]
+            fn to_blocks(value: Self) -> generic_array::GenericArray<ArrayRegister<$e, $b>, Self::Blocks> {
+                // SAFETY: same size and element layout.
+                unsafe { core::mem::transmute(value) }
+            }
+
+            #[inline(always)]
+            fn from_blocks(blocks: generic_array::GenericArray<ArrayRegister<$e, $b>, Self::Blocks>) -> Self {
+                // SAFETY: same size and element layout.
+                unsafe { core::mem::transmute(blocks) }
+            }
+        }
+
+        impl crate::register::FullBlockRegister for ArrayRegister<$e, $n> {}
+    )*)*};
+}
+
+impl_block_register_scalar_array! {
+    f32: 4 => [8, 16, 32];
+    i32: 4 => [8, 16, 32];
+    u32: 4 => [8, 16, 32];
+    f64: 2 => [4, 8, 16, 32];
+    i64: 2 => [4, 8, 16, 32];
+    u64: 2 => [4, 8, 16, 32];
+    i16: 8 => [16, 32];
+    u16: 8 => [16, 32];
+    i8: 16 => [32];
+    u8: 16 => [32];
+}

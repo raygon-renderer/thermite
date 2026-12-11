@@ -67,8 +67,8 @@ impl Register for [<i $width>] {
     type Unsigned = [<u $width>];
 
     fn into_mask(value: Storage<Self>) -> Storage<Self::Mask> { value.to_bool() }
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::into_mask(value >> (core::mem::size_of::<$i>() * 8 - 1)) // arithmetic shift to propagate sign bit
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        if sel < 0 { on_set } else { on_clear }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> { value[0] }
@@ -95,7 +95,7 @@ impl Register for [<i $width>] {
 #[thermite_macros::inline_always]
 impl<I> IndexableRegister<I> for [<i $width>]
 where
-    I: UnsignedIntegerRegister<Lanes = Self::Lanes>,
+    I: IntegerRegister<Lanes = Self::Lanes>,
 {
 }
 
@@ -165,8 +165,9 @@ impl NumericRegister for [<i $width>] {
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_add(rhs) }
     fn sub(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_sub(rhs) }
     fn mul(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_mul(rhs) }
-    fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_div(rhs) }
-    fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_rem(rhs) }
+    // `x / 0 == 0` and `x % 0 == x`, like the SIMD backends.
+    fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { if rhs == 0 { 0 } else { lhs.wrapping_div(rhs) } }
+    fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { if rhs == 0 { lhs } else { lhs.wrapping_rem(rhs) } }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.min(rhs) }
     fn max(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.max(rhs) }
     fn sort(value: Storage<Self>) -> Storage<Self> { value } // no-op for scalar

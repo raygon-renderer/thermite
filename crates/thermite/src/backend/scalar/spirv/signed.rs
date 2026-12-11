@@ -62,9 +62,9 @@ impl Register for [<i $width>] {
     type Unsigned = [<u $width>];
 
     fn into_mask(value: Self) -> bool { value.to_bool() }
-    fn msb_to_mask(value: Self) -> bool {
+    fn blendv_msb(sel: Self, on_clear: Self, on_set: Self) -> Self {
         // Arithmetic shift-right propagates sign bit to all positions
-        Self::into_mask(value >> (<$i>::BITS - 1))
+        Self::blendv(Self::into_mask(sel >> (<$i>::BITS - 1)), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Self { value[0] }
@@ -85,7 +85,7 @@ impl Register for [<i $width>] {
 }
 
 #[thermite_macros::inline_always]
-impl<I: UnsignedIntegerRegister<Lanes = Self::Lanes>> IndexableRegister<I> for [<i $width>] {}
+impl<I: IntegerRegister<Lanes = Self::Lanes>> IndexableRegister<I> for [<i $width>] {}
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for [<i $width>] {
@@ -109,7 +109,7 @@ impl BitshiftRegister for [<i $width>] {
     fn rolv(value: Self, shifts: $u) -> Self { Self::rol(value, shifts as _) }
     fn rorv(value: Self, shifts: $u) -> Self { Self::ror(value, shifts as _) }
 
-    // OpBitReverse: native SPIR-V instruction - override the default swap+shift chain.
+    // OpBitReverse: native SPIR-V instruction, overriding the default swap+shift chain.
     fn reverse_bits(value: Self) -> Self { unsafe { arch::op_opbitreverse::<Self>(value) } }
 }
 
@@ -154,8 +154,9 @@ impl NumericRegister for [<i $width>] {
     fn add(lhs: Self, rhs: Self) -> Self { lhs.wrapping_add(rhs) }
     fn sub(lhs: Self, rhs: Self) -> Self { lhs.wrapping_sub(rhs) }
     fn mul(lhs: Self, rhs: Self) -> Self { lhs.wrapping_mul(rhs) }
-    fn div(lhs: Self, rhs: Self) -> Self { lhs.wrapping_div(rhs) }
-    fn rem(lhs: Self, rhs: Self) -> Self { lhs.wrapping_rem(rhs) }
+    // `x / 0 == 0` and `x % 0 == x`, like the SIMD backends.
+    fn div(lhs: Self, rhs: Self) -> Self { if rhs == 0 { 0 } else { lhs.wrapping_div(rhs) } }
+    fn rem(lhs: Self, rhs: Self) -> Self { if rhs == 0 { lhs } else { lhs.wrapping_rem(rhs) } }
     fn sort(value: Self) -> Self { value }
     fn min(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::S_MIN}, false>(lhs, rhs) } }
     fn max(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::S_MAX}, false>(lhs, rhs) } }
@@ -176,7 +177,7 @@ impl SignedRegister for [<i $width>] {
 
     fn signum(value: Self) -> Self { value.signum() }
 
-    // Branchless copysign via abs+blend - avoids branch divergence across SIMD lanes.
+    // Branchless copysign via abs+blend, which avoids branch divergence across SIMD lanes.
     // Edge case: lhs = MIN -> abs overflows to MIN; behavior matches scalar.
     fn copysign(lhs: Self, rhs: Self) -> Self {
         let abs_lhs = Self::abs(lhs);
@@ -204,7 +205,7 @@ impl IntegerRegister for [<i $width>] {
 
     fn mullo(lhs: Self, rhs: Self) -> Self { lhs.wrapping_mul(rhs) }
 
-    // Bitwise overflow detection - avoids widening to i64/i128 which may be unsupported on GPU.
+    // Bitwise overflow detection, which avoids widening to i64/i128 which may be unsupported on GPU.
     // Overflow when inputs have the same sign but the sum has a different sign.
     fn saturating_add(lhs: Self, rhs: Self) -> Self {
         let sum      = lhs.wrapping_add(rhs);
@@ -260,7 +261,7 @@ impl IntegerRegister for [<i $width>] {
 
 #[thermite_macros::inline_always]
 impl SignedIntegerRegister for [<i $width>] {
-    // Rust `>>` on signed integers is arithmetic shift - compiles to OpShiftRightArithmetic
+    // Rust `>>` on signed integers is arithmetic shift, which compiles to OpShiftRightArithmetic
     fn srai<const IMM8: i32>(value: Self) -> Self { value.unbounded_shr(IMM8 as u32) }
     fn sra (value: Self, shift: u32) -> Self { value.unbounded_shr(shift) }
     fn srav(value: Self, shifts: $u) -> Self { value.unbounded_shr(shifts as u32) }

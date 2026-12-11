@@ -9,7 +9,7 @@ use crate::{
     simd::HasIsa,
 };
 
-impl HasIsa for super::Scalar {
+unsafe impl HasIsa for super::Scalar {
     type Native = Self;
 
     const ISA: InstructionSet = InstructionSet::Scalar;
@@ -101,8 +101,8 @@ impl_saturating_casts! {
 // Float -> int saturating casts need no implementation here. Rust `as` already
 // has exactly the saturating semantics (NaN -> 0, out-of-range clamps to
 // MIN/MAX), so the `cast_from` stamped above IS the saturating form, and
-// `saturating_cast_from` defaults straight to it. That identity is the whole
-// reason this backend is the reference oracle the SIMD backends are differenced
+// `saturating_cast_from` defaults straight to it. This identity is why this
+// backend serves as the reference oracle the SIMD backends are differenced
 // against.
 
 // All different-sized casts EXCEPT the same-signedness integer narrows, which

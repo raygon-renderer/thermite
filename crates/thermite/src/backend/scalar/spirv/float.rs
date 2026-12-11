@@ -62,8 +62,8 @@ impl Register for [<f $width>] {
     type Unsigned = [<u $width>];
 
     fn into_mask(value: Self) -> bool { value.to_bool() }
-    fn msb_to_mask(value: Self) -> bool {
-        Self::into_mask(Self::bitand(value, Self::NEG_ZERO))
+    fn blendv_msb(sel: Self, on_clear: Self, on_set: Self) -> Self {
+        Self::blendv(Self::is_negative(sel), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Self { value[0] }
@@ -84,7 +84,7 @@ impl Register for [<f $width>] {
 }
 
 #[thermite_macros::inline_always]
-impl<I: UnsignedIntegerRegister<Lanes = Self::Lanes>> IndexableRegister<I> for [<f $width>] {}
+impl<I: IntegerRegister<Lanes = Self::Lanes>> IndexableRegister<I> for [<f $width>] {}
 
 #[thermite_macros::inline_always]
 impl ShuffleRegister for [<f $width>] {
@@ -151,21 +151,21 @@ impl SignedRegister for [<f $width>] {
     fn signum(value: Self) -> Self { value.signum() }
 
     // Bitwise copysign: (|lhs| bits) | (sign bit of rhs). f32::to_bits / from_bits
-    // compile to OpBitcast on SPIRV - zero-cost type reinterpretation.
+    // compile to OpBitcast on SPIRV, a zero-cost type reinterpretation.
     fn copysign(lhs: Self, rhs: Self) -> Self { lhs.copysign(rhs) }
 
     fn neg_c(mask: bool, value: Self) -> Self {
         unsafe { arch::op_opselect::<Self, bool>(mask, Self::neg(value), value) }
     }
 
-    // OpSignBitSet is the direct MSB read - cheaper than comparing to zero.
-    // Fall back to OpFOrdLessThan in non-kernel SPIRV where OpSignBitSet may not be valid.
+    // The sign bit (IEEE `signbit`): OpSignBitSet where valid (Kernel), else the
+    // sign bit masked out and tested (`-0` and sign-bit NaNs count; `< 0` would not).
     fn is_negative(value: Self) -> bool {
         unsafe { cfg_select! {
             target_feature = "Kernel" => {
                 arch::op_opsignbitset::<bool, Self>(value)
             }
-            _ => arch::op_opfordlessthan::<bool, Self>(value, 0.0),
+            _ => Self::into_mask(Self::bitand(value, Self::NEG_ZERO)),
         } }
     }
 }
@@ -235,9 +235,9 @@ impl FloatRegister for [<f $width>] {
     fn ceil (value: Self) -> Self {
         unsafe { arch::glsl_op1::<Self, Self, { glsl::CEIL }, false>(value) }
     }
-    // GLSLstd450 Round: tie-breaking is implementation-defined per GPU vendor.
+    // Ties-to-even, as everywhere else. GLSLstd450 `Round` leaves ties to the vendor.
     fn round(value: Self) -> Self {
-        unsafe { arch::glsl_op1::<Self, Self, { glsl::ROUND }, false>(value) }
+        unsafe { arch::glsl_op1::<Self, Self, { glsl::ROUND_EVEN }, false>(value) }
     }
     fn trunc(value: Self) -> Self {
         unsafe { arch::glsl_op1::<Self, Self, { glsl::TRUNC }, false>(value) }
@@ -342,7 +342,7 @@ impl FloatRegister for [<f $width>] {
         }
     }
 
-    // No register-file constraints in SPIRV - this is a no-op.
+    // No register-file constraints in SPIRV, so this is a no-op.
     unsafe fn block_autovectorization(_value: &mut Self) {}
 }
 

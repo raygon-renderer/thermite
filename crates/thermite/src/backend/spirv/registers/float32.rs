@@ -48,7 +48,7 @@ macro_rules! decl_f32xN {
             }
         }
 
-        impl crate::simd::HasIsa for $name {
+        unsafe impl crate::simd::HasIsa for $name {
             type Native = crate::backend::spirv::SPIRV;
         }
 
@@ -195,16 +195,19 @@ macro_rules! decl_f32xN {
                 unsafe { arch::op_opfunordnotequal::<super::[<Mx $N>], Self>(value, Self::EMPTY) }
             }
 
-            fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-                cfg_select! {
+            fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+                let mask = cfg_select! {
                     target_feature = "Kernel" => {
-                        unsafe { arch::op_opsignbitset::<super::[<Mx $N>], Self>(value) }
+                        unsafe { arch::op_opsignbitset::<super::[<Mx $N>], Self>(sel) }
                     }
                     _ => {
-                        let bits: Storage<<Self as FloatRegister>::Bits> = <<Self as FloatRegister>::Bits as BitCastRegister<Self>>::from_bits(value);
-                        <<Self as FloatRegister>::Bits as PartialOrdRegister>::lt(bits, <Self as FloatRegister>::Bits::ZERO)
+                        // `Bits` is unsigned, so the sign bit is `>= 0x8000_0000`
+                        // (an unsigned `< 0` is never true).
+                        let bits: Storage<<Self as FloatRegister>::Bits> = <<Self as FloatRegister>::Bits as BitCastRegister<Self>>::from_bits(sel);
+                        <<Self as FloatRegister>::Bits as PartialOrdRegister>::ge(bits, <<Self as FloatRegister>::Bits as Register>::splat(0x8000_0000))
                     }
-                }
+                };
+                Self::blendv(mask, on_clear, on_set)
             }
 
             fn new(value: GenericArray<f32, Self::Lanes>) -> Storage<Self> {
@@ -430,13 +433,18 @@ macro_rules! decl_f32xN {
                 unsafe { arch::op_opbitcast::<Self, super::[<U32x $N>]>(result_u) }
             }
 
+            // The sign bit (IEEE `signbit`), as the trait specifies: `-0` and
+            // sign-bit NaNs count, so no `< 0` fallback.
             fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
-                unsafe { cfg_select! {
+                cfg_select! {
                     target_feature = "Kernel" => {
-                        arch::op_opsignbitset::<super::[<Mx $N>], Self>(value)
+                        unsafe { arch::op_opsignbitset::<super::[<Mx $N>], Self>(value) }
                     }
-                    _ => arch::op_opfordlessthan::<super::[<Mx $N>], Self>(value, Self::ZERO),
-                } }
+                    _ => {
+                        let bits: Storage<<Self as FloatRegister>::Bits> = <<Self as FloatRegister>::Bits as BitCastRegister<Self>>::from_bits(value);
+                        <<Self as FloatRegister>::Bits as PartialOrdRegister>::ge(bits, <<Self as FloatRegister>::Bits as Register>::splat(0x8000_0000))
+                    }
+                }
             }
         }
 
@@ -512,11 +520,10 @@ macro_rules! decl_f32xN {
                 unsafe { arch::glsl_op1::<Self, Self, { arch::glsl::CEIL }, false>(value) }
             }
 
-            // GLSLstd450 Round: nearest, tie-breaking is implementation-defined per GPU vendor.
-            // Rust's f32::round() rounds ties away from zero; if strict banker's rounding is
-            // ever needed, swap to arch::glsl::ROUND_EVEN (opcode 2).
+            // Thermite's `round` is ties-to-even at every layer. GLSLstd450 `Round` leaves
+            // tie-breaking to the GPU vendor, so this uses `RoundEven`.
             fn round(value: Storage<Self>) -> Storage<Self> {
-                unsafe { arch::glsl_op1::<Self, Self, { arch::glsl::ROUND }, false>(value) }
+                unsafe { arch::glsl_op1::<Self, Self, { arch::glsl::ROUND_EVEN }, false>(value) }
             }
 
             fn trunc(value: Storage<Self>) -> Storage<Self> {
@@ -946,8 +953,8 @@ impl LinAlg3Register for F32x4 {
 // LinAlg4Register for F32x4.
 //
 // Matrix ops use native SPIR-V/GLSL instructions via #[spirv(matrix)] structs.
-// Quaternion ops are rewritten as scalar FMA chains - the SIMD default uses broadcasts
-// and sign-XOR shuffles that are wasteful on GPU SIMT where each lane is independent.
+// Quaternion ops are rewritten as scalar FMA chains. The SIMD default uses broadcasts
+// and sign-XOR shuffles, which are wasteful on GPU SIMT where each lane is independent.
 #[rustfmt::skip] #[thermite_macros::inline_always]
 impl LinAlg4Register for F32x4 {
     fn dot4(lhs: Storage<Self>, rhs: Storage<Self>) -> Self::Element {

@@ -65,8 +65,8 @@ impl Register for [<u $width>] {
     type Unsigned = [<u $width>];
 
     fn into_mask(value: Storage<Self>) -> Storage<Self::Mask> { value.to_bool() }
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::into_mask(value & (core::mem::size_of::<$i>() as Self * 8 - 1))
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        if (sel >> (<$i>::BITS - 1)) != 0 { on_set } else { on_clear }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> { value[0] }
@@ -93,7 +93,7 @@ impl Register for [<u $width>] {
 #[thermite_macros::inline_always]
 impl<I> IndexableRegister<I> for [<u $width>]
 where
-    I: UnsignedIntegerRegister<Lanes = Self::Lanes>,
+    I: IntegerRegister<Lanes = Self::Lanes>,
 {
 }
 
@@ -162,8 +162,9 @@ impl NumericRegister for [<u $width>] {
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_add(rhs) }
     fn sub(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_sub(rhs) }
     fn mul(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_mul(rhs) }
-    fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_div(rhs) }
-    fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.wrapping_rem(rhs) }
+    // `x / 0 == 0` and `x % 0 == x`, like the SIMD backends.
+    fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { if rhs == 0 { 0 } else { lhs.wrapping_div(rhs) } }
+    fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { if rhs == 0 { lhs } else { lhs.wrapping_rem(rhs) } }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.min(rhs) }
     fn max(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> { lhs.max(rhs) }
     fn sort(value: Storage<Self>) -> Storage<Self> { value } // no-op for scalar
@@ -215,8 +216,13 @@ impl IntegerRegister for [<u $width>] {
 
 #[thermite_macros::inline_always]
 impl UnsignedIntegerRegister for [<u $width>] {
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        (<[<u $width>]>::BITS - value.leading_zeros()) as _
+    }
+
+    // Every bit at or below the highest set bit, as the SIMD smear computes it.
     fn next_power_of_two_m1(value: Storage<Self>) -> Storage<Self> {
-        if value == 0 { 0 } else { value.next_power_of_two() - 1 }
+        <[<u $width>]>::MAX.checked_shr(value.leading_zeros()).unwrap_or(0)
     }
 
     fn is_power_of_two(value: Storage<Self>) -> Storage<Self::Mask> {
@@ -225,6 +231,18 @@ impl UnsignedIntegerRegister for [<u $width>] {
 
     fn parity(value: Storage<Self>) -> Storage<Self> {
         value.count_ones() as Self & 1
+    }
+
+    fn carrying_add(lhs: Storage<Self>, rhs: Storage<Self>, carry: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let (s, c1) = lhs.overflowing_add(rhs);
+        let (s, c2) = s.overflowing_add(carry);
+        (s, (c1 | c2) as Self)
+    }
+
+    fn borrowing_sub(lhs: Storage<Self>, rhs: Storage<Self>, borrow: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
+        let (d, b1) = lhs.overflowing_sub(rhs);
+        let (d, b2) = d.overflowing_sub(borrow);
+        (d, (b1 | b2) as Self)
     }
 }
 

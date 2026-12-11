@@ -27,7 +27,7 @@ macro_rules! decl_i32xN {
             $(pub $i: i32,)*
         }
 
-        impl crate::simd::HasIsa for $name {
+        unsafe impl crate::simd::HasIsa for $name {
             type Native = crate::backend::spirv::SPIRV;
         }
 
@@ -54,7 +54,7 @@ macro_rules! decl_i32xN {
             }
         }
 
-        // Integer types support bitwise ops directly - no need to bitcast through u32.
+        // Integer types support bitwise ops directly, so there is no need to bitcast through u32.
         #[thermite_macros::inline_always]
         impl BitwiseRegister for $name {
             fn bitxor(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -93,8 +93,9 @@ macro_rules! decl_i32xN {
             }
 
             // MSB set <-> negative signed value.
-            fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-                unsafe { arch::op_opslessthan::<super::[<Mx $N>], Self>(value, Self::EMPTY) }
+            fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+                let mask = unsafe { arch::op_opslessthan::<super::[<Mx $N>], Self>(sel, Self::EMPTY) };
+                Self::blendv(mask, on_clear, on_set)
             }
 
             fn new(value: GenericArray<i32, Self::Lanes>) -> Storage<Self> {
@@ -232,7 +233,7 @@ macro_rules! decl_i32xN {
                 unsafe { arch::glsl_op2::<Self, Self, Self, { arch::glsl::S_MAX }, false>(lhs, rhs) }
             }
 
-            // Scalar reductions via direct field access - no permutes needed on GPU.
+            // Scalar reductions via direct field access, with no permutes needed on GPU.
             fn min_element(value: Storage<Self>) -> i32 {
                 Self::reduce(value, |a, b| if a < b { a } else { b })
             }
@@ -311,7 +312,7 @@ macro_rules! decl_i32xN {
             fn shrv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
                 unsafe { arch::op_opshiftrightlogical::<Self, super::[<U32x $N>]>(value, shifts) }
             }
-            // OpBitReverse: native SPIR-V instruction - override the default swap+shift chain.
+            // OpBitReverse: native SPIR-V instruction, overriding the default swap+shift chain.
             fn reverse_bits(value: Storage<Self>) -> Storage<Self> {
                 unsafe { arch::op_opbitreverse::<Self>(value) }
             }
@@ -330,7 +331,7 @@ macro_rules! decl_i32xN {
                 unsafe { arch::glsl_op1::<Self, Self, { arch::glsl::S_ABS }, false>(value) }
             }
 
-            // MSB set <-> negative for two's-complement integers; same as msb_to_mask.
+            // MSB set <-> negative for two's-complement integers.
             fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
                 unsafe { arch::op_opslessthan::<super::[<Mx $N>], Self>(value, Self::EMPTY) }
             }
@@ -353,7 +354,7 @@ macro_rules! decl_i32xN {
                 hi
             }
 
-            // Low 32 bits of the product - same instruction as mul.
+            // Low 32 bits of the product, the same instruction as mul.
             fn mullo(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
                 unsafe { arch::op_opimul::<Self>(lhs, rhs) }
             }
@@ -379,7 +380,7 @@ macro_rules! decl_i32xN {
                 Self::blendv(ovf_mask, diff, clamped)
             }
 
-            // OpBitCount is always available in SPIR-V - no software fallback needed.
+            // OpBitCount is always available in SPIR-V, so no software fallback is needed.
             const HAS_HARDWARE_POPCNT: bool = true;
 
             fn count_ones(value: Storage<Self>) -> Storage<Self> {
@@ -441,13 +442,13 @@ macro_rules! decl_i32xN {
 
         #[thermite_macros::inline_always]
         impl SignedIntegerRegister for $name {
-            // Arithmetic right shift - OpShiftRightArithmetic preserves the sign bit.
+            // Arithmetic right shift: OpShiftRightArithmetic preserves the sign bit.
             fn sra(value: Storage<Self>, shift: u32) -> Storage<Self> {
                 let shifts = <super::[<U32x $N>]>::splat(shift);
                 unsafe { arch::op_opshiftrightarithmetic::<Self, super::[<U32x $N>]>(value, shifts) }
             }
 
-            // Variable arithmetic right shift - override the scalar fallback.
+            // Variable arithmetic right shift, overriding the scalar fallback.
             fn srav(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
                 unsafe { arch::op_opshiftrightarithmetic::<Self, super::[<U32x $N>]>(value, shifts) }
             }
