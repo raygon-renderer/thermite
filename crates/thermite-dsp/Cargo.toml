@@ -1,0 +1,51 @@
+[package]
+name = "thermite-dsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "General SIMD signal processing (filters, convolution, resampling, spectral tools) built on Thermite"
+publish = false                                                                      # not ready for release yet
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
+
+[features]
+default = ["alloc"]
+# `node::Owned`: allocated buffers for delay lines and other slice-backed nodes.
+# `design`: filter design at init.
+alloc = []
+std = ["thermite/std", "alloc"]
+# `conv::RealFft`: the `realfft` crate as the convolvers' FFT backend (needs std).
+realfft = ["std", "dep:realfft"]
+# `conv::LaneUpols`: many-to-many convolution with inputs in lanes, on thermite-fft's
+# lane-batched real FFT.
+thermite-fft = ["alloc", "dep:thermite-fft"]
+
+[dependencies]
+thermite = { workspace = true }
+# Integer lane constants in generic code (noise hashing).
+num-traits = { version = "0.2.19", default-features = false }
+# Random words per lane for the noise sources.
+thermite-rng = { path = "../thermite-rng" }
+realfft = { version = "3.5", optional = true }
+thermite-fft = { path = "../thermite-fft", optional = true }
+# Spectra for frequency-domain filtering (`filter::FrequencyResponse`).
+thermite-complex = { workspace = true }
+
+[dev-dependencies]
+# Tests always get `realfft` (`conv::RealFft` in the adaptive-filter tests).
+thermite-dsp = { path = ".", features = ["realfft"] }
+hound = "3.5"
+thermite-dual = { workspace = true, features = ["special"] }
+thermite-compensated = { workspace = true, features = ["special"] }
+thermite-complex = { workspace = true, features = ["special", "compensated"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
