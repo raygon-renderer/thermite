@@ -142,7 +142,7 @@ receives `min` vs `max` changes. Never sort ascending and `reverse()`.
 `sort_lanes_by_key` + `SortKey` is how **composite** vectors sort: a
 compare-exchange derives one routing mask from the key and `select`s every
 component with it, so `Dual` sorts by its primal, `Compensated` and `Complex`
-lexicographically. Two rules, both load-bearing: each compare-exchange needs
+lexicographically. Two rules, both critical: each compare-exchange needs
 **two strict key tests** (one mask plus its negation duplicates a composite on
 key ties), and the key must be a **static trait method** - an `F: Fn` bound left
 the comparison as out-of-line base-ISA calls.

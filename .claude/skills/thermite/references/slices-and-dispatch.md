@@ -37,12 +37,92 @@ for sv in data.streaming_simd_iter_mut::<V>()  { sv.store(v);       /* NT store 
 - Lowest level: `V::align_slice(&[E]) -> (&[E], &[V], &[E])` -- what
   `try_aligned_simd_iter` is built on.
 
+### Element-wise kernels over whole slices: `thermite::map` (preferred)
+
+The iterators above hand back a SCALAR tail. For element-wise work, prefer
+`map_slices` / `map_slices_mut`: no scalar lanes ever (the tail is padded into
+a vector with zeros and written back partially), exactly ONE inlined copy of the
+kernel, and it is a `#[dispatch(V)]` boundary.
+
+```rust
+use thermite::map::{MapKernel, map_slices, map_slices_mut};
+
+struct Axpy(f32);
+impl<V: FloatVector<Element = f32>> MapKernel<V, 2, 1> for Axpy {
+    #[inline(always)]
+    fn map(&self, [x, y]: [V; 2]) -> [V; 1] { [x.mul_adde(V::splat(self.0), y)] }
+}
+map_slices::<f32xN, _, 2, 1>([x, y], [out], &Axpy(3.0));   // equal lengths (asserted)
+map_slices_mut::<f32xN, _, 2>([a, b], &kernel);             // in place, N in == N out
+```
+
+- Shorthand, generates the kernel impl (a real impl, not a closure):
+  ```rust
+  thermite::map_slices!(f32x8: FloatVector<Element = f32>, [alpha: f32],
+      &x, &y, &mut out, |x, y| x * V::splat(alpha) + y);   // one output: body is a V
+  thermite::map_slices!(f32x8, &mut a, &mut b, |a, b| [a + b, a - b]);  // in place
+  thermite::map_slices!(unsafe Vector<S::f32xN>: FloatVector, &x, &mut o, |x| x.abs());
+  ```
+  `VECTOR: BOUNDS` = impl generic over `V` (REQUIRED in generic code: `#[dispatch]`
+  fns, `dispatch_dyn!` bodies; a concrete nested impl can't name outer `S`).
+  Inside `dispatch_dyn!` write `Vector<S::f32xN>`: `f32xN` is not rewritten inside
+  macro calls. `[name: Type]` captures (Copy). `unsafe` = `_unchecked` drivers.
+- `map_slices_unchecked` / `map_slices_mut_unchecked`: `unsafe`, equal lengths promised.
+- Kernel is a trait, not a closure (closures may not inline in `#[target_feature]` code).
+- Unroll = instantiate at a wider vector (`f32x16` on AVX2 = 2 registers per call).
+- Padding lanes are zero; their results are discarded (a kernel may see
+  `exp(0)`, `ln(0) = -inf` there - harmless).
+- Single shape, one short slice: `V::from_slice_or(&tail, fill)` /
+  `v.copy_to_slice_partial(&mut tail)`.
+
+### Reductions: `map_reduce_slices` (same driver)
+
+`MapReduceKernel<V, I, A, O>`: `I` inputs per block -> `A` accumulator
+contributions + `O` element outputs; returns `finish(acc)` (runs inside the
+dispatched fn, so the horizontal reduction gets the features).
+
+```rust
+use thermite::generic_array::typenum::U4;
+use thermite::map::{MapReduceKernel, map_reduce_slices};
+
+struct Sum;
+impl<V: FloatVector> MapReduceKernel<V, 1, 1, 0> for Sum {
+    type Output = V::Element;
+    type Unroll = U4;                     // 4 independent accumulators per iteration
+    #[inline(always)] fn identity(&self) -> [V; 1] { [V::ZERO] }
+    #[inline(always)] fn map(&self, [x]: [V; 1]) -> ([V; 1], [V; 0]) { ([x], []) }
+    #[inline(always)] fn reduce(&self, [a]: [V; 1], [b]: [V; 1]) -> [V; 1] { [a + b] }
+    #[inline(always)] fn finish(&self, [a]: [V; 1]) -> V::Element { a.sum_elements() }
+}
+let total: f32 = map_reduce_slices::<f32xN, _, 1, 1, 0>([x], [], &Sum);
+```
+
+- `Unroll` is relative to `V` (use native `f32xN`): `U4` for latency-bound
+  folds (float sum/dot), `U1`-`U2` for heavy bodies (exp spills past `U2` on
+  AVX2). `vmaxps` is 1-cycle on Zen 3, so a max gains little from unrolling.
+  Every impl must name it (no associated-type defaults on stable). Max `U8`.
+- Override `map_reduce(acc, inputs)` to fuse (dot: `x.mul_adde(y, acc)`).
+- Tail: runs UNMASKED, then dead accumulator lanes are restored from a
+  snapshot. So every method must be LANE-WISE (no cross-lane ops before
+  `finish`). `map(0)` need not be neutral.
+- `reduce` also joins the `Unroll` accumulator sets (tree).
+- Short slices pay a fixed per-call cost for the staged tail (tens of cycles);
+  it shows on ~100-element rows, not on long slices.
+
 ## Alignment
 
 Native register alignment differs per backend (16B SSE, 32B AVX2) and is part of
-the register type. Aligned loads/stores require it; `try_aligned`/`unaligned`
-iterators handle mismatch. For `aligned` iteration, allocate through a
-`NativeSimd`-aligned container so head/tail are empty.
+the register type. Only `load_aligned`/`store_aligned` and the streaming ops
+require it; `load`/`store` need element alignment (any `&[E]` index) and
+`load_unaligned`/`store_unaligned` none. `try_aligned`/`unaligned` iterators
+handle mismatch. For `aligned` iteration, allocate through a `NativeSimd`-aligned
+container so head/tail are empty.
+
+Hand-rolled pointer loops over memory you know is vector-aligned should use
+`load_aligned`/`store_aligned`: on SSE (non-VEX) only the aligned form folds into
+the arithmetic op as a memory operand. A ragged tail can be one `load_z` /
+`store_masked` at the tail start (masked-off lanes may lie past the end); step
+lane pointers with `wrapping_add`, never `ptr.add` past the end.
 
 ## ISA dispatch
 
@@ -77,6 +157,11 @@ thermite::dispatch_dyn!(for<S> |data: &mut [f32]| {
 // Custom backend bound, extra generics, where-clause all supported:
 thermite::dispatch_dyn!(for<S: Simd> |data: &[f32]| -> f32 { /* ... */ });
 ```
+
+The `_ =>` fallback is the highest backend whose features are all enabled at
+compile time (x86-v1 on x86_64, NEON on aarch64; scalar only where no SIMD level
+is baseline). Lower arms are `#[cfg]`'d out of the expansion, so their bodies are
+never instantiated. The cfg is evaluated in the calling crate, not the proc-macro.
 
 **Crucial constraint:** parameters and return type must be ISA-agnostic
 (scalars, slices, `Vec`, `bool`, ...) -- they are the I/O contract with the
@@ -159,8 +244,8 @@ fn kernel<S: FloatSimd<f32>>(data: &mut [f32]) { /* uses <S as SizedSimd<f32, i3
 
 The two compose: `dispatch_dyn!` is the runtime boundary that picks `S`; the
 `#[dispatch]` functions it calls carry the per-backend `target_feature` codegen.
-On AVX2 the boundary also calls `zeroupper` (avoids AVX<->SSE transition
-penalties).
+(AVX<->SSE transition penalties are LLVM's job: it inserts `vzeroupper` itself.
+The boundary does not call `NativeIsa::zeroupper`.)
 
 #### `#[inline(always)]` is the other half of the rule
 
@@ -175,7 +260,7 @@ interior inlines aggressively.
 
 Corollary -- don't put `#[dispatch]` on tiny leaf helpers: a dispatch boundary
 on a one-liner just blocks inlining (that is what `#[skip_dispatch]` exists for
-inside `decl_math!`). Also beware closures and `core::array::map`/`from_fn`
+inside `math_traits!`). Also beware closures and `core::array::map`/`from_fn`
 inside a dispatched body -- they often fail to inline, dropping their intrinsics
 outside the feature context; hand-roll loops
 ([performance.md](performance.md) secs 0 and 11).
@@ -206,12 +291,9 @@ where
 }
 ```
 
-Both spellings are compile-checked by `bin/thermite-audit/examples/bound_spellings.rs`
-(`cargo check -p thermite-audit --example bound_spellings`); keep it in step with
+Both spellings are compile-checked by `bin/cargo-thermite-audit/examples/bound_spellings.rs`
+(`cargo check -p cargo-thermite-audit --example bound_spellings`); keep it in step with
 this file.
-
-```rust
-```
 
 Hierarchy: `HasIsa -> NativeIsa -> NativeSimd -> Simd -> SizedSimd<F,I,U> -> FloatSimd<F>`.
 `Simd` defines the fixed-width register aliases (`f32x2..f64x16`, `usizex2..16`,

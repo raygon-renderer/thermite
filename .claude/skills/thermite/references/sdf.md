@@ -37,8 +37,10 @@ trait BoundedSdf<V, const N>: SDF<V, N> {
 - **N-D primitives** (`dn`): `NSphere`, `NBox`, `NPlane`, `NCapsule`, `NEllipsoid`,
   `CrossPolytope` -- generic over the dimension.
 - **Boolean ops** (`ops`): `Union`, `Intersection`, `Subtraction`, `Xor`, and smooth
-  variants `SmoothUnion`/`SmoothIntersection`/`SmoothSubtraction` with selectable
-  blend kernels (`Quadratic` default, `Cubic`, `Quartic`, `Circular`, `Root`).
+  variants `SmoothUnion`/`SmoothIntersection`/`SmoothSubtraction` (`{a, b, k}`),
+  plus `SmoothUnionK`/`SmoothIntersectionK`/`SmoothSubtractionK` with a selectable
+  blend kernel `K: SmoothKernel` (`Quadratic` default, `Cubic`, `Quartic`,
+  `Circular`, `Root`).
 - **Domain ops** (`ops`): `Round`, `Onion`, `Scale`, `Elongate`, `Symmetry`,
   `Repetition`/`CorrectRepetition`/`LimitedRepetition`/`MirroredRepetition`,
   `Extrusion`, `Revolution`, `Twist`, `Bend`.

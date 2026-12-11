@@ -50,7 +50,8 @@ fn step<V: FloatVector>(v: V) -> V { v.mul_adde(v, v) }
 
 #[thermite::dispatch(S)]                           // boundary: per-backend target_feature
 pub fn kernel<S: FloatSimd<f32>>(data: &mut [f32]) {
-    let (_, chunks, _) = data.try_aligned_simd_iter_mut::<Vector<S::fxN>>();
+    // bare `S::fxN` is E0221: name the `SizedSimd` path
+    let (_, chunks, _) = data.try_aligned_simd_iter_mut::<Vector<<S as SizedSimd<f32, i32, u32>>::fxN>>();
     for v in chunks { *v = step(*v); }
 }
 
@@ -67,7 +68,7 @@ Rules of thumb:
   un-inlined*: the classic silent-slow case.
 - Don't reach for `#[dispatch]` on tiny leaf helpers; a dispatch boundary on a
   one-liner just blocks inlining. Those are `#[inline(always)]` (that is what
-  `#[skip_dispatch]` exists for inside `decl_math!`).
+  `#[skip_dispatch]` exists for inside `math_traits!`).
 - Closures and `core::array::map`/`from_fn` inside a dispatched body often fail
   to inline, which puts their intrinsic bodies outside the feature context again
   -- hand-roll loops (sec 11).
@@ -101,8 +102,8 @@ There is one more reason to gate an *`e`-form* fold, and it is about op count, n
 accuracy: if the plain spelling would **share** the product you are folding
 (`t3 - a*s` and `t3 + a*s` both want `a*s`), the non-FMA lowering of two folds
 recomputes it. Fold ungated when the product appears once; gate when it would be shared.
-See [optimization-pass.md](optimization-pass.md) sec 1 - and sec 2 for why gating on a
-`Complex<V>` or `Dual<V, N>`'s own `HAS_NATIVE_FMA` (always `False`) is a trap.
+See [optimization-pass.md](optimization-pass.md) sec 1, and sec 2 for composites (which
+forward their component's `HAS_NATIVE_FMA`).
 
 ## 2. Fold negations into constants
 
@@ -110,8 +111,8 @@ See [optimization-pass.md](optimization-pass.md) sec 1 - and sec 2 for why gatin
 negate the *constant* and use a plain `mul_adde` (one fewer op):
 
 ```rust
-x.nmul_adde(c!(3 / 14), acc)   // acc - (3/14)x
-x.mul_adde(c!(-3 / 14), acc)   // (-3/14)x + acc   <-- prefer; ConstRatio allows negative numerators
+x.nmul_adde(thermite::const_splat!(ratio <V::Element>: 3 / 14), acc)    // acc - (3/14)x
+x.mul_adde(thermite::const_splat!(ratio <V::Element>: -3 / 14), acc)    // (-3/14)x + acc   <-- prefer; ConstRatio allows negative numerators
 ```
 
 Reserve `nmul_*`/`mul_sub*` for negating genuine *variables*.
@@ -193,7 +194,9 @@ Fall back to `from_int` there. A `let` binding may need an explicit `: V`.
 ## 6. Polynomials
 
 - Univariate: `t.poly_rev_p::<P, _>(&coeffs)` (leading-coeff-first, hybrid
-  Estrin/Horner with FMA, from `fast_polynomial`).
+  Estrin/Horner with FMA, from `fast_polynomial`). The argument picks the source: a
+  fixed-size `&[E; N]` (unrolls, preferred), a runtime `&[E]`, `PerLane(&[V; N])` for
+  per-lane coefficients, `Primal(..)` for composite-free constants on a composite.
 - Multivariate (several distinct variables): hand-roll FMA chains + apply the ILP
   splitting from section 4.
 
@@ -236,7 +239,7 @@ let flip = w.norm_sqr().cmp_lt(V::ONE) & p.norm_sqr().cmp_gt(V::ONE);
 let l = flip.select(companion, w).ln_p::<P>();   // one ln, then negate where flipped
 ```
 
-The second half of that test is load-bearing: `|w| < 1` alone also fires for tiny
+The second half of that test is critical: `|w| < 1` alone also fires for tiny
 `w = 1 + p`, where nothing cancelled. At *that* end the fix is `ln_1p` on `w - 1`,
 computed without a subtraction (`s - 1 = p^2/(s + 1)`) -- worth 8 digits.
 
@@ -284,8 +287,8 @@ conditionally-invalid term -- use `select` to keep the good lane.
   `one_minus_sq`) -> a *provided/default method on a vector trait*. It inlines and is
   inherited by wrappers like `Compensated<V>`/`Complex<V>` automatically. A new
   *required* method would break their impls.
-- A **precision-tunable function** -> the `decl_math!` family (generates `_p::<P>()`,
-  the scalar surface, and ISA dispatch). But `decl_math!` creates a dispatch boundary
+- A **precision-tunable function** -> the `math_traits!` macro (generates `_p::<P>()`,
+  the scalar surface, and ISA dispatch). But `math_traits!` creates a dispatch boundary
   (a real call) -- don't put trivial one-liners there; they should inline.
 
 ## 11. `target_feature` codegen gotchas (these pass tests but tank the benchmark)
@@ -303,6 +306,16 @@ kernel this was the *entire* performance gap vs RustFFT). Hoist one length
 assert before the loop, or elide with `core::hint::assert_unchecked` on the
 index bound, so the loop body is check-free and schedules as a single block.
 
+Pick the load that states what you know. `V::load` needs only element
+alignment and lowers to an unaligned load (`movups`); on SSE (non-VEX) that
+cannot fold into an arithmetic op as a memory operand, so it costs a separate
+instruction and register. In a hot loop over memory you know is whole-vector
+aligned (an aligned container, `#[repr(align)]` scratch, the aligned middle of
+`align_slice`), use `load_aligned`/`store_aligned` so SSE folds it. VEX/AVX
+folds either form, and NEON/wasm loads do not depend on alignment, so the
+choice only changes codegen below VEX. Iterating
+`try_aligned_simd_iter` chunks as `&V` already gets the aligned form.
+
 ## 13. Verify your own kernels
 
 - Keep tight accuracy tests (e.g. `1e-13` for f64) so a "harmless" transform is
@@ -312,5 +325,6 @@ index bound, so the loop body is check-free and schedules as a single block.
 - When a kernel is hot, confirm the codegen is what you expect: emit assembly
   (e.g. `cargo rustc --release -- -C target-cpu=x86-64-v3 --emit asm`, or
   `cargo asm`) and check for real `vfmadd*`, the expected `vsqrtps`/`vdivps`
-  count, broadcast constants, and no spills. Measure with a real harness
-  (`cargo bench` / Criterion), not by eyeballing or invoking compiled artifacts.
+  count, broadcast constants, and no spills. Short kernels: llvm-mca on that asm, not a
+  bench. Loops and whole algorithms: a real harness (`cargo bench` / Criterion), not
+  eyeballing or invoking compiled artifacts.

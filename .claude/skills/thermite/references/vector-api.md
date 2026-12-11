@@ -13,11 +13,17 @@ and `vector/ops.rs`.
 ```rust
 // Construction
 V::new([e0, e1, ...])        V::splat(e)         V::single(e)   // single: lane 0 = e, rest 0
-e.as_vector() -> Vector<E>   // Element trait (prelude): wrap a bare f32/f64/int as its 1-lane
-                             // scalar vector - the ergonomic form of Vector::<f32>::splat(e)
+e.into_vector() -> T         // IntoVector (prelude): scalar broadcasts, vector passes through,
+                             // both convert to composites (TaylorJet, Dual); T named or inferred
+promote_value::<T>(s) -> T   // thermite::into_vector: T::from_primal(s.into_vector()), a constant of T
+p.promote::<T>()             // Promote: a struct generic over storage S rebuilt with T storage, every
+                             // field a constant of T; #[derive(thermite::Promote)] writes it
 V::EMPTY                                              // all-zero (also ZERO/ONE/... on NumericVector)
 const X: V = thermite::const_new!(f32: [1.0, 0.0, 0.0]);  // const vector value (usable in const fn / assoc consts)
 v.into_array() -> GenericArray<E, V::Lanes>          V::from_slice(&[E])     v.copy_to_slice(&mut [E])
+V::from_slice_or(&[E], fill)   v.copy_to_slice_partial(&mut [E])   // SAFE ragged tail: slice may be
+                             // shorter than LANES (missing lanes = fill; writes only len lanes).
+                             // One masked access, never past the end. Use for padded tails.
 v.as_slice() -> &[E]         v.as_mut_slice() -> &mut [E]   // borrow lanes as a slice (VectorWithRegister
                                                             // trait; the prelude imports it)
 V::LANES -> usize (const)    V::lanes() -> usize            // prefer lanes() in loop bounds/address math
@@ -29,22 +35,32 @@ v.extractv(i)    -> E        v.insertv(i, e) -> V    v.broadcastv(i) -> V       
 v.x() v.y() v.z() v.w()                                                          // GenericVector2/3/4
 v.reverse()                  v.swap_bytes()
 
-// Memory (unsafe load/store; ptr must satisfy alignment for the aligned forms).
-// FOOTGUN: V::load is ALIGNED - loading a table from a plain Box/Vec faults
-// NONDETERMINISTICALLY (0xc0000005) since heap alloc may or may not be aligned
-// enough. Use load_unaligned or an aligned container for heap-allocated tables.
-V::load(ptr)  V::load_unaligned(ptr)  V::load_streaming(ptr)
-v.store(ptr)  v.store_unaligned(ptr)  v.store_streaming(ptr)  v.store_masked(mask, ptr)
-// FOOTGUN: masked access does NOT license reading or writing past the end of an
-// allocation. Even where the ISA guarantees the masked-off lanes never fault,
-// forming a full-width access that extends beyond the buffer is UB in Rust today.
-// So a ragged tail cannot be a masked load at `len - LANES + k`. Fill a zeroed
-// vector's lanes instead (as_mut_slice / insert / extractv), or use the aligned
-// slice iterators, which never form an out-of-bounds access at all.
+// Memory (unsafe; every non-masked form reads/writes a full LANES).
+//   load / store                      ELEMENT alignment (any &[E] index, Box/Vec ok)
+//   load_aligned / store_aligned      WHOLE-VECTOR alignment (16/32/64 B); faults
+//                                     (0xc0000005) otherwise. Hot loops over
+//                                     known-aligned memory: SSE folds only this form.
+//   load_unaligned / store_unaligned  none (any byte address)
+//   load_streaming / store_streaming  WHOLE-VECTOR alignment (movnt*)
+V::load(ptr)  V::load_aligned(ptr)  V::load_unaligned(ptr)  V::load_streaming(ptr)
+v.store(ptr)  v.store_aligned(ptr)  v.store_unaligned(ptr)  v.store_streaming(ptr)
+V::load_z(mask, ptr)  V::load_m(src, mask, ptr)  v.store_masked(mask, ptr)
+// Masked access (load_m / load_z / store_masked): ELEMENT alignment; only the
+// mask-TRUE lanes must be in bounds (all in one allocation); masked-off lanes are
+// never accessed and may lie past the end, so a ragged tail CAN be one masked
+// access at the tail's start with the mask covering `len` lanes (LLVM LangRef
+// since 2024, Miri-checked, notes/simd-survey/MASKED_LOADS.md). Never compute lane
+// pointers with `ptr.add` past the end in your own code (UB even unread); use
+// `wrapping_add`.
+// Perf: AVX2 masked stores are slow on AMD Zen; lane staging may win.
 V::align_slice(&[E])     -> (&[E], &[V], &[E])      // head, aligned middle, tail
 V::align_slice_mut(&mut [E])                          // (prefer the SimdSlice trait, see slices doc)
 
-// Gather / scatter / lookup  (I: VectorIndices)
+// Gather / scatter / lookup  (I: VectorIndices, any integer vector of V's lane count)
+//   unsigned idx = element index, full range (u32 reaches 2^32 - 1 on every backend);
+//   signed idx   = element offset (in bounds iff 0 <= off < len; the raw *_ptr forms
+//                  accept negative offsets from a mid-buffer pointer).
+//   isizexN / ISize are the signed twins of usizexN / USize.
 V::gather(slice, idx)   V::gather_or(slice, idx, or)   V::gather_or_zero(slice, idx)
 V::gather_if(slice, mask, idx, or)
 v.scatter(slice, idx)   v.scatter_if(slice, mask, idx)
@@ -52,6 +68,8 @@ V::lookup(table, unsigned_idx)    // small-table gather
 
 // Widen / narrow
 let wide:   W = narrow.extend()     let narrow: N = wide.narrow()        // zero-extend / drop upper
+let wide:   W = narrow.extend_unspecified()   // upper lanes arbitrary; free on reduced registers
+let splat:  W = x1.extend_unspecified::<W>().broadcast::<0>()   // smear a 1-lane value, no extract
 let full:   F = lo.concat(hi)       let (lo, hi)  = full.split()
 
 // Interleave / deinterleave (AoS <-> SoA)
@@ -105,11 +123,11 @@ v.saturating_cast::<W>()  // exact `as`: NaN -> 0, out-of-range clamps to MIN/MA
 
 // Shuffles (swizzle.rs; `Swizzle` trait + `swizzle!` macro)
 a.swizzle(b, indices)              // runtime-index two-vector shuffle
-                                   // (indices: GenericArray<u32, Lanes>; 0..LANES = a, LANES..2*LANES = b)
-a.permute(indices)                 // runtime-index single-vector permute (pshufb/vqtbl/i8x16.swizzle class)
-a.swizzle_const::<I>(b)  a.permute_const::<I>()   // compile-time indices via SwizzleIndices
+                                   // (indices: Self::Unsigned, a live index vector; 0..LANES = a, LANES..2*LANES = b)
+a.permutev(indices)                // runtime-index single-vector permute (indices: Self::Unsigned;
+                                   // pshufb/vqtbl/i8x16.swizzle class)
+a.swizzle_const::<I>(b)  a.permutev_const::<I>()  // compile-time indices via SwizzleIndices
 thermite::swizzle!(v, [1, 0, 3, 2])  // const shuffle macro; stay in-register in hot loops
-// (register layer also has permutev / shuffle::<IMM8> - backend impls only)
 
 // Mask helpers
 v.zz(mask)   // zero lanes where mask is FALSE   (keep where true)
@@ -157,7 +175,10 @@ equal". For per-lane results use `cmp_*`.)
 a + b   a - b   a * b   a / b   a % b     a.square()
 a.min(b)   a.max(b)   a.clamp(lo, hi)
 v.sum_elements()  v.prod_elements()  v.min_element()  v.max_element()
-v.min_max_element() -> (E, E)    v.arg_minmax() -> (usize, usize)
+v.min_max_element() -> (E, E)    v.index_of(x) -> Option<usize>
+// argmin/argmax: v.index_of(v.min_element()). A NaN query finds the first NaN
+// lane, so the argmin of a NaN-reducing vector is still Some. Composites match
+// like their own cmp_eq (Dual/Jet: the primal).
 
 // Inclusive prefix scans: keep every partial in its own lane instead of collapsing
 // to a scalar (bin offsets, compaction write indices, running extents).
@@ -208,7 +229,7 @@ x.in_range(lo, hi) -> M    // mask of lo <= x <= hi, inclusive (branchless, one 
 
 // Morton codes (Z-order curve): bit-interleave N coordinate vectors into one
 // code and back. N = 2 or 3 typically (BVH/octree keys, grid binning).
-// With `avx2-pclmul` (default) the 2D path uses CLMUL on u64 lanes.
+// With `x86v3_full` (default) the 2D path uses CLMUL on u64 lanes.
 let code = V::morton::<N>([x, y, ...]);   let [x, y, ...] = code.reverse_morton::<N>();
 
 // Division by a precomputed divisor (constant-time, branchfree). See `divider` module.
@@ -227,7 +248,7 @@ v.mix(a, b)            // a*(1-v) + b*v   (linear interp; v is the parameter)
 v.one_minus_sq()       // accurate 1 - v*v (no cancellation; see perf doc)
 v.next_up()  v.next_down()
 v.is_nan() v.is_finite() v.is_infinite() v.is_normal() v.is_subnormal() v.is_zero_or_subnormal()
-// constants (plus ~45 from FloatConsts: V::PI, V::E, V::LN_2, V::SQRT_2, ...):
+// constants (plus ~120 from FloatConsts: V::PI, V::E, V::LN_2, V::SQRT_2, ...):
 V::HALF  V::NEG_ZERO  V::INFINITY  V::NEG_INFINITY  V::NAN  V::EPSILON
 
 // Interleaved-complex arithmetic (x86 ADDSUBPS / VFMADDSUB semantics; masked
@@ -290,11 +311,11 @@ u.unpack() -> F         // decode: EXACT (every sub-f32 value is representable i
 ```
 
 Backends override with hardware where it exists (F16C `vcvtph2ps` - assumed
-with AVX2 under the default `avx2-f16c` feature; AVX512-BF16 on that tier);
+with AVX2 under the default `x86v3_full` feature; AVX512-BF16 on that tier);
 otherwise a generic branchless shift/mask/select fallback that is denormal-safe
 (exact independent of the FPU's flush-to-zero mode).
 
-## 10. Sum of absolute differences (`SadN`, u8 vectors)
+## 10. Grouped integer reductions (`SadN`, `DotAddVector`)
 
 Sums `|a - b|` over aligned groups of lanes into wider accumulator lanes. The
 suffix is the **output element width**; the group size is
@@ -396,20 +417,87 @@ One correctness note in the cascades: the u32->u64 fold **must** mask before add
 (two u32 differences sum to 33 bits), unlike the narrower folds where the cheap
 add-then-mask form is provably safe.
 
+### Widening dot-accumulate (`DotAddVector<Rhs, Acc>`)
+
+`a.widening_dot_add(b, acc)` = `acc[i] + sum_{j<G} a[G*i+j] * b[G*i+j]`; `Acc` has
+the same total width, so `G` is the element-width ratio (u8/i8 -> 32: 4, 16 -> 32: 2,
+16 -> 64: 4, 32 -> 64: 2). Every signedness mix; the accumulator is signed if either
+operand is. `Rhs`/`Acc` are trait parameters (one lhs pairs with several), inferred
+from the arguments.
+
+```rust
+let acc: i32xN = q_u8.widening_dot_add(row_i8, acc);          // exact, wrapping
+let acc = q_u8.widening_dot_add_sat(row_i8, acc);             // saturate(acc + exact sum)
+let acc = q_u8.widening_dot_add_relaxed(row_i8, acc);         // 8-bit lanes must be in [-127, 127]
+```
+
+`_relaxed` is the 3-uop AVX2 `vpmaddubsw` + `vpmaddwd` + `vpaddd` path (and wasm
+`relaxed_dot_i8x16_i7x16_add`); outside its precondition lanes are unspecified (x86:
+each adjacent pair saturates to i16). The exact AVX2 byte form widens to i16 halves,
+~2.5x the uops. AVX512-VNNI tier 2+ makes `u8 x i8` and `i16 x i16` single
+instructions in every variant; AVX-VNNI/-INT8/-INT16 and NEON `dotprod`/`i8mm` are
+compile-time (`-C target-feature`) only. Lowering table: `DotAddRegister` docs.
+
 ## 11. LinAlg3Vector / LinAlg4Vector (3D/4D, lanes ARE the components)
 
 ```rust
-a.dot3(b) -> E     a.cross3::<DOP>(b) -> V    a.refract(n, eta)   v.zero4()  v.one4()
+a.dot3(b) -> E     a.cross3::<FAST>(b) -> V   a.refract(n, eta)   v.zero4()  v.one4()   // FAST = false is the accurate arm
 v.min_element3()  v.max_element3()  v.sum_elements3()  v.prod_elements3()
 V::mat3_transpose(&[V;3])   v.mat3_vec3_product::<COL_MAJOR>(&m)   V::mat3_product::<COL_MAJOR>(&l,&r)
-V::mat3_det(&m)   V::mat3_inverse_inplace(&mut m) -> E   // returns determinant
+V::mat3_det::<FAST>(&m)   V::mat3_inverse_inplace::<FAST>(&mut m) -> E   // returns determinant
+V::mat3_inverse::<FAST>(..)   V::mat3_normal::<DIVIDE, FAST>(..)
 // 4D:
-a.dot4(b)   a.quat4_product(b)   a.quat4_vec3_product::<DOP>(v)   a.quat_to_mat3::<COL>()  a.quat_to_mat4::<COL>()
-V::mat4_transpose/_product/_det/_inverse_inplace, mat4_vec4_product, mat4_vec3_product
+a.dot4(b)   a.quat4_product::<FAST>(b)   a.quat4_vec3_product::<FAST>(v)   a.quat_to_mat3::<COL>()  a.quat_to_mat4::<COL>()
+V::mat4_transpose/_product, V::mat4_det/_inverse/_inverse_inplace::<FAST>, mat4_vec4_product, mat4_vec3_product
 ```
+
+Every `FAST` knob has one polarity: `false` is the accurate (compensated) arm and
+the one to reach for by default; `true` is the cheaper form.
 
 Note (known issue): `mat4_inverse` only catches exactly-singular
 (zero-determinant) matrices, not ill-conditioned ones.
+
+## 12. BlockVector (16-byte blocks)
+
+A vector as `BLOCKS` consecutive 16-byte blocks of type `V::Block` (`f32x4`
+for any f32 vector of 4+ lanes, on every backend, including the
+`ArrayRegister`-emulated widths). x86 in-lane shuffles act per block; moving
+whole blocks is the cross-lane cost.
+
+```rust
+V::Block  V::Blocks (typenum)  V::BLOCKS  V::BLOCK_LANES
+v.extract_block::<K>() -> V::Block     v.insert_block::<K>(b) -> V
+V::broadcast_block(b)                  v.to_blocks() / V::from_blocks(arr)   // GenericArray, lowest first
+V::extract_block_mask::<K>(m)  V::insert_block_mask::<K>(m, bm)  V::broadcast_block_mask(bm)
+// same one-block program in every block (never crosses blocks):
+swizzle_in_blocks!(v, [1, 0, 3, 2])          swizzle_in_blocks!(a, b, [0, 4, 3, 7])  // table = BLOCK_LANES long
+v.permute_in_blocks_const::<I>()   a.shuffle_in_blocks_const::<I>(b)            // I: SwizzleIndices<Block::Lanes>
+a.interleave_lower_in_blocks(b)    a.interleave_upper_in_blocks(b)               // unpcklps/unpckhps per block
+a.select_blocks::<PICK>(b)         // bit k of PICK: block k from b
+```
+
+On v3 these lower to one in-lane instruction each (`vunpcklps`,
+`vpunpckhbw`, `vpermilps`, `vshufps`, `vblendps`, `vbroadcastf128`);
+`interleave` / `interleave_by` stay whole-vector and pay the cross-block
+fixup. `ArrayRegister` widths apply the op per chunk.
+
+- `K < BLOCKS` is a `debug_assert`, not a compile error, so
+  `if const { V::BLOCKS == 4 } { v.extract_block::<3>() }` ladders compile for
+  every `V` (rustc const-evaluates items in dead `if const` arms too).
+- Typed subtraits state the block's kind: `FloatBlockVector` (`V::Block:
+  FloatVector`), `BitwiseBlockVector`, `BitshiftBlockVector`,
+  `NumericBlockVector`, `SignedBlockVector`, `IntegerBlockVector`,
+  `SignedIntegerBlockVector`, `UnsignedIntegerBlockVector`, and
+  `FloatBlockVectorWithBits`, which also makes `V::Bits`' blocks the block's
+  `Bits`. All blanket-implemented.
+- Scalar backend `xN` (1 lane) is one partial block, `Block = Self`. The
+  8/12-byte `x2`/`x3` slots do not implement it.
+- `S: Simd` proves it with no where-clause: `Vector<<S as Simd>::f32x8>` is
+  `FloatBlockVectorWithBits` with `Block = f32x4<S>` (every 16-byte-or-wider
+  slot names its 16-byte sibling); `S::f32xN` (and the other `xN`) is
+  `FloatBlockVector` etc. with no exact block type (bare `f32` on scalar).
+- Mask block ops live on the vector, not the mask: one mask type serves
+  several element widths (AVX-512 `KMask8`).
 
 ## Masked variants: `_c` / `_m` / `_z`
 

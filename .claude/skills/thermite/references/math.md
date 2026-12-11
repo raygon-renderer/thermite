@@ -1,22 +1,22 @@
 # The math library
 
 Transcendental/real-math functions, a compile-time **policy** system for
-precision/perf trade-offs, scalar shortcuts, ~45 float constants. Defined in
+precision/perf trade-offs, scalar shortcuts, ~120 float constants. Defined in
 `crates/thermite/src/math/`.
 
 ## Math trait families
 
 Each family is a pair: policy-parameterized `*WithPolicy` (methods suffixed `_p`,
 generic over `<P: Policy>`) and default-policy `*Math` (same methods, no suffix,
-`DefaultPolicy`). All require at least `FloatVector`. Declared by `decl_math!` in
-`math/mod.rs`.
+`DefaultPolicy`). All require at least `FloatVector`. Declared by
+`thermite_macros::math_traits!` in `math/mod.rs`.
 
 | Trait | Requires | Provides (selection) |
 |---|---|---|
 | `FloatMath` | `FloatVectorWithBits` | `ldexp`, `frexp`, `flush_denormals` |
-| `CoreMath` | `FloatVector` | `poly`, `poly_rev`, `poly_rational`, `reciprocal`, `approx_div`, `inverse_sqrt`, `powi`, `powiv`, `harmonic_mean`, `inv_sum_inv` |
+| `CoreMath` | `FloatVector` | `poly`/`poly_rev` over any `PolyCoeffs` source (`&[E; N]`, `&[E]`, `PerLane(..)`, `Primal(..)`), `poly_rational_n::<N, D>`, `approx_reciprocal`, `approx_div`, `approx_div_sqrt`, `inverse_sqrt`, `powi`, `powiv`, `harmonic_mean`/`harmonic_mean_n`, `inv_sum_inv`/`inv_sum_inv_n` (plain name = runtime slice, `_n` = const-N array) |
 | `TranscendentalMath` | `CoreMath` | `sin`,`cos`,`tan`,`sin_cos`,`sin_pi`,`cos_pi`,`tan_pi`,`sinc`,`sinhc`,`cosh_m1`,`atanhc`,`asin`,`acos`,`atan`,`sinh`,`cosh`,`tanh`,`asinh`,`acosh`,`atanh`,`exp`,`exp2`,`exp10`,`exp_m1`,`ln`,`ln_1p`,`log1pmx`,`xlogy`,`xlog1py`,`log2`,`log10`,`log_n`,`cbrt`,`nth_root`,`powf`,`compound`,`versin`,`haversin`,... |
-| `SpatialMath` | `CoreMath` | `hypot`, `hypot_n`, `inv_hypot_n`, `l1_norm`, `l2_norm`, `l2_norm_squared` |
+| `SpatialMath` | `CoreMath` | `hypot`/`hypot_n`/`hypot_s` and `inv_hypot`/`inv_hypot_n`/`inv_hypot_s` (two values / const-N array / runtime slice), `l1_norm`, `l2_norm`, `l2_norm_squared` |
 | `RealMath` | `Transcendental + Spatial` | `atan2`, `lerp`, `rescale`, `to_degrees`, `to_radians`, `wrap_angle`, `angle_diff`, `logaddexp`, `smoothstep`, `inverse_smoothstep`, `smoothstep_derivative`, `smooth_interpolator`, `step` |
 
 **Degree naming rule.** Every method with a compile-time degree or order carries an `_n` suffix (`nth_root_n::<3>()`, `log_n_n::<10>()`, `expint_n::<1>()`, `sph_bessel_n::<J, 2>()`), and the plain name is the runtime-degree form taking `n: u32` last (`nth_root(3)`, `expint(n)`). Same bits either way (the runtime forms index precomputed per-degree tables rather than recompute), so use the const form when the degree is a literal and the runtime form when it is a value. Never build a `match n` ladder of const instantiations.
@@ -55,32 +55,52 @@ pub struct PolicyParameters {
     pub max_iterations: usize,       // cap for convergent methods
     pub use_compensation: bool,      // Kahan/compensated summation
     pub denormal_behavior: DenormalBehavior, // Ignore | FlushToZero | Crush | Preserve
+    pub use_native: UseNative,       // None < Basic (ldexp/frexp) < Transcendentals < All
+}
+```
+
+`UseNative` says how much of a backend's hardware-native math (`FloatVectorWithBits::NATIVE_CAP`,
+today only SPIR-V) a policy may substitute: `Basic` = exact `ldexp`/`frexp`; `Transcendentals` =
+one-for-one `exp2`/`exp`/`log2`/`ln`/`sin`/`cos`/`tan` and the log reduction; `All` adds the composed
+forms (`powf`, `compound`, `*_m1` as native minus one). Custom policies should start from
+`PolicyParameters::DEFAULT` (`Performance`'s) with `..` so a new field does not break them.
+
+```rust
+impl Policy for MyPolicy {
+    const POLICY: PolicyParameters = PolicyParameters { precision: PrecisionPolicy::Best, ..PolicyParameters::DEFAULT };
 }
 ```
 
 Presets (`thermite::math::policy::policies`, re-exported):
 
-| Preset | precision | overflow | branchless | compensated | denormals | use when |
-|---|---|---|---|---|---|---|
-| `UltraPerformance` | Worst | no | yes | no | Crush | fastest, sloppy |
-| `HighPerformance` | Medium | no | no | no | Crush | fast |
-| `Performance` | Average | yes | no | no | FlushToZero | **CPU default** |
-| `Precision` | Best | yes | no | yes | FlushToZero | accuracy |
-| `Size` | Average | yes | no | no | Crush | **WASM default**, small code |
-| `Reference` | Reference | yes | no | yes | FlushToZero | validation only (slow) |
-| `GpuDefault` | Average | yes | yes | no | Crush | SPIR-V default |
+| Preset | precision | overflow | branchless | compensated | denormals | native | use when |
+|---|---|---|---|---|---|---|---|
+| `UltraPerformance` | Worst | no | yes | no | Crush | All | fastest, sloppy |
+| `HighPerformance` | Medium | no | no | no | Crush | All | fast |
+| `Performance` | Average | yes | no | no | FlushToZero | Transcendentals | **CPU default** |
+| `Precision` | Best | yes | no | no | FlushToZero | Basic | accuracy |
+| `Size` | Average | yes | no | no | Crush | Transcendentals | **WASM default**, small code |
+| `Reference` | Reference | yes | no | no | FlushToZero | None | validation only (slow) |
+| `GpuDefault` | Average | yes | yes | no | Crush | All | SPIR-V default |
 
-`DefaultPolicy` = `Performance` on CPU, `Size` on WASM, `GpuDefault` on SPIR-V
-(cfg-selected).
+The denormals column is the default off WASM and aarch64. `DenormalBehavior::select_default`
+returns `Preserve` under the `preserve_denormals` feature, `Ignore` under
+`ignore_denormals`, and `Ignore` on WASM and aarch64 (so `Size` on WASM is `Ignore`, not
+`Crush`). AArch64 runs subnormals at or near full speed except on A64FX.
+
+`DefaultPolicy` = `Precision` under the `strict_ieee754` feature; otherwise
+`Performance` on CPU, `Size` on WASM, `GpuDefault` on SPIR-V (cfg-selected).
 
 Composable modifiers wrap a base policy `P`, all implement `Policy`:
 
 ```rust
 ExtraPrecision<P>   LessPrecision<P>
 WorstPrecision<P>   MediumPrecision<P>   AveragePrecision<P>   BestPrecision<P>   ReferencePrecision<P>
+NoNative<P>   NativeBasic<P>   NativeTranscendentals<P>   NativeAll<P>
 CheckOverflow<P, const ON: bool>   AvoidBranching<P, const ON: bool>
 UnrollLoops<P, const ON: bool>     UseCompensation<P, const ON: bool>
 MaxIterations<P, const N: usize>   CmpLessPrecision<A, B>   // min precision of two
+PreserveDenormals<P>
 
 // "HighPerformance but checked and extra-precise":
 x.exp_p::<ExtraPrecision<CheckOverflow<HighPerformance, true>>>()
@@ -124,10 +144,10 @@ let s = 0.5_f64.scalar_sin();
 let e = 2.0_f32.scalar_exp_p::<HighPerformance>();
 ```
 
-For *generic* code that must accept scalars, wrap the element: `x.as_vector()`
+For *generic* code that must accept scalars, wrap the element: `x.into_vector()` (`IntoVector`, target named)
 (or the longhand `Vector::<f64>::splat(x)`).
 
-## FloatConsts: ~85 constants
+## FloatConsts: ~120 constants
 
 Implemented for `f32`, `f64`, and every `Vector<R: FloatRegister>`. Prefer these
 over recomputing (`V::SQRT_EPSILON`, not `V::EPSILON.sqrt()`). Coverage is a
@@ -161,9 +181,10 @@ Generic numerical building blocks; convergent ones over `V: FloatVector` + a
 `Policy`, reductions over any `V: Copy` (no policy):
 
 ```rust
-newtons_method::<V, P>(x0, tol, bounds, |x| (f, df)) -> (root, converged_mask)  // hybrid Newton-bisection
-sum_f::<V, P>(tol, start, end, |n| term)   -> Result<V, V>   // convergent series, Kahan if policy asks
-prod_f::<V, P>(...)                          // convergent product
+newtons_method::<V, P, _>(x0, tol, active_mask, bounds, |x| (f, df)) -> (root, converged_mask)
+                                             // hybrid Newton-bisection; stops on ABSOLUTE |f| <= tol
+sum_f::<V, P, _>(tol, active_mask, start, end, |n| term) -> Result<V, V>   // convergent series, Kahan if policy asks
+prod_f::<V, P, _>(tol, active_mask, start, end, |n| factor)                 // convergent product, same shape
 aitken_sum::<V, P>(...)                      // Aitken delta^2 acceleration
 reduce_in_place(&mut [V], op)   reduce_array::<V, N>([V; N], op) -> V   // O(log n)-depth tree reduction
 ```

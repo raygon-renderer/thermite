@@ -51,24 +51,19 @@ Failure this prevents: folding everything into `_e` forms and silently paying a
 duplicated multiply on SSE2/WASM; or, after being told to gate, gating *everything*
 including folds that were already free.
 
-## 2. Composite types report no FMA. Gate on the inner real type.
+## 2. Composites forward their component's FMA flag
 
-`Complex<V>`, `Dual<V, N>` and other composites set `HAS_NATIVE_FMA = tribool::False` at
-their own layer, because a composite FMA rounds each component more than once. If your
-kernel is generic over `T` and instantiated at `Complex<V>`, gating on `T`'s flag takes the
-non-fused arm on AVX2 with a real FMA sitting right there.
+`Complex<V>` and `Dual<V, N>` report their component's `HAS_NATIVE_FMA`
+(`crates/thermite-complex/src/lib.rs:447`, `crates/thermite-dual/src/lib.rs:488`), so gating
+a kernel generic over `T` on `T`'s flag takes the fused arm on AVX2 for composites too. The
+flag says each component FMA fuses. It does not make the composite operation as a whole
+single-rounded: a complex `mul_add` is still several real FMAs, each rounded once. An
+exactness argument about the composite as a whole has to be made component by component.
 
-Fix: write the component-wise pieces against the real `V` and gate on that:
-
-```rust
-const fn has_fma<V: RealFloatVector>() -> bool {
-    matches!(<V as MulAddExt<V, V>>::HAS_NATIVE_FMA, tribool::True)
-}
-```
-
-Corollary: a "shared generic body over `T`" that serves both real and complex
-instantiations usually cannot be optimized for both. Give each its own body. The
-performance mandate expects specialization; it is not over-engineering.
+Corollary that still holds: a "shared generic body over `T`" serving both real and complex
+instantiations often cannot be optimized for both (different op counts, different shared
+products). Give each its own body where it pays. The performance mandate expects
+specialization; it is not over-engineering.
 
 ## 3. One division per call
 
@@ -144,9 +139,10 @@ public method to it. Choose inputs that make every term nonzero:
 - both sides of any tolerance / branch cut you touched.
 
 **(b) Execute both arms of every `if const`.** Stamp the test suite once per backend
-with a `macro_rules!` taking the vector type. Scalar `Vector<f64>` has no true FMA in the
-default configuration (its flag needs thermite's `std` feature *and* an FMA target
-feature); `thermite::backend::x86_v3::f64x4` has one. A suite that runs on one backend
+with a `macro_rules!` taking the vector type. Scalar `Vector<f64>` has no true FMA on
+x86 in the default configuration (its flag needs an FMA baseline target feature,
+`-C target-feature=+fma` or x86-64-v3; on aarch64 it is always true);
+`thermite::backend::x86_v3::f64x4` has one. A suite that runs on one backend
 only has tested half the kernel.
 
 **(c) Count the instructions.** A tiny `bin/*_asm_probe` crate with

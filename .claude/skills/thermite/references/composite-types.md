@@ -96,9 +96,11 @@ gamma family (`tgamma`/`lgamma`/`lgamma_r`/`digamma`/`beta`), `expint`,
 `lambert_w`, `erfinv` and `probit`. The gamma derivatives run on
 `thermite-special`'s own `digamma`/`trigamma`.
 
-One hole: `Dual::trigamma` is `todo!()` in `src/special.rs`, because its
-derivative is the tetragamma `psi_2` and nothing provides that yet. Calling it on
-a `Dual` panics; `trigamma` on a plain vector is fine.
+`trigamma` and `polygamma` differentiate too (the derivative of `psi_n` is
+`psi_{n+1}`). The holes are the runtime-order Bessel entries
+(`bessel_iv`/`bessel_kv`/`bessel_jv`/`bessel_yv`), which inherit the composite
+`todo!()` defaults, and `polylog`'s derivative with respect to a non-constant
+order. The const-order Bessel entries are implemented.
 
 ---
 
@@ -141,14 +143,20 @@ low bits).
 
 Full vector-trait surface implemented (`NumericVector`/`SignedVector`/
 `FloatVector` incl. every masked `_c`/`_m`/`_z` variant, `scale`,
-`pairwise_sum`, `arg_minmax`, `mix`) -- covered by
+`pairwise_sum`, `index_of`, `mix`) -- covered by
 `crates/thermite-compensated/tests/ops.rs` -- plus
 `SpecializedTranscendentalMath` (high-precision compensated series, e.g. ~20-term
 reduced-argument Taylor `sin_cos`). The special-function surface is complete too:
 the gamma family (`lgamma_r`/`lgamma`/`tgamma`/`beta`), `digamma`, `trigamma`,
 `erf`/`erfc`/`erfinv` and `probit` all carry genuine double-double algorithms,
-covered by `tests/gamma.rs`, `tests/erfinv.rs` and `tests/erfc_tail.rs`. Nothing
-in the crate panics.
+covered by `tests/gamma.rs`, `tests/erfinv.rs` and `tests/erfc_tail.rs`.
+
+It does panic on the special functions whose coefficients are only tabulated to
+`f64`, since a double-double built from them would carry 53 real bits and noise:
+the whole Bessel/Airy family (cylindrical at const and runtime order, spherical,
+and the `bessel_i_ratio` vMF family), `fresnel`, `sici`, `zeta`/`zetac`/`zeta_d`
+and `polylog` inherit `thermite-special`'s composite `todo!()` defaults, and its
+own `polygamma` panics for `n >= 2`.
 
 Representation gotchas (intended semantics): `value()` folds `value + error`, so
 it normalizes `-0.0 + 0.0` to `+0.0` -- read `uncompensated()` when the sign of
@@ -164,7 +172,8 @@ A composite is itself a valid inner vector, so they stack -- one kernel, and the
 instantiating type decides plain SIMD, derivatives, extra precision, or both:
 
 ```rust
-Dual<Compensated<Vector<f64>>, N>   // high-precision forward-mode autodiff
+Dual<Compensated<Vector<f64>>, N>   // high-precision forward-mode autodiff (needs thermite-dual's
+                                    // non-default `compensated` feature)
 Compensated<Vector<f32>>            // double-single (~f64-ish precision from f32 lanes)
 ```
 

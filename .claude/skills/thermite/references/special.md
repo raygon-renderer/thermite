@@ -6,9 +6,10 @@ method without suffix, `scalar_`-prefixed surface on `f32`/`f64`.
 
 ```rust
 use thermite::prelude::*;
-use thermite_special::{SpecialMath, RealSpecialMath};
+use thermite_special::{SpecialMath, RealSpecialMath, RealPrimalMath};
 
-fn activation<V: RealSpecialMath>(x: V, beta: V) -> (V, V) { x.swish_d(beta) }
+// value-and-derivative `_d` forms live on RealPrimalMath (primal vectors and Compensated only)
+fn activation<V: RealPrimalMath>(x: V, beta: V) -> (V, V) { x.swish_d(beta) }
 let e = Vector::<f64>::splat(1.0).erf();   // 0.842700792949715
 ```
 
@@ -29,8 +30,8 @@ v.hermite_function_n::<N>() v.hermite_function(n)  v.hermite_function_series_n::
 v.laguerre_n::<N>(alpha)  v.laguerre(alpha, n)  v.laguerrev(alpha, n_vec)  // generalized Laguerre L_n^a (raw)
 v.laguerre_function_n::<N>(alpha) v.laguerre_function(alpha, n) v.laguerre_function_series_n::<N>(alpha, &c) // orthonormal l_n^a; O(1), x to ~2800 f64
 v.legendre(n, m)            v.jacobi(alpha, beta, n, m)  // single P_n^m (Condon-Shortley), P_n^{(a,b)} (m = derivative order)
-v.legendre_series::<N>(&c)  // Clenshaw sum c_k P_k: phase functions by Legendre moment, multipoles
-v.chebyshev::<K, N>(&coeffs)// Clenshaw eval of an N-term series; K = kind 1..=4 (T/U/V/W); Reinsch endpoint form under Best
+v.legendre_series_n::<N>(&c)  v.legendre_series(&c)  // Clenshaw sum c_k P_k (const-N array / slice): phase functions, multipoles
+v.chebyshev_n::<K, N>(&coeffs)  v.chebyshev::<K>(&coeffs)  // Clenshaw eval, array / slice; K = kind 1..=4 (T/U/V/W); Reinsch endpoint form under Best
 v.lambert_w()  -> (V, V)    // (W_0(x), W_{-1}(x)), both branches at once
 v.expint_n::<N>()  v.expint(n)   // exponential integral E_n(x); phi_n::<N>() / phi(n) likewise
 v.bessel_n::<J, N>()  v.bessel::<Scaled<I>>(order)      // cylindrical J/Y/I/K by marker; const i32 order, or a per-lane BesselOrder
@@ -174,9 +175,10 @@ Carlson symmetric forms and Legendre forms, dispatched via small request structs
 ```rust
 use thermite_special::elliptic::{CarlsonRf, EllintK, EllintF};
 
-let rf = x.carlson(CarlsonRf { x, y, z });          // R_F(x,y,z)
-let k  = Vector::<f64>::splat(0.5).ellint(EllintK { k });        // complete K(k)
-let f  = phi.ellint(EllintF { phi, k });                         // incomplete F(phi,k)
+// associated functions, no receiver: the arguments live in the kind struct
+let rf = V::carlson(CarlsonRf { x, y, z });          // R_F(x,y,z)
+let k  = V::ellint(EllintK { k });                    // complete K(k)
+let f  = V::ellint(EllintF { phi, k });               // incomplete F(phi,k)
 ```
 
 Works on `Dual` (derivatives through the duplication/AGM iterations, checked against central
@@ -188,7 +190,8 @@ and the kernels' region tests are real-line comparisons. Adding a composite = on
 
 Carlson kinds: `CarlsonRf`, `CarlsonRc`, `CarlsonRd`, `CarlsonRj`, `CarlsonRg`.
 Legendre kinds: complete `EllintK`, `EllintE`, `EllintD`, `EllintPi`; incomplete
-`EllintF`, `EllintEInc`, `EllintDInc`, `EllintPiInc`. All forms (including
+`EllintF`, `EllintEInc`, `EllintDInc`, `EllintPiInc`. Also `HeumanLambda` and
+`JacobiZeta`. All forms (including
 phi-range reduction for the incomplete integrals and `R_J` with `p < 0`) are
 implemented and tested against reference values in `tests/special_vs_libm.rs`;
 remaining work is optimization-grade (f32 sweep validation, large-|phi|
@@ -201,13 +204,15 @@ accuracy), not correctness.
 ```rust
 use thermite_special::ScalarSpecialMath;
 let e = 0.5_f32.scalar_erf();
-let (y, _dy) = 1.0_f64.scalar_swish(1.0_f64);
+let (y, _dy) = 1.0_f64.scalar_swish_d(1.0_f64);   // value and derivative
 ```
 
 ## WIP flags
 
 Nothing in `thermite-special` panics: every function on the public traits is
-implemented for both f32 and f64, and the 209-test suite covers them against
-libm. The remaining `todo!()`s in the family live *downstream*, in the composite
-wrappers - `Dual::trigamma`, and six functions on `Complex<Compensated<..>>`.
-See [composite-types.md](composite-types.md).
+implemented for both f32 and f64, and the test suite (500+ tests) covers them
+against libm and mpmath references. The remaining `todo!()`s are composite defaults on the `Specialized*` hook
+traits, reached only by `Dual`, `Compensated` and `Complex` over composite
+storage (runtime-order Bessel everywhere; on `Compensated` every `f64`-tabled
+family: Bessel/Airy, `fresnel`/`sici`, `zeta`, `polylog`). See [composite-types.md](composite-types.md) and the
+list in [SKILL.md](../SKILL.md).

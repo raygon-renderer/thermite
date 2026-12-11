@@ -5,22 +5,24 @@ All in `thermite::vector` (prelude re-exports), defined in
 what you call ([generic-programming.md](generic-programming.md)).
 
 ```
-GenericVector                         (mod.rs:512)
-  |- BitwiseVector                    (1092)
-  |    |- BitshiftVector              (1182)
-  |- PartialOrdVector                 (1356)
-       |- NumericVector               (1401)
-            |- SignedVector           (1523)
-            |    |- FloatVector       (1797)
-            |    |    |- FloatVectorWithBits   (2054)
+GenericVector
+  |- BitwiseVector
+  |    |- BitshiftVector
+  |- PartialOrdVector
+       |- NumericVector
+            |- SignedVector
+            |    |- FloatVector
+            |    |    |- FloatVectorWithBits
             |    |- (SignedIntegerVector also here)
-            |- IntegerVector          (1580)
-                 |- SignedIntegerVector    (1683)
-                 |- UnsignedIntegerVector  (1707)
+            |- IntegerVector
+                 |- SignedIntegerVector
+                 |- UnsignedIntegerVector
 
-LinAlg3Vector : FloatVector           (2383)   3D/quaternion/mat3 helpers
-LinAlg4Vector : LinAlg3Vector         (2499)   4D/mat4 helpers
-GenericVector2/3/4                    (2200+)  named-lane accessors x()/y()/z()/w()
+LinAlg3Vector : FloatVector           3D/quaternion/mat3 helpers
+LinAlg4Vector : LinAlg3Vector         4D/mat4 helpers
+GenericVector2/3/4                    named-lane accessors x()/y()/z()/w()
+BlockVector : GenericVector           16-byte blocks (V::Block); typed subtraits
+                                      FloatBlockVector, IntegerBlockVector, ... (vector-api.md sec 12)
 ```
 
 (Line numbers drift; when one misses, grep `^pub trait <Name>` in `vector/mod.rs`.)
@@ -94,7 +96,7 @@ sequences per backend at zero runtime cost ([performance.md](performance.md) sec
   `group_by_value(valid) -> ValueGroups` (equal-value lane groups).
 - **NumericVector** (sec 4): `+ - * / %`, `square`, `min`/`max`/`clamp`,
   reductions (`sum_elements`, `prod_elements`, `min_element`, `max_element`,
-  `min_max_element`, `arg_minmax`), inclusive scans (`prefix_sum`/`min`/`max` and
+  `min_max_element`), `index_of` (argmin/argmax via `index_of(min_element())`), inclusive scans (`prefix_sum`/`min`/`max` and
   the `reverse_prefix_*` forms), `is_zero`/`is_all_zero`, `pairwise_sum`,
   `scale`, `indexed`/`offset`, constants `ZERO/ONE/TWO/MIN/MAX`.
 - **SignedVector** (sec 5): `abs`, `signum`, `copysign`, `neg`,
@@ -120,6 +122,13 @@ sequences per backend at zero runtime cost ([performance.md](performance.md) sec
   2/4/8 byte lanes of a `u8` vector into `u16`/`u32`/`u64` lanes (same total
   width). `sad32_accum`/`sad64_accum` for blocked loops; no `sad16_accum` (u16
   saturates). x86 `psadbw` / NEON `vpaddlq` / wasm `extadd_pairwise` natively.
+- **DotAddVector<Rhs, Acc>** (sec 10): `widening_dot_add(rhs, acc)` /
+  `_sat` / `_relaxed` = `acc[i] + sum_{j<G} self[G*i+j] * rhs[G*i+j]`, `G` the
+  element-width ratio (same total width), every signedness mix. `Rhs`/`Acc` are
+  parameters, not associated types (`u8` pairs with `i8 -> i32` and `u8 -> u32`).
+  Register mirror `DotAddRegister<Rhs, Acc>` documents the per-backend lowerings.
+- **WideningMulVector<W>**: `widening_mul::<EvenOdd | LoHi | Native>(other) -> (W, W)`,
+  double-width products; `MulLowHalvesVector::mul_low_halves` is the lane-preserving form.
 - **LinAlg3Vector / LinAlg4Vector** (sec 11 + [geometry.md](geometry.md)):
   `dot3`/`dot4`, `cross3`, `refract`, mat3/mat4 transpose/product/det/inverse,
   quaternion ops.

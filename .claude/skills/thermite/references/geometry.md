@@ -2,14 +2,15 @@
 
 Geometric primitives on the float-vector traits. Everything lives under the
 `soa` module (structure-of-arrays): each component is a separate SIMD vector, so
-`Vector3<f32x8>` holds x/y/z of **8 points** at once. (An `aos` counterpart --
-one object per register, riding hardware `dot3`/`cross3`/`mat4_*` -- is planned,
-not present.)
+`Vector3<f32x8>` holds x/y/z of **8 points** at once. The `aos` module is the
+counterpart -- one object per register, lanes are the components, predicates
+return `bool` -- see the AoS section at the end.
 
 ```rust
 use thermite::prelude::*;
 use thermite_geometry::soa::prim::{Vector3, Point3, Ray3, Bounds3, Matrix4x4, Quaternion, Transform, TangentFrame};
 use thermite_geometry::soa::prim::vector::VectorOps as _;   // dot/normalize/... live on this trait
+use thermite_geometry::soa::prim::ray::RayOps as _;         // intersects_aabb/... live on this trait
 ```
 
 **One object per lane.** A `Bounds<f32x8, 3>` is eight independent boxes, not one
@@ -47,7 +48,12 @@ a.mul_adde(scalar, acc)  a.nmul_adde(scalar, acc)
 a.is_finite() -> V::Mask   a.is_nan() -> V::Mask
 // VectorOps trait (import it): each also has a `_p::<Policy>` form
 a.dot(&b)  a.norm_sqr()  a.l2_norm()  a.l1_norm()  a.linf_norm()
-a.normalize()  a.normalize_norm() -> (Self, V)  a.try_normalize()  a.reciprocal()
+a.normalize()  a.normalize_norm() -> (Self, V)  a.try_normalize()  a.approx_reciprocal()  a.reciprocal_exact()
+a.project_onto(&b)  a.reject_from(&b)          // VectorOps, any N
+a.angle_between(&b)  a.angle_between_p::<P>(&b)   // any N, method-level bound V: RealMathWithPolicy
+    // ^ atan2(|a x b|, a.b): no normalization needed, stable near parallel (acos(dot) loses ~half its
+    //   digits there). Const-N ladder: perp-dot at N=2, cross at N=3, Kahan's form at N>=4 (4 norms,
+    //   ~1.9x the cross form, measured, which is why it is not used at low N).
 
 // Point (affine algebra)
 point + vector -> Point    point - point -> Vector    point - vector -> Point   (+ AddAssign/SubAssign)
@@ -66,9 +72,25 @@ b.max_extent_axis() -> V::Unsigned      // per-lane split axis for a BVH
 b.offset(p)          // normalized [0,1] coords -- what a Morton/Hilbert code is built from
 b.closest_point(p)  b.distance_sqr(p)  b.bounding_sphere() -> (Point, V)
 b.expand(amount)  b.expand_axes(v)  b.min_point()  b.max_point()  b.vertex(i)
+b.vertices()         // [Point; 4] in 2D, [Point; 8] in 3D (BoxCorners<N> trait; only N = 2, 3)
+b.union_all(iter)  b.transform(&m4)   // same as collect::<Bounds>() / m4.transform_bounds(&b); AoS-parity spellings
+
+// Bounding simplex + AABO (src/soa/prim/simplex.rs; McNett 2026). N+1 half-spaces on
+// axes {x_0..x_{N-1}, -(sum)} instead of the box's 2N. Object side stores an UpSimplex
+// { x_i >= lo_i, sum <= sum_hi }; query side a DownSimplex { x_i <= hi_i, sum >= sum_lo }.
+UpSimplex3::EMPTY / from_point(p) / from_bounds(&b) / union / union_point / collect()
+up.overlaps(&down) -> V::Mask       // N+1 compares; conservative, exact in 2D; EMPTY never overlaps
+up.contains(p)  up.is_empty()       // DownSimplex mirrors all of the above
+up.expand(r)                        // cube Minkowski pad: axes by r, diagonal by N*r (conservative for a ball)
+Aabo3 { bounds, sum: [lo, hi] }     // box with its two extreme corners cut = up ∩ down; never looser than the box
+Aabo3::from_bounds(b)               // == the box (diagonals through its corners); fit from POINTS to gain tightness
+a.up() / a.down()                   // the two halves: test a.up().overlaps(&b.down()) first, full a.overlaps(&b) on survivors
+// from_bounds on a bare simplex is LOOSE (unit cube -> tetrahedron of volume 4.5); fit from points.
+// AoS twins: aos::{UpSimplex3, DownSimplex3, Aabo3}<S, E> - same methods, bool predicates,
+// union_all instead of FromIterator<Self> (coherence, as Bounds3).
 
 // Matrix -- column-major (matrix[c][r])
-Matrix::<V,N,N>::IDENTITY   m.transpose()  m.trace()  m.from_diagonal(d)  m.is_identity(tol)
+Matrix::<V,N,N>::IDENTITY   m.transpose()  m.trace()  Matrix::from_diagonal(d)  m.is_identity(tol)
 m.determinant()   m.invert()   m.try_invert() -> (Self, V::Mask)
     // ^ one generic method, specialized by a const-N ladder: closed forms at 2x2 (6 ops),
     //   3x3 (three cross products), 4x4 (branch-free Laplace adjugate); Gauss-Jordan with
@@ -127,3 +149,36 @@ the core `LinAlg3Vector`/`LinAlg4Vector` traits are often the better tool -- see
 module would be built on.
 
 `thermite-sdf` is built on these types ([sdf.md](sdf.md)).
+
+## AoS layout (`src/aos/`)
+
+One object per register; the lanes are the components. Shape types are generic
+over the register `V` and dimension `D` = lane count (`aos::AosVector<D>`,
+impl'd for every 2-lane float register and every `LinAlg3Vector` with 3 lanes,
+so `f32x3` AND the padded `f32x3A` both work at `D = 3`). One body per type
+serves 2D and 3D; `Matrix4`/`Quaternion`/`Transform`/`TangentFrame` are 3D-only.
+
+```rust
+use thermite_geometry::aos::{AosFloat, Bounds, Bounds3, Bounds2, Ray3, Ray2, UpSimplex3, Aabo2,
+                             VectorExt as _, Vector3Ext as _, PointExt as _};
+type S = thermite::backend::x86_v3::X86V3;
+type V3 = <f32 as AosFloat<S>>::V3;          // S::f32x3;  V2 likewise = S::f32x2
+// aliases: Bounds3<S, E> = Bounds<V3<S, E>, 3>, Bounds2<S, E> = Bounds<V2<S, E>, 2>; same for
+// Ray/RayError/UpSimplex/DownSimplex/Aabo. Inference cannot see through the alias's projection:
+Bounds3::<S, f32>::new(min, max)             // name S, E ...
+Bounds::new(min, max)                        // ... or use the generic type, V infers from args
+b.volume()  b.surface_area()  b.vertices()   // area/perimeter in 2D; vertices() -> [V; 4] or [V; 8]
+b.intersect_ray(origin, ray.inv_direction()) -> Option<(E, E)>   // any D
+b.transform(&m)  ray.transform(&m)           // 3D only, (S, E) inferred from the Matrix4
+v.dot(w)  v.hsum()  v.hmin()  v.hmax()       // AosVector reductions (dot3/sum_elements3 at D = 3)
+v.norm()  v.normalize()  v.reflect(n)  v.l1_norm_h()  v.linf_norm_h()   // VectorExt, any D
+v.project_onto(w)  v.reject_from(w)  v.lerp(w, t)  V::basis::<I>()       // VectorExt / AosVector, any D
+v.angle_between(w)  v.angle_between_p::<P>(w)  v.cross_norm(w)          // VectorExt/AosVector, any D
+v.refract_checked(n, eta)                                                // Vector3Ext, 3D only
+v.perp()  v.perp_dot(w)                                                  // Vector2Ext, 2D only (perp_dot = SoA 2D cross)
+b * v  b *= v  Bounds::empty()   m4 / s  -m4   q / s                      // operators mirroring the SoA side
+// Functional parity with SoA is maintained (audit 2026-09-17); only spellings differ (new vs from_corners,
+// norm vs l2_norm, new -> Option vs try_new -> Mask, invert -> Option vs try_invert -> Mask).
+// FromIterator takes POINTS only; fold streams of bounds with union_all (coherence: V is a
+// type parameter, so BitOr<V> and FromIterator<Self> cannot both exist).
+```

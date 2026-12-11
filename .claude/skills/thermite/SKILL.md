@@ -28,10 +28,12 @@ SKILL.md-only attempt compiled, passed tests, and was wrong or slow anyway.
 | any edit under `crates/thermite/src` (op, backend, math fn, polyfill, macro, trait) | [development.md](references/development.md) (routes onward) |
 | a new fn/kernel over `*Vector` bounds | [generic-programming.md](references/generic-programming.md), then [performance.md](references/performance.md) sec 0 |
 | "optimize" / FMA / divisions / op count / asm of an *existing* kernel | [optimization-pass.md](references/optimization-pass.md) |
+| measured perf lessons, benchmarking, asm/codegen review, slow builds or compile time | the `thermite-optimization` skill (`.claude/skills/thermite-optimization/SKILL.md`) |
 | accuracy, ulp, policy tiers `_p::<P>()`, a new math fn | [math.md](references/math.md), [performance.md](references/performance.md) sec 7 |
 | `Dual`, `Compensated`, `Complex`, or code generic over a type that might be one | [composite-types.md](references/composite-types.md) |
 | masks, `_c`/`_m`/`_z`, select vs masked ops | [masks.md](references/masks.md), [vector-api.md](references/vector-api.md) |
 | slices, alignment, `#[dispatch]`, `dispatch_dyn!` | [slices-and-dispatch.md](references/slices-and-dispatch.md) |
+| which `Simd`/`SimdVectors`/`SizedSimd` types exist (`S::u8x32`, `f32xN`, ...) or what a slot is bounded by | [simd-traits.md](references/simd-traits.md); grep [simd-grid.md](references/simd-grid.md) for one slot's exact bounds |
 | a type error you do not understand | [architecture.md](references/architecture.md), [trait-hierarchy.md](references/trait-hierarchy.md) |
 | the full method list for a trait | [vector-api.md](references/vector-api.md) |
 | `thermite-special` / `-sort` / `-sdf` / `-geometry` / `-ffi` | [special.md](references/special.md) / [sort.md](references/sort.md) / [sdf.md](references/sdf.md) / [geometry.md](references/geometry.md) / [ffi.md](references/ffi.md) |
@@ -43,7 +45,7 @@ a policy tier; you have written 30+ lines without opening one.
 
 ## Add to a project
 
-On crates.io at `0.2.0`. Add `thermite = "0.2.0"` (its proc-macro crate
+Current version `0.3.0`. Add `thermite = "0.3.0"` (its proc-macro crate
 `thermite-macros` comes along automatically), plus only the companions you use -
 `thermite-special`, `-dual`, `-complex`, `-compensated`, `-sort`, `-sdf`,
 `-geometry`. See the sub-file list for what each provides. Every companion pulls
@@ -57,20 +59,23 @@ unlocks nightly-only paths (smarter const splat, wasm64 SIMD, SPIR-V) and then
 
 ### Feature flags (`thermite`)
 
-Defaults: `document_registers`, `bitvec`, `avx2-f16c`, `avx2-pclmul`.
+Defaults: `document_registers`, `bitvec`, `x86v3_full`.
 
 | Feature | Default | Effect |
 |---|---|---|
 | `std` | off | Enable std (fmt in panics, `num-traits/std`). |
+| `document_registers` | **on** | Document the individual register types in rustdoc. |
+| `trace` | off | Emit region markers in the math forwarders, for `thermite-trace`. |
+| `outline_scalar_math` | off | Emit the scalar rounding fallbacks out of line (code size). |
+| `outline_all_math` | off | Every `math_traits!` forwarder `#[inline(never)]`, for profiling. Diagnostic only: timings are not representative. |
 | `bitvec` | **on** | `bitvec` mask integration. |
-| `avx2-f16c` | **on** | Assume `f16c` w/ AVX2 (all AVX2 CPUs have it); enables f16 conv, no runtime check. x86. |
-| `avx2-pclmul` | **on** | Assume `pclmulqdq` w/ AVX2; CLMUL 2D-Morton fast path on u64 lanes. x86. |
+| `x86v3_full` | **on** | x86-v3 targets full x86-64-v3 (AVX2, FMA, F16C, BMI1/2, LZCNT, MOVBE) + PCLMULQDQ, each checked at dispatch; f16 conv, CLMUL 2D-Morton. Off = base AVX2+FMA. x86. |
 | `partial-ord` | off | `PartialOrd` for `Vector` (only when all lanes share order). |
 | `strict_ieee754` | off | Spec-exact denormals/NaN/min-max; implies `preserve_denormals`. Much slower. |
 | `preserve_denormals` | off | Keep denormals (required for strict IEEE-754); slower on denormal-heavy data. |
 | `ignore_denormals` | off | Flush denormals by default. Also compiles the subnormal machinery out of the emulated FMA (~20% faster non-FMA `mul_add`; subnormal-scale results become faithful, normal-range stays bit-exact). Ignored under `preserve_denormals`/`strict_ieee754`. |
 | ~~`disable_fast_fma`~~ | REMOVED | Historical. The emulated FMA is now correctly rounded (bit-identical to hardware FMA) unconditionally, so there was nothing left to trade. |
-| `algebraic-scalar` | off | Scalar (1-lane) backend uses LLVM `algebraic_*` ops so loops written against it can autovectorize. Costs exact cancellation: `thermite-compensated` rejects it at compile time. `strict_ieee754` overrides it. Needs `nightly` until 1.98. |
+| `algebraic-scalar` | off | Scalar (1-lane) backend uses LLVM `algebraic_*` ops so loops written against it can autovectorize. Costs exact cancellation in hand-written extended-precision code; `thermite-compensated` stays exact under it (the scalar backend overrides its error-free transformations strict). `strict_ieee754` overrides it. Needs `nightly` until 1.98. |
 | `disable_dispatch` | off | Replace runtime dispatch with `#[inline(always)]`. Bloats/slows unless all inlines. Advanced. |
 | `nightly` | off | Nightly-only paths (requires nightly compiler). |
 | `wasm` | off | wasm32/wasm64 SIMD128 backend. |
@@ -102,8 +107,8 @@ fn gaussian<V: FloatVector + TranscendentalMath>(x: V) -> V { (-(x * x)).exp() }
 type V = Vector<f64>;
 
 fn main() {
-    let s = gaussian(0.5_f64.as_vector()).extract::<0>();      // 0.7788007830714049 (scalar)
-                                                               // as_vector: bare f64 -> 1-lane V
+    let s = gaussian::<V>(0.5.into_vector()).extract::<0>();   // 0.7788007830714049 (scalar)
+                                                               // into_vector: bare f64 -> V (IntoVector)
 
     let simd = thermite::dispatch_dyn!(for<S> || -> f32 {      // runtime-dispatched to best ISA
         gaussian(f32xN::splat(0.5)).extract::<0>()
@@ -158,7 +163,8 @@ fn step<V: FloatVector>(v: V) -> V { v.mul_adde(v, v) }
 
 #[thermite::dispatch(S)]                            // boundary: per-backend target_feature
 pub fn kernel<S: FloatSimd<f32>>(data: &mut [f32]) {
-    let (_, chunks, _) = data.try_aligned_simd_iter_mut::<Vector<S::fxN>>();
+    // bare `S::fxN` is E0221: name the `SizedSimd` path
+    let (_, chunks, _) = data.try_aligned_simd_iter_mut::<Vector<<S as SizedSimd<f32, i32, u32>>::fxN>>();
     for v in chunks { *v = step(*v); }
 }
 
@@ -194,13 +200,13 @@ separate library step.
 ## Gotchas (full list in sub-files)
 
 - **Missing `#[thermite::dispatch]` / `#[inline(always)]` is the #1 silent perf bug** -- no compile error, no test failure, but the kernel degenerates to a `call` per intrinsic. See Rule zero above; check it first when a kernel underperforms.
-- **Bare `f32`/`f64` don't impl `FloatVector`.** Wrap: `x.as_vector()` (`Element` method, in the prelude) / `Vector::<f64>::splat(x)` / `Vector(x)`, or use `ScalarMath` `scalar_`-prefixed methods (`x.scalar_sin()`).
+- **Bare `f32`/`f64` don't impl `FloatVector`.** Wrap: `x.into_vector()` (`IntoVector`, in the prelude; name the target, e.g. `let v: Vector<f64> = x.into_vector()`) / `Vector::<f64>::splat(x)` / `Vector(x)`, or use `ScalarMath` `scalar_`-prefixed methods (`x.scalar_sin()`).
 - **Masked variants take the mask FIRST**: `a.add_c(mask, b)`, `v.sqrt_c(mask)`, `a.add_m(src, mask, b)` (merge: `src` then `mask`). Old `add_c(b, mask)` order is wrong.
 - **Math trait names are `use`d anonymously by the prelude** (`as _`): methods work, but to write `<V: TranscendentalMath>` you must `use thermite::math::TranscendentalMath;`.
 - **Prefer `mul_adde` (estimating FMA) over `mul_add` for speed.** On non-FMA backends `mul_add` lowers to a vectorized emulated FMA that is **correctly rounded -- bit-identical to a true hardware FMA for every input** (Boldo-Melquiond round-to-odd, `fmadd_ro`/`fmadd_widen_ro` in `backend/generic/polyfills/math.rs`), unconditionally -- no feature changes this, and it never goes scalar or touches libm. On wasm, a one-time canary detects whether the engine's relaxed madd is a true FMA and then uses that single instruction instead (bit-identical either way). So `mul_add` is a full accuracy guarantee everywhere; gate on `matches!(V::HAS_NATIVE_FMA, tribool::True)` only to avoid the emulation *cost* (~2-4x a plain multiply-add; free on fusing wasm engines). `HAS_NATIVE_FMA` is a `tribool::Tribool` (re-exported from thermite), NOT a bool: `True` = fused, `False` = definitely unfused, `Indeterminate` = decided at runtime (wasm). Uniform-rounding exactness arguments ("two rounded products cancel exactly") must gate on `matches!(.., tribool::False)` instead. Treating `Indeterminate` as unfused breaks them on fusing wasm engines.
 - **`>>` is LOGICAL even on signed vectors.** Use `srai`/`sra`/`srav` for sign-filling shifts.
 - **`bitandnot` negates its SECOND operand**: `a.bitandnot(b)` = `a & !b`, and `R::bitandnot(lhs, rhs)` = `lhs & !rhs` -- the same at the vector, mask and register layers. Backends whose `andnot` instruction negates its first operand (x86, AVX-512 opmasks) swap inside the backend impl.
-- **`V::load` is an ALIGNED load.** Loading a table from a plain `Box`/`Vec` faults nondeterministically; use `load_unaligned` or an aligned container.
-- **Masked access does not license going out of bounds.** `store_masked` (and any masked-load idiom) is UB in Rust if the full-width access extends past the allocation, even on ISAs that guarantee the masked-off lanes never fault. A ragged tail therefore cannot be a masked access at `len - LANES + k`. Fill a zeroed vector's lanes directly instead, or use the slice iterators, which never form the out-of-bounds access.
+- **Three alignment levels for load/store.** `load`/`store` need only ELEMENT alignment (any index into a `&[E]`, e.g. a table in a plain `Box`/`Vec`); `load_aligned`/`store_aligned` need WHOLE-VECTOR alignment (16/32/64 B) and fault otherwise; `load_unaligned`/`store_unaligned` accept any byte address. All need full `LANES` length. Use `load_aligned` in hot loops over memory you know is vector-aligned: on SSE (non-VEX) only the aligned form folds into the arithmetic op. `load_streaming`/`store_streaming` also need whole-vector alignment.
+- **Masked access: only the enabled lanes must be in bounds.** `load_m`/`load_z`/`store_masked` never touch masked-off lanes, which may lie past the allocation (settled in LLVM and Rust, Miri-checked; `notes/simd-survey/MASKED_LOADS.md`), so a ragged tail can be one masked access at the tail's start. The pointer needs only element alignment, and your own lane-pointer arithmetic must use `wrapping_add`, never `ptr.add` past the end (UB even if never dereferenced).
 - **`thermite-sort`: instantiate it at a NATIVE register width** (`i32x8` on AVX2, `i32x4` on SSE4.2/NEON), never an `ArrayRegister` composite - a two-chunk composite sorts ~30% slower than the width it is built from, because `compress` and the merge swizzles do not scale across sub-registers. See [references/sort.md](references/sort.md).
-- **Two special functions still `todo!()`-panic, both on composites**: `Dual::trigamma` (its derivative needs the tetragamma `psi_2`), and six functions on the doubly-nested `Complex<Compensated<..>>` (`tgamma`/`lgamma`/`digamma`/`trigamma`/`lambert_w`/Faddeeva). Everything on `Vector<R>`, `Dual`, `Complex` and `Compensated` alone is implemented for both f32 and f64. Grep `todo!` before relying on a special function.
+- **Some special functions still `todo!()`-panic, only on composites.** Everything on a plain `Vector<R>` (f32 and f64) is implemented. The holes: `Dual` - runtime-order Bessel (`bessel_iv`/`kv`/`jv`/`yv`) and `polylog`'s derivative with respect to a non-constant order; `Compensated` - the whole Bessel/Airy family (cylindrical at const and runtime order, spherical, the `bessel_i_ratio` vMF family), `fresnel`, `sici`, `zeta`/`zetac`/`zeta_d`, `polylog` and `polygamma(n >= 2)` (their coefficient tables are `f64`); `Complex` over `Dual`/`Compensated` storage - `zeta`, `polylog`, runtime-order Bessel, `airy`, `polygamma(n >= 2)`, and on `Complex<Compensated<..>>` also `tgamma`/`lgamma`/`digamma`/`trigamma`/`lambert_w`/Faddeeva. Grep `todo!` before relying on a special function on a composite.

@@ -89,9 +89,14 @@ For `fn f<V: FloatVector + TranscendentalMath>(x: V) -> V`:
 vector types with `LANES == 1` (scalar register impls). No `target_feature`
 needed; ideal for tests and for seeding composites. (This is the main place
 naming a concrete `Vector<R>` is legitimate -- scalar code has no alternative.)
+Inside a `#[dispatch]` body or `dispatch_dyn!`, though, a 1-lane value should
+be `f32x1`/`f64x1` (`Simd::f32x1`, rewritten in `dispatch_dyn!` like `f32x4`):
+on x86 that is a per-tier register (`F32x1V3`) with the same scalar storage
+but the tier's ISA tag, so it keeps FMA, `roundss`, `rcpss` and `popcnt`;
+`Vector<f32>` there is tagged `Scalar` and takes the featureless arm.
 
 ```rust
-let y = f(0.5_f64.as_vector());          // Element::as_vector -> Vector<f64>, 1 lane
+let y = f::<Vector<f64>>(0.5.into_vector()); // IntoVector: broadcast to the named vector type
 let s = y.extract::<0>();
 
 let z = f(Vector::<f64>::splat(0.5));    // longhand, identical
@@ -185,8 +190,8 @@ More constant idioms:
 
 ## Pitfalls
 
-- **Bare `f32`/`f64` are not `FloatVector`.** Wrap: `x.as_vector()` (the
-  `Element` method, prelude-imported) or the longhand `Vector::<f64>::splat(x)`.
+- **Bare `f32`/`f64` are not `FloatVector`.** Wrap: `x.into_vector()` (`IntoVector`,
+  prelude-imported; name the target type) or the longhand `Vector::<f64>::splat(x)`.
   One-off scalar math: `use thermite::math::ScalarMath; let s = x.scalar_sin();`
   (`scalar_`-prefixed to avoid clashing with inherent `f64::sin`). See [math.md](math.md).
 - **Don't over-constrain.** `FloatVector` when you only `+`/`*` excludes integer
@@ -195,7 +200,8 @@ More constant idioms:
   signature -- defeats the design. Stay on the trait. Even a concrete
   `Vector<R>` is a smell outside the two legitimate uses: scalar 1-lane seeds
   (`Vector<f32>`/`Vector<f64>`, unavoidable for scalar code and tests) and the
-  inside of a `dispatch_dyn!` boundary.
+  inside of a `dispatch_dyn!` boundary. A 1-lane seed that lives inside
+  dispatched code is `f32x1<S>` / `S::fx1`, not `Vector<f32>`.
 - **Never drop to the Register layer** (`R::method(...)`, `Storage<R>`) in user
   or generic code. It is the backend-implementation surface: no operators, no
   ergonomics, and it works in raw `Storage` types rather than `Vector`/`Mask`.

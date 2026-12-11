@@ -35,7 +35,7 @@ Global functions, or a caller-held vtable:
 void        thermite_init(void);                              // best backend, default policy
 void        thermite_init_with_policy(ThermitePrecisionPolicy);
 void        thermite_init_vtable(Thermite *vtable, ThermitePrecisionPolicy);
-const char *thermite_backend_name(void);                      // e.g. "x86_v3"
+const char *thermite_backend_name(void);                      // "<ISA>/<policy>", e.g. "X86V3/HighPerformance"
 ThermiteDenormalResult thermite_disable_denormals(void);
 ThermiteDenormalResult thermite_enable_denormals(void);
 // Policy enum: DefaultPolicy = 0, HighPerformance = -1, HighPrecision = 1
@@ -46,8 +46,9 @@ ThermiteDenormalResult thermite_enable_denormals(void);
 **Naming scheme** (from the `decl_methods!` macro in `src/lib.rs`): every batch
 op has an f32 and f64 form plus a mandatory **argument-shape suffix**:
 
-- shape: `_v` (one vector in, one out), `_vv` (two vector inputs), `_vs`
-  (vector + scalar), `_vvv`, etc.
+- shape encodes the OUTPUTS and scalar params, not the input count: `_v` = one
+  output, `_vv` = two outputs, `_vs` = one output plus scalar params, `_vvs` = two
+  outputs plus scalars. Arguments run `len`, inputs, outputs, then scalars.
 - **f32**: element marker `f` right before the shape -> `<op>f_<shape>`
   (`addf_v`, `sinf_v`, `sin_cosf_vv`, `clampf_vs`).
 - **f64**: no `f` -> `<op>_<shape>` (`add_v`, `sin_v`, `clamp_vs`).
@@ -78,7 +79,7 @@ Roughly the whole real-math surface, each op in f32 + f64 forms. Base names:
 - **Arithmetic / rounding**: add, sub, mul, div, rem, min, max, abs, signum,
   round, floor, ceil, trunc, fract, next_up, next_down,
   mul_add/mul_sub/nmul_add/nmul_sub.
-- **Core/transcendental**: inverse_sqrt, reciprocal, sin, cos, tan, sin_cos
+- **Core/transcendental**: inverse_sqrt, approx_reciprocal, sin, cos, tan, sin_cos
   (2 out), sin_cos_pi (2 out), sinh, cosh, tanh, sinh_cosh (2 out), asin, acos,
   atan, asinh, acosh, atanh, exp, exph, exp2, exp10, exp_m1, ln, ln_1p, log2,
   log10, log (base), cbrt, powf, atan2, hypot, sin_pi/cos_pi/tan_pi/sinc/sinc_pi.
@@ -87,12 +88,13 @@ Roughly the whole real-math surface, each op in f32 + f64 forms. Base names:
   smooth_interpolator, smooth_interpolator_inverse, step, clamp, gaussian, powi.
 - **Special**: erf, erfc, logistic_sigmoid, tgamma, lgamma, beta, erfinv.
 
-Shape suffix = arity: `_v`, `_vv` (`atan2`, `hypot`, `beta`), `_vs`
-(`clampf_vs(len, x, min, max, out)`), `_vvv`. Multi-output ops take two `*mut`
-outputs.
+Examples: `thermite_atan2f_v(len, y, x, out)` and `mul_addf_v` (three inputs,
+one output) are `_v`; `sin_cosf_vv(len, x, sin_out, cos_out)` is `_vv`;
+`clampf_vs(len, x, out, min, max)` is `_vs`. There is no `_vvv`.
 
 ## Crate features
 
 `high_performance` / `high_precision` (default on) gate those policy paths;
-`disable_dispatch` inlines everything (max speed, large binary);
+`disable_dispatch` (also default on) inlines everything, measured slightly smaller
+and ~39% faster per element than the dispatched build here;
 `ignore_denormals` / `preserve_denormals` set denormal handling.
