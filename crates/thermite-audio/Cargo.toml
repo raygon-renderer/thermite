@@ -47,7 +47,7 @@ hound = "3.5"
 sofar = "0.3"
 # Reads `.hrtp` HRIR sets in the binaural examples (the default, SADIE II D1, is in
 # examples/data/).
-hrtf-pack = { path = "../../../hrtf-pack" }
+hrtf-pack = { git = "https://github.com/novacrazy/hrtf-pack" }
 thermite-dual = { workspace = true, features = ["special"] }
 thermite-compensated = { workspace = true, features = ["special"] }
 # The Faddeeva function for the forest example's ground reflection.
