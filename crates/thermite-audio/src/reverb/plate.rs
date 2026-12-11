@@ -1,0 +1,395 @@
+//! Jon Dattorro's plate reverberator ("Effect Design Part 1: Reverberator and Other
+//! Filters", JAES 45(9), 1997, Fig. 1 and Tables 1-2, lengths scaled from its 29761 Hz).
+//!
+//! Mono in, stereo out. Lanes are independent plates sharing every length and one
+//! modulation LFO, so all delay reads are contiguous rows of a caller's slice.
+
+use num_traits::{NumCast, ToPrimitive};
+use thermite::const_splat;
+use thermite::math::TranscendentalMath;
+use thermite::math::policy::Policy;
+use thermite::prelude::*;
+
+use thermite_dsp::math::flush;
+use crate::policy::DefaultAudioPolicy;
+
+/// Dattorro's design sample rate.
+pub const PLATE_RATE: u32 = 29_761;
+
+/// `len` samples at 29761 Hz scaled to `sample_rate`, rounded.
+pub const fn scale_29761(len: usize, sample_rate: u32) -> usize {
+    (len * sample_rate as usize + PLATE_RATE as usize / 2) / PLATE_RATE as usize
+}
+
+/// A fixed delay ring in the shared buffer.
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    base: usize,
+    len: usize,
+    i: usize,
+}
+
+impl Line {
+    /// Element range of ring row `row`.
+    #[inline(always)]
+    fn slot<V: GenericVector>(&self, row: usize) -> core::ops::Range<usize> {
+        let start = (self.base + row) * V::LANES;
+        start..start + V::LANES
+    }
+
+    /// The sample written `len` ticks ago (what [`push`](Self::push) returns next).
+    #[inline(always)]
+    fn peek<V: GenericVector>(&self, buf: &mut [V::Element]) -> V {
+        V::from_slice(&buf[self.slot::<V>(self.i)])
+    }
+
+    /// Writes `x` and returns the sample written `len` ticks ago.
+    #[inline(always)]
+    fn push<V: GenericVector>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        let r = self.slot::<V>(self.i);
+        let out = V::from_slice(&buf[r.clone()]);
+        x.copy_to_slice(&mut buf[r]);
+        self.i += 1;
+        if self.i >= self.len {
+            self.i = 0;
+        }
+        out
+    }
+
+    /// After a push, the sample pushed `k` ticks before the latest (`k < len`).
+    #[inline(always)]
+    fn tap<V: GenericVector>(&self, buf: &mut [V::Element], k: usize) -> V {
+        V::from_slice(&buf[self.slot::<V>((self.i + 2 * self.len - 1 - k) % self.len)])
+    }
+
+    /// Allpass lattice around this line: `z` = the line's output, `w = x - g z` is
+    /// written, `y = z + g w`.
+    #[inline(always)]
+    fn allpass<V: FloatVector, P: Policy>(&mut self, buf: &mut [V::Element], x: V, g: V) -> V {
+        let z = self.peek::<V>(buf);
+        let w = flush::<V, P>(g.nmul_adde(z, x));
+        self.push(buf, w);
+        g.mul_adde(w, z)
+    }
+}
+
+/// Dattorro's parameters (Table 1). Lengths and the excursion are in samples at
+/// [`PLATE_RATE`] and the one-pole coefficients are per sample at that rate. [`Plate::new`]
+/// converts them to the running rate.
+#[derive(Debug, Clone, Copy)]
+pub struct PlateParams<V> {
+    /// Predelay in samples at the running rate.
+    pub predelay: usize,
+    /// Input lowpass, `bw = bandwidth x + (1 - bandwidth) bw` (0.9995).
+    pub bandwidth: V,
+    /// Input diffusers 1-2 (0.75).
+    pub input_diffusion_1: V,
+    /// Input diffusers 3-4 (0.625).
+    pub input_diffusion_2: V,
+    /// Tank gain per pass (0.5).
+    pub decay: V,
+    /// Modulated tank allpasses, applied negated (0.7).
+    pub decay_diffusion_1: V,
+    /// Fixed tank allpasses (0.5, where the paper suggests `clamp(decay + 0.15, 0.25, 0.5)`).
+    pub decay_diffusion_2: V,
+    /// Tank lowpass, `d = (1 - damping) x + damping d` (0.0005).
+    pub damping: V,
+    /// Peak modulation excursion in samples at 29761 Hz (16).
+    pub excursion: usize,
+    /// Modulation rate in Hz (about 1).
+    pub mod_rate: V,
+}
+
+impl<V: FloatVector> Default for PlateParams<V> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            predelay: 0,
+            bandwidth: const_splat!(ratio <V::Element>: 9995 / 10000),
+            input_diffusion_1: const_splat!(ratio <V::Element>: 75 / 100),
+            input_diffusion_2: const_splat!(ratio <V::Element>: 625 / 1000),
+            decay: V::HALF,
+            decay_diffusion_1: const_splat!(ratio <V::Element>: 7 / 10),
+            decay_diffusion_2: V::HALF,
+            damping: const_splat!(ratio <V::Element>: 5 / 10000),
+            excursion: 16,
+            mod_rate: V::ONE,
+        }
+    }
+}
+
+/// Lengths at 29761 Hz: input allpasses, then each tank half's modulated allpass,
+/// delay, allpass, delay.
+const INPUT_APS: [usize; 4] = [142, 107, 379, 277];
+const LEFT: [usize; 4] = [672, 4453, 1800, 3720];
+const RIGHT: [usize; 4] = [908, 4217, 2656, 3163];
+/// Output taps at 29761 Hz (Table 2) on, in order, the right delay 1, right allpass,
+/// right delay 2, left delay 1, left allpass, left delay 2 (left output), and the
+/// mirror for the right output.
+const TAPS_L: [usize; 7] = [266, 2974, 1913, 1996, 1990, 187, 1066];
+const TAPS_R: [usize; 7] = [353, 3627, 1228, 2673, 2111, 335, 121];
+
+/// One tank half's modulated allpass: a ring longer than its nominal length by the
+/// excursion, read at a fractional delay.
+#[derive(Debug, Clone, Copy)]
+struct ModAllpass {
+    line: Line,
+    nominal: usize,
+}
+
+impl ModAllpass {
+    /// `z` = the ring at `delay` samples (linear interpolation, `delay >= 1`), `w = x -
+    /// g z` written, `y = z + g w`.
+    #[inline(always)]
+    fn tick<V: FloatVectorWithBits, P: Policy>(&mut self, buf: &mut [V::Element], x: V, g: V, delay: V) -> V
+    where
+        <V::Bits as GenericVector>::Element: NumCast + ToPrimitive,
+    {
+        let floor = delay.floor();
+        let frac = delay - floor;
+        let k = floor
+            .cast::<V::Bits>()
+            .extract::<0>()
+            .to_usize()
+            .unwrap_or(1)
+            .clamp(1, self.line.len - 2);
+        // The sample written k ticks ago sits k rows before the write position.
+        let len = self.line.len;
+        let at = |k: usize| (self.line.i + len - k) % len;
+        let r0 = self.line.slot::<V>(at(k));
+        let r1 = self.line.slot::<V>(at(k + 1));
+        let a = V::from_slice(&buf[r0]);
+        let b = V::from_slice(&buf[r1]);
+        let z = frac.mul_adde(b - a, a);
+        let w = flush::<V, P>(g.nmul_adde(z, x));
+        self.line.push(buf, w);
+        g.mul_adde(w, z)
+    }
+}
+
+/// Dattorro's plate. See [`PlateParams`] for the parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct Plate<V> {
+    params: PlateParams<V>,
+    bandwidth: V,
+    damping: V,
+    predelay: Line,
+    input: [Line; 4],
+    l_mod: ModAllpass,
+    l_lines: [Line; 3],
+    r_mod: ModAllpass,
+    r_lines: [Line; 3],
+    taps_l: [usize; 7],
+    taps_r: [usize; 7],
+    excursion: V,
+    bw: V,
+    dl: V,
+    dr: V,
+    /// Quadrature LFO: `(cos, sin)` and its per-sample rotation.
+    lfo: (V, V),
+    rot: (V, V),
+    rows: usize,
+}
+
+impl<V: FloatVectorWithBits + TranscendentalMath> Plate<V> {
+    /// A plate at `sample_rate` Hz, with `params`' lengths and coefficients converted
+    /// from [`PLATE_RATE`].
+    #[inline(always)]
+    pub fn new(sample_rate: u32, params: PlateParams<V>) -> Self {
+        let mut base = 0;
+        let mut line = |len: usize| {
+            let l = Line {
+                base,
+                len: len.max(1),
+                i: 0,
+            };
+            base += l.len;
+            l
+        };
+        let s = |len| scale_29761(len, sample_rate);
+        let excursion = s(params.excursion);
+        let predelay = line(params.predelay);
+        let input = INPUT_APS.map(|len| line(s(len)));
+        let l_mod = ModAllpass {
+            nominal: s(LEFT[0]),
+            line: line(s(LEFT[0]) + excursion + 2),
+        };
+        let l_lines = [line(s(LEFT[1])), line(s(LEFT[2])), line(s(LEFT[3]))];
+        let r_mod = ModAllpass {
+            nominal: s(RIGHT[0]),
+            line: line(s(RIGHT[0]) + excursion + 2),
+        };
+        let r_lines = [line(s(RIGHT[1])), line(s(RIGHT[2])), line(s(RIGHT[3]))];
+
+        // One-pole coefficients keep their cutoff: pole' = pole^(29761 / fs).
+        let fs = V::splat(<V::Element as FloatElement>::from_int(
+            sample_rate as thermite::LargeInt,
+        ));
+        let ratio = V::splat(<V::Element as FloatElement>::from_int(PLATE_RATE as thermite::LargeInt)) / fs;
+        let bandwidth = V::ONE - ((V::ONE - params.bandwidth).ln() * ratio).exp();
+        let damping = (params.damping.ln() * ratio).exp();
+        let (sin, cos) = (V::TAU * params.mod_rate / fs).sin_cos();
+
+        Self {
+            params,
+            bandwidth,
+            damping,
+            predelay,
+            input,
+            l_mod,
+            l_lines,
+            r_mod,
+            r_lines,
+            taps_l: TAPS_L.map(s),
+            taps_r: TAPS_R.map(s),
+            excursion: V::splat(<V::Element as FloatElement>::from_int(excursion as thermite::LargeInt)),
+            bw: V::ZERO,
+            dl: V::ZERO,
+            dr: V::ZERO,
+            lfo: (V::ONE, V::ZERO),
+            rot: (cos, sin),
+            rows: base,
+        }
+    }
+}
+
+impl<V: FloatVectorWithBits> Plate<V>
+where
+    <V::Bits as GenericVector>::Element: NumCast + ToPrimitive,
+{
+    /// Elements of buffer needed.
+    #[inline(always)]
+    pub fn buffer_len(&self) -> usize {
+        self.rows * V::LANES
+    }
+
+    /// One sample: mono `x` in (Dattorro feeds `(l + r) / 2`), `(left, right)` out, with
+    /// the plate's memory in `buf` ([`buffer_len`](Self::buffer_len) elements, the same
+    /// buffer every call).
+    #[inline(always)]
+    pub fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> (V, V) {
+        let p = &self.params;
+        let x = if p.predelay > 0 { self.predelay.push(buf, x) } else { x };
+        self.bw = flush::<V, P>(self.bandwidth.mul_adde(x - self.bw, self.bw));
+        let mut d = self.bw;
+        for (k, ap) in self.input.iter_mut().enumerate() {
+            let g = if k < 2 {
+                p.input_diffusion_1
+            } else {
+                p.input_diffusion_2
+            };
+            d = ap.allpass::<V, P>(buf, d, g);
+        }
+
+        // Quadrature LFO, renormalized each step: k = (3 - |z|^2) / 2.
+        let (c, s) = self.lfo;
+        let (c, s) = (
+            c.mul_adde(self.rot.0, -(s * self.rot.1)),
+            s.mul_adde(self.rot.0, c * self.rot.1),
+        );
+        let three: V = const_splat!(int <V::Element>: 3);
+        let k = (three - c.mul_adde(c, s * s)) * V::HALF;
+        self.lfo = (c * k, s * k);
+
+        let r_end = self.r_lines[2].peek::<V>(buf);
+        let neg_dd1 = -p.decay_diffusion_1;
+
+        // Left half.
+        let nominal_l = V::splat(<V::Element as FloatElement>::from_int(
+            self.l_mod.nominal as thermite::LargeInt,
+        ));
+        let l1 = self.l_mod.tick::<V, P>(
+            buf,
+            p.decay.mul_adde(r_end, d),
+            neg_dd1,
+            self.excursion.mul_adde(self.lfo.1, nominal_l),
+        );
+        let l2 = self.l_lines[0].push(buf, l1);
+        self.dl = flush::<V, P>(self.damping.mul_adde(self.dl - l2, l2));
+        let l4 = self.l_lines[1].allpass::<V, P>(buf, p.decay * self.dl, p.decay_diffusion_2);
+        let l_end = self.l_lines[2].push(buf, l4);
+
+        // Right half, LFO in quadrature.
+        let nominal_r = V::splat(<V::Element as FloatElement>::from_int(
+            self.r_mod.nominal as thermite::LargeInt,
+        ));
+        let r1 = self.r_mod.tick::<V, P>(
+            buf,
+            p.decay.mul_adde(l_end, d),
+            neg_dd1,
+            self.excursion.mul_adde(self.lfo.0, nominal_r),
+        );
+        let r2 = self.r_lines[0].push(buf, r1);
+        self.dr = flush::<V, P>(self.damping.mul_adde(self.dr - r2, r2));
+        let r4 = self.r_lines[1].allpass::<V, P>(buf, p.decay * self.dr, p.decay_diffusion_2);
+        self.r_lines[2].push(buf, r4);
+
+        let (t, rl, ll) = (&self.taps_l, &self.r_lines, &self.l_lines);
+        let yl = ((rl[0].tap::<V>(buf, t[0]) + rl[0].tap::<V>(buf, t[1])) - rl[1].tap::<V>(buf, t[2])
+            + rl[2].tap::<V>(buf, t[3]))
+            - (ll[0].tap::<V>(buf, t[4]) + ll[1].tap::<V>(buf, t[5]) + ll[2].tap::<V>(buf, t[6]));
+        let t = &self.taps_r;
+        let yr = ((ll[0].tap::<V>(buf, t[0]) + ll[0].tap::<V>(buf, t[1])) - ll[1].tap::<V>(buf, t[2])
+            + ll[2].tap::<V>(buf, t[3]))
+            - (rl[0].tap::<V>(buf, t[4]) + rl[1].tap::<V>(buf, t[5]) + rl[2].tap::<V>(buf, t[6]));
+        let gain: V = const_splat!(ratio <V::Element>: 6 / 10);
+        (yl * gain, yr * gain)
+    }
+
+    /// [`tick_p`](Self::tick_p) under the default policy.
+    #[inline(always)]
+    pub fn tick(&mut self, buf: &mut [V::Element], x: V) -> (V, V) {
+        self.tick_p::<DefaultAudioPolicy>(buf, x)
+    }
+
+    /// Clears the plate's state. The caller zeroes the buffer.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        for l in self
+            .input
+            .iter_mut()
+            .chain(self.l_lines.iter_mut())
+            .chain(self.r_lines.iter_mut())
+        {
+            l.i = 0;
+        }
+        self.predelay.i = 0;
+        self.l_mod.line.i = 0;
+        self.r_mod.line.i = 0;
+        (self.bw, self.dl, self.dr, self.lfo) = (V::ZERO, V::ZERO, V::ZERO, (V::ONE, V::ZERO));
+    }
+}
+
+/// [`Plate`] with its buffer allocated.
+#[cfg(feature = "alloc")]
+pub struct OwnedPlate<V: FloatVectorWithBits> {
+    /// The plate. Its delay memory is the allocated buffer.
+    pub plate: Plate<V>,
+    buf: alloc::vec::Vec<V::Element>,
+}
+
+#[cfg(feature = "alloc")]
+impl<V: FloatVectorWithBits> OwnedPlate<V>
+where
+    <V::Bits as GenericVector>::Element: NumCast + ToPrimitive,
+{
+    /// Allocates a zeroed buffer for `plate`.
+    #[inline(always)]
+    pub fn new(plate: Plate<V>) -> Self {
+        let buf = alloc::vec![V::Element::ZERO; plate.buffer_len()];
+        Self { plate, buf }
+    }
+
+    /// One sample, mono in and stereo out: [`Plate::tick`] in the owned buffer.
+    #[inline(always)]
+    pub fn tick(&mut self, x: V) -> (V, V) {
+        self.plate.tick(&mut self.buf, x)
+    }
+
+    /// Clears the plate and zeroes its buffer.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.plate.reset();
+        self.buf.fill(V::Element::ZERO);
+    }
+}

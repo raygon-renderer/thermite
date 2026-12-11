@@ -1,0 +1,104 @@
+[package]
+name = "thermite-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "SIMD audio building blocks (ambisonics, reverbs, synthesis, musical filters) built on Thermite and thermite-dsp"
+publish = false                                                                      # not ready for release yet
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
+
+[features]
+default = ["alloc"]
+# `Owned*` wrappers (allocated buffers for slice-backed nodes and reverbs), filter
+# design, the air-absorption table fit (`thermite-dual` for its exact Jacobian).
+alloc = ["dep:thermite-dual", "thermite-dsp/alloc"]
+std = ["thermite/std", "thermite-dsp/std", "alloc"]
+# `dsp::conv::RealFft`: the `realfft` crate as the convolvers' FFT backend (needs std).
+realfft = ["std", "dep:realfft", "thermite-dsp/realfft"]
+# `dsp::conv::LaneUpols` / `ThermiteFft`: thermite-fft's lane-batched real FFT.
+thermite-fft = ["alloc", "thermite-dsp/thermite-fft"]
+
+[dependencies]
+thermite = { workspace = true }
+# General signal processing: nodes, filters, convolution, delays, math helpers.
+thermite-dsp = { path = "../thermite-dsp", default-features = false }
+# Spherical harmonics, the ambisonic encode basis.
+thermite-special = { workspace = true }
+# Integer lane constants in generic code.
+num-traits = { version = "0.2.19", default-features = false }
+# Random draws per lane (modal banks, LFOs, drift, synthetic impulse responses).
+thermite-rng = { path = "../thermite-rng" }
+# `realfft::FftNum` bounds on the `RealFft`-planning constructors.
+realfft = { version = "3.5", optional = true }
+# Spectra for the air filter's frequency response.
+thermite-complex = { workspace = true }
+# Forward-mode duals: exact Jacobians for the air-absorption fit (init time).
+thermite-dual = { workspace = true, optional = true }
+
+[dev-dependencies]
+hound = "3.5"
+# SOFA (HRIR set) reading for the binaural example.
+sofar = "0.3"
+# Reads `.hrtp` HRIR sets in the binaural examples (the default, SADIE II D1, is in
+# examples/data/).
+hrtf-pack = { path = "../../../hrtf-pack" }
+thermite-dual = { workspace = true, features = ["special"] }
+thermite-compensated = { workspace = true, features = ["special"] }
+# The Faddeeva function for the forest example's ground reflection.
+thermite-complex = { workspace = true, features = ["special"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
+
+[[bench]]
+name = "ambisonics"
+harness = false
+
+[[example]]
+name = "reverb_tour"
+required-features = ["realfft"]
+
+[[example]]
+name = "ambisonic_wav"
+required-features = ["realfft"]
+
+[[example]]
+name = "binaural_direct"
+required-features = ["realfft"]
+
+[[example]]
+name = "spectral_direct"
+required-features = ["realfft"]
+
+[[example]]
+name = "binaural_decode"
+required-features = ["realfft"]
+
+[[example]]
+name = "spatial_scene"
+required-features = ["realfft"]
+
+[[example]]
+name = "ir_fit"
+required-features = ["realfft"]
+
+[[example]]
+name = "forest_reverb"
+required-features = ["realfft"]
+
+[[example]]
+name = "beat_track"
+required-features = ["thermite-fft"]
+
+[[example]]
+name = "key_detect"
+required-features = ["thermite-fft"]
