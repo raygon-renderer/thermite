@@ -17,18 +17,30 @@ use crate::specialized::special::SpecializedCompensatedSpecialMath;
 // second word would be noise. About three more duplication steps per call buys the rest.
 impl thermite_special::elliptic::EllipticConsts for Compensated<f64> {
     /// `(3 * 2^-104)^(1/8)`
-    const CARLSON_THRESH: Self = Compensated { value: 0.00014003939092283656, error: 0.0 };
+    const CARLSON_THRESH: Self = Compensated {
+        value: 0.00014003939092283656,
+        error: 0.0,
+    };
     /// `2^-14`: the `R_C` series tail `t^8/17` is then `1e-34`. Below this the `ln` arm of
     /// the closed form loses about `eps/s` with `s ~ sqrt(t) = 0.008`, a few units of 1e-30,
     /// which is the accuracy floor of `R_J` on this type.
-    const RC_SERIES_THRESH: Self = Compensated { value: 6.103515625e-5, error: 0.0 };
+    const RC_SERIES_THRESH: Self = Compensated {
+        value: 6.103515625e-5,
+        error: 0.0,
+    };
 }
 
 impl thermite_special::elliptic::EllipticConsts for Compensated<f32> {
     /// `(3 * 2^-46)^(1/8)`
-    const CARLSON_THRESH: Self = Compensated { value: 0.021316588, error: 0.0 };
+    const CARLSON_THRESH: Self = Compensated {
+        value: 0.021316588,
+        error: 0.0,
+    };
     /// `1/128` still: the tail `1.5e-17` is below this type's `2^-46`.
-    const RC_SERIES_THRESH: Self = Compensated { value: 0.0078125, error: 0.0 };
+    const RC_SERIES_THRESH: Self = Compensated {
+        value: 0.0078125,
+        error: 0.0,
+    };
 }
 
 // Compensated is a single-value real, so it belongs in the "primal" tier and gains the
@@ -49,36 +61,37 @@ where
     V: RealMathWithPolicy,
 {
     #[inline(always)]
-    fn erf_internal_p<P: Policy>(self) -> (Self, Self) {
+    /// `(erf, erfc, erfcx)`. Callers take the one they need and the rest is dead code.
+    fn erf_internal_p<P: Policy>(self) -> (Self, Self, Self) {
         let x = self;
         let abs_x = x.abs();
 
         // Series below the split, continued fraction at or above it.
         //
-        // The series computes *erf* and erfc comes out of it as 1 - erf: the cancellation
-        // in that subtraction is what sets erfc's accuracy, and it grows with erf.
-        // erf(2) = 0.9953 costs ~8 bits, erf(3) = 0.99998 costs ~16. The continued
-        // fraction computes erfc directly with no cancellation, but its Lentz iteration
-        // count climbs as |x| falls: measured 338 double-double steps at 1.5, 202 at 2.0,
-        // 101 at 3.0, and those steps are real (the value is not final until step 316 at
-        // 1.5, so this is not a stopping-test artifact). Lowering the split buys accuracy
-        // with time, and there is no value that gets both.
+        // The series computes _erf_, and erfc is taken as 1 - erf. The cancellation in that
+        // subtraction sets erfc's accuracy, and it grows with erf: erf(2) = 0.9953 costs
+        // ~8 bits, erf(3) = 0.99998 costs ~16. The continued fraction computes erfc
+        // directly with no cancellation, but its Lentz iteration count climbs as |x| falls:
+        // measured 338 double-double steps at 1.5, 202 at 2.0, 101 at 3.0. The count is
+        // not a stopping-test artifact, since the value is not final until step 316 at
+        // 1.5. Lowering the split trades time for accuracy, and no single value is best
+        // for both.
         //
-        // So the split is BOTH per type and policy-gated:
+        // So the split is both per type and policy-gated:
         //
         // - `Best` and above take `ERF_CF_SPLIT`, which is 1.5 for f64 double-double and
-        //   2 for f32 double-single. The two widths genuinely disagree: at f64 width the
+        //   2 for f32 double-single. The two widths favor different splits: at f64 width the
         //   continued fraction holds a flat ~2-7e-31 relative from 1.5 up, against the
         //   series' 6.9e-31 at 1.5 and 7.2e-30 at 1.821. At f32 width the continued
         //   fraction floor is ~1.4-2.4e-12 (400-700 ulp) and the series beats it at every
         //   point from 1.25 to 2.25.
-        // - Below `Best`, both widths use 2. The accuracy is the historical accuracy and
-        //   nothing pays the continued fraction's iteration count uninvited.
+        // - Below `Best`, both widths use 2, so the extra continued-fraction iterations
+        //   are only paid when the policy asks for them.
         //
-        // This matters beyond erf: `erfinv` refines against erfc, and needs it most
-        // exactly where it was weakest, since large x corresponds to y near 1.
-        // erfinv(0.99) lands on x = 1.821, and at f64/`Best` it improves 13.7x, from
-        // 1.16e-30 to 8.5e-32, while costing ~27,500 ns against ~4,800.
+        // This matters beyond erf. `erfinv` refines against erfc, and needs it most where
+        // the series is weakest, since large x corresponds to y near 1.
+        // erfinv(0.99) lands on x = 1.821, where the f64/`Best` split gives 8.5e-32
+        // against 1.16e-30 at a split of 2, at several times the cost.
         let split = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
             V::ERF_CF_SPLIT
         } else {
@@ -100,17 +113,17 @@ where
         // Lentz's method vars
         //
         // `tiny` is the stand-in for a denominator that came out non-positive, so it only
-        // has to be negligible against any real term - but it also gets *reciprocated* on
-        // the very first step, and that is what constrains it here.
+        // has to be negligible against any real term. It is also _reciprocated_ on the
+        // first step, and that is the constraint here.
         //
         // `MIN_POSITIVE` cannot be used: 1/2.2e-308 is 4.5e307, and compensated
         // multiplication splits its operands with Dekker's 2^27+1 factor, which overflows
-        // to infinity for anything past ~1.3e300. The next `f *= c * d` then produced NaN,
-        // which is why erf and erfc returned NaN for every |x| >= 3 - the entire
-        // continued-fraction tail, the only regime that reaches this code.
+        // to infinity for anything past ~1.3e300. The next `f *= c * d` would then produce
+        // NaN, making erf and erfc NaN for every |x| at or above the split, which is the
+        // only regime that reaches this code.
         //
-        // sqrt(MIN_POSITIVE)/EPSILON leaves both the sentinel and its reciprocal far
-        // inside the splitter's range while staying utterly negligible as a floor.
+        // sqrt(MIN_POSITIVE)/EPSILON keeps both the sentinel and its reciprocal well inside
+        // the splitter's range, and is still negligible as a floor.
         let tiny = Self::new(V::MIN_POSITIVE.sqrt() / <V as FloatVector>::EPSILON);
         let mut f = tiny;
         let mut a = Self::ONE; // a_1 = 1
@@ -237,11 +250,12 @@ where
         let res_erf_s = sum_s * Self::FRAC_2_SQRT_PI;
 
         // 2. Result from CF (if used)
-        // erfc = e^(-x^2)/sqrt(pi) * f
+        // erfc = e^(-x^2)/sqrt(pi) * f, so f/sqrt(pi) is erfcx(|x|) with no exp at all
+        let res_erfcx_c = f * Self::FRAC_1_SQRT_PI;
         let res_erfc_c = if use_only_series {
             Self::ZERO // avoid doing exp if not needed
         } else {
-            f * (-x.square()).exp_p::<P>() * Self::FRAC_1_SQRT_PI
+            res_erfcx_c * (-x.square()).exp_p::<P>()
         };
 
         // 3. Select based on Method
@@ -260,7 +274,22 @@ where
         let final_erf = erf_val.neg_c(is_neg); // is_neg.select(-erf_val, erf_val);
         let final_erfc = is_neg.select(Self::TWO - erfc_val, erfc_val);
 
-        (final_erf, final_erfc)
+        // erfcx: the CF's own factor on the right, erfcx(-x) = 2 e^(x^2) - erfcx(x) on the
+        // left (overflowing where the true value does), and the direct product under the
+        // split, where neither factor is near its limit.
+        let final_erfcx = if use_only_cf && !is_neg.any() {
+            res_erfcx_c
+        } else {
+            let ex2 = x.square().exp_p::<P>();
+            let left = ex2 * Self::TWO - res_erfcx_c;
+            // double-double arithmetic on inf is NaN, so overflow is selected explicitly
+            let overflows = ex2.value().cmp_gt(V::MAX * V::HALF);
+            let left = overflows.select(Self::INFINITY, left);
+            let cf = is_neg.select(left, res_erfcx_c);
+            use_series.select(ex2 * final_erfc, cf)
+        };
+
+        (final_erf, final_erfc, final_erfcx)
     }
 }
 
@@ -354,11 +383,11 @@ where
         //    carries a relative 1.9e-8, about 27 bits, not the element's full 53, since
         //    the inner kernel is tuned as an approximation rather than as a seed.
         //
-        //    This used to be Winitzki's approximation, good to a relative 3.5e-4, about
+        //    Winitzki's approximation, the usual seed, is good to a relative 3.5e-4, about
         //    11 bits. Halley is cubic, so 11 bits needs three passes to clear 106 and 27
         //    needs two, and every pass costs a compensated `erf` *and* a compensated
-        //    `exp` to form f and f'. Seeding from the cheaper, far better starting point
-        //    trades a scalar `erfinv` for one of each.
+        //    `exp` to form f and f'. The better seed trades a scalar `erfinv` for one of
+        //    each.
         let mut x = Self::new(abs_y_value.erfinv_p::<P>());
 
         // 2. Halley's Method Iterations (Cubic Convergence)
@@ -383,15 +412,16 @@ where
             // quantities being subtracted are both *small* rather than both near 1.
             //
             // Measured, this changes nothing: erfinv(0.9999) sits at 3.43e-27 either way,
-            // bit for bit. The cancellation it avoids is not the one that limits this -
-            // f -> 0 at the root by definition, so some cancellation is unavoidable. Kept
-            // because it is the better-conditioned spelling and costs nothing (the kernel
+            // bit for bit. The cancellation it avoids is not the one that limits accuracy,
+            // since f -> 0 at the root by definition and some cancellation is unavoidable.
+            // It stays because it is better conditioned and costs nothing (the kernel
             // computes erf and erfc together).
             //
-            // The y -> 1 shortfall was erfc's, not this subtraction's: the residual here
-            // tracks erfc's own relative error times x / (2 * erfc(x) * exp(x^2) / sqrt(pi)),
-            // which at x = 1.821 is about 0.13. erfc measured 7.2e-30 there and this
-            // measured 1.16e-30. Moving `erf_internal_p`'s regime split to 1.5 fixed both.
+            // Accuracy as y -> 1 is limited by erfc, not by this subtraction. The residual
+            // here tracks erfc's own relative error times
+            // x / (2 * erfc(x) * exp(x^2) / sqrt(pi)), which at x = 1.821 is about 0.13. With
+            // a split of 2, erfc measured 7.2e-30 there and this measured 1.16e-30. The 1.5
+            // split in `erf_internal_p` improves both.
             let f = (Self::ONE - abs_y) - x.erfc_p::<P>();
 
             // f / f'(x) = f * (sqrt(pi)/2) * exp(x^2)
@@ -461,7 +491,7 @@ where
         let y = y_in.abs();
         let t = y_in.value().is_negative().select(Self::ONE - y, self);
         // The pole and the domain edge read off `t` itself: `1 - t` is exactly 1 in the
-        // leading limb for any tiny `t`, and that is a perfectly good input here.
+        // leading limb for any tiny `t`, and that is a valid input here.
         let t_val = self.value();
         Self::inv_langevin_refine::<P>(
             Self::new(t_val.inv_langevin_1m_p::<P>()),
@@ -527,6 +557,11 @@ where
     #[inline(always)]
     fn erfc<P: Policy>(self) -> Self {
         Self::erf_internal_p::<P>(self).1
+    }
+
+    #[inline(always)]
+    fn erfcx<P: Policy>(self) -> Self {
+        Self::erf_internal_p::<P>(self).2
     }
 
     #[inline(always)]
@@ -609,11 +644,10 @@ where
     }
 
     /// `n = 0` and `n = 1` reach the tuned double-double digamma/trigamma. **`n >= 2`
-    /// returns NaN**: no double-double algorithm exists for the higher orders yet, and
-    /// silently routing through an f64-precision path would put 53 good bits in a
-    /// 106-bit container, the same reason `Compensated` refuses the shared Lanczos
-    /// tables. NaN over quiet precision loss, like the real kernel's unimplemented
-    /// regions.
+    /// panics** (`todo!`): no double-double algorithm exists for the higher orders yet.
+    /// Routing through an f64-precision path would silently put 53 good bits in a 106-bit
+    /// container, which is the same reason `Compensated` refuses the shared Lanczos
+    /// tables.
     #[inline(always)]
     fn polygamma<P: Policy>(self, n: u32) -> Self {
         match n {
@@ -625,15 +659,10 @@ where
             _ => todo!("Compensated polygamma(n >= 2) has no double-double algorithm yet"),
         }
     }
-
-    // TEMP(bessel_j): disabled until orders beyond J_0 exist - see thermite-special/src/lib.rs.
-    //fn bessel_j<P: Policy, const N: usize>(self) -> Self {
-    //    todo!()
-    //}
 }
 
 /// Double-double is still real arithmetic, so the regime and domain rules apply
-/// unchanged - but the Lentz sentinel does not.
+/// unchanged. The Lentz sentinel does not.
 impl<V: CompensatedFloatVector> thermite_special::specialized::ExpIntDetails<Compensated<V::Element>, Compensated<V>>
     for Compensated<V>
 where
@@ -641,13 +670,11 @@ where
 {
     /// The default, `MIN_POSITIVE`, is reciprocated on the first Lentz step, and
     /// 1/2.2e-308 = 4.5e307 is past the ~1.3e300 where compensated multiplication's
-    /// Dekker 2^27+1 splitter overflows to infinity - so every continued-fraction lane
-    /// came back NaN. `expint` takes the fraction for x >= 1, which is exactly where it
-    /// failed.
+    /// Dekker 2^27+1 splitter overflows to infinity. Every continued-fraction lane would
+    /// come back NaN, and `expint` takes the fraction for every x >= 1.
     ///
-    /// Same defect and same fix as `Complex`, and as the `erf`/`erfc` tail in this crate:
-    /// a sentinel only has to be negligible as a *floor*, but this one also has to
-    /// survive being inverted.
+    /// `Complex` and this crate's `erf`/`erfc` tail use the same sentinel. It only has
+    /// to be negligible as a _floor_, but it also has to survive being inverted.
     #[inline(always)]
     fn cf_tiny() -> Compensated<V> {
         Compensated::new(V::MIN_POSITIVE.sqrt() / <V as FloatVector>::EPSILON)

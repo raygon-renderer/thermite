@@ -1,6 +1,6 @@
 //! Double-double: `Compensated<V>` over an `f64` element, ~106 bits of mantissa.
 //!
-//! Named after `thermite-special`'s `pd.rs`, and for the same reason - this is the
+//! Named after `thermite-special`'s `pd.rs`, for the same reason: this is the
 //! `f64`-element half of the per-width split.
 //!
 //! Empty, so every method takes the generic Stirling/Bernoulli default from [`super`].

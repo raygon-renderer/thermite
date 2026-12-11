@@ -41,6 +41,79 @@ pub mod math;
 pub mod special;
 pub mod specialized;
 
+use core::marker::PhantomData;
+
+// for testing
+const ALLOW_UNNORMALIZED: bool = true;
+
+use core::fmt;
+
+/// `SplatConst` carrier for [`ScalarValue::SPLITTER`] at a generic element type.
+///
+/// The `const_splat!` macro cannot generate this one: its carrier takes a single path
+/// bound per generic parameter, while this needs `E: ScalarValue` on the _element_, not
+/// on the vector. Same pattern as the table carriers in `consts/macros.rs`.
+struct SplitterValue<E>(core::marker::PhantomData<E>);
+
+/// `SplatConst` carrier for [`ScalarValue::SPLIT_THRESH`]. See [`SplitterValue`].
+struct SplitThreshValue<E>(core::marker::PhantomData<E>);
+
+/// `SplatConst` carrier for [`ScalarValue::SPLIT_DOWN`]. See [`SplitterValue`].
+struct SplitDownValue<E>(core::marker::PhantomData<E>);
+
+/// `SplatConst` carrier for [`ScalarValue::SPLIT_UP`]. See [`SplitterValue`].
+struct SplitUpValue<E>(core::marker::PhantomData<E>);
+
+/// `SplatConst` carrier for [`ScalarValue::MAX_ERFINV_SERIES`]. See [`SplitterValue`].
+struct MaxErfinvSeriesValue<E>(core::marker::PhantomData<E>);
+
+/// `SplatConst` carrier for [`ScalarValue::ERF_CF_SPLIT`]. See [`SplitterValue`].
+struct ErfCfSplitValue<E>(core::marker::PhantomData<E>);
+
+// --- f32: uses f64 intermediate to capture rounding error in the error term ---
+
+#[doc(hidden)]
+pub struct F32CompensatedIntConst<const N: LargeInt>;
+#[doc(hidden)]
+pub struct F32CompensatedRatioConst<const N: LargeInt, const D: LargeInt>;
+
+// --- f64: double-double EFT to capture the rounding error without needing f128 ---
+
+#[doc(hidden)]
+pub struct F64CompensatedIntConst<const N: LargeInt>;
+#[doc(hidden)]
+pub struct F64CompensatedRatioConst<const N: LargeInt, const D: LargeInt>;
+
+// --- Vector: lifts a scalar SplatConst<Compensated<V::Element>> to SplatConst<Compensated<V>> ---
+// Delegates to the existing VectorValue impl which splats value and error independently.
+
+#[doc(hidden)]
+pub struct CompensatedVectorConst<Inner>(PhantomData<Inner>);
+
+// --- New (per-lane values) support for Compensated<V> ---
+
+#[doc(hidden)]
+pub struct CompensatedNewImpl;
+
+struct CompensatedValueConst<C, V>(PhantomData<(C, V)>);
+struct CompensatedErrorConst<C, V>(PhantomData<(C, V)>);
+
+/// Compensated arithmetic number type.
+///
+/// This type represents a number as the sum of two components: a high-order value and a low-order error term.
+/// Using these, it can effectively double the mantissa precision of standard floating-point types,
+/// providing significantly improved accuracy for a wide range of numerical computations.
+///
+/// `Compensated<f32 | f64>` have some functionality required for use as an `Element`
+/// in vectorized types, but cannot use the math library. Use `Vector<f32>` or `Vector<f64>`
+/// as the inner type for full functionality.
+#[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd, thermite::ComponentVector)]
+#[repr(C)]
+pub struct Compensated<V> {
+    pub value: V,
+    pub error: V,
+}
+
 /// Scalar values that can be used in compensated arithmetic.
 ///
 /// This also applies to [`Vector`]s whose elements implement this trait.
@@ -98,7 +171,7 @@ pub trait ScalarValue:
     /// upward, comfortably better than the series' 6.9e-31 at 1.5 and 7.2e-30 at 1.821,
     /// so 1.5 wins. For f32 double-single the continued fraction has a much worse
     /// floor (a measured ~1.4-2.4e-12, roughly 400-700 ulp), and the series beats it
-    /// at every point from 1.25 to 2.25, so f32 keeps the historical 2.
+    /// at every point from 1.25 to 2.25, so f32 uses 2.
     ///
     /// Only consulted when `PrecisionPolicy` is `Best` or above. Below that both types
     /// use 2 regardless. See `erf_internal_p`.
@@ -141,14 +214,13 @@ pub trait ScalarValue:
     /// Veltkamp's splitting: `a == hi + lo` exactly, with each part narrow enough that
     /// products of the parts are themselves exact.
     ///
-    /// `a * SPLITTER` overflows once `|a|` passes `MAX / SPLITTER` - 8.3056e34 for f32,
-    /// 1.3394e300 for f64 - so callers must bring `a` under that first. [`two_prod`] does
+    /// `a * SPLITTER` overflows once `|a|` passes `MAX / SPLITTER` (8.3056e34 for f32,
+    /// 1.3394e300 for f64), so callers must bring `a` under that first. [`two_prod`] does
     /// it with [`rebalance_for_split`].
     ///
     /// [`SPLIT_THRESH`](ScalarValue::SPLIT_THRESH) sits at or below that point rather
-    /// than exactly on it: for f32 it is `2^115`, comfortably under, because the obvious
-    /// `2^116` is 8.3077e34 and so lands just *above* the real limit. That near miss was
-    /// a live bug.
+    /// than exactly on it. For f32 it is `2^115`. The next power up, `2^116`, is 8.3077e34,
+    /// just _above_ the real limit, so splitting at that threshold overflows.
     ///
     /// [`two_prod`]: ScalarValue::two_prod
     /// [`rebalance_for_split`]: ScalarValue::rebalance_for_split
@@ -167,7 +239,7 @@ pub trait ScalarValue:
     /// the inputs against each other never has to scale anything back.
     ///
     /// The receiving operand cannot overflow. If `|a| > THRESH` and `a * b` is finite,
-    /// then `|b| < MAX / |a| <= MAX / THRESH`, which is exactly the scale factor - so
+    /// then `|b| < MAX / |a| <= MAX / THRESH`. That bound is the scale factor, so
     /// `b * scale` stays in range. When both operands are that large the true product is
     /// already infinite, and an infinite result is the correct answer.
     ///
@@ -177,7 +249,7 @@ pub trait ScalarValue:
     /// guard: the split rounds `hi` up by up to a relative `2^-53`, so `a_hi * b_hi`
     /// slightly exceeds `a * b`. If `a * b` is within that relative distance of `MAX`,
     /// that product overflows and the error term comes back infinite. The value is still
-    /// correct. `two_prod(MAX, 0.5)` is fine; only `two_prod(MAX, 1.0)` is affected.
+    /// correct. `two_prod(MAX, 0.5)` is fine, and only `two_prod(MAX, 1.0)` is affected.
     ///
     /// # Implementing
     ///
@@ -187,7 +259,7 @@ pub trait ScalarValue:
     /// cannot be given a working default either: a generic body would need a lane-wise
     /// comparison and select, which this trait's bounds do not provide.
     ///
-    /// A scalar implementation branches; a vector one selects per lane. See the `f64` and
+    /// A scalar implementation branches, and a vector one selects per lane. See the `f64` and
     /// `Vector<R>` implementations below.
     ///
     /// [`veltkamp_split`]: ScalarValue::veltkamp_split
@@ -196,7 +268,7 @@ pub trait ScalarValue:
     #[inline(always)]
     fn two_prod(a: Self, b: Self) -> (Self, Self) {
         // fast path if we have FMA available
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             let p = a * b;
             let e = a.mul_sub(b, p);
 
@@ -220,7 +292,7 @@ pub trait ScalarValue:
     #[inline(always)]
     fn square(a: Self) -> (Self, Self) {
         // fast path if we have FMA available
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             let p = a * a;
             let e = a.mul_sub(a, p);
 
@@ -248,12 +320,12 @@ pub trait ScalarValue:
     /// Mostly used for `q`. `two_quot(a, b).0` is a correctly-rounded division that
     /// survives `algebraic-scalar`, where a bare `/` may become `x * RN(1/c)` (up to
     /// 1.204 ulp measured). The unused remainder is dead code. See
-    /// [`FloatVectorWithBits::two_quot`](thermite::vector::FloatVectorWithBits::two_quot).
+    /// [`FloatVectorWithBits::two_quot`].
     #[inline(always)]
     fn two_quot(a: Self, b: Self) -> (Self, Self) {
         let q = a / b;
 
-        if matches!(Self::HAS_NATIVE_FMA, tribool::True) {
+        if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             return (q, q.nmul_add(b, a));
         }
 
@@ -261,6 +333,44 @@ pub trait ScalarValue:
 
         (q, (a - p) - e)
     }
+}
+
+// The guard rests on three properties that the decimal literals on the impls do not make
+// obvious, so they are pinned at compile time.
+//
+// The thresholds need not be powers of two. The f64 value is the largest double strictly
+// below 2^996 (the same literal Bailey's QD uses), which errs on the conservative side.
+// The only requirement is that splitting anything at or below the threshold cannot
+// overflow. An f32 threshold of 2^116 passes casual testing but fails this check, since
+// `2^116 * 4097` exceeds `f32::MAX`.
+const _: () = {
+    // 1. The scale factors are exact reciprocals, so rebalancing preserves the product.
+    assert!(<f32 as ScalarValue>::SPLIT_DOWN * <f32 as ScalarValue>::SPLIT_UP == 1.0);
+    assert!(<f64 as ScalarValue>::SPLIT_DOWN * <f64 as ScalarValue>::SPLIT_UP == 1.0);
+
+    // 2. Both are powers of two, so scaling is lossless. A power of two has an all-zero
+    //    significand field.
+    assert!(<f32 as ScalarValue>::SPLIT_DOWN.to_bits() & ((1 << 23) - 1) == 0);
+    assert!(<f64 as ScalarValue>::SPLIT_DOWN.to_bits() & ((1 << 52) - 1) == 0);
+    assert!(<f32 as ScalarValue>::SPLIT_UP.to_bits() & ((1 << 23) - 1) == 0);
+    assert!(<f64 as ScalarValue>::SPLIT_UP.to_bits() & ((1 << 52) - 1) == 0);
+
+    // 3. Splitting is safe on both sides of the branch: at the threshold unscaled, and at
+    //    the largest finite value once scaled down.
+    assert!(<f32 as ScalarValue>::SPLIT_THRESH * <f32 as ScalarValue>::SPLITTER < f32::MAX);
+    assert!(<f64 as ScalarValue>::SPLIT_THRESH * <f64 as ScalarValue>::SPLITTER < f64::MAX);
+    assert!(f32::MAX * <f32 as ScalarValue>::SPLIT_DOWN * <f32 as ScalarValue>::SPLITTER < f32::MAX);
+    assert!(f64::MAX * <f64 as ScalarValue>::SPLIT_DOWN * <f64 as ScalarValue>::SPLITTER < f64::MAX);
+};
+
+/// Trait for float vector types that can be used in compensated arithmetic.
+pub trait CompensatedFloatVector:
+    ScalarValue + FloatVector<Element: ScalarValue> + CastVector<Self> + SwizzleVector
+{
+}
+
+trait PrettyPrintScalar: ScalarValue {
+    fn fmt(value: Self, error: Self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
 impl ScalarValue for f32 {
@@ -272,7 +382,7 @@ impl ScalarValue for f32 {
     const SCALAR_ONE: Self = 1.0;
     const MAX_ERFINV_SERIES: Self = 0.75;
     // The continued fraction is worse than the series everywhere below ~2.25 at this
-    // width, so f32 keeps the historical split and gains nothing from the policy gate.
+    // width, so f32 uses the below-`Best` split of 2 and gains nothing from the policy gate.
     const ERF_CF_SPLIT: Self = 2.0;
 
     #[inline(always)]
@@ -341,104 +451,28 @@ impl ScalarValue for f64 {
     type CompensatedConstRatio<const N: LargeInt, const D: LargeInt> = F64CompensatedRatioConst<N, D>;
 }
 
-/// `SplatConst` carrier for [`ScalarValue::SPLITTER`] at a generic element type.
-///
-/// The `const_splat!` macro cannot generate this one: its carrier takes a single path
-/// bound per generic parameter, while this needs `E: ScalarValue` on the *element*, not
-/// on the vector. Hand-rolling the carrier is what keeps the vector impl below off the
-/// deprecated `Vector::splat_const`. Same pattern as the table carriers in `consts.rs`.
-struct SplitterValue<E>(core::marker::PhantomData<E>);
-
 impl<E: ScalarValue> SplatConst<E> for SplitterValue<E> {
     const VALUE: E = <E as ScalarValue>::SPLITTER;
 }
-
-// The guard rests on three properties that the decimal literals on the impls do not make
-// obvious, so they are pinned at compile time.
-//
-// Note the thresholds are NOT themselves powers of two, and need not be: the f64 value is
-// the largest double strictly below 2^996 (the same literal Bailey's QD uses), which is
-// conservative in the right direction. What matters is only that splitting anything at or
-// below the threshold cannot overflow. An earlier f32 threshold of 2^116 passed casual
-// testing but failed exactly this check - `2^116 * 4097` exceeds `f32::MAX`.
-const _: () = {
-    // 1. The scale factors are exact reciprocals, so rebalancing preserves the product.
-    assert!(<f32 as ScalarValue>::SPLIT_DOWN * <f32 as ScalarValue>::SPLIT_UP == 1.0);
-    assert!(<f64 as ScalarValue>::SPLIT_DOWN * <f64 as ScalarValue>::SPLIT_UP == 1.0);
-
-    // 2. Both are powers of two, so scaling is lossless. A power of two has an all-zero
-    //    significand field.
-    assert!(<f32 as ScalarValue>::SPLIT_DOWN.to_bits() & ((1 << 23) - 1) == 0);
-    assert!(<f64 as ScalarValue>::SPLIT_DOWN.to_bits() & ((1 << 52) - 1) == 0);
-    assert!(<f32 as ScalarValue>::SPLIT_UP.to_bits() & ((1 << 23) - 1) == 0);
-    assert!(<f64 as ScalarValue>::SPLIT_UP.to_bits() & ((1 << 52) - 1) == 0);
-
-    // 3. Splitting is safe on both sides of the branch: at the threshold unscaled, and at
-    //    the largest finite value once scaled down.
-    assert!(<f32 as ScalarValue>::SPLIT_THRESH * <f32 as ScalarValue>::SPLITTER < f32::MAX);
-    assert!(<f64 as ScalarValue>::SPLIT_THRESH * <f64 as ScalarValue>::SPLITTER < f64::MAX);
-    assert!(f32::MAX * <f32 as ScalarValue>::SPLIT_DOWN * <f32 as ScalarValue>::SPLITTER < f32::MAX);
-    assert!(f64::MAX * <f64 as ScalarValue>::SPLIT_DOWN * <f64 as ScalarValue>::SPLITTER < f64::MAX);
-};
-
-/// `SplatConst` carrier for [`ScalarValue::SPLIT_THRESH`]. See [`SplitterValue`].
-struct SplitThreshValue<E>(core::marker::PhantomData<E>);
 
 impl<E: ScalarValue> SplatConst<E> for SplitThreshValue<E> {
     const VALUE: E = <E as ScalarValue>::SPLIT_THRESH;
 }
 
-/// `SplatConst` carrier for [`ScalarValue::SPLIT_DOWN`]. See [`SplitterValue`].
-struct SplitDownValue<E>(core::marker::PhantomData<E>);
-
 impl<E: ScalarValue> SplatConst<E> for SplitDownValue<E> {
     const VALUE: E = <E as ScalarValue>::SPLIT_DOWN;
 }
-
-/// `SplatConst` carrier for [`ScalarValue::SPLIT_UP`]. See [`SplitterValue`].
-struct SplitUpValue<E>(core::marker::PhantomData<E>);
 
 impl<E: ScalarValue> SplatConst<E> for SplitUpValue<E> {
     const VALUE: E = <E as ScalarValue>::SPLIT_UP;
 }
 
-/// `SplatConst` carrier for [`ScalarValue::MAX_ERFINV_SERIES`]. See [`SplitterValue`].
-struct MaxErfinvSeriesValue<E>(core::marker::PhantomData<E>);
-
 impl<E: ScalarValue> SplatConst<E> for MaxErfinvSeriesValue<E> {
     const VALUE: E = <E as ScalarValue>::MAX_ERFINV_SERIES;
 }
 
-/// `SplatConst` carrier for [`ScalarValue::ERF_CF_SPLIT`]. See [`SplitterValue`].
-struct ErfCfSplitValue<E>(core::marker::PhantomData<E>);
-
 impl<E: ScalarValue> SplatConst<E> for ErfCfSplitValue<E> {
     const VALUE: E = <E as ScalarValue>::ERF_CF_SPLIT;
-}
-
-/// Cold half of [`ScalarValue::rebalance_for_split`] for vectors.
-///
-/// Outlined so the hot path neither blends nor spills. The rebalance is per lane, so one
-/// huge value cannot disturb its neighbours, and both factors are exact powers of two, so
-/// lanes under the threshold come out bit-identical to the unguarded path.
-#[cold]
-#[inline(never)]
-fn rebalance_split_cold<R: thermite::register::FloatRegister>(a: Vector<R>, b: Vector<R>) -> (Vector<R>, Vector<R>)
-where
-    R::Element: ScalarValue,
-{
-    let thresh = <Vector<R> as ScalarValue>::SPLIT_THRESH;
-    let down = <Vector<R> as ScalarValue>::SPLIT_DOWN;
-    let up = <Vector<R> as ScalarValue>::SPLIT_UP;
-    let one = <Vector<R> as ScalarValue>::SCALAR_ONE;
-
-    let big_a = a.abs().cmp_gt(thresh);
-    let big_b = b.abs().cmp_gt(thresh);
-
-    let sa = big_a.select(down, big_b.select(up, one));
-    let sb = big_a.select(up, big_b.select(down, one));
-
-    (a * sa, b * sb)
 }
 
 impl<R: thermite::register::FloatRegister> ScalarValue for Vector<R>
@@ -458,8 +492,8 @@ where
     // strict. The trait defaults spell them in `+`/`-`/`*`, which `algebraic-scalar` makes
     // reassociable on the scalar backend (see the crate-level note).
     //
-    // `veltkamp_split` is not overridden; its only caller was `two_prod`, which now
-    // delegates. It stays as the reference implementation.
+    // `veltkamp_split` is not overridden. Its only caller in this trait is the default
+    // `two_prod`, which this impl replaces, so it stays as the reference implementation.
     #[inline(always)]
     fn two_sum(a: Self, b: Self) -> (Self, Self) {
         <Self as FloatVectorWithBits>::two_sum(a, b)
@@ -487,13 +521,13 @@ where
 
     // Operands this large are rare, so the packet takes one predictable branch rather
     // than four blends on every call. Below SSE4.1 there is no `blendv` and each select
-    // is a three-op polyfill; the rebalance itself also needs enough registers to force
+    // is a three-op polyfill. The rebalance also needs enough registers to force
     // callee-saved spills into the prologue, which the hot path would pay even when the
     // branch is not taken. Both costs move into `rebalance_split_cold`.
     //
-    // NOTE: `two_prod` now delegates to core, which uses its own per-lane-select
+    // NOTE: `two_prod` above delegates to core, which uses its own per-lane-select
     // `rebalance_for_split`, so this one only runs when called directly. Whether the cold
-    // branch was worth it off-FMA (x86_v1/v2, scalar) was never measured.
+    // branch pays off without FMA (x86_v1/v2, scalar) has not been measured.
     #[inline(always)]
     fn rebalance_for_split(a: Self, b: Self) -> (Self, Self) {
         // One test for the whole packet, on the larger of the two magnitudes.
@@ -516,46 +550,6 @@ where
         CompensatedVectorConst<<R::Element as ScalarValue>::CompensatedConstRatio<N, D>>;
 }
 
-// /// NOTE: Nesting Compensated is not recommended. This is only implemented
-// /// for completeness. If you need higher precision, consider using a wider
-// /// base type instead, potentially a `BigFloat` from `thermite-bignum` instead of
-// /// `Compensated` values altogether.
-// impl<V: ScalarValue> ScalarValue for Compensated<V> {
-//     const SPLITTER: Self = const {
-//         assert!(
-//             matches!(V::HAS_NATIVE_FMA, tribool::True),
-//             "Compensated<S> requires true FMA support to implement ScalarValue"
-//         );
-
-//         Self {
-//             value: V::SPLITTER,
-//             error: V::SCALAR_ZERO,
-//         }
-//     };
-
-//     const SCALAR_ZERO: Self = Self {
-//         value: V::SCALAR_ZERO,
-//         error: V::SCALAR_ZERO,
-//     };
-
-//     const SCALAR_ONE: Self = Self {
-//         value: V::SCALAR_ONE,
-//         error: V::SCALAR_ZERO,
-//     };
-
-//     fn scalar_trunc(self) -> Self {
-//         Self {
-//             value: self.value.scalar_trunc(),
-//             error: V::SCALAR_ZERO,
-//         }
-//     }
-// }
-
-/// Trait for float vector types that can be used in compensated arithmetic.
-pub trait CompensatedFloatVector:
-    ScalarValue + FloatVector<Element: ScalarValue> + CastVector<Self> + SwizzleVector
-{
-}
 impl<V> CompensatedFloatVector for V where
     V: ScalarValue + FloatVector<Element: ScalarValue> + CastVector<V> + SwizzleVector
 {
@@ -579,6 +573,128 @@ impl<V: CompensatedFloatVector> Swizzle<V::Lanes> for Compensated<V> {
             value: self.value.permutev_const::<I>(),
             error: self.error.permutev_const::<I>(),
         }
+    }
+}
+
+// Block ops apply to `value` and `error` alike, so each block stays a valid
+// (value, error) pair.
+impl<V> BlockVector for Compensated<V>
+where
+    V: CompensatedFloatVector + BlockVector<Block: CompensatedFloatVector>,
+{
+    type Block = Compensated<V::Block>;
+    type Blocks = V::Blocks;
+
+    const BLOCKS: usize = V::BLOCKS;
+
+    #[inline(always)]
+    fn extract_block<const K: usize>(self) -> Compensated<V::Block> {
+        Compensated { value: self.value.extract_block::<K>(), error: self.error.extract_block::<K>() }
+    }
+
+    #[inline(always)]
+    fn insert_block<const K: usize>(self, block: Compensated<V::Block>) -> Self {
+        Compensated {
+            value: self.value.insert_block::<K>(block.value),
+            error: self.error.insert_block::<K>(block.error),
+        }
+    }
+
+    #[inline(always)]
+    fn broadcast_block(block: Compensated<V::Block>) -> Self {
+        Compensated { value: V::broadcast_block(block.value), error: V::broadcast_block(block.error) }
+    }
+
+    #[inline(always)]
+    fn to_blocks(self) -> GenericArray<Compensated<V::Block>, V::Blocks> {
+        let value = self.value.to_blocks();
+        let error = self.error.to_blocks();
+
+        let mut out = core::mem::MaybeUninit::<GenericArray<Compensated<V::Block>, V::Blocks>>::uninit();
+        let dst = out.as_mut_ptr().cast::<Compensated<V::Block>>();
+
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: `out` has `BLOCKS` slots.
+            unsafe { dst.add(i).write(Compensated { value: value[i], error: error[i] }) };
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe { out.assume_init() }
+    }
+
+    #[inline(always)]
+    fn from_blocks(blocks: GenericArray<Compensated<V::Block>, V::Blocks>) -> Self {
+        let mut value = core::mem::MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let mut error = core::mem::MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let (v_dst, e_dst) = (value.as_mut_ptr().cast::<V::Block>(), error.as_mut_ptr().cast::<V::Block>());
+
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: both arrays have `BLOCKS` slots.
+            unsafe {
+                v_dst.add(i).write(blocks[i].value);
+                e_dst.add(i).write(blocks[i].error);
+            }
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe {
+            Compensated {
+                value: V::from_blocks(value.assume_init()),
+                error: V::from_blocks(error.assume_init()),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn extract_block_mask<const K: usize>(mask: V::Mask) -> <V::Block as GenericVector>::Mask {
+        V::extract_block_mask::<K>(mask)
+    }
+
+    #[inline(always)]
+    fn insert_block_mask<const K: usize>(mask: V::Mask, block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::insert_block_mask::<K>(mask, block)
+    }
+
+    #[inline(always)]
+    fn broadcast_block_mask(block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::broadcast_block_mask(block)
+    }
+
+    #[inline(always)]
+    fn permute_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self) -> Self {
+        Compensated {
+            value: self.value.permute_in_blocks_const::<I>(),
+            error: self.error.permute_in_blocks_const::<I>(),
+        }
+    }
+
+    #[inline(always)]
+    fn shuffle_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self, other: Self) -> Self {
+        Compensated {
+            value: self.value.shuffle_in_blocks_const::<I>(other.value),
+            error: self.error.shuffle_in_blocks_const::<I>(other.error),
+        }
+    }
+
+    #[inline(always)]
+    fn interleave_lower_in_blocks(self, other: Self) -> Self {
+        Compensated {
+            value: self.value.interleave_lower_in_blocks(other.value),
+            error: self.error.interleave_lower_in_blocks(other.error),
+        }
+    }
+
+    #[inline(always)]
+    fn interleave_upper_in_blocks(self, other: Self) -> Self {
+        Compensated {
+            value: self.value.interleave_upper_in_blocks(other.value),
+            error: self.error.interleave_upper_in_blocks(other.error),
+        }
+    }
+
+    #[inline(always)]
+    fn select_blocks<const PICK: u32>(self, other: Self) -> Self {
+        Compensated { value: self.value.select_blocks::<PICK>(other.value), error: self.error.select_blocks::<PICK>(other.error) }
     }
 }
 
@@ -619,44 +735,6 @@ impl<E: ScalarValue + SignedElement> SignedElement for Compensated<E> {
     }
 }
 
-use core::marker::PhantomData;
-
-// EFT two_sum: returns (s, e) such that s + e = a + b exactly, s = fl(a + b).
-const fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let v = s - a;
-    let e = (a - (s - v)) + (b - v);
-    (s, e)
-}
-
-// EFT two_product via Dekker splitting: returns (p, e) such that p + e = a * b exactly,
-// p = fl(a * b). Requires no FMA; accurate when |a|, |b| < 2^996 (no overflow in split).
-//
-// Deliberately UNGUARDED, unlike `ScalarValue::two_prod`. Its only caller is the
-// `N/D` rational-constant carrier below, whose operands are structurally bounded:
-// `frac = r/D` with `r = N % D`, so `|frac| < 1`, and `D: LargeInt` (i64), so
-// `|D as f64| <= 9.3e18`. Both are ~280 orders of magnitude under the 1.34e300 threshold,
-// so `rebalance_for_split` could never fire here. It is also const-evaluated, so a guard
-// would cost nothing and do nothing. Do not "fix" this to match `two_prod`.
-const fn two_product_f64(a: f64, b: f64) -> (f64, f64) {
-    let p = a * b;
-    let c = f64::SPLITTER * a;
-    let a_hi = c - (c - a);
-    let a_lo = a - a_hi;
-    let c = f64::SPLITTER * b;
-    let b_hi = c - (c - b);
-    let b_lo = b - b_hi;
-    let e = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
-    (p, e)
-}
-
-// --- f32: uses f64 intermediate to capture rounding error in the error term ---
-
-#[doc(hidden)]
-pub struct F32CompensatedIntConst<const N: LargeInt>;
-#[doc(hidden)]
-pub struct F32CompensatedRatioConst<const N: LargeInt, const D: LargeInt>;
-
 impl<const N: LargeInt> SplatConst<Compensated<f32>> for F32CompensatedIntConst<N> {
     const VALUE: Compensated<f32> = {
         let value = N as f32;
@@ -675,13 +753,6 @@ impl<const N: LargeInt, const D: LargeInt> SplatConst<Compensated<f32>> for F32C
         Compensated { value, error }
     };
 }
-
-// --- f64: double-double EFT to capture the rounding error without needing f128 ---
-
-#[doc(hidden)]
-pub struct F64CompensatedIntConst<const N: LargeInt>;
-#[doc(hidden)]
-pub struct F64CompensatedRatioConst<const N: LargeInt, const D: LargeInt>;
 
 impl<const N: LargeInt> SplatConst<Compensated<f64>> for F64CompensatedIntConst<N> {
     const VALUE: Compensated<f64> = {
@@ -724,20 +795,6 @@ impl<const N: LargeInt, const D: LargeInt> SplatConst<Compensated<f64>> for F64C
         Compensated { value, error }
     };
 }
-
-// --- Vector: lifts a scalar SplatConst<Compensated<V::Element>> to SplatConst<Compensated<V>> ---
-// Delegates to the existing VectorValue impl which splats value and error independently.
-
-#[doc(hidden)]
-pub struct CompensatedVectorConst<Inner>(PhantomData<Inner>);
-
-// --- New (per-lane values) support for Compensated<V> ---
-
-#[doc(hidden)]
-pub struct CompensatedNewImpl;
-
-struct CompensatedValueConst<C, V>(PhantomData<(C, V)>);
-struct CompensatedErrorConst<C, V>(PhantomData<(C, V)>);
 
 impl<C, V: CompensatedFloatVector> NewConst<V::Element, V::Lanes> for CompensatedValueConst<C, V>
 where
@@ -875,22 +932,6 @@ impl<E: ScalarValue + FloatElement> FloatElement for Compensated<E> {
     type ConstRatio<const N: thermite::LargeInt, const D: thermite::LargeInt> = E::CompensatedConstRatio<N, D>;
 }
 
-/// Compensated arithmetic number type.
-///
-/// This type represents a number as the sum of two components: a high-order value and a low-order error term.
-/// Using these, it can effectively double the mantissa precision of standard floating-point types,
-/// providing significantly improved accuracy for a wide range of numerical computations.
-///
-/// `Compensated<f32 | f64>` have some functionality required for use as an `Element`
-/// in vectorized types, but cannot use the math library. Use `Vector<f32>` or `Vector<f64>`
-/// as the inner type for full functionality.
-#[derive(Debug, Default, Clone, Copy, PartialEq, PartialOrd)]
-#[repr(C)]
-pub struct Compensated<V> {
-    pub value: V,
-    pub error: V,
-}
-
 impl<V: ScalarValue> thermite::const_default::ConstDefault for Compensated<V> {
     const DEFAULT: Self = Compensated {
         value: V::SCALAR_ZERO,
@@ -956,9 +997,6 @@ impl<V: CompensatedFloatVector> Compensated<V> {
     }
 }
 
-// for testing
-const ALLOW_UNNORMALIZED: bool = true;
-
 impl<V: ScalarValue> Compensated<V> {
     /// Accumulate rhs into self without renormalization.
     ///
@@ -966,7 +1004,7 @@ impl<V: ScalarValue> Compensated<V> {
     /// such as within iterative series expansions.
     #[inline(always)]
     pub fn accumulate_unnormalized(&mut self, rhs: Self) {
-        if ALLOW_UNNORMALIZED {
+        if const { ALLOW_UNNORMALIZED } {
             let (s, e) = V::two_sum(self.value, rhs.value);
             self.value = s;
             // Strict. The two per-step residuals combine before meeting the running error.
@@ -984,7 +1022,7 @@ impl<V: ScalarValue> Compensated<V> {
     /// such as within iterative series expansions.
     #[inline(always)]
     pub fn reduce_unnormalized(&mut self, rhs: Self) {
-        if ALLOW_UNNORMALIZED {
+        if const { ALLOW_UNNORMALIZED } {
             let (s, e) = V::two_diff(self.value, rhs.value);
             self.value = s;
             // `self.error - rhs.error` cancels and carries the result. Strict, see `Sub`.
@@ -1040,10 +1078,10 @@ impl<V: ScalarValue> Sub<Self> for Compensated<V> {
     fn sub(self, rhs: Self) -> Self::Output {
         let (s, e) = V::two_diff(self.value, rhs.value);
 
-        // `self.error - rhs.error` must be strict: when the values nearly cancel so do the
-        // error words, and this difference IS the second word of the result. As a bare `-`
-        // under `algebraic-scalar` it folded, dropping `digamma`/`trigamma` to plain f64
-        // (5.5e-17 relative). The outer `e + d` was measured and does not need this.
+        // `self.error - rhs.error` must be strict. When the values nearly cancel, so do the
+        // error words, and this difference becomes the second word of the result. A bare `-`
+        // folds under `algebraic-scalar`, which measured `digamma`/`trigamma` at plain f64
+        // accuracy (5.5e-17 relative). The outer `e + d` was measured and does not need this.
         let (d, _) = V::two_diff(self.error, rhs.error);
 
         Self::renormalized(s, e + d)
@@ -1186,23 +1224,6 @@ impl Compensated<f32> {
             error: err as f32,
         }
     }
-}
-
-/// `(x - p_hi) - p_lo`, the remainder step shared by every compensated division, with
-/// both subtractions strict.
-///
-/// The order matters: `x - p_hi` cancels almost completely, and the second step corrects
-/// at `p_lo`'s scale. Re-bracketed as `x - (p_hi + p_lo)` the product rounds back to one
-/// word and the remainder collapses, which is exactly what `algebraic-scalar` did to
-/// `Compensated / V` (error term came back zero).
-///
-/// The residuals are discarded to match what the call sites did before. Carrying them
-/// would be more accurate and is a separate change.
-#[inline(always)]
-fn division_remainder<V: ScalarValue>(x: V, p_hi: V, p_lo: V) -> V {
-    let (t, _) = V::two_diff(x, p_hi);
-    let (t, _) = V::two_diff(t, p_lo);
-    t
 }
 
 impl<V: ScalarValue> Div<V> for Compensated<V> {
@@ -1518,25 +1539,6 @@ impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
 
-// =====================================================================================
-// Lane-alternating add/sub (`AddSubExt`). Double-double add/sub mix `value`/`error`
-// via two_sum/two_diff, so `addsub` can NOT be done component-wise. But a *sign
-// flip* is component-wise-exact, so `neg_even` (flip even-lane signs of both
-// components) is, and then a single real double-double add finishes the job:
-//   addsub(a, b)      = a + neg_even(b)
-//   fmaddsub(a, b, c) = a*b + neg_even(c)   (via the double-double fused mul_adde)
-//   fmsubadd(a, b, c) = a*b - neg_even(c)
-// =====================================================================================
-
-#[inline(always)]
-fn neg_even_compensated<V: CompensatedFloatVector>(x: Compensated<V>) -> Compensated<V> {
-    // `addsub(0, w) = [-w0, w1, -w2, ...]` flips the even lanes exactly.
-    Compensated {
-        value: V::ZERO.addsub(x.value),
-        error: V::ZERO.addsub(x.error),
-    }
-}
-
 impl<V: CompensatedFloatVector> AddSubExt for Compensated<V> {
     type Output = Self;
 
@@ -1595,27 +1597,6 @@ impl<V: CompensatedFloatVector> AddSubExtMasked<V::Mask> for Compensated<V> {
     }
 }
 
-// `_c`/`_m`/`_z` masked variants of the inherent unary (`fn m(self) -> Self`) and
-// binary (`fn m(self, Self) -> Self`) vector ops, as plain select blends, the
-// same pattern `impl_masked!` uses for the `core::ops` methods above. Invoked
-// inside the relevant trait impls below.
-macro_rules! compensated_masked {
-    (unary: $($m:ident),* $(,)?) => { paste::paste! {
-        $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
-        )*
-    }};
-    (binary: $($m:ident),* $(,)?) => { paste::paste! {
-        $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
-        )*
-    }};
-}
-
 impl<V: CompensatedFloatVector> GenericSelectable for Compensated<V> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -1633,7 +1614,7 @@ impl<V: CompensatedFloatVector> GenericSelectable for Compensated<V> {
     }
 }
 
-impl<V: thermite::simd::HasIsa> thermite::simd::HasIsa for Compensated<V> {
+unsafe impl<V: thermite::simd::HasIsa> thermite::simd::HasIsa for Compensated<V> {
     type Native = V::Native;
 
     const ISA: thermite::isa::InstructionSet = V::ISA;
@@ -1664,7 +1645,6 @@ impl<V: CompensatedFloatVector, E: SplatConst<Compensated<V::Element>>> VectorVa
     };
 }
 
-#[rustfmt::skip]
 /// The lane-sort key: strictly-before under the lexicographic (value, error)
 /// order, i.e. `cmp_lt`. See `thermite::sort::SortKey` for why this is a
 /// static trait method and not a closure.
@@ -1673,34 +1653,6 @@ impl<V: CompensatedFloatVector> thermite::sort::SortKey<Self> for Compensated<V>
     fn key_lt(a: Self, b: Self) -> V::Mask {
         a.cmp_lt(b)
     }
-}
-
-/// Scalar insertion walk over whole lanes, for widths past the network ladder.
-/// Quadratic, like core's `sort_any`; compares composite elements through
-/// `PartialOrd` (lexicographic, matching the vector comparisons).
-#[inline(always)]
-fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
-where
-    V::Element: PartialOrd,
-{
-    let mut out = v;
-    let mut i = 1;
-    while i < V::LANES {
-        let key = out.extractv(i);
-        let mut j = i;
-        while j > 0 {
-            let prev = out.extractv(j - 1);
-            let misplaced = if O::IS_ASCENDING { prev > key } else { prev < key };
-            if !misplaced {
-                break;
-            }
-            out = out.insertv(j, prev);
-            j -= 1;
-        }
-        out = out.insertv(j, key);
-        i += 1;
-    }
-    out
 }
 
 impl<V: CompensatedFloatVector> Interleave for Compensated<V> {
@@ -1736,6 +1688,23 @@ impl<V: CompensatedFloatVector> Interleave for Compensated<V> {
                 error: error_hi,
             },
         )
+    }
+}
+
+/// Component-wise: value and error lift alike, so `Compensated<f64>` broadcasts into
+/// `Compensated<f64x4>` and a `Compensated<V>` passes through.
+impl<V, W> thermite::into_vector::IntoVector<Compensated<W>> for Compensated<V>
+where
+    V: thermite::into_vector::IntoVector<W>,
+{
+    const IS_VECTOR: bool = V::IS_VECTOR;
+
+    #[inline(always)]
+    fn into_vector(self) -> Compensated<W> {
+        Compensated {
+            value: self.value.into_vector(),
+            error: self.error.into_vector(),
+        }
     }
 }
 
@@ -1793,6 +1762,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
 
     const EMPTY: Self = Self::new(V::ZERO);
     const LANES: usize = V::LANES;
+    const IS_COMPOSITE: bool = true;
 
     type Lanes = V::Lanes;
 
@@ -1862,6 +1832,20 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         let ptr = ptr as *const V::Element;
         let a = unsafe { V::load(ptr) };
         let b = unsafe { V::load(ptr.add(V::LANES)) };
+        let (value, error) = a.deinterleave(b);
+        Self { value, error }
+    }
+
+    // `align_of::<Self>() == align_of::<V>()`, so both halves are whole-vector aligned
+    // whenever `V` is unpadded (the second half starts `size_of::<V>()` bytes in).
+    #[inline(always)]
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Self {
+        if const { core::mem::size_of::<V>() != V::LANES * core::mem::size_of::<V::Element>() } {
+            return unsafe { Self::load(ptr) };
+        }
+        let ptr = ptr as *const V::Element;
+        let a = unsafe { V::load_aligned(ptr) };
+        let b = unsafe { V::load_aligned(ptr.add(V::LANES)) };
         let (value, error) = a.deinterleave(b);
         Self { value, error }
     }
@@ -1945,12 +1929,12 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     }
 
     /// A `Compensated` element is `#[repr(C)]` over two floats (value, error),
-    /// so `M` interleaved `Compensated` streams are exactly `2 * M`
-    /// interleaved float streams, precisely a grouped problem with `TAIL = 1`
-    /// (see [`StreamGroup`]). This hands `M` straight to the inner vector's
+    /// so `M` interleaved `Compensated` streams are `2 * M` interleaved float
+    /// streams, which is a grouped problem with `TAIL = 1` (see [`StreamGroup`]).
+    /// This passes `M` directly to the inner vector's
     /// [`GenericVector::load_deinterleaved_grouped`] (a NEON `LD2`/`LD3`/`LD4`,
-    /// or a shuffle network on x86), for any `M`: no dispatch ladder, no
-    /// scalar fallback.
+    /// or a shuffle network on x86). It works for any `M` without a dispatch
+    /// ladder or a scalar fallback.
     #[inline(always)]
     unsafe fn load_deinterleaved<const M: usize>(ptr: *const Self::Element) -> [Self; M] {
         let groups = unsafe { V::load_deinterleaved_grouped::<M, 1>(ptr as *const V::Element) };
@@ -1984,7 +1968,8 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         let (a_mask, b_mask) = mask.interleave(mask);
         let (src_a, src_b) = src.value.interleave(src.error);
         let a = unsafe { V::load_m(src_a, a_mask, ptr) };
-        let b = unsafe { V::load_m(src_b, b_mask, ptr.add(V::LANES)) };
+        // `wrapping_add`: the second half may lie past a short tail's allocation.
+        let b = unsafe { V::load_m(src_b, b_mask, ptr.wrapping_add(V::LANES)) };
         let (value, error) = a.deinterleave(b);
         Self { value, error }
     }
@@ -1995,7 +1980,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         // Expand mask to cover the interleaved (value, error) pairs in memory.
         let (a_mask, b_mask) = mask.interleave(mask);
         let a = unsafe { V::load_z(a_mask, ptr) };
-        let b = unsafe { V::load_z(b_mask, ptr.add(V::LANES)) };
+        let b = unsafe { V::load_z(b_mask, ptr.wrapping_add(V::LANES)) };
         let (value, error) = a.deinterleave(b);
         Self { value, error }
     }
@@ -2028,6 +2013,20 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         }
     }
 
+    // See `load_aligned`.
+    #[inline(always)]
+    unsafe fn store_aligned(self, ptr: *mut Self::Element) {
+        if const { core::mem::size_of::<V>() != V::LANES * core::mem::size_of::<V::Element>() } {
+            return unsafe { self.store(ptr) };
+        }
+        let ptr = ptr as *mut V::Element;
+        let (a, b) = self.value.interleave(self.error);
+        unsafe {
+            a.store_aligned(ptr);
+            b.store_aligned(ptr.add(V::LANES));
+        }
+    }
+
     #[inline(always)]
     unsafe fn store_masked(self, mask: Self::Mask, ptr: *mut Self::Element) {
         let ptr = ptr as *mut V::Element;
@@ -2036,7 +2035,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         let (a, b) = self.value.interleave(self.error);
         unsafe {
             a.store_masked(a_mask, ptr);
-            b.store_masked(b_mask, ptr.add(V::LANES));
+            b.store_masked(b_mask, ptr.wrapping_add(V::LANES));
         }
     }
 
@@ -2386,6 +2385,27 @@ impl<V: CompensatedFloatVector> num_traits::Bounded for Compensated<V> {
     #[inline(always)] fn max_value() -> Self { Self { value: V::MAX, error: V::MAX } }
 }
 
+// `_c`/`_m`/`_z` masked variants of the inherent unary (`fn m(self) -> Self`) and
+// binary (`fn m(self, Self) -> Self`) vector ops, as plain select blends, the
+// same pattern `impl_masked!` uses for the `core::ops` methods above. Invoked
+// inside the relevant trait impls below.
+macro_rules! compensated_masked {
+    (unary: $($m:ident),* $(,)?) => { paste::paste! {
+        $(
+            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
+        )*
+    }};
+    (binary: $($m:ident),* $(,)?) => { paste::paste! {
+        $(
+            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
+        )*
+    }};
+}
+
 impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     // The integer conversions are real/value-only in both directions: an integer has no
     // derivative, no imaginary part and no error term, so converting one in yields a
@@ -2425,8 +2445,8 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     };
 
     /// Lane sorts are keyed on the lexicographic (value, error) order, which
-    /// is exactly `cmp_lt` here, so the key IS the comparison and ties are
-    /// deterministic. Each compare-exchange derives one routing mask from it
+    /// is what `cmp_lt` computes here. The key is the comparison itself, so ties
+    /// are deterministic. Each compare-exchange derives one routing mask from it
     /// and moves both components through the same permutation and select
     /// (`thermite::sort::sort_lanes_by_key`).
     #[inline(always)]
@@ -2530,10 +2550,10 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     }
 
     // None of these are componentwise. Scanning `value` and `error` with the inner
-    // vector's own scan would add the value lanes without ever renormalising the
-    // carried error into them, which is exactly the compensation this type exists to
-    // do, so the ladder runs on `Self`'s double-double `+`, like `sum_elements`
-    // reduces through `+` rather than through the components.
+    // vector's own scan would add the value lanes without renormalising the carried
+    // error into them, which skips the compensation entirely. The ladder runs on
+    // `Self`'s double-double `+` instead, the same way `sum_elements` reduces through
+    // `+` rather than through the components.
     //
     // The ladder associates the additions as a tree where a sequential scan would
     // chain them, so the result is not bit-identical to folding lane by lane. Same
@@ -2624,10 +2644,10 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
         (self.min_element(), self.max_element())
     }
 
-    // Ordering is by the folded value+error, consistent with min/max_element.
+    // Matches `cmp_eq`: both components equal.
     #[inline(always)]
-    fn arg_minmax(self) -> (usize, usize) {
-        self.value().arg_minmax()
+    fn index_of(self, x: Self::Element) -> Option<usize> {
+        self.cmp_eq(Self::splat(x)).first_set()
     }
 }
 
@@ -2654,6 +2674,50 @@ impl<V: CompensatedFloatVector> thermite::vector::ops::NegMasked<V::Mask> for Co
         self.error = self.error.neg_z(mask);
 
         self
+    }
+}
+
+// One number, not its two words: the error is the `abs` of the whole value, compared as a
+// whole. The low word alone has no meaningful scale of its own.
+impl<V: CompensatedFloatVector + thermite::vector::ComponentVector<Component = V>> thermite::math::ErrorNorm
+    for Compensated<V>
+{
+    const ERROR_TERMS: usize = 1;
+
+    #[inline(always)]
+    fn error_abs(self) -> Self {
+        self.abs()
+    }
+
+    #[inline(always)]
+    fn within(self, scale: Self, tol: V) -> V::Mask {
+        self.cmp_le(Self::new(tol) * scale)
+    }
+
+    #[inline(always)]
+    fn exceeds(self, scale: Self, tol: V) -> V::Mask {
+        self.cmp_gt(Self::new(tol) * scale)
+    }
+
+    #[inline(always)]
+    fn error_ratio(self, scale: Self) -> V {
+        (self / scale).value().abs()
+    }
+
+    #[inline(always)]
+    fn error_rms(self, scale: Self) -> V {
+        (self / scale).value().abs()
+    }
+
+    #[inline(always)]
+    fn error_ratio_into(self, scale: Self, acc: V) -> V {
+        acc.max((self / scale).value().abs())
+    }
+
+    #[inline(always)]
+    fn error_sq_into(self, scale: Self, acc: V) -> V {
+        let r = (self / scale).value();
+        acc + r * r
     }
 }
 
@@ -2880,16 +2944,10 @@ impl<V: CompensatedFloatVector> FloatVector for Compensated<V> {
     }
 }
 
-use core::fmt;
-
 impl<V: PrettyPrintScalar> fmt::Display for Compensated<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         <V as PrettyPrintScalar>::fmt(self.value, self.error, f)
     }
-}
-
-trait PrettyPrintScalar: ScalarValue {
-    fn fmt(value: Self, error: Self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
 impl PrettyPrintScalar for f32 {
@@ -2947,3 +3005,155 @@ impl PrettyPrintScalar for f64 {
         Ok(())
     }
 }
+/// Cold half of [`ScalarValue::rebalance_for_split`] for vectors.
+///
+/// Outlined so the hot path neither blends nor spills. The rebalance is per lane, so one
+/// huge value cannot disturb its neighbours, and both factors are exact powers of two, so
+/// lanes under the threshold come out bit-identical to the unguarded path.
+#[cold]
+#[inline(never)]
+fn rebalance_split_cold<R: thermite::register::FloatRegister>(a: Vector<R>, b: Vector<R>) -> (Vector<R>, Vector<R>)
+where
+    R::Element: ScalarValue,
+{
+    let thresh = <Vector<R> as ScalarValue>::SPLIT_THRESH;
+    let down = <Vector<R> as ScalarValue>::SPLIT_DOWN;
+    let up = <Vector<R> as ScalarValue>::SPLIT_UP;
+    let one = <Vector<R> as ScalarValue>::SCALAR_ONE;
+
+    let big_a = a.abs().cmp_gt(thresh);
+    let big_b = b.abs().cmp_gt(thresh);
+
+    let sa = big_a.select(down, big_b.select(up, one));
+    let sb = big_a.select(up, big_b.select(down, one));
+
+    (a * sa, b * sb)
+}
+
+// EFT two_sum: returns (s, e) such that s + e = a + b exactly, s = fl(a + b).
+const fn two_sum_f64(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+// EFT two_product via Dekker splitting: returns (p, e) such that p + e = a * b exactly,
+// p = fl(a * b). Requires no FMA. Accurate when |a|, |b| < 2^996 (no overflow in split).
+//
+// Deliberately UNGUARDED, unlike `ScalarValue::two_prod`. Its only caller is the
+// `N/D` rational-constant carrier below, whose operands are structurally bounded:
+// `frac = r/D` with `r = N % D`, so `|frac| < 1`, and `D: LargeInt` (i64), so
+// `|D as f64| <= 9.3e18`. Both are ~280 orders of magnitude under the 1.34e300 threshold,
+// so `rebalance_for_split` could never fire here. It is also const-evaluated, so a guard
+// would cost nothing and do nothing. Do not "fix" this to match `two_prod`.
+const fn two_product_f64(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let c = f64::SPLITTER * a;
+    let a_hi = c - (c - a);
+    let a_lo = a - a_hi;
+    let c = f64::SPLITTER * b;
+    let b_hi = c - (c - b);
+    let b_lo = b - b_hi;
+    let e = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+    (p, e)
+}
+
+/// `(x - p_hi) - p_lo`, the remainder step shared by every compensated division, with
+/// both subtractions strict.
+///
+/// The order matters: `x - p_hi` cancels almost completely, and the second step corrects
+/// at `p_lo`'s scale. Re-bracketed as `x - (p_hi + p_lo)`, the product rounds back to one
+/// word and the remainder collapses. `algebraic-scalar` is free to make that
+/// re-bracketing, and with bare subtractions `Compensated / V` returned a zero error term.
+///
+/// The residuals are discarded. Carrying them would be more accurate, but changes the
+/// results at every call site.
+#[inline(always)]
+fn division_remainder<V: ScalarValue>(x: V, p_hi: V, p_lo: V) -> V {
+    let (t, _) = V::two_diff(x, p_hi);
+    let (t, _) = V::two_diff(t, p_lo);
+    t
+}
+
+// =====================================================================================
+// Lane-alternating add/sub (`AddSubExt`). Double-double add/sub mix `value`/`error`
+// via two_sum/two_diff, so `addsub` can NOT be done component-wise. But a *sign
+// flip* is component-wise-exact, so `neg_even` (flip even-lane signs of both
+// components) is, and then a single real double-double add finishes the job:
+//   addsub(a, b)      = a + neg_even(b)
+//   fmaddsub(a, b, c) = a*b + neg_even(c)   (via the double-double fused mul_adde)
+//   fmsubadd(a, b, c) = a*b - neg_even(c)
+// =====================================================================================
+
+#[inline(always)]
+fn neg_even_compensated<V: CompensatedFloatVector>(x: Compensated<V>) -> Compensated<V> {
+    // `addsub(0, w) = [-w0, w1, -w2, ...]` flips the even lanes exactly.
+    Compensated {
+        value: V::ZERO.addsub(x.value),
+        error: V::ZERO.addsub(x.error),
+    }
+}
+
+/// Scalar insertion walk over whole lanes, for widths past the network ladder.
+/// Quadratic, like core's `sort_any`. Compares composite elements through
+/// `PartialOrd` (lexicographic, matching the vector comparisons).
+#[inline(always)]
+fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
+where
+    V::Element: PartialOrd,
+{
+    let mut out = v;
+    let mut i = 1;
+    while i < V::LANES {
+        let key = out.extractv(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = out.extractv(j - 1);
+            let misplaced = if O::IS_ASCENDING { prev > key } else { prev < key };
+            if !misplaced {
+                break;
+            }
+            out = out.insertv(j, prev);
+            j -= 1;
+        }
+        out = out.insertv(j, key);
+        i += 1;
+    }
+    out
+}
+
+// /// NOTE: Nesting Compensated is not recommended. This is only implemented
+// /// for completeness. If you need higher precision, consider using a wider
+// /// base type instead, potentially a `BigFloat` from `thermite-bignum` instead of
+// /// `Compensated` values altogether.
+// impl<V: ScalarValue> ScalarValue for Compensated<V> {
+//     const SPLITTER: Self = const {
+//         assert!(
+//             matches!(V::HAS_NATIVE_FMA, tribool::True),
+//             "Compensated<S> requires true FMA support to implement ScalarValue"
+//         );
+
+//         Self {
+//             value: V::SPLITTER,
+//             error: V::SCALAR_ZERO,
+//         }
+//     };
+
+//     const SCALAR_ZERO: Self = Self {
+//         value: V::SCALAR_ZERO,
+//         error: V::SCALAR_ZERO,
+//     };
+
+//     const SCALAR_ONE: Self = Self {
+//         value: V::SCALAR_ONE,
+//         error: V::SCALAR_ZERO,
+//     };
+
+//     fn scalar_trunc(self) -> Self {
+//         Self {
+//             value: self.value.scalar_trunc(),
+//             error: V::SCALAR_ZERO,
+//         }
+//     }
+// }

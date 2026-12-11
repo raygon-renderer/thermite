@@ -3,7 +3,7 @@
 //!
 //! See [the parent module](super) for why this rung exists. In short: the gamma family
 //! is the part of `thermite-special` that is driven by fitted coefficients, and the
-//! width of a `Compensated` decides which coefficients are correct - so it needs a
+//! width of a `Compensated` decides which coefficients are correct. That needs a
 //! dispatch axis that `Compensated`'s single blanket backend impl does not have.
 //!
 //! # Implementing
@@ -15,7 +15,7 @@
 //!     for Compensated<V> {}
 //! ```
 //!
-//! Override a method when this width can do better than the generic series - typically
+//! Override a method when this width can do better than the generic series, typically
 //! by carrying a table tuned to it.
 //!
 //! # The generic algorithm
@@ -35,13 +35,14 @@
 //! ```
 //!
 //! The Bernoulli numbers are exact rationals, so unlike the minimax rationals the real
-//! `f32`/`f64` paths use, they extend to any precision without refitting - there is no
-//! oracle to chase and no table to source. Roughly 13 terms clear `$2^{-106}$` at
-//! `$x > 30$`, about half that for double-single, so the term count is a `const` off the
-//! mantissa width rather than a fixed loop.
+//! `f32`/`f64` paths use, they extend to any precision without refitting. There is no
+//! oracle to match and no table to source. Roughly 13 terms clear `$2^{-106}$` at
+//! `$x > 30$`, and about half that for double-single, so the term count could be derived
+//! from the mantissa width. The series below evaluate a fixed count at every
+//! width.
 //!
 //! This is why `Compensated` may never want Lanczos. The real paths use it because it
-//! skips the shift loop; here every operation is already an order of magnitude more
+//! skips the shift loop. Here every operation is already an order of magnitude more
 //! expensive, so the loop costs relatively less and a 24-coefficient table at 32 digits
 //! costs a lot to source and validate.
 
@@ -57,7 +58,7 @@ use crate::Compensated;
 /// What a default body needs of `Compensated<V>` in order to do compensated arithmetic.
 ///
 /// Requested per method rather than as a supertrait of
-/// [`SpecializedCompensatedSpecialMath`] - see that trait's docs for why the difference
+/// [`SpecializedCompensatedSpecialMath`]. See that trait's docs for why the difference
 /// matters.
 pub trait CompensatedGammaOps: FloatVector + TranscendentalMathWithPolicy {}
 impl<T> CompensatedGammaOps for T where T: FloatVector + TranscendentalMathWithPolicy {}
@@ -69,7 +70,7 @@ impl<T> CompensatedGammaOps for T where T: FloatVector + TranscendentalMathWithP
 /// multiply or divide each, series terms are a multiply-add plus a constant, and going
 /// further out (40) starts costing more in the loop than it saves in the tail.
 ///
-/// Numerator size is *not* a constraint on this choice - `CompensatedConstRatio`
+/// Numerator size is _not_ a constraint on this choice. `CompensatedConstRatio`
 /// evaluates the ratio in f64 before splitting it across the two limbs, so a coefficient
 /// like B_24's 236364091 is carried exactly even at double-single width.
 const SHIFT_TARGET: i64 = 30;
@@ -77,8 +78,8 @@ const SHIFT_TARGET: i64 = 30;
 /// Compile-time rational `N/D`, split across both limbs.
 ///
 /// `CompensatedConstRatio` does the splitting at const time, so the coefficients cost no
-/// runtime division and carry the full double-double value of the ratio - not the ratio
-/// rounded to the element type first.
+/// runtime division and carry the full double-double value of the ratio, rather than the
+/// ratio rounded to the element type first.
 #[inline(always)]
 fn frac<C: FloatVector, const N: i64, const D: i64>() -> C {
     C::splat(const { <C::Element as FloatElement>::ConstRatio::<N, D>::VALUE })
@@ -90,15 +91,15 @@ fn int_frac<C: FloatVector, const N: i64>() -> C {
     C::splat(const { <C::Element as FloatElement>::ConstInt::<N>::VALUE })
 }
 
-/// `$\sum_{n\ge1} rac{B_{2n}}{2n(2n-1)} w^{n-1}$`, Horner in `$w = 1/z^2$`.
+/// `$\sum_{n\ge1} \frac{B_{2n}}{2n(2n-1)} w^{n-1}$`, Horner in `$w = 1/z^2$`.
 ///
-/// The coefficients are exact rationals of small integers - no floating-point literals
-/// anywhere - so one table serves every width. Emitted highest-order first, which is
-/// what Horner wants and also what makes truncating cheap: a narrower type only needs
-/// the last few, and dropping leading terms is exactly what starting the accumulator at
-/// zero does.
+/// The coefficients are exact rationals of small integers with no floating-point
+/// literals, so one table serves every width. They are emitted highest-order first, as
+/// Horner requires, which also makes truncation cheap: a narrower type only needs the
+/// last few, and starting the accumulator at zero is equivalent to dropping the leading
+/// terms.
 ///
-/// Double-double needs all eleven at `z >= 30`; double-single needs three. Both are
+/// Double-double needs all eleven at `z >= 30`, and double-single needs three. Both are
 /// evaluated for now, which costs the narrow case a few multiply-adds it does not need.
 #[inline(always)]
 fn stirling_series<C: FloatVector>(w: C) -> C {
@@ -127,7 +128,7 @@ fn stirling_series<C: FloatVector>(w: C) -> C {
     acc
 }
 
-/// `$\sum_{n\ge1} rac{B_{2n}}{2n} w^{n-1}$` for digamma, Horner in `$w = 1/z^2$`.
+/// `$\sum_{n\ge1} \frac{B_{2n}}{2n} w^{n-1}$` for digamma, Horner in `$w = 1/z^2$`.
 ///
 /// Eleven terms, the same reach as the Stirling series at the same shift target.
 #[inline(always)]
@@ -196,10 +197,10 @@ fn trigamma_series<C: FloatVector>(w: C) -> C {
 ///
 /// This is implemented for `V`, with `E = V::Element` (`f32` or `f64`) as the dispatch
 /// tag, and its methods take `Compensated<Self>` by argument rather than by `self`. That
-/// looks backwards for a math trait and is load-bearing.
+/// looks backwards for a math trait, but it is required.
 ///
-/// The natural spelling - implement it for `Compensated<V>`, take `self`, and give it
-/// `FloatVector<Element = E>` as a supertrait so that default bodies can do arithmetic -
+/// The natural form (implement it for `Compensated<V>`, take `self`, and give it
+/// `FloatVector<Element = E>` as a supertrait so that default bodies can do arithmetic)
 /// does not work. Naming that supertrait asserts the projection
 /// `<Compensated<V> as GenericVector>::Element == Compensated<V::Element>` at every use
 /// of the bound, and `crate::special`'s seam then normalizes through *that* rather than
@@ -207,10 +208,10 @@ fn trigamma_series<C: FloatVector>(w: C) -> C {
 /// `erf` / `erfinv` / `lambert_w` bodies depend on. It surfaces a hundred lines away as
 /// unrelated `mismatched types` errors in code that was never touched.
 ///
-/// Hanging the trait off `V` avoids that entirely: the seam then constrains `V`, which
-/// cannot say anything about `Compensated<V>`'s projections. What a default body needs
-/// is requested per method via [`CompensatedGammaOps`], scoped to that method alone -
-/// which is what makes real default bodies possible here at all.
+/// Implementing the trait on `V` avoids that: the seam then constrains `V`, which cannot
+/// say anything about `Compensated<V>`'s projections. What a default body needs is
+/// requested per method via [`CompensatedGammaOps`], scoped to that method alone. Without
+/// that scoping, default bodies with arithmetic would not be possible here.
 ///
 /// The element parameter is also what keeps the two per-width impls from colliding:
 /// without it both would be `impl<V> .. for V`, differing only in `V::Element`, which
@@ -221,8 +222,8 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
     /// Exponentiates [`compensated_lgamma_r`](Self::compensated_lgamma_r) rather than
     /// running its own reduction, which costs a few bits and saves a second copy of the
     /// reflection: an absolute error `d` in `$\ln\Gamma$` is a *relative* error `d` in
-    /// `$\Gamma$`, so the loss is `$\log_2|\ln\Gamma(x)|$` bits - about 6 near x = 30 and
-    /// 10 at the overflow edge, out of 106. Avoiding it entirely means a direct Stirling
+    /// `$\Gamma$`, so the loss is `$\log_2|\ln\Gamma(x)|$` bits (about 6 near x = 30 and
+    /// 10 at the overflow edge, out of 106). Avoiding it entirely means a direct Stirling
     /// for `$\Gamma$`, which is only worth writing if those bits are ever missed.
     #[inline(always)]
     fn compensated_tgamma<P: Policy>(x: Compensated<Self>) -> Compensated<Self>
@@ -254,7 +255,7 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
 
         // Shift up to the target, accumulating the divided-out product rather than its
         // log: one `ln` at the end instead of thirty. z0 >= 1/2 here, so 30 steps always
-        // suffice, and the product tops out around 3e31 - nowhere near overflow.
+        // suffice, and the product tops out around 3e31, far from overflow.
         let target = int_frac::<Compensated<Self>, SHIFT_TARGET>();
         let mut z = z0;
         let mut prod = one;
@@ -267,7 +268,7 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
             i += 1;
         }
 
-        // Stirling: (z - 1/2) ln z - z + ln(2pi)/2 + poly_n(1/z^2)/z
+        // Stirling: (z - 1/2) ln z - z + ln(2pi)/2 + poly(1/z^2)/z
         let w = one / (z * z);
         let poly = stirling_series::<Compensated<Self>>(w);
 
@@ -277,9 +278,9 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
         let lg = stirling - prod.ln_p::<P>();
 
         // Reflection: ln|Gamma(x)| = ln(pi) - ln|sin(pi x)| - ln|Gamma(1 - x)|, and
-        // sign(Gamma(x)) = sign(sin(pi x)) since Gamma(1 - x) > 0 for x < 1/2. The poles
-        // at the non-positive integers fall out on their own: sin(pi x) is zero there, so
-        // the log is -inf and the result is +inf.
+        // sign(Gamma(x)) = sign(sin(pi x)) since Gamma(1 - x) > 0 for x < 1/2. At the
+        // non-positive integers sin(pi x) is zero, so mathematically the log is -inf and
+        // the result is +inf, but see the pole select below.
         let sp = x.sin_pi_p::<P>();
         let reflected = (<Compensated<Self> as FloatConsts>::LN_PI - sp.abs().ln_p::<P>()) - lg;
 
@@ -299,8 +300,8 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
 
     /// `$\psi(x)$`, the digamma function.
     ///
-    /// Same shape as [`compensated_lgamma_r`](Self::compensated_lgamma_r) - shift up,
-    /// then the asymptotic series - but the recurrence `$\psi(x) = \psi(x+1) - 1/x$`
+    /// Same shape as [`compensated_lgamma_r`](Self::compensated_lgamma_r) (shift up,
+    /// then the asymptotic series), but the recurrence `$\psi(x) = \psi(x+1) - 1/x$`
     /// accumulates a *sum* of reciprocals rather than a product, so it cannot be deferred
     /// to a single log at the end.
     #[inline(always)]
@@ -333,7 +334,7 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
         let value = psi - acc;
 
         // psi(x) = psi(1 - x) - pi cot(pi x). Both halves of the cotangent come out of one
-        // reduction, and it is exactly the poles of `sin_pi` that carry psi's own poles.
+        // reduction, and the zeros of `sin_pi` produce psi's poles.
         let (sp, cp) = x.sincos_pi_p::<P>();
         let reflected = value - <Compensated<Self> as FloatConsts>::PI * (cp / sp);
 
@@ -383,10 +384,10 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
 
     /// `$B(a, b) = \Gamma(a)\Gamma(b)/\Gamma(a+b)$`.
     ///
-    /// Through logs rather than as a ratio of gammas, which overflows for arguments the
-    /// beta function itself handles perfectly well. Rides entirely on
+    /// Through logs rather than as a ratio of gammas, which overflows for arguments where
+    /// the beta function itself is finite. Built entirely on
     /// [`compensated_lgamma_r`](Self::compensated_lgamma_r), so a width that overrides
-    /// that one gets this for free and should never need to touch this.
+    /// that one also improves this, and should not need to override this.
     #[inline(always)]
     fn compensated_beta<P: Policy>(a: Compensated<Self>, b: Compensated<Self>) -> Compensated<Self>
     where

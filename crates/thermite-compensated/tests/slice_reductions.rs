@@ -3,7 +3,7 @@
 //!
 //! `thermite`'s own `tests/slice_reductions.rs` runs against `Vector<f32>`/`Vector<f64>`,
 //! and those route past those defaults entirely: `specialized::ps`/`pd` override `hypot_s`,
-//! `inv_hypot`, `inv_sum_inv` and `harmonic_mean` with the `generic::*_slice_internal`
+//! `inv_hypot_s`, `inv_sum_inv` and `harmonic_mean` with the `generic::*_slice_internal`
 //! bodies. Every real-vector assertion there is therefore about code this file cannot
 //! reach, and vice versa.
 //!
@@ -52,9 +52,9 @@ fn short_slice_matches_the_const_form() {
     );
 
     assert_eq!(
-        val(C::inv_hypot(&arr)),
+        val(C::inv_hypot_s(&arr)),
         val(C::inv_hypot_n(arr)),
-        "inv_hypot disagrees with inv_hypot_n"
+        "inv_hypot_s disagrees with inv_hypot_n"
     );
 
     assert_eq!(
@@ -78,7 +78,7 @@ fn short_slice_matches_the_const_form() {
 
 /// The regression this file exists for.
 ///
-/// `inv_hypot` scales before taking the root and so never forms the norm, which gives it a
+/// `inv_hypot_s` scales before taking the root and so never forms the norm, which gives it a
 /// strictly wider output range than the reciprocal of `hypot_s` has: at these magnitudes the
 /// norm itself saturates while its inverse is perfectly representable. Any implementation
 /// that computes the norm and then inverts it (which the chunk-folding one did, and which
@@ -98,17 +98,17 @@ fn inv_hypot_keeps_the_const_form_range() {
     );
     assert!(!(1.0 / forward).is_normal(), "so its reciprocal is the wrong answer");
 
-    let inv = val(C::inv_hypot(&arr));
+    let inv = val(C::inv_hypot_s(&arr));
     let want = val(C::inv_hypot_n(arr));
 
     assert!(
         inv > 0.0 && inv.is_finite(),
-        "inv_hypot saturated to {inv} where the const form gives {want}"
+        "inv_hypot_s saturated to {inv} where the const form gives {want}"
     );
 
     // Subnormal, so the agreement is coarse by construction. The point is that both are
     // the same small number rather than one of them being zero.
-    assert!(rel(inv, want) < 1e-9, "inv_hypot = {inv}, inv_hypot_n = {want}");
+    assert!(rel(inv, want) < 1e-9, "inv_hypot_s = {inv}, inv_hypot_n = {want}");
 }
 
 /// Lengths well past any const instantiation, against closed forms rather than against the
@@ -124,9 +124,9 @@ fn many_lengths_agree_with_closed_forms() {
         assert!(rel(got, want) < 1e-14, "hypot_s(n = {n}) = {got}, want {want}");
 
         // 1/||[1; n]|| = 1/sqrt(n)
-        let got = val(C::inv_hypot(&ones));
+        let got = val(C::inv_hypot_s(&ones));
         let want = 1.0 / (n as f64).sqrt();
-        assert!(rel(got, want) < 1e-9, "inv_hypot(n = {n}) = {got}, want {want}");
+        assert!(rel(got, want) < 1e-9, "inv_hypot_s(n = {n}) = {got}, want {want}");
 
         // 1/(sum of n reciprocals of 1) = 1/n
         let got = val(C::inv_sum_inv(&ones));
@@ -157,8 +157,8 @@ fn wide_spread_keeps_the_scaling() {
     let got = val(C::hypot_s(&arr));
     assert!(rel(got, 1e160) < 1e-14, "hypot_s = {got}, want 1e160");
 
-    let got = val(C::inv_hypot(&arr));
-    assert!(rel(got, 1e-160) < 1e-9, "inv_hypot = {got}, want 1e-160");
+    let got = val(C::inv_hypot_s(&arr));
+    assert!(rel(got, 1e-160) < 1e-9, "inv_hypot_s = {got}, want 1e-160");
 }
 
 /// The empty slice, whose `hypot` answer is the one case that depends on the direction.
@@ -168,7 +168,7 @@ fn empty_slice_limits() {
 
     assert_eq!(val(C::hypot_s(&none)), 0.0, "the empty norm is 0");
     assert!(
-        val(C::inv_hypot(&none)).is_infinite(),
+        val(C::inv_hypot_s(&none)).is_infinite(),
         "and 1/0 is infinity, matching inv_hypot_n at N = 0"
     );
     assert!(

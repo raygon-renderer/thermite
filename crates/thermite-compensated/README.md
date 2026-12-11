@@ -49,14 +49,32 @@ Features
 | `special` | on | Special functions (`thermite-special`) carried in compensated arithmetic: `erf`, `erfc`, `erfinv`, `probit`, `lambert_w`, and the activation family. |
 | `std` | off | Forwards to `thermite/std`. The crate is `no_std` otherwise. |
 
-### Incompatible with `thermite/algebraic-scalar`
+### Working alongside `thermite/algebraic-scalar`
 
-Enforced by a `const` assertion at compile time, not left to the reader. Every
-error-free transformation here depends on the compiler evaluating an expression
-exactly as written. `algebraic-scalar` makes scalar-backend arithmetic
-reassociable, at which point LLVM may fold `(a - (s - v)) + (b - v)` to zero and
-every error term silently vanishes. Results stay plausible and lose all of the
-extra precision this crate exists to provide, so the combination is refused.
+The two are compatible, and are tested together.
+
+The hazard is real and worth stating. Every error-free transformation depends on
+the compiler evaluating an expression exactly as written, and `algebraic-scalar`
+makes scalar-backend arithmetic reassociable, at which point LLVM may fold
+`(a - (s - v)) + (b - v)` to zero. The error term vanishes, the result stays
+plausible, and nothing says anything.
+
+Two things stop it. `ScalarValue for Vector<R>` delegates `two_sum`,
+`two_diff`, `two_prod` and `square` to `FloatVectorWithBits`, whose bodies the
+scalar backend overrides strict, so no caller can be re-bracketed. Bare `f32`
+and `f64` keep the default bodies, since element-level `+` is plain strict Rust
+either way. Separately, an operator that joins a cancelling subtraction is
+exposed even when every transformation is strict, so the four sites that do
+(`division_remainder`, the remainder join in the three division entry points,
+and `Sub`'s `self.error - rhs.error`) take a `two_diff` or `two_sum` high word
+instead of a bare `-`. That high word is the same correctly-rounded value the
+operator produces, the residual is dead code, and the whole thing is free.
+
+`tests/algebraic_scalar.rs` pins the transformations. The four operator joins
+have no isolated reproducer, measured by reverting each one in turn, because the
+fold needs the surrounding kernel, so their real guards are the kernel suites
+(`trig_pi`, `erfinv`, `expint`, `elliptic`, `erfc_tail` and `gamma`) run with the
+feature on.
 
 Relationship to the other crates
 --------------------------------

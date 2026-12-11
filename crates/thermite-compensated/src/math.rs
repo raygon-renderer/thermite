@@ -13,12 +13,63 @@ use thermite::math::specialized::{
     SpecializedCoreMath, SpecializedPrimalMath, SpecializedRealMath, SpecializedSpatialMath,
     SpecializedTranscendentalMath,
 };
-use thermite::math::{RealMathWithPolicy, TranscendentalMathWithPolicy};
+use thermite::math::{PrimalProjection, RealMathWithPolicy, TranscendentalMathWithPolicy};
+
+const EXP_MODE_EXP: u8 = ExpMode::Exp as u8;
+const EXP_MODE_EXPM1: u8 = ExpMode::Expm1 as u8;
+const EXP_MODE_EXPH: u8 = ExpMode::Exph as u8;
+const EXP_MODE_POW2: u8 = ExpMode::Pow2 as u8;
+const EXP_MODE_POW2M1: u8 = ExpMode::Pow2m1 as u8;
+const EXP_MODE_POW10: u8 = ExpMode::Pow10 as u8;
+const EXP_MODE_POW10M1: u8 = ExpMode::Pow10m1 as u8;
+
+//         Self { value, error }
+//     }
+
+//     #[inline(always)]
+//     pub(crate) fn frexp_p<P: Policy>(self) -> (Self, V::SignedBits) {
+//         let (value, exp) = self.value.frexp_p::<P>();
+//         let result = Self {
+//             value,
+//             error: self.error.ldexp_p::<P>(-exp), // scale error accordingly
+//         };
+//         (result, exp)
+//     }
+// }
+
+const MAX_PRECISION_HI_ONLY: PrecisionPolicy = PrecisionPolicy::Average;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ExpMode {
+    Exp = 0, // exp(x)
+    Expm1,   // exp(x) - 1
+    Exph,    // exp(x) / 2
+    Pow2,    // 2^x
+    Pow2m1,  // 2^x - 1
+    Pow10,   // 10^x
+    Pow10m1, // 10^x - 1
+}
 
 // Deliberately its own primal: the error half of a double-double constant
-// carries real precision, not augmentation, so tables must keep it. The
-// `PrimalProjection` fixpoint (`Primal = Self`, identity conversions) comes
-// from the blanket impl in `thermite::math`, via `SpecializedPrimalMath` below.
+// carries real precision, not augmentation, so tables must keep it.
+impl<V: CompensatedFloatVector> PrimalProjection for Compensated<V>
+where
+    V: RealMathWithPolicy,
+{
+    type Primal = Self;
+
+    #[inline(always)]
+    fn from_primal(p: Self::Primal) -> Self {
+        p
+    }
+
+    #[inline(always)]
+    fn to_primal(self) -> Self::Primal {
+        self
+    }
+}
+
 impl<V: CompensatedFloatVector> SpecializedCoreMath<Compensated<V::Element>> for Compensated<V>
 where
     V: RealMathWithPolicy,
@@ -40,13 +91,13 @@ where
 {
     /// `$(\sin \pi x, \cos \pi x)$`, reducing **before** multiplying by pi.
     ///
-    /// The inherited default is `sin_cos(self * PI)`, which throws away most of what
-    /// this type exists for. Forming `x * PI` rounds the product, so the argument handed
-    /// to `sin_cos` already carries an absolute error of about `|x| * 2^-106`; at
-    /// `x = -1000.5` (an ordinary argument for the gamma reflection) that is three or
-    /// four digits gone before any trigonometry happens.
+    /// The inherited default is `sin_cos(self * PI)`, which loses much of the extra
+    /// precision. Forming `x * PI` rounds the product, so the argument passed to `sin_cos`
+    /// already carries an absolute error of about `|x| * 2^-106`. At `x = -1000.5` (an
+    /// ordinary argument for the gamma reflection) that costs three or four digits before
+    /// the trigonometry starts.
     ///
-    /// Reducing first avoids it entirely. `sin(pi(n + r)) = (-1)^n sin(pi r)` for integer
+    /// Reducing first avoids that error. `sin(pi(n + r)) = (-1)^n sin(pi r)` for integer
     /// `n`, and `x - round(x)` is *exact*, so the only rounded product is `r * PI` with
     /// `|r| <= 1/2`. Same for cosine, with the same sign flip.
     #[inline(always)]
@@ -58,8 +109,8 @@ where
         let (s, c) = <Self as SpecializedTranscendentalMath<Compensated<V::Element>>>::sin_cos::<P>(r * Self::PI);
 
         // (-1)^n: odd n flips both. Halving is exact, so `n/2` having a fractional part
-        // is the oddness test. Past 2^mantissa every representable value is even, which
-        // this reports correctly rather than by accident.
+        // is the oddness test. Past 2^mantissa every representable value is even, and the
+        // test reports those as even too.
         let half = n * V::HALF;
         let odd = half.cmp_ne(half.floor());
 
@@ -236,7 +287,7 @@ where
         let x2 = self.square();
 
         // if branching, use Taylor series for tiny x without calling sine.
-        if !P::POLICY.avoid_branching && is_tiny.all() {
+        if const { !P::POLICY.avoid_branching } && is_tiny.all() {
             let res = x2 / V::splat(<V::Element as FloatElement>::ConstInt::<120>::VALUE);
             return x2.mul_add(res - Self::FRAC_1_6, Self::ONE);
         }
@@ -253,7 +304,7 @@ where
 
         y = is_tiny.select(x2.mul_add(y - Self::FRAC_1_6, Self::ONE), y);
 
-        if P::POLICY.check_overflow {
+        if const { P::POLICY.check_overflow } {
             y = self.value().is_infinite().select(Self::ZERO, y);
         }
 
@@ -268,7 +319,7 @@ where
 
         let x2 = self.square();
 
-        if !P::POLICY.avoid_branching && is_tiny.all() {
+        if const { !P::POLICY.avoid_branching } && is_tiny.all() {
             let res = x2 / V::splat(<V::Element as FloatElement>::ConstInt::<5>::VALUE);
             return x2.mul_add(res + Self::FRAC_1_3, Self::ONE);
         }
@@ -295,7 +346,7 @@ where
 
         let x2 = self.square();
 
-        if !P::POLICY.avoid_branching && is_tiny.all() {
+        if const { !P::POLICY.avoid_branching } && is_tiny.all() {
             let res = x2 / V::splat(<V::Element as FloatElement>::ConstInt::<120>::VALUE);
             return x2.mul_add(res + Self::FRAC_1_6, Self::ONE);
         }
@@ -310,7 +361,7 @@ where
 
         y = is_tiny.select(x2.mul_add(y + Self::FRAC_1_6, Self::ONE), y);
 
-        if P::POLICY.check_overflow {
+        if const { P::POLICY.check_overflow } {
             // sinh(inf)/inf is NaN; the limit is +inf from both sides.
             y = self.value().is_infinite().select(Self::INFINITY, y);
         }
@@ -489,12 +540,13 @@ where
     #[inline(always)]
     fn atanh<P: Policy>(self) -> Self {
         // atanh(x) = 0.5 * ln((1+x)/(1-x)), through ln_1p for the same reason as `asinh`:
-        // the ratio tends to 1 as x -> 0, and a double-double near 1 knows the part that
-        // matters to only 106 - log2(1/x) bits.
+        // the ratio tends to 1 as x -> 0, and a double-double near 1 holds its offset from 1
+        // to only 106 - log2(1/x) bits.
         //
         //   (1 + x)/(1 - x) = 1 + 2x/(1 - x)
         //
-        // so the offset from 1 is exact and small, and ln_1p costs the same as ln.
+        // so the offset from 1 is computed directly to full relative precision instead of
+        // being recovered from a sum near 1, and ln_1p costs the same as ln.
         let two_x = self + self;
 
         (two_x / (Self::ONE - self)).ln_1p_p::<P>() * Self::HALF
@@ -578,7 +630,7 @@ where
 
         // Correction = s * (r / den)
         // We assume 'den' is safe (if self > 0).
-        // If self == 0, den == 0, results in NaN (similar to your Newton code).
+        // If self == 0, den == 0, which results in NaN.
         let correction = s * (r / den);
 
         Self::renormalized(s, correction)
@@ -658,15 +710,15 @@ where
 
     #[inline(always)]
     fn log_n_n<P: Policy, const N: usize>(self) -> Self {
-        match N {
+        thermite::const_match! { N;
             0 => Self::ZERO,     // log(x)/log(0) = log(x)/-infinity = 0
             1 => Self::INFINITY, // log(x)/log(1) = log(x)/0 = complex infinity, only return real part
             2 => self.log2_p::<P>(),
             10 => self.log10_p::<P>(),
-            n if n <= 32 => {
+            _ if N <= 32 => {
                 // Use precomputed 1/ln(n) table for small integer bases
-                self.ln_p::<P>() * <V as crate::consts::CompensatedLogTable<V>>::LOG_TABLE[n - 3]
-            }
+                self.ln_p::<P>() * <V as crate::consts::CompensatedLogTable<V>>::LOG_TABLE[N - 3]
+            },
             _ => self.ln_p::<P>() / V::splat(FloatElement::from_int(N as i64)).ln_p::<P>(),
         }
     }
@@ -739,47 +791,6 @@ where
         x_is_zero.select(on_axis_res, res)
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum ExpMode {
-    Exp = 0, // exp(x)
-    Expm1,   // exp(x) - 1
-    Exph,    // exp(x) / 2
-    Pow2,    // 2^x
-    Pow2m1,  // 2^x - 1
-    Pow10,   // 10^x
-    Pow10m1, // 10^x - 1
-}
-
-const EXP_MODE_EXP: u8 = ExpMode::Exp as u8;
-const EXP_MODE_EXPM1: u8 = ExpMode::Expm1 as u8;
-const EXP_MODE_EXPH: u8 = ExpMode::Exph as u8;
-const EXP_MODE_POW2: u8 = ExpMode::Pow2 as u8;
-const EXP_MODE_POW2M1: u8 = ExpMode::Pow2m1 as u8;
-const EXP_MODE_POW10: u8 = ExpMode::Pow10 as u8;
-const EXP_MODE_POW10M1: u8 = ExpMode::Pow10m1 as u8;
-
-// impl<V: FloatVectorWithBits> Compensated<V> {
-//     #[inline(always)]
-//     pub(crate) fn ldexp_p<P: Policy>(self, exp: V::SignedBits) -> Self {
-//         let value = self.value.ldexp_p::<P>(exp);
-//         let error = self.error.ldexp_p::<P>(exp);
-//         Self { value, error }
-//     }
-
-//     #[inline(always)]
-//     pub(crate) fn frexp_p<P: Policy>(self) -> (Self, V::SignedBits) {
-//         let (value, exp) = self.value.frexp_p::<P>();
-//         let result = Self {
-//             value,
-//             error: self.error.ldexp_p::<P>(-exp), // scale error accordingly
-//         };
-//         (result, exp)
-//     }
-// }
-
-const MAX_PRECISION_HI_ONLY: PrecisionPolicy = PrecisionPolicy::Average;
 
 impl<V: CompensatedFloatVector> Compensated<V> {
     #[inline(always)]
@@ -880,11 +891,14 @@ impl<V: CompensatedFloatVector> Compensated<V> {
                         <W::Element as FloatElementWithBits>::EXP_BIAS,
                     ) + Element::ONE;
 
-                    let overflow_boundary = match MODE {
-                        EXP_MODE_POW2 | EXP_MODE_POW2M1 => max_exp,
-                        EXP_MODE_POW10 | EXP_MODE_POW10M1 => max_exp * FloatConsts::LOG10_2,
-                        EXP_MODE_EXP | EXP_MODE_EXPM1 | EXP_MODE_EXPH => max_exp * FloatConsts::LN_2,
-                        _ => Element::ZERO, // unreachable
+                    let overflow_boundary = if const { EXP_MODE_POW2 == MODE || EXP_MODE_POW2M1 == MODE } {
+                        max_exp
+                    } else if const { EXP_MODE_POW10 == MODE || EXP_MODE_POW10M1 == MODE } {
+                        max_exp * FloatConsts::LOG10_2
+                    } else if const { EXP_MODE_EXP == MODE || EXP_MODE_EXPM1 == MODE || EXP_MODE_EXPH == MODE } {
+                        max_exp * FloatConsts::LN_2
+                    } else {
+                        Element::ZERO // unreachable
                     };
 
                     overflows = x.value.cmp_gt(V::splat(overflow_boundary));
@@ -941,18 +955,18 @@ impl<V: CompensatedFloatVector> Compensated<V> {
                 // don't bother with overflow checks in ldexp, we've already done that
                 y.value = W::cast_from(y.value).ldexp_p::<CheckOverflow<P, false>>(k).cast_into();
                 // The low word gets `Preserve`. The overflow pre-check above bounds the
-                // *value*, which is what justifies scaling it with the exponent clamp
-                // turned off, but it says nothing about the low word, which sits ~53
-                // binades below and leaves the representable range first. An unclamped
-                // `ldexp` writes a negative biased exponent straight into the exponent
-                // field: exp(-700) came back with a value of 9.86e-305 and a low word of
-                // -2.74e+295, which then poisoned everything refining through `exp`
-                // (`ln(1e-300)` was off by exactly 2.0, `ln(1e300)` was NaN, because
-                // Halley's `(x - e_y)/(x + e_y)` collapses to -1 on a garbage `e_y`).
+                // _value_, so the value can be scaled with the exponent clamp turned off.
+                // It says nothing about the low word, which sits ~53 binades below and
+                // leaves the representable range first. An unclamped `ldexp` writes a
+                // negative biased exponent straight into the exponent field: exp(-700)
+                // would come back with a value of 9.86e-305 and a low word of -2.74e+295.
+                // That corrupts everything refining through `exp` (`ln(1e-300)` off by
+                // exactly 2.0, `ln(1e300)` NaN, because Halley's `(x - e_y)/(x + e_y)`
+                // collapses to -1 on a garbage `e_y`).
                 //
                 // `PreserveDenormals` takes `ldexp`'s two-multiply path, which lets IEEE
-                // gradual underflow produce the subnormal instead of wrapping, so the
-                // correction survives rather than merely not being poison.
+                // gradual underflow produce the subnormal instead of wrapping. The low
+                // word then still carries a usable correction, not just a harmless value.
                 y.error = W::cast_from(y.error)
                     .ldexp_p::<PreserveDenormals<CheckOverflow<P, false>>>(k)
                     .cast_into();
@@ -1030,3 +1044,8 @@ impl<V: CompensatedFloatVector> Compensated<V> {
         y
     }
 }
+// impl<V: FloatVectorWithBits> Compensated<V> {
+//     #[inline(always)]
+//     pub(crate) fn ldexp_p<P: Policy>(self, exp: V::SignedBits) -> Self {
+//         let value = self.value.ldexp_p::<P>(exp);
+//         let error = self.error.ldexp_p::<P>(exp);

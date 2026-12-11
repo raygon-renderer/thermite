@@ -1,7 +1,6 @@
 //! Hand-written machinery behind the generated tables in `mod.rs`.
 //!
-//! The tables reach every lane through the `SplatConst`/`const_splat` carrier path
-//! rather than the deprecated `Vector::splat_const`.
+//! The tables reach every lane through the `SplatConst`/`const_splat` carrier path.
 //!
 //! `const_splat::<V, C>()` is purely type-level: it wants a carrier _type_ `C` exposing
 //! one `const VALUE: V::Element`. A `while`-loop index inside a const initializer cannot
@@ -72,10 +71,10 @@ macro_rules! impl_consts {
         }
 
         // One `SplatConst` carrier pair per constant name, so the `Vector` impl below can
-        // go through `const_splat` instead of the deprecated `Vector::splat_const`. These
-        // are indexed by NAME rather than by a const-generic, so unlike the log table
-        // there is nothing to unroll, but they still cannot use the `const_splat!` macro,
-        // whose generated carrier has no way to carry `where E: SplitFloatConsts<E>`.
+        // go through `const_splat`. These are indexed by NAME rather than by a
+        // const-generic, so unlike the log table there is nothing to unroll. They still
+        // cannot use the `const_splat!` macro, whose generated carrier has no way to carry
+        // `where E: SplitFloatConsts<E>`.
         //
         // The names are SCREAMING_CASE constants, so the generated carrier idents are too.
         paste::paste! {$(

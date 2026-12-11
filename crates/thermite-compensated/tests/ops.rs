@@ -1,6 +1,6 @@
 //! Correctness checks for the `NumericVector`/`SignedVector`/`FloatVector`
 //! surface of `Compensated`: the `_c`/`_m`/`_z` masked variants, `scale`,
-//! `pairwise_sum`, `arg_minmax`, `mix`, and `probit`.
+//! `pairwise_sum`, `index_of`, `mix`, and `probit`.
 //!
 //! Masked-variant semantics (mask-first argument order):
 //! - `_c`: keep `self` in unmasked lanes
@@ -181,10 +181,13 @@ mod wide {
     }
 
     #[test]
-    fn arg_minmax_orders_by_value() {
+    fn index_of_matches_cmp_eq() {
         let v = Compensated::new(f64x4::new([5.0, -1.0, 7.0, 2.0]));
-        assert_eq!(v.arg_minmax(), (1, 2));
-        assert_eq!(v.arg_minmax(), v.value().arg_minmax());
+        assert_eq!(v.index_of(v.min_element()), Some(1));
+        assert_eq!(v.index_of(v.max_element()), Some(2));
+        assert_eq!(v.index_of(v.extractv(3)), Some(3));
+        let absent = Compensated::new(f64x4::splat(4.0)).extractv(0);
+        assert_eq!(v.index_of(absent), None);
     }
 }
 
@@ -243,4 +246,32 @@ fn harmonic_mean_and_inv_sum_inv() {
         (hm.value().extract::<0>() - plain).abs() < 1e-14,
         "double-double tracks the f64 answer"
     );
+}
+
+/// `Compensated` is a bag of its two words, but its error measure is one number: the
+/// low word is judged as part of the value, never against a scale of its own.
+#[test]
+fn error_norm_is_the_whole_value() {
+    use thermite::math::ErrorNorm;
+
+    let pair = |hi: f64, lo: f64| C {
+        value: V::splat(hi),
+        error: V::splat(lo),
+    };
+    assert_eq!(C::COMPONENTS, 2);
+    assert_eq!(<C as ErrorNorm>::ERROR_TERMS, 1);
+
+    // The bag view: a tiny low word against a zero low-word scale fails componentwise.
+    let (err, scale, tol) = (pair(0.5, 1e-20), pair(1.0, 0.0), V::ONE);
+    assert!(!err.all_components_le(scale).all());
+    // The whole value 0.5 + 1e-20 is well within 1.
+    assert!(err.within(scale, tol).all());
+    assert!(!err.exceeds(scale, tol).any());
+    assert_eq!(err.error_ratio(scale).extract::<0>(), 0.5);
+    assert_eq!(err.error_rms(scale).extract::<0>(), 0.5);
+    assert_eq!(pair(-0.5, -1e-20).error_abs().value().extract::<0>(), 0.5);
+
+    // Exceeding by the low word alone still counts when the high words tie.
+    assert!(pair(1.0, 1e-20).exceeds(scale, tol).all());
+    assert!(!pair(1.0, 1e-20).within(scale, tol).any());
 }

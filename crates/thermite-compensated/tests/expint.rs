@@ -4,7 +4,7 @@
 //! continued-fraction half, whose Lentz sentinel is reciprocated on the first step, and
 //! the inherited default, `MIN_POSITIVE`, inverts to 4.5e307, past the ~1.3e300 where
 //! compensated multiplication's Dekker 2^27+1 splitter overflows. `Compensated` overrides
-//! `ExpIntDetails::cf_tiny`, as `Complex` already did for the same reason.
+//! `ExpIntDetails::cf_tiny`, as `Complex` does for the same reason.
 
 use thermite::prelude::*;
 use thermite_compensated::Compensated;
@@ -52,5 +52,28 @@ fn expint_order_recurrence() {
         let err = ((e2.value.extract::<0>() - want.value.extract::<0>()) / want.value.extract::<0>()).abs();
 
         assert!(err <= 1e-28, "E_2({x}) vs recurrence: err {err:e}");
+    }
+}
+
+#[test]
+fn expint_high_order_at_large_x() {
+    // An upward recurrence cancels by about x/n per step (E_10(200) comes out 2e14
+    // double-double ulp off), so E_n is computed directly. `(x, n, hi, lo)` from mpmath at
+    // 50 digits.
+    #[rustfmt::skip]
+    const CASES: &[(f64, usize, f64, f64)] = &[
+        (200.0, 10, 6.591464742130053e-90, -2.5967314776190883e-106),
+        (30.0, 5, 2.6840578116206304e-15, 6.923070181386254e-32),
+        (10.0, 10, 2.3253026570282106e-06, 1.737347133468359e-22),
+        (50.0, 2, 3.711783318868827e-24, 1.363676156357831e-40),
+    ];
+    for &(x, n, hi, lo) in CASES {
+        let got = match n {
+            2 => c(x).expint_n::<2>(),
+            5 => c(x).expint_n::<5>(),
+            _ => c(x).expint_n::<10>(),
+        };
+        let err = (((got.value.extract::<0>() - hi) + (got.error.extract::<0>() - lo)) / hi).abs();
+        assert!(err <= 1e-29, "E_{n}({x}): rel err {err:e}");
     }
 }

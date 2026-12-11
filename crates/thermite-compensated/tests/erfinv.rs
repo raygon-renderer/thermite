@@ -32,10 +32,10 @@ fn c(x: f64) -> C {
 /// the same absolute error, so neither spelling can help. The fix has to be upstream.
 ///
 /// 2e-30 rather than 1e-30 because the worst point, y = 0.99, measures 1.157e-30 on every
-/// configuration. It used to measure 8.26e-31 without true FMA and 1.157e-30 with, and the
-/// old 1e-30 sat in that gap, which is what made this fail on aarch64 and under
-/// `-C target-cpu=x86-64-v3` while passing at x86 SSE2 baseline. Capping the Halley loop
-/// removed the wander that produced the lower number, so all configurations now agree.
+/// configuration. An uncapped Halley loop wanders to 8.26e-31 without true FMA and
+/// 1.157e-30 with, and a 1e-30 bound sits in that gap: it passes at x86 SSE2 baseline and
+/// fails on aarch64 and under `-C target-cpu=x86-64-v3`. The loop is capped, so all
+/// configurations agree.
 const TOL: f64 = 2e-30;
 
 /// The same table at `PrecisionPolicy::Best`, where `erf_internal_p` splits at 1.5 for

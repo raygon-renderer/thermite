@@ -138,11 +138,11 @@ const_suite!(scalar_f64, thermite::Vector<f64>, f64, 1e-15);
 /// The double-double constants must agree with thermite's own `FloatConsts`
 /// values (the same mathematical constant, to f64 precision), for every name.
 ///
-/// Regression guard: `SQRT_FRAC_PI_2` was `sqrt(2/pi)` (0.7978...) here while
-/// thermite defines it as `sqrt(pi/2)` (1.2533...). Found by the interval
-/// crate's cross-check, and it made `Compensated::gaussian_integral` off by a
-/// factor of pi/2. This test would have caught it: the double-double `value`
-/// limb of a correctly-split constant is exactly the correctly-rounded f64.
+/// Regression guard against a name/value swap: thermite defines `SQRT_FRAC_PI_2`
+/// as `sqrt(pi/2)` (1.2533...), and a double-double `sqrt(2/pi)` (0.7978...)
+/// under that name puts `Compensated::gaussian_integral` off by a factor of
+/// pi/2. The double-double `value` limb of a correctly-split constant is
+/// exactly the correctly-rounded f64, so equality catches it.
 #[test]
 fn split_consts_agree_with_thermite_float_consts() {
     use thermite::math::FloatConsts;

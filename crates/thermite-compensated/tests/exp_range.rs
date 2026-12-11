@@ -105,3 +105,44 @@ fn ln_matches_mpmath_across_the_range() {
         assert!(err <= tol, "ln({x:e}): rel err {err:e}");
     }
 }
+
+/// `exp_scaled::<SCALE>` on a composite runs the trait's **default**, which forms `e^x`
+/// whole and multiplies afterwards, because only `ps.rs`/`pd.rs` fold the shift into the
+/// exponent field.
+///
+/// So it is correct wherever `exp` is, and no wider. That is the documented limitation and
+/// the reason the mode exists on the scalar kernels at all. Both halves are asserted: the day
+/// `Compensated` gets a real implementation, the second one is what tells whoever wrote it
+/// that this test needs revisiting rather than deleting.
+#[test]
+fn exp_scaled_falls_back_to_exp_and_inherits_its_range() {
+    use thermite::math::policy::policies::Precision;
+
+    for &x in &[-10.0f64, 0.0, 1.0, 100.0, 700.0] {
+        let got = c(x).exp_scaled_p::<Precision, 8>().value().extract::<0>();
+        let want = c(x).exp_p::<Precision>().value().extract::<0>() / 256.0;
+
+        assert!(
+            ((got - want) / want).abs() < 1e-14,
+            "exp_scaled::<8>({x:e}) = {got:e}, want exp({x:e})/256 = {want:e}"
+        );
+    }
+
+    // The fallback forms `e^x` first, so it gives up at 709.78 where `exp` does, rather than
+    // at 715.3 where `e^x * 2^-8` actually stops being representable.
+    //
+    // Deliberately `!is_finite()` and not `is_infinite()`: the _contract_ is that the
+    // fallback does not reach this strip, and the symptom is composite-specific. Here it is
+    // NaN rather than infinity, because once the hi word overflows the double-double product
+    // forms `inf - inf` for its error term. Pinning the NaN would freeze an accident.
+    let past = c(712.0).exp_scaled_p::<Precision, 8>().value().extract::<0>();
+    assert!(
+        !past.is_finite(),
+        "the fallback reached e^712 * 2^-8 = 4.4e305, so it is no longer the naive one: got {past:e}"
+    );
+
+    // Zero shift is the identity, and a negative shift multiplies.
+    let e = c(1.0).exp_p::<Precision>().value().extract::<0>();
+    assert_eq!(c(1.0).exp_scaled_p::<Precision, 0>().value().extract::<0>(), e);
+    assert_eq!(c(1.0).exp_scaled_p::<Precision, -4>().value().extract::<0>(), e * 16.0);
+}

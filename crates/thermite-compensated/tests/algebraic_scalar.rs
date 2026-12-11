@@ -7,10 +7,10 @@
 //! ```
 //!
 //! Every assertion is on an error term. A folded transformation leaves the value plausible
-//! and the low word zero, which is why this went unnoticed for so long.
+//! and the low word zero, so nothing short of an error-term check notices.
 //!
-//! These are regression pins, not guards. Reverting the strict-join fixes in `lib.rs` with
-//! the feature on leaves this file passing (the folding needs the surrounding kernel).
+//! These are regression pins, not guards. Making the strict joins in `lib.rs` reassociable
+//! again with the feature on leaves this file passing (the folding needs the surrounding kernel).
 //! The suites that actually catch those, under `--features thermite/algebraic-scalar`:
 //!
 //! | operator | suite |
@@ -63,7 +63,10 @@ fn multiplication_keeps_its_error_term() {
     let (hi, lo) = parts(c(0.1) * c(0.1));
 
     assert_eq!(hi, 0.1f64 * 0.1);
-    assert_ne!(lo, 0.0, "product error term folded to zero - check two_prod's delegation");
+    assert_ne!(
+        lo, 0.0,
+        "product error term folded to zero - check two_prod's delegation"
+    );
 
     // Exact square of the f64 nearest 0.1, checked with mpmath at 60 digits.
     assert_eq!(hi, 0.010000000000000002f64);
@@ -102,11 +105,11 @@ fn from_fraction_keeps_its_error_term() {
     );
 }
 
-/// `Compensated / V`, the first operator found to fold. Dividing by two is the sharpest
+/// `Compensated / V`, which folds without a strict join. Dividing by two is the sharpest
 /// case: the quotient is exact, so the remainder is zero and the whole second word is the
-/// `+ self.error` join. It came back `0.0` under the feature.
+/// `+ self.error` join. Folded, it comes back `0.0` under the feature.
 ///
-/// Regression pin only. Reverting the fix leaves this passing; `tests/trig_pi.rs` under
+/// Regression pin only. A reassociable join leaves this passing. `tests/trig_pi.rs` under
 /// the feature is what fails.
 #[test]
 fn division_by_a_plain_vector_keeps_its_error_term() {
@@ -121,9 +124,9 @@ fn division_by_a_plain_vector_keeps_its_error_term() {
 }
 
 /// A chain of subtractions against a running accumulator, the shape of the kernels that
-/// failed. Regression pin only: this passes even with `Sub`'s inner
+/// lose precision. Regression pin only: this passes even with `Sub`'s inner
 /// `self.error - rhs.error` left reassociable. `tests/gamma.rs` under the feature is what
-/// catches that (`digamma`/`trigamma` dropped to 5.5e-17 relative).
+/// catches that (`digamma`/`trigamma` drop to 5.5e-17 relative).
 ///
 /// `10 - H_30` checked against `fractions.Fraction`, pair exact to 2.4e-33.
 #[test]

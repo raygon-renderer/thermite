@@ -1,11 +1,9 @@
 //! `atan2` quadrant handling.
 //!
-//! REGRESSION (found by the thermite-interval ulp sweep, which
-//! measured "1.4e16 ulp error" against this function and turned out to be
-//! measuring the reference, not the kernel): the +-pi offset applied for
-//! `x < 0` had its SIGN chosen by the sign of `x` rather than of `y`, so every
-//! second-quadrant angle came out on the wrong branch. `atan2(1, -1)` gave
-//! `-5pi/4`, which is not even inside the principal range `(-pi, pi]`.
+//! REGRESSION: the +-pi offset applied for `x < 0` takes its SIGN from `y`.
+//! Choosing it by the sign of `x` puts every second-quadrant angle on the wrong
+//! branch: `atan2(1, -1)` then gives `-5pi/4`, which is not even inside the
+//! principal range `(-pi, pi]`.
 
 use thermite::math::TranscendentalMath;
 use thermite::prelude::*;
@@ -64,7 +62,7 @@ fn principal_range() {
     }
 }
 
-/// The second quadrant specifically, the branch that was wrong.
+/// The second quadrant specifically, the branch a wrong offset sign breaks.
 #[test]
 fn second_quadrant_is_positive() {
     for (y, x) in [(1.0, -1.0), (1e-100, -1e100), (1e-300, -1.0), (0.5, -2.0)] {

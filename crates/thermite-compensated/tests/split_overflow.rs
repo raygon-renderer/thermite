@@ -62,7 +62,7 @@ fn f32_scalar_split_survives_large_operands() {
     }
 }
 
-/// The case the owner asked for: the same behaviour on the SSE2 backend, which has no
+/// The same behaviour on the SSE2 backend, which has no
 /// hardware FMA and therefore actually runs the splitting path.
 mod sse2 {
     use super::{F32_THRESH, F64_THRESH};
