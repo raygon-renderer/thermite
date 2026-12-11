@@ -1,6 +1,6 @@
 //! The slice-taking reductions on `Interval`, which is the case that decided their design.
 //!
-//! `hypot_s`, `inv_hypot`, `inv_sum_inv`, `harmonic_mean` and `logsumexp` have no
+//! `hypot_s`, `inv_hypot_s`, `inv_sum_inv`, `harmonic_mean` and `logsumexp` have no
 //! interval-specific bodies. They are default implementations in `thermite` that fold the
 //! *const-length* kernel over fixed-size chunks, and `Interval` overrides those with
 //! enclosing forms - so the slice forms inherit the enclosure for free, and would silently
@@ -55,7 +55,7 @@ fn slice_inv_hypot_encloses() {
     for n in widths() {
         let xs: Vec<I<Tightest>> = (0..n).map(|k| iv(k as f64 + 1.0, k as f64 + 2.0)).collect();
 
-        let (lo, hi) = bounds(I::<Tightest>::inv_hypot(&xs));
+        let (lo, hi) = bounds(I::<Tightest>::inv_hypot_s(&xs));
 
         // Decreasing in every |x_i|, so the bounds swap.
         let want_hi = 1.0 / (0..n).map(|k| ((k + 1) * (k + 1)) as f64).sum::<f64>().sqrt();
@@ -63,7 +63,7 @@ fn slice_inv_hypot_encloses() {
 
         assert!(
             lo <= want_lo + 1e-12 && hi >= want_hi - 1e-12,
-            "inv_hypot over {n} intervals: [{lo}, {hi}] does not enclose [{want_lo}, {want_hi}]"
+            "inv_hypot_s over {n} intervals: [{lo}, {hi}] does not enclose [{want_lo}, {want_hi}]"
         );
     }
 }

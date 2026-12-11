@@ -5,7 +5,7 @@
 //! Every strategy decision keys off `W::TIER` (a const), so each tier
 //! monomorphizes to straight-line code with no runtime dispatch. Thermite's
 //! math `Policy` plays no role here. It tunes approximation _algorithms_
-//! in the (future) math library, never the interval bookkeeping.
+//! in the math library (`math.rs`), never the interval bookkeeping.
 //!
 //! Every operation encloses the exact set result. Empty lanes stay empty,
 //! and `0 * inf` product corner cases resolve to the correct set limit
@@ -18,71 +18,10 @@ use thermite::tribool::{self, Tribool};
 use thermite::vector::ops::{AddSubExt, MulAddExt, Square};
 
 use crate::round::{
-    bump_down, bump_up, residual_down, residual_up, scale_down, scale_up, two_prod, two_quot, two_square,
-    two_sum,
+    bump_down, bump_up, residual_down, residual_up, scale_down, scale_up, two_prod, two_quot, two_square, two_sum,
 };
 use crate::widen::{WideningPolicy, WideningTier};
 use crate::{Interval, IntervalFloatVector};
-
-#[inline(always)]
-const fn is_fastest<W: WideningPolicy>() -> bool {
-    matches!(W::TIER, WideningTier::Fastest)
-}
-
-/// Residual adds only at `Tightest`. The two_sum chain costs 2x serial
-/// latency (measured), so `Balanced` skips it.
-#[inline(always)]
-const fn residual_add<W: WideningPolicy>() -> bool {
-    matches!(W::TIER, WideningTier::Tightest)
-}
-
-/// Residual multiplies at `Balanced` when hardware FMA makes the residual a
-/// single instruction (+11% serial for 2x tightness, measured), and at
-/// `Tightest` unconditionally, with the Veltkamp-split product standing in on
-/// non-FMA hardware (slower, but that tier promised tightness).
-#[inline(always)]
-const fn residual_mul<W: WideningPolicy>(has_fma: bool) -> bool {
-    match W::TIER {
-        WideningTier::Fastest => false,
-        WideningTier::Balanced => has_fma,
-        WideningTier::Tightest => true,
-    }
-}
-
-/// Whether `mul_add` builds each endpoint from one fused rounding instead of a full
-/// interval multiply followed by a full interval add. Needs two things:
-///
-/// - An inner `mul_add` that is an instruction rather than the software emulation.
-///   Only `False` is known at compile time to emulate. Wasm's `Indeterminate` is
-///   one relaxed op on a fusing engine and the correctly rounded emulation on the
-///   rest (thermite's canary decides once at runtime). Either way it is a single
-///   correct rounding, but the eight emulated corners on a non-fusing engine cost
-///   more than the composed multiply-then-add. That is accepted, since the
-///   tightness is the same and the engines that matter fuse.
-/// - A tier that widens by an unconditional ulp step, since one rounding needs
-///   exactly one step. `Tightest` widens by an exact residual instead, and promises
-///   that an exact operation does not widen at all. Keeping that promise for a
-///   fused form takes the fma's exact residual (Boldo-Muller's ErrFma, three
-///   error-free transforms), where multiply-then-add already has it from the
-///   `two_prod` and `two_sum` it runs anyway. A later refinement.
-#[inline(always)]
-const fn fuses_fma<V: IntervalFloatVector, W: WideningPolicy>() -> bool {
-    !matches!(V::HAS_NATIVE_FMA, tribool::False) && !matches!(W::TIER, WideningTier::Tightest)
-}
-
-/// One corner `(x, m)` of the fused FMA against both endpoints of `a`, each a single
-/// rounding of the exact `x*m + a`.
-///
-/// A NaN candidate is the `0 * inf` corner. Its product is the set limit 0 rather
-/// than NaN, so the candidate is exactly `a`, which is also what `mul_interval`
-/// makes of it through `unpoison`. The same patch covers `inf + -inf`, where the
-/// infinite endpoint of `a` is the true bound.
-#[inline(always)]
-fn fma_corner<V: IntervalFloatVector>(x: V, m: V, alo: V, ahi: V) -> (V, V) {
-    let (l, h) = (x.mul_add(m, alo), x.mul_add(m, ahi));
-
-    (l.is_nan().select(alo, l), h.is_nan().select(ahi, h))
-}
 
 // --- the widening-policy-driven core ops --------------------------------------
 
@@ -193,7 +132,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     /// product, a Newton step) this halves the accumulated width.
     ///
     /// Falls back to multiplying and then adding where the fused form would buy
-    /// nothing (see [`fuses_fma`]). That costs the second rounding and the second
+    /// nothing (see `fuses_fma`). That costs the second rounding and the second
     /// widening, but agrees on every identity below.
     #[inline(always)]
     pub fn mul_add_interval(self, m: Self, a: Self) -> Self {
@@ -354,8 +293,8 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
             // r = (p - x) + e is the exact s*s - x. NOTE the sign convention
             // flip versus two_sum residuals: here r > 0 means s > sqrt(x)
             // (the rounded root sits ABOVE the exact one), so both widening
-            // calls take -r. Getting the lo negation wrong was a real
-            // 0.19-ulp containment hole, caught by the generic-kernel test.
+            // calls take -r. Getting the lo negation wrong opens a 0.19-ulp
+            // containment hole, which the generic-kernel test catches.
             let (pl, el) = two_square(sl);
             let (ph, eh) = two_square(sh);
             let rl = (pl - lo_in) + el;
@@ -402,14 +341,6 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     pub fn max_interval(self, rhs: Self) -> Self {
         Self::from_bounds_unchecked(self.lo.max(rhs.lo), self.hi.max(rhs.hi))
     }
-}
-
-/// `0 * inf` (and `inf - inf` style) artifacts inside legitimate endpoint
-/// combinations: the set-limit value is 0, so NaN products are patched to
-/// zero. Invalid inputs are handled by the callers' empty masks instead.
-#[inline(always)]
-fn unpoison<V: IntervalFloatVector>(p: V) -> V {
-    p.is_nan().select(V::ZERO, p)
 }
 
 // --- core::ops operators ------------------------------------------------------
@@ -514,8 +445,8 @@ where
 
 // --- MulAddExt: mul-then-add, both enclosing ---------------------------------
 //
-// An interval "FMA" is NOT endpoint-FMA over an already-rounded product (Pitfall 4
-// in the plan): it is the enclosure of `{x*m + a}`, built in `mul_add_interval` from
+// An interval "FMA" is NOT endpoint-FMA over an already-rounded product. It is the
+// enclosure of `{x*m + a}`, built in `mul_add_interval` from
 // the four corners with a real fused multiply-add per candidate where the inner
 // vector has one, and from a full interval multiply followed by a full interval add
 // where it does not. The `_e` estimating forms are identical, as there is no cheaper
@@ -555,17 +486,6 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Square for Interval<V, W> {
     }
 }
 
-// --- AddSubExt: alternating add/sub via an even-lane interval negation -------
-
-/// Negates the _even lanes_ as whole intervals: those lanes get `[-hi, -lo]`.
-#[inline(always)]
-fn neg_even_interval<V: IntervalFloatVector, W: WideningPolicy>(x: Interval<V, W>) -> Interval<V, W> {
-    // addsub(0, w) = [-w0, w1, -w2, ...]: even lanes negative -> even mask.
-    let even = thermite::vector::ops::AddSubExt::addsub(V::ZERO, V::ONE).cmp_lt(V::ZERO);
-    let neg = x.negate();
-    Interval::from_bounds_unchecked(even.select(neg.lo, x.lo), even.select(neg.hi, x.hi))
-}
-
 impl<V: IntervalFloatVector, W: WideningPolicy> AddSubExt for Interval<V, W> {
     type Output = Self;
 
@@ -581,4 +501,82 @@ impl<V: IntervalFloatVector, W: WideningPolicy> AddSubExt for Interval<V, W> {
     fn fmsubadd(self, b: Self, c: Self) -> Self {
         self * b - neg_even_interval(c)
     }
+}
+#[inline(always)]
+const fn is_fastest<W: WideningPolicy>() -> bool {
+    matches!(W::TIER, WideningTier::Fastest)
+}
+
+/// Residual adds only at `Tightest`. The two_sum chain costs 2x serial
+/// latency (measured), so `Balanced` skips it.
+#[inline(always)]
+const fn residual_add<W: WideningPolicy>() -> bool {
+    matches!(W::TIER, WideningTier::Tightest)
+}
+
+/// Residual multiplies at `Balanced` when hardware FMA makes the residual a
+/// single instruction (a small serial cost for 2x tightness), and at
+/// `Tightest` unconditionally, with the Veltkamp-split product standing in on
+/// non-FMA hardware (slower, but that tier promised tightness).
+#[inline(always)]
+const fn residual_mul<W: WideningPolicy>(has_fma: bool) -> bool {
+    match W::TIER {
+        WideningTier::Fastest => false,
+        WideningTier::Balanced => has_fma,
+        WideningTier::Tightest => true,
+    }
+}
+
+/// Whether `mul_add` builds each endpoint from one fused rounding instead of a full
+/// interval multiply followed by a full interval add. Needs two things:
+///
+/// - An inner `mul_add` that is an instruction rather than the software emulation.
+///   Only `False` is known at compile time to emulate. Wasm's `Indeterminate` is
+///   one relaxed op on a fusing engine and the correctly rounded emulation on the
+///   rest (thermite's canary decides once at runtime). Either way it is a single
+///   correct rounding, but the eight emulated corners on a non-fusing engine cost
+///   more than the composed multiply-then-add. That is accepted, since the
+///   tightness is the same and the engines that matter fuse.
+/// - A tier that widens by an unconditional ulp step, since one rounding needs
+///   exactly one step. `Tightest` widens by an exact residual instead, and promises
+///   that an exact operation does not widen at all. Keeping that promise for a
+///   fused form takes the fma's exact residual (Boldo-Muller's ErrFma, three
+///   error-free transforms), where multiply-then-add already has it from the
+///   `two_prod` and `two_sum` it runs anyway. A later refinement.
+#[inline(always)]
+const fn fuses_fma<V: IntervalFloatVector, W: WideningPolicy>() -> bool {
+    !matches!(V::HAS_NATIVE_FMA, tribool::False) && !matches!(W::TIER, WideningTier::Tightest)
+}
+
+/// One corner `(x, m)` of the fused FMA against both endpoints of `a`, each a single
+/// rounding of the exact `x*m + a`.
+///
+/// A NaN candidate is the `0 * inf` corner. Its product is the set limit 0 rather
+/// than NaN, so the candidate is exactly `a`, which is also what `mul_interval`
+/// makes of it through `unpoison`. The same patch covers `inf + -inf`, where the
+/// infinite endpoint of `a` is the true bound.
+#[inline(always)]
+fn fma_corner<V: IntervalFloatVector>(x: V, m: V, alo: V, ahi: V) -> (V, V) {
+    let (l, h) = (x.mul_add(m, alo), x.mul_add(m, ahi));
+
+    (l.is_nan().select(alo, l), h.is_nan().select(ahi, h))
+}
+
+/// `0 * inf` (and `inf - inf` style) artifacts inside legitimate endpoint
+/// combinations: the set-limit value is 0, so NaN products are patched to
+/// zero. Invalid inputs are handled by the callers' empty masks instead.
+#[inline(always)]
+fn unpoison<V: IntervalFloatVector>(p: V) -> V {
+    p.is_nan().select(V::ZERO, p)
+}
+
+// --- AddSubExt: alternating add/sub via an even-lane interval negation -------
+
+/// Negates the _even lanes_ as whole intervals: those lanes get `[-hi, -lo]`.
+#[inline(always)]
+fn neg_even_interval<V: IntervalFloatVector, W: WideningPolicy>(x: Interval<V, W>) -> Interval<V, W> {
+    // addsub(0, w) = [-w0, w1, -w2, ...]: even lanes negative -> even mask.
+    let even = thermite::vector::ops::AddSubExt::addsub(V::ZERO, V::ONE).cmp_lt(V::ZERO);
+    let neg = x.negate();
+    Interval::from_bounds_unchecked(even.select(neg.lo, x.lo), even.select(neg.hi, x.hi))
 }

@@ -303,7 +303,7 @@ fn poly_encloses() {
             thermite_interval::IntervalElem::degenerate(-4.0),
             thermite_interval::IntervalElem::degenerate(5.0),
         ];
-        let enclosed = i.poly_n(&ic);
+        let enclosed = i.poly(&ic);
 
         // Reference: Horner in double-double.
         let mut r = C::new(V1::splat(coeffs[4]));
@@ -611,12 +611,12 @@ fn poly_all_policies() {
         r = r * C::new(V1::splat(x)) + C::new(V1::splat(1.0));
 
         for (name, e) in [
-            ("precision", CoreMathWithPolicy::poly_n_p::<Precision, 3>(i, &ic)),
-            ("performance", CoreMathWithPolicy::poly_n_p::<Performance, 3>(i, &ic)),
-            ("ultra", CoreMathWithPolicy::poly_n_p::<UltraPerformance, 3>(i, &ic)),
+            ("precision", CoreMathWithPolicy::poly_p::<Precision, _>(i, &ic)),
+            ("performance", CoreMathWithPolicy::poly_p::<Performance, _>(i, &ic)),
+            ("ultra", CoreMathWithPolicy::poly_p::<UltraPerformance, _>(i, &ic)),
             (
                 "rev",
-                CoreMathWithPolicy::poly_rev_n_p::<Precision, 3>(i, &[ic[2], ic[1], ic[0]]),
+                CoreMathWithPolicy::poly_rev_p::<Precision, _>(i, &[ic[2], ic[1], ic[0]]),
             ),
         ] {
             assert!(
@@ -635,10 +635,10 @@ fn poly_all_policies() {
 /// `Medium`/`Worst` kernels abandon relative error bounds (measured:
 /// `ln1m_expnx(40)` returns exactly 0 where the truth is -4.2e-18), which no
 /// relative margin can cover. `KernelPolicy` floors the inner kernel at
-/// `Average` for exactly this reason. Before that floor existed, this test
-/// failed on `ln1m_expnx` at every tier below `Average`. The old
-/// single-function version passed because `exp` happens to be accurate at
-/// every tier.
+/// `Average` for exactly this reason. Without that floor this test fails on
+/// `ln1m_expnx` at every tier below `Average`. A single-function version of it
+/// would pass anyway if that function is `exp`, which happens to be accurate
+/// at every tier.
 #[test]
 fn low_policy_tiers_still_contain() {
     use thermite::math::policy::DefaultPolicy;
@@ -741,8 +741,8 @@ fn kernel_policy_floor_is_applied() {
 /// meaningless). Containment needs an interval-valued reduction through the
 /// `FRAC_2_PI` enclosure, plus a magnitude guard that degrades to `[-1, 1]`.
 ///
-/// Violations before the fix: 1485/6000 at 1e9, 1991/6000 at 1e12, with a
-/// worst miss of 2.0 (a complete sign flip).
+/// Violations with a point-arithmetic reduction: 1485/6000 at 1e9, 1991/6000 at
+/// 1e12, with a worst miss of 2.0 (a complete sign flip).
 #[test]
 fn trig_contains_at_large_arguments() {
     let mut state = 99u64;

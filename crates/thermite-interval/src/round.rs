@@ -38,7 +38,7 @@ pub(crate) fn two_sum<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
 /// residual is NEVER silently zero (a hand-rolled `mul_adde(b, -p)` would be
 /// exactly that trap on non-FMA backends). The mul tier still gates residual
 /// on `HAS_NATIVE_FMA` as a _performance_ choice (the split form is ~17 ops),
-/// but correctness no longer depends on the gate.
+/// but correctness does not depend on the gate.
 #[inline(always)]
 pub(crate) fn two_prod<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
     thermite_compensated::ScalarValue::two_prod(a, b)
@@ -49,9 +49,10 @@ pub(crate) fn two_prod<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
 /// Used for the quotient. Every widening tier assumes the endpoint is within half an ulp,
 /// and a bare `/` does not guarantee that under `thermite/algebraic-scalar`: `arcp`
 /// rewrites `x / c` for a constant `c` into `x * RN(1/c)`, measured at 1.204 ulp for
-/// `c = 49.0`, and enclosure fails. `two_quot(a, b).0` pins the strict division for free.
+/// `c = 49.0`, and enclosure fails. `two_quot(a, b).0` keeps the division strict at no
+/// extra cost, since the unused remainder is dead code.
 ///
-/// The remainder is available for a residual-widened division; nothing uses it yet.
+/// The remainder is available for a residual-widened division, but nothing uses it yet.
 #[inline(always)]
 pub(crate) fn two_quot<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
     thermite_compensated::ScalarValue::two_quot(a, b)

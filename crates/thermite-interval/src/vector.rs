@@ -31,6 +31,37 @@ use crate::element::IntervalElem;
 use crate::widen::WideningPolicy;
 use crate::{Interval, IntervalFloatVector};
 
+// --- FloatConsts: rigorous enclosures ----------------------------------------
+
+macro_rules! enclosing_consts {
+    ($($name:ident),* $(,)?) => {
+        impl<V: IntervalFloatVector + BoundedFloatConsts<V>, W: WideningPolicy> FloatConsts for Interval<V, W> {
+            // Each is [next_down(fl(c)), next_up(fl(c))]: `fl(c)` is within
+            // half an ulp of the true constant, so the pair encloses it.
+            $(const $name: Self = Interval {
+                lo: <V as BoundedFloatConsts<V>>::$name.0,
+                hi: <V as BoundedFloatConsts<V>>::$name.1,
+                _widen: PhantomData,
+            };)*
+        }
+    };
+}
+
+// --- const splat / new machinery (transliterated from Compensated) ------------
+
+#[doc(hidden)]
+pub struct IntervalNewImpl;
+
+struct IntervalLoConst<C, V, W>(PhantomData<(C, V, W)>);
+struct IntervalHiConst<C, V, W>(PhantomData<(C, V, W)>);
+
+/// Splat-carrier lifting an [`IntervalElem`] `SplatConst` to a full
+/// `Interval` vector constant (the analogue of Compensated's vector-const
+/// carrier, consumed by `const_splat!`-style machinery).
+#[doc(hidden)]
+#[allow(dead_code)]
+pub struct IntervalVectorConst<Inner>(PhantomData<Inner>);
+
 // --- lane movement ------------------------------------------------------------
 
 impl<V: IntervalFloatVector, W: WideningPolicy> Swizzle<V::Lanes> for Interval<V, W> {
@@ -70,6 +101,117 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interleave for Interval<V, W> {
     }
 }
 
+// Block ops move `lo` and `hi` through the same lane movement, so every lane
+// keeps its bounds together and `lo <= hi` survives.
+impl<V, W: WideningPolicy> BlockVector for Interval<V, W>
+where
+    V: IntervalFloatVector + BlockVector<Block: IntervalFloatVector>,
+{
+    type Block = Interval<V::Block, W>;
+    type Blocks = V::Blocks;
+
+    const BLOCKS: usize = V::BLOCKS;
+
+    #[inline(always)]
+    fn extract_block<const K: usize>(self) -> Interval<V::Block, W> {
+        Interval::from_bounds_unchecked(self.lo.extract_block::<K>(), self.hi.extract_block::<K>())
+    }
+
+    #[inline(always)]
+    fn insert_block<const K: usize>(self, block: Interval<V::Block, W>) -> Self {
+        Self::from_bounds_unchecked(self.lo.insert_block::<K>(block.lo), self.hi.insert_block::<K>(block.hi))
+    }
+
+    #[inline(always)]
+    fn broadcast_block(block: Interval<V::Block, W>) -> Self {
+        Self::from_bounds_unchecked(V::broadcast_block(block.lo), V::broadcast_block(block.hi))
+    }
+
+    #[inline(always)]
+    fn to_blocks(self) -> GenericArray<Interval<V::Block, W>, V::Blocks> {
+        let lo = self.lo.to_blocks();
+        let hi = self.hi.to_blocks();
+
+        let mut out = core::mem::MaybeUninit::<GenericArray<Interval<V::Block, W>, V::Blocks>>::uninit();
+        let dst = out.as_mut_ptr().cast::<Interval<V::Block, W>>();
+
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: `out` has `BLOCKS` slots.
+            unsafe { dst.add(i).write(Interval::from_bounds_unchecked(lo[i], hi[i])) };
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe { out.assume_init() }
+    }
+
+    #[inline(always)]
+    fn from_blocks(blocks: GenericArray<Interval<V::Block, W>, V::Blocks>) -> Self {
+        let mut lo = core::mem::MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let mut hi = core::mem::MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let (lo_dst, hi_dst) = (lo.as_mut_ptr().cast::<V::Block>(), hi.as_mut_ptr().cast::<V::Block>());
+
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: both arrays have `BLOCKS` slots.
+            unsafe {
+                lo_dst.add(i).write(blocks[i].lo);
+                hi_dst.add(i).write(blocks[i].hi);
+            }
+        });
+
+        // SAFETY: every slot was written above.
+        unsafe { Self::from_bounds_unchecked(V::from_blocks(lo.assume_init()), V::from_blocks(hi.assume_init())) }
+    }
+
+    #[inline(always)]
+    fn extract_block_mask<const K: usize>(mask: V::Mask) -> <V::Block as GenericVector>::Mask {
+        V::extract_block_mask::<K>(mask)
+    }
+
+    #[inline(always)]
+    fn insert_block_mask<const K: usize>(mask: V::Mask, block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::insert_block_mask::<K>(mask, block)
+    }
+
+    #[inline(always)]
+    fn broadcast_block_mask(block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::broadcast_block_mask(block)
+    }
+
+    #[inline(always)]
+    fn permute_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self) -> Self {
+        Self::from_bounds_unchecked(self.lo.permute_in_blocks_const::<I>(), self.hi.permute_in_blocks_const::<I>())
+    }
+
+    #[inline(always)]
+    fn shuffle_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self, other: Self) -> Self {
+        Self::from_bounds_unchecked(
+            self.lo.shuffle_in_blocks_const::<I>(other.lo),
+            self.hi.shuffle_in_blocks_const::<I>(other.hi),
+        )
+    }
+
+    #[inline(always)]
+    fn interleave_lower_in_blocks(self, other: Self) -> Self {
+        Self::from_bounds_unchecked(
+            self.lo.interleave_lower_in_blocks(other.lo),
+            self.hi.interleave_lower_in_blocks(other.hi),
+        )
+    }
+
+    #[inline(always)]
+    fn interleave_upper_in_blocks(self, other: Self) -> Self {
+        Self::from_bounds_unchecked(
+            self.lo.interleave_upper_in_blocks(other.lo),
+            self.hi.interleave_upper_in_blocks(other.hi),
+        )
+    }
+
+    #[inline(always)]
+    fn select_blocks<const PICK: u32>(self, other: Self) -> Self {
+        Self::from_bounds_unchecked(self.lo.select_blocks::<PICK>(other.lo), self.hi.select_blocks::<PICK>(other.hi))
+    }
+}
+
 impl<V: IntervalFloatVector, W: WideningPolicy> GenericSelectable for Interval<V, W> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -83,19 +225,11 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericSelectable for Interval<V
     }
 }
 
-impl<V: thermite::simd::HasIsa, W: 'static> thermite::simd::HasIsa for Interval<V, W> {
+unsafe impl<V: thermite::simd::HasIsa, W: 'static> thermite::simd::HasIsa for Interval<V, W> {
     type Native = V::Native;
 
     const ISA: thermite::isa::InstructionSet = V::ISA;
 }
-
-// --- const splat / new machinery (transliterated from Compensated) ------------
-
-#[doc(hidden)]
-pub struct IntervalNewImpl;
-
-struct IntervalLoConst<C, V, W>(PhantomData<(C, V, W)>);
-struct IntervalHiConst<C, V, W>(PhantomData<(C, V, W)>);
 
 impl<C, V: IntervalFloatVector, W: WideningPolicy> NewConst<V::Element, V::Lanes> for IntervalLoConst<C, V, W>
 where
@@ -178,13 +312,6 @@ impl<V: IntervalFloatVector, W: WideningPolicy, E: SplatConst<IntervalElem<V::El
     };
 }
 
-/// Splat-carrier lifting an [`IntervalElem`] `SplatConst` to a full
-/// `Interval` vector constant (the analogue of Compensated's vector-const
-/// carrier, consumed by `const_splat!`-style machinery).
-#[doc(hidden)]
-#[allow(dead_code)]
-pub struct IntervalVectorConst<Inner>(PhantomData<Inner>);
-
 impl<V, W, Inner> SplatConst<Interval<V, W>> for IntervalVectorConst<Inner>
 where
     V: IntervalFloatVector,
@@ -192,29 +319,6 @@ where
     Inner: SplatConst<IntervalElem<V::Element>>,
 {
     const VALUE: Interval<V, W> = <Interval<V, W> as VectorValue<Inner, Interval<V, W>>>::VALUE;
-}
-
-impl<V: IntervalFloatVector, W: WideningPolicy> SplatVector<IntervalElem<V::Element>> for Interval<V, W> {
-    type Splat<T: SplatConst<IntervalElem<V::Element>>> = Self;
-}
-
-// --- `_c`/`_m`/`_z` blends for inherent unary/binary ops ----------------------
-
-macro_rules! interval_masked {
-    (unary: $($m:ident),* $(,)?) => { paste::paste! {
-        $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
-        )*
-    }};
-    (binary: $($m:ident),* $(,)?) => { paste::paste! {
-        $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
-        )*
-    }};
 }
 
 // --- masked op-trait families -------------------------------------------------
@@ -309,6 +413,10 @@ macro_rules! impl_masked {
     }};
 }
 
+impl<V: IntervalFloatVector, W: WideningPolicy> SplatVector<IntervalElem<V::Element>> for Interval<V, W> {
+    type Splat<T: SplatConst<IntervalElem<V::Element>>> = Self;
+}
+
 impl_masked!(MUL_ADD: mul_add, mul_sub, nmul_add, nmul_sub, mul_adde, mul_sube, nmul_adde, nmul_sube);
 impl_masked!(Add::add);
 impl_masked!(Sub::sub);
@@ -401,6 +509,24 @@ impl<V: IntervalFloatVector, W: WideningPolicy> core::iter::Product for Interval
 
 // --- GenericVector ------------------------------------------------------------
 
+/// Component-wise: both ends lift alike, so `Interval<f64, W>` broadcasts into
+/// `Interval<f64x4, W>` and an `Interval<V, W>` passes through. The widening policy is kept.
+impl<V, U, W> IntoVector<Interval<U, W>> for Interval<V, W>
+where
+    V: IntoVector<U>,
+{
+    const IS_VECTOR: bool = V::IS_VECTOR;
+
+    #[inline(always)]
+    fn into_vector(self) -> Interval<U, W> {
+        Interval {
+            lo: self.lo.into_vector(),
+            hi: self.hi.into_vector(),
+            _widen: core::marker::PhantomData,
+        }
+    }
+}
+
 #[rustfmt::skip]
 impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
@@ -455,6 +581,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
 
     const EMPTY: Self = Interval { lo: V::ZERO, hi: V::ZERO, _widen: PhantomData };
     const LANES: usize = V::LANES;
+    const IS_COMPOSITE: bool = true;
 
     type Lanes = V::Lanes;
 
@@ -790,6 +917,25 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     }
 }
 
+// --- `_c`/`_m`/`_z` blends for inherent unary/binary ops ----------------------
+
+macro_rules! interval_masked {
+    (unary: $($m:ident),* $(,)?) => { paste::paste! {
+        $(
+            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
+        )*
+    }};
+    (binary: $($m:ident),* $(,)?) => { paste::paste! {
+        $(
+            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
+        )*
+    }};
+}
+
 // --- numeric tower ------------------------------------------------------------
 
 #[rustfmt::skip]
@@ -993,10 +1139,10 @@ impl<V: IntervalFloatVector, W: WideningPolicy> NumericVector for Interval<V, W>
         (self.min_element(), self.max_element())
     }
 
+    // Matches `cmp_eq`: the lane is certainly equal to `x`.
     #[inline(always)]
-    fn arg_minmax(self) -> (usize, usize) {
-        // Heuristic ordering by midpoint, consistent enough for pivots.
-        self.midpoint().arg_minmax()
+    fn index_of(self, x: Self::Element) -> Option<usize> {
+        self.cmp_eq(Self::splat(x)).first_set()
     }
 }
 
@@ -1043,17 +1189,20 @@ impl<V: IntervalFloatVector, W: WideningPolicy> SignedVector for Interval<V, W> 
         Self::from_bounds_unchecked(self.lo.signum(), self.hi.signum())
     }
 
-    /// Certainly positive (every point > 0... spelled >= +0 to match the
-    /// sign-bit convention of the inner form as closely as an interval can).
+    /// Certainly non-negative: every point is `>= 0`. Bounds are reals, so the
+    /// sign of a zero bound is an artifact of how it was computed (`[0,3]*[-2,-1]`
+    /// has `hi = -0`) and is ignored: zero counts as positive, as in
+    /// `copysign(x, +0)`. An empty (NaN) interval is neither.
     #[inline(always)]
     fn is_positive(self) -> Self::Mask {
-        self.lo.is_positive()
+        self.lo.cmp_ge(V::ZERO)
     }
 
-    /// Certainly negative.
+    /// Certainly negative: every point is `< 0` (zero bounds ignore their sign,
+    /// see [`is_positive`](Self::is_positive)).
     #[inline(always)]
     fn is_negative(self) -> Self::Mask {
-        self.hi.is_negative()
+        self.hi.cmp_lt(V::ZERO)
     }
 
     #[inline(always)]
@@ -1206,22 +1355,6 @@ impl<V: IntervalFloatVector + BoundedFloatConsts<V>, W: WideningPolicy> FloatVec
         // No bit-level view of an interval exists, so kernels must handle None.
         None
     }
-}
-
-// --- FloatConsts: rigorous enclosures ----------------------------------------
-
-macro_rules! enclosing_consts {
-    ($($name:ident),* $(,)?) => {
-        impl<V: IntervalFloatVector + BoundedFloatConsts<V>, W: WideningPolicy> FloatConsts for Interval<V, W> {
-            // Each is [next_down(fl(c)), next_up(fl(c))]: `fl(c)` is within
-            // half an ulp of the true constant, so the pair encloses it.
-            $(const $name: Self = Interval {
-                lo: <V as BoundedFloatConsts<V>>::$name.0,
-                hi: <V as BoundedFloatConsts<V>>::$name.1,
-                _widen: PhantomData,
-            };)*
-        }
-    };
 }
 
 thermite::for_each_float_const!(enclosing_consts);

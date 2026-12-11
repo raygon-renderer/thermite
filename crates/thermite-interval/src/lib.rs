@@ -13,10 +13,10 @@
 //!   outward rounding is performed on every operation, including the
 //!   policy-less surfaces (`+`, `sqrt`, `mul_adde`). Mixing tiers is a type
 //!   error, so convert explicitly with [`with_widening`](Interval::with_widening).
-//! - Thermite's **math policy `P`** keeps its usual role on the (future)
+//! - Thermite's **math policy `P`** keeps its usual role on the
 //!   math-library methods: it tunes the _approximation algorithms_. A loose
 //!   `sin_p::<Performance>` over `Tightest` intervals is a cheap value that is
-//!   still honestly enclosed. The enclosure absorbs the algorithm's documented
+//!   still validly enclosed. The enclosure absorbs the algorithm's documented
 //!   error bound while the endpoint arithmetic stays tight.
 //!
 //! Containment is never negotiable: neither policy may produce an interval
@@ -57,6 +57,7 @@
 //!   bit-level view of an interval) or the sort traits.
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(feature = "dual")]
 extern crate alloc;
@@ -105,9 +106,9 @@ impl<V> IntervalFloatVector for V where
 
 /// A closed interval `[lo, hi]` per lane, widened per the policy `W`.
 ///
-/// Invariant: `lo <= hi` in every lane, or the lane is _empty_, encoded as
-/// `[+inf, -inf]` so that `hull`/`intersect` fall out of `min`/`max` with no
-/// branches. Interval operations never produce NaN endpoints. Invalid inputs
+/// Invariant: `lo <= hi` in every lane, or the lane is _empty_ (any `lo > hi`,
+/// canonically `[+inf, -inf]`), so that `hull`/`intersect` are plain
+/// `min`/`max` with no branches. Interval operations never produce NaN endpoints. Invalid inputs
 /// yield empty lanes instead.
 ///
 /// Fields are private so that arithmetic cannot break the invariant
@@ -115,10 +116,70 @@ impl<V> IntervalFloatVector for V where
 /// [`bounds`](Self::bounds), or [`from_midrad`](Self::from_midrad), and read
 /// with [`lo`](Self::lo)/[`hi`](Self::hi).
 #[repr(C)]
+#[derive(thermite::ComponentVector)]
 pub struct Interval<V, W = Balanced> {
     pub(crate) lo: V,
     pub(crate) hi: V,
     pub(crate) _widen: PhantomData<W>,
+}
+
+/// `max(|lo|, |hi|)`, NaN from a NaN end.
+#[inline(always)]
+fn error_mag<V: FloatVector>(lo: V, hi: V) -> V {
+    let m = lo.abs().max(hi.abs());
+    (lo.is_nan() | hi.is_nan()).select(V::NAN, m)
+}
+
+// The error of an interval is one number, the magnitude of the error enclosure: the
+// largest error it admits. Not its width: the width of a difference of two enclosures
+// is at least the sum of their widths, so it never shrinks and a convergence test on it
+// would never pass. The scale is measured the same way.
+impl<V, W> thermite::math::ErrorNorm for Interval<V, W>
+where
+    V: FloatVector + thermite::vector::ComponentVector<Component = V>,
+{
+    const ERROR_TERMS: usize = 1;
+
+    #[inline(always)]
+    fn error_abs(self) -> Self {
+        let m = error_mag(self.lo, self.hi);
+        Interval {
+            lo: m,
+            hi: m,
+            _widen: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn within(self, scale: Self, tol: V) -> V::Mask {
+        error_mag(self.lo, self.hi).cmp_le(tol * error_mag(scale.lo, scale.hi))
+    }
+
+    #[inline(always)]
+    fn exceeds(self, scale: Self, tol: V) -> V::Mask {
+        error_mag(self.lo, self.hi).cmp_gt(tol * error_mag(scale.lo, scale.hi))
+    }
+
+    #[inline(always)]
+    fn error_ratio(self, scale: Self) -> V {
+        error_mag(self.lo, self.hi) / error_mag(scale.lo, scale.hi)
+    }
+
+    #[inline(always)]
+    fn error_rms(self, scale: Self) -> V {
+        self.error_ratio(scale)
+    }
+
+    #[inline(always)]
+    fn error_ratio_into(self, scale: Self, acc: V) -> V {
+        acc.max(self.error_ratio(scale))
+    }
+
+    #[inline(always)]
+    fn error_sq_into(self, scale: Self, acc: V) -> V {
+        let r = self.error_ratio(scale);
+        acc + r * r
+    }
 }
 
 // Manual impls: derives would demand the bounds on `W` through PhantomData in
@@ -299,15 +360,16 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         (other.lo.cmp_le(self.lo) & self.hi.cmp_le(other.hi)) | self.is_empty()
     }
 
-    /// Set intersection. Lanes with no overlap come out empty (the `[+inf,
-    /// -inf]` encoding is exactly what max/min produce there).
+    /// Set intersection. Lanes with no overlap come out empty as some `lo > hi`
+    /// (not necessarily the canonical `[+inf, -inf]`), which
+    /// [`is_empty`](Self::is_empty) recognizes.
     #[inline(always)]
     pub fn intersect(self, other: Self) -> Self {
         Self::from_bounds_unchecked(self.lo.max(other.lo), self.hi.min(other.hi))
     }
 
     /// Interval hull (smallest interval containing both). Empty lanes are
-    /// identity elements, again for free from min/max.
+    /// identity elements, again as a direct result of min/max.
     #[inline(always)]
     pub fn hull(self, other: Self) -> Self {
         Self::from_bounds_unchecked(self.lo.min(other.lo), self.hi.max(other.hi))

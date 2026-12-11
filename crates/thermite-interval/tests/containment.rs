@@ -505,3 +505,223 @@ fn products_enclose_and_ignore_precision_policy() {
         }
     }
 }
+
+/// `copysign` / `mul_sign` by a sign interval with zero bounds. Bounds are reals: a
+/// zero bound's sign is an artifact (`[0,3] * [-2,-1]` has `hi = -0`) and must not
+/// decide the sign set. Real `copysign(x, 0) = |x|`, so a sign interval touching zero
+/// from below keeps `+|x|` in the result, and one starting at zero is non-negative.
+#[test]
+fn sign_ops_ignore_the_sign_of_zero_bounds() {
+    type W = Balanced;
+    let x = iv::<W>(2.0, 3.0);
+
+    // hi = -0: the set contains 0, so both signs must be enclosed.
+    for sign in [iv::<W>(-5.0, -0.0), iv::<W>(-5.0, 0.0)] {
+        for (name, got) in [("copysign", x.copysign(sign)), ("mul_sign", x.mul_sign(sign))] {
+            assert!(contains_exact(got, 2.5, 0.0), "{name} by {:?} lost +x: {:?}", bounds(sign), bounds(got));
+            assert!(contains_exact(got, -2.5, 0.0), "{name} by {:?} lost -x: {:?}", bounds(sign), bounds(got));
+        }
+        assert!(!sign.is_negative().any(), "{:?} is not certainly negative", bounds(sign));
+    }
+
+    // lo = +-0: every point is >= 0, so the result is exactly +x.
+    for sign in [iv::<W>(-0.0, 5.0), iv::<W>(0.0, 5.0)] {
+        assert!(sign.is_positive().all(), "{:?} is certainly non-negative", bounds(sign));
+        assert_eq!(bounds(x.copysign(sign)), (2.0, 3.0), "copysign by {:?}", bounds(sign));
+        assert_eq!(bounds(x.mul_sign(sign)), (2.0, 3.0), "mul_sign by {:?}", bounds(sign));
+    }
+
+    // Strictly negative and strictly positive sign sets.
+    assert_eq!(bounds(x.copysign(iv::<W>(-5.0, -1.0))), (-3.0, -2.0));
+    assert_eq!(bounds(x.copysign(iv::<W>(1.0, 5.0))), (2.0, 3.0));
+
+    // A product whose upper bound is -0 still contains 0.
+    let p = iv::<W>(0.0, 3.0) * iv::<W>(-2.0, -1.0);
+    assert!(!p.is_negative().any() && !p.is_positive().any(), "{:?} straddles 0", bounds(p));
+}
+
+/// `BlockVector` on `Interval<V, W>`: every op checked lane by lane against
+/// slices of the bound inputs.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod blocks {
+    use thermite::prelude::*;
+    use thermite::swizzle_in_blocks;
+    use thermite_interval::{Interval, IntervalFloatVector, WideningPolicy};
+
+    /// Component split and rebuild, so one checker serves every composite.
+    trait Parts<V>: Sized {
+        fn parts(self) -> Vec<V>;
+        fn build(p: &[V]) -> Self;
+    }
+
+    impl<V: IntervalFloatVector, W: WideningPolicy> Parts<V> for Interval<V, W> {
+        fn parts(self) -> Vec<V> {
+            vec![self.lo(), self.hi()]
+        }
+
+        fn build(p: &[V]) -> Self {
+            Interval::from_bounds_unchecked(p[0], p[1])
+        }
+    }
+
+    fn lanes<V: GenericVector>(v: V) -> Vec<V::Element> {
+        (0..V::LANES).map(|i| v.extractv(i)).collect()
+    }
+
+    fn float_block<T: FloatBlockVector>() {}
+
+    macro_rules! block_suite {
+        ($name:ident, $V:ty, $E:ty, $T:ty, perm: $perm:tt, shuf: $shuf:tt) => {
+            #[test]
+            fn $name() {
+                type V = $V;
+                type T = $T;
+                type B = <T as BlockVector>::Block;
+                type VB = <V as BlockVector>::Block;
+
+                float_block::<T>();
+
+                let n = V::LANES;
+                let bl = V::BLOCK_LANES;
+                let nb = V::BLOCKS;
+                assert_eq!((T::BLOCKS, T::BLOCK_LANES), (nb, bl));
+
+                let ramp = |off: $E, step: $E, len: usize| -> Vec<$E> { (0..len).map(|i| off + step * i as $E).collect() };
+                let np = <T as Parts<V>>::parts(T::EMPTY).len();
+
+                // Distinct lanes in every component of z, w and the block b, each
+                // component lane-wise above the previous one (valid intervals).
+                let zin: Vec<Vec<$E>> = (0..np).map(|c| ramp(1.0 + 64.0 * c as $E, 1.0, n)).collect();
+                let win: Vec<Vec<$E>> = (0..np).map(|c| ramp(-500.0 + 64.0 * c as $E, -1.0, n)).collect();
+                let bin: Vec<Vec<$E>> = (0..np).map(|c| ramp(1000.0 + 64.0 * c as $E, 0.5, bl)).collect();
+
+                let z = T::build(&zin.iter().map(|l| V::from_slice(l)).collect::<Vec<_>>());
+                let w = T::build(&win.iter().map(|l| V::from_slice(l)).collect::<Vec<_>>());
+                let b = B::build(&bin.iter().map(|l| VB::from_slice(l)).collect::<Vec<_>>());
+
+                let check = |what: &str, got: T, want: &dyn Fn(usize, usize) -> $E| {
+                    for (c, p) in got.parts().into_iter().enumerate() {
+                        let want: Vec<$E> = (0..n).map(|i| want(c, i)).collect();
+                        assert_eq!(lanes(p), want, "{} component {c}", what);
+                    }
+                };
+
+                // Mask oracle: lane i set iff `bits[i]`.
+                fn mask_of(bits: &[bool]) -> <V as GenericVector>::Mask {
+                    let ones: Vec<$E> = bits.iter().map(|&s| if s { 1.0 } else { 0.0 }).collect();
+                    V::from_slice(&ones).cmp_eq(V::splat(1.0))
+                }
+
+                // Mask threshold for z's first component and b's first component.
+                const ZT: $E = 4.5;
+                const BT: $E = 1001.25;
+
+                fn at_k<const K: usize>(z: T, b: B, zin: &[Vec<$E>], bin: &[Vec<$E>]) {
+                    if K >= <T as BlockVector>::BLOCKS {
+                        return;
+                    }
+
+                    let (n, bl) = (V::LANES, V::BLOCK_LANES);
+                    let window = K * bl..(K + 1) * bl;
+
+                    let got = z.extract_block::<K>().parts();
+                    for (c, p) in got.into_iter().enumerate() {
+                        assert_eq!(lanes(p), &zin[c][window.clone()], "extract_block::<{K}> component {c}");
+                    }
+
+                    let got = z.insert_block::<K>(b).parts();
+                    for (c, p) in got.into_iter().enumerate() {
+                        let mut want = zin[c].clone();
+                        want[window.clone()].copy_from_slice(&bin[c]);
+                        assert_eq!(lanes(p), want, "insert_block::<{K}> component {c}");
+                    }
+
+                    let m = mask_of(&zin[0].iter().map(|&x| x > ZT).collect::<Vec<_>>());
+                    let got = T::extract_block_mask::<K>(m);
+                    let want = VB::from_slice(&zin[0][window.clone()]).cmp_gt(VB::splat(ZT));
+                    assert!((got ^ want).none(), "extract_block_mask::<{K}>");
+
+                    let bm = VB::from_slice(&bin[0]).cmp_lt(VB::splat(BT));
+                    let got = T::insert_block_mask::<K>(m, bm);
+                    let mut want: Vec<bool> = zin[0].iter().map(|&x| x > ZT).collect();
+                    for (j, &x) in bin[0].iter().enumerate() {
+                        want[K * bl + j] = x < BT;
+                    }
+                    assert!((got ^ mask_of(&want)).none(), "insert_block_mask::<{K}>");
+                    assert_eq!(want.len(), n);
+                }
+
+                at_k::<0>(z, b, &zin, &bin);
+                at_k::<1>(z, b, &zin, &bin);
+                at_k::<2>(z, b, &zin, &bin);
+                at_k::<3>(z, b, &zin, &bin);
+                at_k::<4>(z, b, &zin, &bin);
+                at_k::<5>(z, b, &zin, &bin);
+                at_k::<6>(z, b, &zin, &bin);
+                at_k::<7>(z, b, &zin, &bin);
+
+                let bm = VB::from_slice(&bin[0]).cmp_lt(VB::splat(BT));
+                let want: Vec<bool> = (0..n).map(|i| bin[0][i % bl] < BT).collect();
+                assert!((T::broadcast_block_mask(bm) ^ mask_of(&want)).none(), "broadcast_block_mask");
+
+                check("broadcast_block", T::broadcast_block(b), &|c, i| bin[c][i % bl]);
+
+                let split = z.to_blocks();
+                assert_eq!(split.len(), nb);
+                for k in 0..nb {
+                    for (c, p) in split[k].parts().into_iter().enumerate() {
+                        assert_eq!(lanes(p), &zin[c][k * bl..(k + 1) * bl], "to_blocks[{k}] component {c}");
+                    }
+                }
+                check("from_blocks", T::from_blocks(split), &|c, i| zin[c][i]);
+
+                let perm: Vec<usize> = $perm.to_vec();
+                check("permute_in_blocks", swizzle_in_blocks!(z, $perm), &|c, i| {
+                    zin[c][i - i % bl + perm[i % bl]]
+                });
+
+                let shuf: Vec<usize> = $shuf.to_vec();
+                check("shuffle_in_blocks", swizzle_in_blocks!(z, w, $shuf), &|c, i| {
+                    let (base, j) = (i - i % bl, shuf[i % bl]);
+                    if j < bl { zin[c][base + j] } else { win[c][base + j - bl] }
+                });
+
+                check("interleave_lower_in_blocks", z.interleave_lower_in_blocks(w), &|c, i| {
+                    let (base, j) = (i - i % bl, i % bl);
+                    if j % 2 == 0 { zin[c][base + j / 2] } else { win[c][base + j / 2] }
+                });
+
+                check("interleave_upper_in_blocks", z.interleave_upper_in_blocks(w), &|c, i| {
+                    let (base, j) = (i - i % bl, i % bl);
+                    if j % 2 == 0 { zin[c][base + bl / 2 + j / 2] } else { win[c][base + bl / 2 + j / 2] }
+                });
+
+                check("select_blocks", z.select_blocks::<0b0101>(w), &|c, i| {
+                    if (0b0101 >> (i / bl)) & 1 != 0 { win[c][i] } else { zin[c][i] }
+                });
+            }
+        };
+    }
+
+    block_suite!(f32x16_v2, thermite::backend::x86_v2::f32x16, f32, Interval<V>, perm: [3, 0, 2, 1], shuf: [0, 5, 7, 2]);
+    block_suite!(f64x4_v2, thermite::backend::x86_v2::f64x4, f64, Interval<V, thermite_interval::Tightest>, perm: [1, 0], shuf: [3, 0]);
+    block_suite!(f32x8_v1, thermite::backend::x86_v1::f32x8, f32, Interval<V, thermite_interval::Fastest>, perm: [2, 2, 0, 1], shuf: [4, 1, 6, 3]);
+}
+
+/// The error of an interval is the magnitude of the error enclosure, not its width.
+#[test]
+fn error_norm_is_the_magnitude() {
+    use thermite::math::ErrorNorm;
+    type I = thermite_interval::Interval<Vector<f64>>;
+    let iv = |lo: f64, hi: f64| I::bounds(Vector::splat(lo), Vector::splat(hi));
+
+    assert_eq!(<I as ErrorNorm>::ERROR_TERMS, 1);
+    // A difference of two enclosures of the same value: wide, but centred on zero.
+    let err = iv(-2e-9, 3e-9);
+    let scale = iv(0.5, 1.0);
+    assert_eq!(err.error_ratio(scale).extract::<0>(), 3e-9);
+    assert!(err.within(scale, Vector::splat(1e-8)).all());
+    assert!(err.exceeds(scale, Vector::splat(1e-9)).all());
+    // An empty error enclosure has infinite magnitude: never within.
+    assert!(!I::empty().within(scale, Vector::splat(1.0)).any());
+}

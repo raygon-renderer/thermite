@@ -17,14 +17,13 @@ use thermite::LargeInt;
 use thermite::element::{Element, FloatElement, SignedElement};
 use thermite::tribool::{self, Tribool};
 
-/// Bound shorthand for the scalar element form.
-pub trait ScalarFloat:
-    FloatElement + SignedElement + PartialOrd + num_traits::NumOps + Neg<Output = Self> + Copy
-{
-}
-impl<E> ScalarFloat for E where
-    E: FloatElement + SignedElement + PartialOrd + num_traits::NumOps + Neg<Output = Self> + Copy
-{
+// CAVEAT: degenerate point constants, NOT enclosures (crate-docs limitation).
+macro_rules! elem_degenerate_consts {
+    ($($name:ident),* $(,)?) => {
+        impl<E: ScalarFloat> thermite::math::FloatConsts for IntervalElem<E> {
+            $(const $name: Self = Self { lo: <E as thermite::math::FloatConsts>::$name, hi: <E as thermite::math::FloatConsts>::$name };)*
+        }
+    };
 }
 
 /// A closed scalar interval `[lo, hi]`: the [`Element`] of an
@@ -40,6 +39,21 @@ pub struct IntervalElem<E> {
     pub hi: E,
 }
 
+/// Splat-carrier lifting an element constant to a degenerate interval-element
+/// constant. See the `ConstRatio` caveat above.
+#[doc(hidden)]
+pub struct IntervalElemConst<Inner>(core::marker::PhantomData<Inner>);
+
+/// Bound shorthand for the scalar element form.
+pub trait ScalarFloat:
+    FloatElement + SignedElement + PartialOrd + num_traits::NumOps + Neg<Output = Self> + Copy
+{
+}
+impl<E> ScalarFloat for E where
+    E: FloatElement + SignedElement + PartialOrd + num_traits::NumOps + Neg<Output = Self> + Copy
+{
+}
+
 impl<E> IntervalElem<E> {
     /// The degenerate scalar interval `[v, v]`.
     #[inline(always)]
@@ -49,22 +63,6 @@ impl<E> IntervalElem<E> {
     {
         Self { lo: v, hi: v }
     }
-}
-
-#[inline(always)]
-fn smin<E: PartialOrd>(a: E, b: E) -> E {
-    if b < a { b } else { a }
-}
-
-#[inline(always)]
-fn smax<E: PartialOrd>(a: E, b: E) -> E {
-    if b > a { b } else { a }
-}
-
-/// NaN artifacts from `0 * inf` endpoint combinations: set limit is 0.
-#[inline(always)]
-fn unpoison_s<E: ScalarFloat>(p: E) -> E {
-    if p.partial_cmp(&p).is_none() { E::ZERO } else { p }
 }
 
 impl<E: ScalarFloat> Neg for IntervalElem<E> {
@@ -136,6 +134,17 @@ impl<E: ScalarFloat> Div for IntervalElem<E> {
     }
 }
 
+macro_rules! elem_assign {
+    ($($trait:ident::$method:ident, $op:tt;)*) => {$(
+        impl<E: ScalarFloat> $trait for IntervalElem<E> {
+            #[inline(always)]
+            fn $method(&mut self, rhs: Self) {
+                *self = *self $op rhs;
+            }
+        }
+    )*};
+}
+
 impl<E: ScalarFloat> Rem for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -147,17 +156,6 @@ impl<E: ScalarFloat> Rem for IntervalElem<E> {
         };
         self - qt * rhs
     }
-}
-
-macro_rules! elem_assign {
-    ($($trait:ident::$method:ident, $op:tt;)*) => {$(
-        impl<E: ScalarFloat> $trait for IntervalElem<E> {
-            #[inline(always)]
-            fn $method(&mut self, rhs: Self) {
-                *self = *self $op rhs;
-            }
-        }
-    )*};
 }
 
 elem_assign! {
@@ -264,11 +262,6 @@ impl<E: ScalarFloat> FloatElement for IntervalElem<E> {
     type ConstRatio<const N: LargeInt, const D: LargeInt> = IntervalElemConst<E::ConstRatio<N, D>>;
 }
 
-/// Splat-carrier lifting an element constant to a degenerate interval-element
-/// constant. See the `ConstRatio` caveat above.
-#[doc(hidden)]
-pub struct IntervalElemConst<Inner>(core::marker::PhantomData<Inner>);
-
 impl<E, Inner> thermite::vector::SplatConst<IntervalElem<E>> for IntervalElemConst<Inner>
 where
     E: ScalarFloat,
@@ -296,13 +289,19 @@ impl<E: ScalarFloat> thermite::vector::ops::MulAddExt<Self, Self> for IntervalEl
     #[inline(always)] fn nmul_sube(self, m: Self, a: Self) -> Self { -(self * m + a) }
 }
 
-// CAVEAT: degenerate point constants, NOT enclosures (crate-docs limitation).
-macro_rules! elem_degenerate_consts {
-    ($($name:ident),* $(,)?) => {
-        impl<E: ScalarFloat> thermite::math::FloatConsts for IntervalElem<E> {
-            $(const $name: Self = Self { lo: <E as thermite::math::FloatConsts>::$name, hi: <E as thermite::math::FloatConsts>::$name };)*
-        }
-    };
+thermite::for_each_float_const!(elem_degenerate_consts);
+#[inline(always)]
+fn smin<E: PartialOrd>(a: E, b: E) -> E {
+    if b < a { b } else { a }
 }
 
-thermite::for_each_float_const!(elem_degenerate_consts);
+#[inline(always)]
+fn smax<E: PartialOrd>(a: E, b: E) -> E {
+    if b > a { b } else { a }
+}
+
+/// NaN artifacts from `0 * inf` endpoint combinations: set limit is 0.
+#[inline(always)]
+fn unpoison_s<E: ScalarFloat>(p: E) -> E {
+    if p.partial_cmp(&p).is_none() { E::ZERO } else { p }
+}

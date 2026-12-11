@@ -31,6 +31,41 @@ use crate::math::IntervalMathVector;
 use crate::widen::WideningPolicy;
 use crate::{Interval, IntervalFloatVector};
 
+/// The value-and-derivative type the Krawczyk step evaluates `f` on.
+pub type DualInterval<V, W> = Dual<Interval<V, W>, 1>;
+
+/// Per-lane verdicts of one Krawczyk step.
+#[derive(Clone, Copy, Debug)]
+pub struct Existence<M> {
+    /// `K(X)` lies strictly inside `X`: exactly one root in `X`, proven.
+    pub unique: M,
+    /// `K(X)` does not meet `X`: no root in `X`, proven.
+    pub excluded: M,
+}
+
+/// A certified root enclosure produced by [`certify_roots`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CertifiedRoot<E> {
+    /// The box. Exactly one root of `f` lies inside (proof by Krawczyk).
+    pub lo: E,
+    pub hi: E,
+}
+
+/// Outcome of a subdivision run over `[a, b]`.
+#[derive(Clone, Debug, Default)]
+pub struct Certification<E> {
+    /// Boxes proven to contain exactly one root each.
+    pub roots: alloc::vec::Vec<CertifiedRoot<E>>,
+    /// Boxes below the width tolerance that could be neither certified nor
+    /// excluded (multiple/tangent roots, or a root exactly on a subdivision
+    /// boundary). Not proofs of anything, but reported so nothing is lost.
+    pub unresolved: alloc::vec::Vec<CertifiedRoot<E>>,
+    /// Krawczyk steps executed (each over one full lane-vector of boxes).
+    pub steps: usize,
+    /// Boxes examined in total.
+    pub boxes: usize,
+}
+
 impl<V: IntervalFloatVector + BoundedFloatConsts<V>, W: WideningPolicy> DualValue for Interval<V, W> {
     const VAL_ZERO: Self = <Self as NumericVector>::ZERO;
     const VAL_ONE: Self = <Self as NumericVector>::ONE;
@@ -50,18 +85,6 @@ impl<E: ScalarFloat> DualValue for IntervalElem<E> {
         thermite::element::FloatElement::trunc(self)
     }
 }
-
-/// Per-lane verdicts of one Krawczyk step.
-#[derive(Clone, Copy, Debug)]
-pub struct Existence<M> {
-    /// `K(X)` lies strictly inside `X`: exactly one root in `X`, proven.
-    pub unique: M,
-    /// `K(X)` does not meet `X`: no root in `X`, proven.
-    pub excluded: M,
-}
-
-/// The value-and-derivative type the Krawczyk step evaluates `f` on.
-pub type DualInterval<V, W> = Dual<Interval<V, W>, 1>;
 
 /// One Krawczyk step over a lane-vector of boxes.
 ///
@@ -115,29 +138,6 @@ where
     (r, Existence { unique, excluded })
 }
 
-/// A certified root enclosure produced by [`certify_roots`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CertifiedRoot<E> {
-    /// The box. Exactly one root of `f` lies inside (proof by Krawczyk).
-    pub lo: E,
-    pub hi: E,
-}
-
-/// Outcome of a subdivision run over `[a, b]`.
-#[derive(Clone, Debug, Default)]
-pub struct Certification<E> {
-    /// Boxes proven to contain exactly one root each.
-    pub roots: alloc::vec::Vec<CertifiedRoot<E>>,
-    /// Boxes below the width tolerance that could be neither certified nor
-    /// excluded (multiple/tangent roots, or a root exactly on a subdivision
-    /// boundary). Not proofs of anything, but reported so nothing is lost.
-    pub unresolved: alloc::vec::Vec<CertifiedRoot<E>>,
-    /// Krawczyk steps executed (each over one full lane-vector of boxes).
-    pub steps: usize,
-    /// Boxes examined in total.
-    pub boxes: usize,
-}
-
 /// Certifies every root of `f` on `[a, b]` by subdivision, `V::LANES` boxes per
 /// Krawczyk step, then refines each certified box to width `tol` by iterating
 /// the operator (which contracts quadratically and preserves the proof).
@@ -150,9 +150,9 @@ pub struct Certification<E> {
 /// Bisection splits at ratio 33/64 rather than 1/2 (still an exact binary
 /// fraction, so no rounding), because a root sitting exactly on a cut can
 /// never be strictly interior to either child and would drop to `unresolved`.
-/// Round-number roots on round-number search intervals hit the midpoint
-/// constantly. Multiple (tangent) roots still land in `unresolved`: Krawczyk
-/// cannot certify uniqueness at a tangency, which is the honest answer.
+/// Round-number roots on round-number search intervals often land on the
+/// midpoint. Multiple (tangent) roots still land in `unresolved`, because
+/// Krawczyk cannot certify uniqueness at a tangency.
 pub fn certify_roots<V, W, F>(
     f: F,
     a: V::Element,

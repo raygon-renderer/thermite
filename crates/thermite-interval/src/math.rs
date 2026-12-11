@@ -16,9 +16,9 @@
 //!   (`algo_widen`), then by `W`'s rounding strategy.
 //!
 //! So `sin_p::<Performance>` on a `Tightest` interval is a cheap value with
-//! an honest (if algorithm-error-dominated) enclosure, while `Precision` on
+//! a valid (if algorithm-error-dominated) enclosure, while `Precision` on
 //! the same type gives the tight one. Containment holds for every
-//! combination. That is ground rule 1.
+//! combination, and no policy is allowed to break it.
 //!
 //! # The algorithm-error bound is MEASURED, not proven
 //!
@@ -43,8 +43,8 @@
 //! for speed in ways that abandon _relative_ error bounds entirely: at
 //! `Medium`, `ln1m_expnx(40)` returns exactly `0.0` where the true value is
 //! `-4.2e-18`. No relative margin can cover that, so no enclosure built on
-//! those kernels is sound. This was measured, and it did violate containment
-//! before this floor existed.
+//! those kernels is sound, and measured enclosures on them do violate
+//! containment.
 //!
 //! [`KernelPolicy`] therefore raises the _inner kernel's_ precision to at
 //! least `Average` whatever the caller passes. The caller's speed knob is `W`
@@ -66,7 +66,7 @@ use thermite::math::policy::{Policy, PrecisionPolicy};
 use thermite::math::specialized::{
     SpecializedCoreMath, SpecializedRealMath, SpecializedSpatialMath, SpecializedTranscendentalMath,
 };
-use thermite::math::{PrimalProjection, RealMathWithPolicy};
+use thermite::math::{PolyCoeffs, PrimalProjection, RealMathWithPolicy};
 use thermite::prelude::*;
 
 use crate::consts::BoundedFloatConsts;
@@ -75,9 +75,27 @@ use crate::round::{bump_down, bump_up};
 use crate::widen::WideningPolicy;
 use crate::{Interval, IntervalFloatVector};
 
-/// Inner-vector requirements for the interval math library.
-pub trait IntervalMathVector: IntervalFloatVector + BoundedFloatConsts<Self> + RealMathWithPolicy {}
-impl<V> IntervalMathVector for V where V: IntervalFloatVector + BoundedFloatConsts<V> + RealMathWithPolicy {}
+/// Default algorithm-error margin, in ulps of the computed bound.
+///
+/// The `bin/ulp_sweep` run measured every kernel below against
+/// a double-double reference across its domain. All but the three overridden
+/// below came in at or under 4 ulp at every tier from `Average` up. 4x safety.
+pub const ULP_DEFAULT: u32 = 16;
+
+/// `powf`: measured 355 ulp at extreme base/exponent combinations
+/// (`6.5e18 ^ -9.15`). This is the known-weak kernel.
+pub const ULP_POWF: u32 = 2048;
+
+/// `compound`: measured 35.7 ulp, and 247 at `n = 1e4`, beyond this sweep's
+/// range, hence the wide margin.
+pub const ULP_COMPOUND: u32 = 1024;
+
+/// `powf_m1`: measured 9.1 ulp.
+pub const ULP_POWF_M1: u32 = 64;
+
+/// `compound_m1`: shares `compound`'s `ln_1p * n` exponent, so it inherits the
+/// same wide margin rather than `powf_m1`'s narrow one.
+pub const ULP_COMPOUND_M1: u32 = 1024;
 
 /// Raises a caller's math policy to the minimum precision at which thermite's
 /// kernels still have a usable relative error bound (`Average`). See the
@@ -87,6 +105,10 @@ impl<V> IntervalMathVector for V where V: IntervalFloatVector + BoundedFloatCons
 /// Everything except the precision tier is passed through untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KernelPolicy<P: Policy>(core::marker::PhantomData<P>);
+
+/// Inner-vector requirements for the interval math library.
+pub trait IntervalMathVector: IntervalFloatVector + BoundedFloatConsts<Self> + RealMathWithPolicy {}
+impl<V> IntervalMathVector for V where V: IntervalFloatVector + BoundedFloatConsts<V> + RealMathWithPolicy {}
 
 impl<P: Policy> Policy for KernelPolicy<P> {
     const POLICY: thermite::math::policy::PolicyParameters = {
@@ -103,86 +125,9 @@ impl<P: Policy> Policy for KernelPolicy<P> {
             max_iterations: p.max_iterations,
             use_compensation: p.use_compensation,
             denormal_behavior: p.denormal_behavior,
+            use_native: p.use_native,
         }
     };
-}
-
-/// Default algorithm-error margin, in ulps of the computed bound.
-///
-/// The `bin/ulp_sweep` run measured every kernel below against
-/// a double-double reference across its domain. All but the three overridden
-/// below came in at or under 4 ulp at every tier from `Average` up. 4x safety.
-pub const ULP_DEFAULT: u32 = 16;
-
-/// `powf`: measured 355 ulp at extreme base/exponent combinations
-/// (`6.5e18 ^ -9.15`). This is the known-weak kernel, see the double-double
-/// `ln` arc in the math precision audit.
-pub const ULP_POWF: u32 = 2048;
-
-/// `compound`: measured 35.7 ulp, and the precision audit records 247 at
-/// `n = 1e4`, beyond this sweep's range, hence the wide margin.
-pub const ULP_COMPOUND: u32 = 1024;
-
-/// `powf_m1`: measured 9.1 ulp.
-pub const ULP_POWF_M1: u32 = 64;
-
-/// `compound_m1`: shares `compound`'s `ln_1p * n` exponent, so it inherits the
-/// same wide margin rather than `powf_m1`'s narrow one.
-pub const ULP_COMPOUND_M1: u32 = 1024;
-
-/// Largest `|x|` at which thermite's trig kernels still deliver their nominal
-/// accuracy, by tier. Past this the enclosure degrades to `[-1, 1]`.
-///
-/// Measured with `bin/ulp_sweep` (`trigmag`): the `Average`-tier range
-/// reduction holds to 1.1e-16 absolute out to |x| ~ 1e8, then collapses
-/// (1.2e-7 at 1e9, 1.9e-6 at 1e10, a useless 1.0 by 1e14). `Best` and up
-/// carry a Payne-Hanek-class reduction and stay at 2.2e-16 through 1e16.
-/// Past that even a double-double reference stops being trustworthy, so the
-/// cap stays inside the verified range.
-///
-/// Expressed through `EPSILON` so it adapts to the element format rather than
-/// hard-coding f64 magnitudes: `1/sqrt(eps)` is 6.7e7 in f64 (just inside the
-/// measured 1e8 cliff) and 2.9e3 in f32, and `1/(8 eps)` is 2.8e14 / 5.2e5.
-/// Both sit inside the verified range, and erring low is always sound, since
-/// the guard only ever widens the result to `[-1, 1]`.
-#[inline(always)]
-pub(crate) fn trig_safe_magnitude<V: IntervalMathVector, P: Policy>() -> V {
-    if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
-        <V as FloatConsts>::EPSILON
-            .scale(<V::Element as thermite::element::FloatElement>::from_int(8))
-            .approx_reciprocal_p::<P>()
-    } else {
-        <V as FloatConsts>::SQRT_EPSILON.approx_reciprocal_p::<P>()
-    }
-}
-
-/// Widens `[lo, hi]` outward by the algorithm error of the inner kernel at
-/// policy `P`, then by one bookkeeping step. Relative widening (scaled by
-/// the magnitude of each bound) plus an absolute floor of `MIN_POSITIVE`, so
-/// results near zero still widen.
-#[inline(always)]
-pub(crate) fn algo_widen<V: IntervalMathVector, P: Policy>(lo: V, hi: V) -> (V, V) {
-    algo_widen_n::<V, P>(lo, hi, ULP_DEFAULT)
-}
-
-/// [`algo_widen`] with an explicit per-function margin. See [`ULP_POWF`] and
-/// friends for the measured overrides.
-#[inline(always)]
-pub(crate) fn algo_widen_n<V: IntervalMathVector, P: Policy>(lo: V, hi: V, n: u32) -> (V, V) {
-    // n ulps relative: n * eps * |x|, plus the denormal floor.
-    let scale = <V as FloatVector>::EPSILON
-        * V::splat(<V::Element as thermite::element::FloatElement>::from_int(
-            n as thermite::LargeInt,
-        ));
-
-    let lo_w = lo - (lo.abs().mul_adde(scale, V::MIN_POSITIVE));
-    let hi_w = hi + (hi.abs().mul_adde(scale, V::MIN_POSITIVE));
-
-    // Non-finite bounds pass through unchanged (already saturated).
-    (
-        lo.is_finite().select(bump_down(lo_w), lo),
-        hi.is_finite().select(bump_up(hi_w), hi),
-    )
 }
 
 impl<V: IntervalMathVector, W: WideningPolicy> Interval<V, W> {
@@ -239,33 +184,43 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedCoreMath<IntervalElem<
         self.mul_interval(m).add_interval(Self::from_primal(a))
     }
 
-    /// Plain Horner, always. The trait default switches to an Estrin/ILP
-    /// scheme at some policies, which forms `x^2`, `x^4`, ... explicitly,
-    /// each a dependency-problem product that a zero-straddling interval
-    /// pays for. Horner never squares `x`, so it is the tighter form here,
-    /// and the ILP the default was buying does not exist for a serial
-    /// interval accumulator anyway.
+    /// Plain Horner with the interval multiply and add, for every coefficient source.
+    ///
+    /// Horner never squares `x`, so it never forms the `x^2`, `x^4`, ... products an
+    /// Estrin scheme would, each a dependency-problem product that a zero-straddling
+    /// interval pays for. The ILP Estrin buys does not exist for a serial interval
+    /// accumulator anyway. The empty polynomial is `0`.
     #[inline(always)]
-    fn poly_n<P: Policy, const N: usize>(self, coeffs: &[IntervalElem<V::Element>; N]) -> Self {
+    fn poly<P: Policy, C: PolyCoeffs<Self>>(self, coeffs: C) -> Self {
         let x = self;
-        let mut res = Self::splat(coeffs[N - 1]);
-        let mut i = const { N - 1 };
+        let n = coeffs.coeff_count();
+        if n == 0 {
+            return Self::ZERO;
+        }
+
+        // SAFETY: every index is in `0..n`.
+        let mut res = unsafe { coeffs.coeff_unchecked(n - 1) };
+        let mut i = n - 1;
         while i > 0 {
             i -= 1;
-            unsafe { core::hint::assert_unchecked(i < N) };
-            res = res.mul_interval(x).add_interval(Self::splat(coeffs[i]));
+            res = res.mul_interval(x).add_interval(unsafe { coeffs.coeff_unchecked(i) });
         }
         res
     }
 
     #[inline(always)]
-    fn poly_rev_n<P: Policy, const N: usize>(self, coeffs: &[IntervalElem<V::Element>; N]) -> Self {
+    fn poly_rev<P: Policy, C: PolyCoeffs<Self>>(self, coeffs: C) -> Self {
         let x = self;
-        let mut res = Self::splat(coeffs[0]);
+        let n = coeffs.coeff_count();
+        if n == 0 {
+            return Self::ZERO;
+        }
+
+        // SAFETY: every index is in `0..n`.
+        let mut res = unsafe { coeffs.coeff_unchecked(0) };
         let mut i = 1;
-        while i < N {
-            unsafe { core::hint::assert_unchecked(i < N) };
-            res = res.mul_interval(x).add_interval(Self::splat(coeffs[i]));
+        while i < n {
+            res = res.mul_interval(x).add_interval(unsafe { coeffs.coeff_unchecked(i) });
             i += 1;
         }
         res
@@ -303,8 +258,8 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedCoreMath<IntervalElem<
 
     #[inline(always)]
     fn approx_div<P: Policy>(self, divisor: Self) -> Self {
-        // No approximate reciprocal: it has no per-lane error bound
-        // (ground rule 2). Exact endpoint division.
+        // No approximate reciprocal: it has no per-lane error bound, so an
+        // enclosure cannot be built on it. Exact endpoint division.
         self.div_interval(divisor)
     }
 
@@ -415,10 +370,10 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedTranscendentalMath<Int
         let one = V::ONE;
         let neg_one = V::NEG_ONE;
 
-        // Beyond the magnitude where the kernel itself keeps its accuracy, no
-        // amount of correct quadrant reasoning helps, because the endpoint
-        // values are simply wrong. `[-1, 1]` is always a valid enclosure of
-        // sine and cosine, so that is the honest answer there.
+        // Beyond the magnitude where the kernel itself keeps its accuracy, the
+        // endpoint values are wrong, so correct quadrant reasoning does not
+        // help. `[-1, 1]` is always a valid enclosure of sine and cosine, so
+        // those lanes return it.
         let full = full | self.magnitude().cmp_gt(trig_safe_magnitude::<V, KernelPolicy<P>>());
 
         let s_l = (sin_min | full).select(neg_one, s_l).max(neg_one);
@@ -846,23 +801,6 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedTranscendentalMath<Int
     }
 }
 
-/// Hull of a two-argument function over the four corners of a box, widened.
-/// Valid whenever `f` is monotone in each argument separately on the box
-/// (the extrema of such a function lie at vertices).
-#[inline(always)]
-fn corners4<V: IntervalMathVector, P: Policy>(
-    a: Interval<V, impl WideningPolicy>,
-    b: Interval<V, impl WideningPolicy>,
-    ulps: u32,
-    f: impl Fn(V, V) -> V,
-) -> (V, V) {
-    let c0 = f(a.lo, b.lo);
-    let c1 = f(a.lo, b.hi);
-    let c2 = f(a.hi, b.lo);
-    let c3 = f(a.hi, b.hi);
-    algo_widen_n::<V, P>(c0.min(c1).min(c2.min(c3)), c0.max(c1).max(c2.max(c3)), ulps)
-}
-
 // --- SpecializedSpatialMath ---------------------------------------------------
 
 impl<V: IntervalMathVector, W: WideningPolicy> SpecializedSpatialMath<IntervalElem<V::Element>> for Interval<V, W> {
@@ -889,10 +827,6 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedSpatialMath<IntervalEl
     /// The trait default's max/scale scheme is built on certainly-compares
     /// (`max.cmp_eq(ZERO)`) that go wide the moment an interval touches
     /// zero, ending in `[0, inf]`. This form is tight.
-    ///
-    /// This subsumes the two-argument `hypot` override that used to sit beside it: that
-    /// method was the same mignitude/magnitude pair at `N = 2`, and it went away with the
-    /// method itself rather than being reimplemented here.
     #[inline(always)]
     fn hypot_n<P: Policy, const N: usize>(values: [Self; N]) -> Self {
         let (migs, mags, poison) = split_mig_mag(values);
@@ -925,7 +859,7 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedSpatialMath<IntervalEl
     /// The trait default cannot be reused here for the reason it cannot be reused at a
     /// const length either: its scaling divides by a certainly-compared max, which goes
     /// wide the moment an interval touches zero. Nothing here needs a buffer over the
-    /// slice - `mignitude`/`magnitude` are per-value, so each side is one pass of scalar
+    /// slice: `mignitude`/`magnitude` are per-value, so each side is one pass of scalar
     /// accumulators.
     #[inline(always)]
     fn hypot_s<P: Policy>(values: &[Self]) -> Self {
@@ -934,138 +868,9 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedSpatialMath<IntervalEl
 
     /// The runtime-length [`inv_hypot_n`](Self::inv_hypot_n). See [`hypot_s`](Self::hypot_s).
     #[inline(always)]
-    fn inv_hypot<P: Policy>(values: &[Self]) -> Self {
+    fn inv_hypot_s<P: Policy>(values: &[Self]) -> Self {
         slice_hypot::<V, W, P, true>(values)
     }
-}
-
-/// One side of a scaled L2 norm over an interval slice: `MAG` picks the magnitudes (which
-/// bound the norm above) or the mignitudes (which bound it below).
-///
-/// This is `generic::hypot_slice_pow2_scaled`'s shape - max, scale, sum of scaled squares,
-/// root, with `INV` fused into `inverse_sqrt` so the norm is never formed - reading a
-/// projection of the slice rather than a slice. The inner kernel cannot be called directly
-/// because it wants a contiguous `&[V]`, and the mignitudes are not materialized anywhere.
-#[inline(always)]
-fn slice_hypot_side<V, W, P, const INV: bool, const MAG: bool>(values: &[Interval<V, W>]) -> V
-where
-    V: IntervalMathVector,
-    W: WideningPolicy,
-    P: Policy,
-{
-    #[inline(always)]
-    fn side<V: IntervalMathVector, W: WideningPolicy, const MAG: bool>(v: Interval<V, W>) -> V {
-        if MAG { v.magnitude() } else { v.mignitude() }
-    }
-
-    let mut max_abs = side::<V, W, MAG>(values[0]);
-    for &v in &values[1..] {
-        max_abs = max_abs.max(side::<V, W, MAG>(v));
-    }
-
-    // A zero max would make every term 0/0; scaling by 1 gives a zero sum instead, hence a
-    // zero norm and an infinite inverse, which are the limits.
-    let scale = max_abs
-        .cmp_eq(V::ZERO)
-        .select(V::ONE, max_abs.approx_reciprocal_p::<KernelPolicy<P>>());
-
-    let mut acc = V::ZERO;
-    for &v in values {
-        let u = side::<V, W, MAG>(v) * scale;
-        acc = u.mul_adde(u, acc);
-    }
-
-    if INV {
-        scale.approx_div_sqrt_p::<KernelPolicy<P>>(acc)
-    } else {
-        max_abs * acc.sqrt()
-    }
-}
-
-/// One endpoint of `logsumexp` over an interval slice: `HI` picks the upper bounds.
-///
-/// The plain `m + ln(sum exp(x - m))` form rather than the inner kernel's `ln_1p` split.
-/// The split exists to keep the dominant term out of a rounded `1 + s`, and it needs a
-/// lane-wise equality test against the max that an interval endpoint pass has no use for -
-/// here each side is already a plain real vector, and `algo_widen` covers the difference.
-#[inline(always)]
-fn slice_logsumexp_side<V, W, P, const HI: bool>(values: &[Interval<V, W>]) -> V
-where
-    V: IntervalMathVector,
-    W: WideningPolicy,
-    P: Policy,
-{
-    #[inline(always)]
-    fn side<V: IntervalMathVector, W: WideningPolicy, const HI: bool>(v: Interval<V, W>) -> V {
-        if HI { v.hi } else { v.lo }
-    }
-
-    let mut m = side::<V, W, HI>(values[0]);
-    for &v in &values[1..] {
-        m = m.max(side::<V, W, HI>(v));
-    }
-
-    let mut acc = V::ZERO;
-    for &v in values {
-        acc += (side::<V, W, HI>(v) - m).exp_p::<KernelPolicy<P>>();
-    }
-
-    let r = m + acc.ln_p::<KernelPolicy<P>>();
-
-    // An infinite (or NaN) max is the answer: every difference against it is NaN otherwise,
-    // and an all-(-inf) input is the log-domain zero, which must stay -inf.
-    m.is_finite().select(r, m)
-}
-
-/// Increasing in every `|x_i|`, so the norm of the mignitudes and the norm of the
-/// magnitudes are the two bounds - and the inverse, being decreasing, simply swaps them.
-#[inline(always)]
-fn slice_hypot<V, W, P, const INV: bool>(values: &[Interval<V, W>]) -> Interval<V, W>
-where
-    V: IntervalMathVector,
-    W: WideningPolicy,
-    P: Policy,
-{
-    if values.is_empty() {
-        // The empty norm is 0, and 1/0 is infinity: degenerate either way.
-        let e = if INV { V::INFINITY } else { V::ZERO };
-        return Interval::from_bounds_unchecked(e, e);
-    }
-
-    let mut poison: V::Mask = thermite::mask::GenericMask::FALSY;
-    for &v in values {
-        poison = poison | v.is_empty();
-    }
-
-    let migs = slice_hypot_side::<V, W, P, INV, false>(values);
-    let mags = slice_hypot_side::<V, W, P, INV, true>(values);
-
-    let (lo, hi) = if INV { (mags, migs) } else { (migs, mags) };
-    let (lo, hi) = algo_widen::<V, P>(lo, hi);
-
-    Interval::from_bounds_unchecked(
-        poison.select(V::INFINITY, lo.max(V::ZERO)),
-        poison.select(V::NEG_INFINITY, hi),
-    )
-}
-
-/// Mignitude and magnitude arrays of an interval array, plus the union of
-/// the empty masks. Hand-rolled loops (no `array::map` in SIMD code).
-#[inline(always)]
-fn split_mig_mag<V: IntervalMathVector, W: WideningPolicy, const N: usize>(
-    values: [Interval<V, W>; N],
-) -> ([V; N], [V; N], V::Mask) {
-    let mut migs = [V::ZERO; N];
-    let mut mags = [V::ZERO; N];
-    let mut poison: V::Mask = thermite::mask::GenericMask::FALSY;
-    let mut i = 0;
-    while i < N {
-        migs[i] = values[i].mignitude();
-        mags[i] = values[i].magnitude();
-        poison = poison | values[i].is_empty();
-        i += 1;
-    }
-    (migs, mags, poison)
 }
 
 // --- SpecializedRealMath ------------------------------------------------------
@@ -1173,12 +978,13 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedRealMath<IntervalElem<
 
     /// The runtime-length [`logsumexp_n`](Self::logsumexp_n), and it MUST be overridden.
     ///
-    /// Not a tightness call: the trait default is wrong here. Its accurate path drops
-    /// exactly one dominant term so the rest can go through `ln_1p`, and it identifies that
-    /// term with `(x - m).cmp_eq(ZERO)` - a *certainly*-equal compare, which is false for
-    /// every non-degenerate interval. No term is ever selected, every term is zeroed, and
-    /// the result collapses to the max. Increasing in every argument, so the honest form is
-    /// the same endpoint pair the const version uses.
+    /// This is for correctness, not tightness: the trait default is wrong here. Its
+    /// accurate path drops exactly one dominant term so the rest can go through `ln_1p`,
+    /// and it identifies that term with `(x - m).cmp_eq(ZERO)`. That is a _certainly_-equal
+    /// compare, which is false for every non-degenerate interval. No term is ever selected,
+    /// every term is zeroed, and the result collapses to the max. The function is
+    /// increasing in every argument, so the correct form is the same endpoint pair the
+    /// const version uses.
     #[inline(always)]
     fn logsumexp<P: Policy>(values: &[Self]) -> Self {
         let Some((&first, rest)) = values.split_first() else {
@@ -1232,4 +1038,204 @@ impl<V: IntervalMathVector, W: WideningPolicy> SpecializedRealMath<IntervalElem<
 
         Self::from_bounds_unchecked(poison.select(V::INFINITY, lo), poison.select(V::NEG_INFINITY, hi))
     }
+}
+/// Largest `|x|` at which thermite's trig kernels still deliver their nominal
+/// accuracy, by tier. Past this the enclosure degrades to `[-1, 1]`.
+///
+/// Measured with `bin/ulp_sweep` (`trigmag`): the `Average`-tier range
+/// reduction holds to 1.1e-16 absolute out to |x| ~ 1e8, then collapses
+/// (1.2e-7 at 1e9, 1.9e-6 at 1e10, a useless 1.0 by 1e14). `Best` and up
+/// carry a Payne-Hanek-class reduction and stay at 2.2e-16 through 1e16.
+/// Past that even a double-double reference stops being trustworthy, so the
+/// cap stays inside the verified range.
+///
+/// Expressed through `EPSILON` so it adapts to the element format rather than
+/// hard-coding f64 magnitudes: `1/sqrt(eps)` is 6.7e7 in f64 (just inside the
+/// measured 1e8 cliff) and 2.9e3 in f32, and `1/(8 eps)` is 2.8e14 / 5.2e5.
+/// Both sit inside the verified range, and erring low is always sound, since
+/// the guard only ever widens the result to `[-1, 1]`.
+#[inline(always)]
+pub(crate) fn trig_safe_magnitude<V: IntervalMathVector, P: Policy>() -> V {
+    if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        <V as FloatConsts>::EPSILON
+            .scale(<V::Element as thermite::element::FloatElement>::from_int(8))
+            .approx_reciprocal_p::<P>()
+    } else {
+        <V as FloatConsts>::SQRT_EPSILON.approx_reciprocal_p::<P>()
+    }
+}
+
+/// Widens `[lo, hi]` outward by the algorithm error of the inner kernel at
+/// policy `P`, then by one bookkeeping step. Relative widening (scaled by
+/// the magnitude of each bound) plus an absolute floor of `MIN_POSITIVE`, so
+/// results near zero still widen.
+#[inline(always)]
+pub(crate) fn algo_widen<V: IntervalMathVector, P: Policy>(lo: V, hi: V) -> (V, V) {
+    algo_widen_n::<V, P>(lo, hi, ULP_DEFAULT)
+}
+
+/// [`algo_widen`] with an explicit per-function margin. See [`ULP_POWF`] and
+/// friends for the measured overrides.
+#[inline(always)]
+pub(crate) fn algo_widen_n<V: IntervalMathVector, P: Policy>(lo: V, hi: V, n: u32) -> (V, V) {
+    // n ulps relative: n * eps * |x|, plus the denormal floor.
+    let scale = <V as FloatVector>::EPSILON
+        * V::splat(<V::Element as thermite::element::FloatElement>::from_int(
+            n as thermite::LargeInt,
+        ));
+
+    let lo_w = lo - (lo.abs().mul_adde(scale, V::MIN_POSITIVE));
+    let hi_w = hi + (hi.abs().mul_adde(scale, V::MIN_POSITIVE));
+
+    // Non-finite bounds pass through unchanged (already saturated).
+    (
+        lo.is_finite().select(bump_down(lo_w), lo),
+        hi.is_finite().select(bump_up(hi_w), hi),
+    )
+}
+
+/// Hull of a two-argument function over the four corners of a box, widened.
+/// Valid whenever `f` is monotone in each argument separately on the box
+/// (the extrema of such a function lie at vertices).
+#[inline(always)]
+fn corners4<V: IntervalMathVector, P: Policy>(
+    a: Interval<V, impl WideningPolicy>,
+    b: Interval<V, impl WideningPolicy>,
+    ulps: u32,
+    f: impl Fn(V, V) -> V,
+) -> (V, V) {
+    let c0 = f(a.lo, b.lo);
+    let c1 = f(a.lo, b.hi);
+    let c2 = f(a.hi, b.lo);
+    let c3 = f(a.hi, b.hi);
+    algo_widen_n::<V, P>(c0.min(c1).min(c2.min(c3)), c0.max(c1).max(c2.max(c3)), ulps)
+}
+
+/// One side of a scaled L2 norm over an interval slice: `MAG` picks the magnitudes (which
+/// bound the norm above) or the mignitudes (which bound it below).
+///
+/// This is `generic::hypot_slice_pow2_scaled`'s shape (max, scale, sum of scaled squares,
+/// root, with `INV` fused into `inverse_sqrt` so the norm is never formed) reading a
+/// projection of the slice rather than a slice. The inner kernel cannot be called directly
+/// because it wants a contiguous `&[V]`, and the mignitudes are not materialized anywhere.
+#[inline(always)]
+fn slice_hypot_side<V, W, P, const INV: bool, const MAG: bool>(values: &[Interval<V, W>]) -> V
+where
+    V: IntervalMathVector,
+    W: WideningPolicy,
+    P: Policy,
+{
+    #[inline(always)]
+    fn side<V: IntervalMathVector, W: WideningPolicy, const MAG: bool>(v: Interval<V, W>) -> V {
+        if MAG { v.magnitude() } else { v.mignitude() }
+    }
+
+    let mut max_abs = side::<V, W, MAG>(values[0]);
+    for &v in &values[1..] {
+        max_abs = max_abs.max(side::<V, W, MAG>(v));
+    }
+
+    // A zero max would make every term 0/0. Scaling by 1 gives a zero sum instead, hence a
+    // zero norm and an infinite inverse, which are the limits.
+    let scale = max_abs
+        .cmp_eq(V::ZERO)
+        .select(V::ONE, max_abs.approx_reciprocal_p::<KernelPolicy<P>>());
+
+    let mut acc = V::ZERO;
+    for &v in values {
+        let u = side::<V, W, MAG>(v) * scale;
+        acc = u.mul_adde(u, acc);
+    }
+
+    if INV {
+        scale.approx_div_sqrt_p::<KernelPolicy<P>>(acc)
+    } else {
+        max_abs * acc.sqrt()
+    }
+}
+
+/// One endpoint of `logsumexp` over an interval slice: `HI` picks the upper bounds.
+///
+/// The plain `m + ln(sum exp(x - m))` form rather than the inner kernel's `ln_1p` split.
+/// The split exists to keep the dominant term out of a rounded `1 + s`, but needs a
+/// lane-wise equality test against the max that an interval endpoint pass has no use for.
+/// Here each side is already a plain real vector, and `algo_widen` covers the difference.
+#[inline(always)]
+fn slice_logsumexp_side<V, W, P, const HI: bool>(values: &[Interval<V, W>]) -> V
+where
+    V: IntervalMathVector,
+    W: WideningPolicy,
+    P: Policy,
+{
+    #[inline(always)]
+    fn side<V: IntervalMathVector, W: WideningPolicy, const HI: bool>(v: Interval<V, W>) -> V {
+        if HI { v.hi } else { v.lo }
+    }
+
+    let mut m = side::<V, W, HI>(values[0]);
+    for &v in &values[1..] {
+        m = m.max(side::<V, W, HI>(v));
+    }
+
+    let mut acc = V::ZERO;
+    for &v in values {
+        acc += (side::<V, W, HI>(v) - m).exp_p::<KernelPolicy<P>>();
+    }
+
+    let r = m + acc.ln_p::<KernelPolicy<P>>();
+
+    // An infinite (or NaN) max is the answer: every difference against it is NaN otherwise,
+    // and an all-(-inf) input is the log-domain zero, which must stay -inf.
+    m.is_finite().select(r, m)
+}
+
+/// Increasing in every `|x_i|`, so the norm of the mignitudes and the norm of the
+/// magnitudes are the two bounds. The inverse, being decreasing, simply swaps them.
+#[inline(always)]
+fn slice_hypot<V, W, P, const INV: bool>(values: &[Interval<V, W>]) -> Interval<V, W>
+where
+    V: IntervalMathVector,
+    W: WideningPolicy,
+    P: Policy,
+{
+    if values.is_empty() {
+        // The empty norm is 0, and 1/0 is infinity: degenerate either way.
+        let e = if INV { V::INFINITY } else { V::ZERO };
+        return Interval::from_bounds_unchecked(e, e);
+    }
+
+    let mut poison: V::Mask = thermite::mask::GenericMask::FALSY;
+    for &v in values {
+        poison = poison | v.is_empty();
+    }
+
+    let migs = slice_hypot_side::<V, W, P, INV, false>(values);
+    let mags = slice_hypot_side::<V, W, P, INV, true>(values);
+
+    let (lo, hi) = if INV { (mags, migs) } else { (migs, mags) };
+    let (lo, hi) = algo_widen::<V, P>(lo, hi);
+
+    Interval::from_bounds_unchecked(
+        poison.select(V::INFINITY, lo.max(V::ZERO)),
+        poison.select(V::NEG_INFINITY, hi),
+    )
+}
+
+/// Mignitude and magnitude arrays of an interval array, plus the union of
+/// the empty masks. Hand-rolled loops (no `array::map` in SIMD code).
+#[inline(always)]
+fn split_mig_mag<V: IntervalMathVector, W: WideningPolicy, const N: usize>(
+    values: [Interval<V, W>; N],
+) -> ([V; N], [V; N], V::Mask) {
+    let mut migs = [V::ZERO; N];
+    let mut mags = [V::ZERO; N];
+    let mut poison: V::Mask = thermite::mask::GenericMask::FALSY;
+    let mut i = 0;
+    while i < N {
+        migs[i] = values[i].mignitude();
+        mags[i] = values[i].magnitude();
+        poison = poison | values[i].is_empty();
+        i += 1;
+    }
+    (migs, mags, poison)
 }
