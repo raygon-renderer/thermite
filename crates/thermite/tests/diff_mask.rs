@@ -10,8 +10,8 @@
 //!   - `blendv`/`zz`/`nz`             vs a per-lane Rust `select`,
 //!   - every `op_c`/`op_m`/`op_z`     vs the backend's own *unmasked* `op`
 //!     blended per a known mask (so this isolates the *masking* logic, which
-//!     is exactly where the pre-AVX512 optimized `_c` forms and the byte-blend
-//!     bugs from the polyfill audit live).
+//!     is exactly where the pre-AVX512 optimized `_c` forms and byte-blend
+//!     bugs live).
 //!
 //! The masks themselves are built from known boolean patterns via
 //! `MaskRegister::new_mask` and read back with `MaskRegister::test`, so those

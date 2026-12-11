@@ -126,6 +126,35 @@ for_each_backend_concrete! {
     fn f64x2() { check!(thermite::simd::f64x2<S>, f64, 2) }
     fn f64x4() { check!(thermite::simd::f64x4<S>, f64, 4) }
     fn f64x8() { check!(thermite::simd::f64x8<S>, f64, 8) }
+    // Reduced registers take the sequential fallback on every backend.
+    fn i32x3() { check!(thermite::simd::i32x3<S>, i32, 3) }
+    fn i32x3a() { check!(thermite::simd::i32x3A<S>, i32, 3) }
+    fn f32x3() { check!(thermite::simd::f32x3<S>, f32, 3) }
+
+    /// Integer scans wrap like `add` on every path. The sequential fallback
+    /// used the element's `+`, which panics on overflow in debug builds.
+    fn wraps_on_overflow() {
+        macro_rules! run {
+            ($vty:ty, $d:expr) => {{
+                let d = $d;
+                let n = d.len();
+                let mut want = d;
+                let mut rwant = d;
+                for i in 1..n {
+                    want[i] = want[i - 1].wrapping_add(d[i]);
+                }
+                for i in (0..n - 1).rev() {
+                    rwant[i] = rwant[i + 1].wrapping_add(d[i]);
+                }
+                let v = <$vty>::new(d);
+                assert_eq!(v.prefix_sum().as_slice(), &want[..], "prefix_sum input={d:?}");
+                assert_eq!(v.reverse_prefix_sum().as_slice(), &rwant[..], "reverse_prefix_sum input={d:?}");
+            }};
+        }
+        run!(thermite::simd::i32x4<S>, [i32::MAX, 1, i32::MAX, i32::MIN]);
+        run!(thermite::simd::i32x3<S>, [i32::MAX, 1, i32::MIN]);
+        run!(thermite::simd::i32x3A<S>, [i32::MIN, -1, i32::MAX]);
+    }
 
     fn infinities() {
         type V = thermite::simd::f32x4<S>;

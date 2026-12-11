@@ -42,6 +42,36 @@ fn instruction_set() {
         "unexpected detected ISA: {cur:?}"
     );
 
+    // The rung picked, against std's detection as an independent oracle: each
+    // rung needs every feature its dispatch trampolines are compiled with
+    // (`x86v3_full` adds the rest of x86-64-v3 and PCLMULQDQ; v4 adds the tier-1 set).
+    use std::is_x86_feature_detected as has;
+    let v3_full = has!("f16c") && has!("bmi1") && has!("bmi2") && has!("lzcnt") && has!("movbe") && has!("pclmulqdq");
+    let v3 = has!("avx2") && has!("fma") && has!("popcnt") && (v3_full || !cfg!(feature = "x86v3_full"));
+    #[cfg(feature = "avx512-tier1")]
+    let v4 = v3
+        && v3_full
+        && has!("avx512f")
+        && has!("avx512cd")
+        && has!("avx512bw")
+        && has!("avx512dq")
+        && has!("avx512vl");
+    #[cfg(not(feature = "avx512-tier1"))]
+    let v4 = v3 && has!("avx512f");
+    #[cfg(not(any(feature = "avx512-tier2", feature = "avx512-tier3")))]
+    {
+        let want = if v4 {
+            InstructionSet::X86V4
+        } else if v3 {
+            InstructionSet::X86V3
+        } else if has!("sse3") && has!("ssse3") && has!("sse4.1") && has!("sse4.2") && has!("popcnt") {
+            InstructionSet::X86V2
+        } else {
+            InstructionSet::X86V1
+        };
+        assert_eq!(cur, want, "detected rung");
+    }
+
     // exercise the const-fn classifiers at runtime (const-eval is not instrumented)
     // across every variant, hitting all match arms.
     let all = [
@@ -53,7 +83,6 @@ fn instruction_set() {
     ];
     for is in all {
         assert!(is.num_registers() >= 1, "{is:?} num_registers");
-        let _ = is.has_fma();
         let _ = format!("{is:?}"); // Debug
     }
 
@@ -63,7 +92,6 @@ fn instruction_set() {
     assert!(InstructionSet::X86V3 > InstructionSet::X86V2);
     assert!(InstructionSet::X86V2 > InstructionSet::X86V1);
     assert!(InstructionSet::Scalar < InstructionSet::X86V1);
-    assert!(InstructionSet::X86V3.has_fma() && !InstructionSet::X86V2.has_fma());
 }
 
 #[inline(always)]

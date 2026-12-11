@@ -131,11 +131,11 @@ macro_rules! check_pack {
 
 /// AVX2-and-up rows take the F16C hardware path when the feature is on. The binary16
 /// generic-default tests are only valid where that default is what is wired (below AVX2
-/// always, AVX2+ only with `avx2-f16c` off). The hardware path has its own suite in
+/// always, AVX2+ only with `x86v3_full` off). The hardware path has its own suite in
 /// `packed_float_f16c.rs`, and its fast unpack intentionally diverges from the `Fp16Fast`
 /// oracle on the assumed-absent specials. bf16 always uses the generic default.
 fn f16c_hardware<S: thermite::simd::HasIsa>() -> bool {
-    cfg!(feature = "avx2-f16c") && S::ISA >= thermite::isa::InstructionSet::X86V3
+    cfg!(feature = "x86v3_full") && S::ISA >= thermite::isa::InstructionSet::X86V3
 }
 
 /// Every backend's u16x4/u16x8/u16x16 <-> f32x4/f32x8/f32x16 slots, native or
@@ -176,7 +176,9 @@ macro_rules! native_tests {
 }
 
 native_tests! {
+    x2: <S as Simd>::u16x2, <S as Simd>::f32x2;
     x4: <S as Simd>::u16x4, <S as Simd>::f32x4;
     x8: <S as Simd>::u16x8, <S as Simd>::f32x8;
     x16: <S as Simd>::u16x16, <S as Simd>::f32x16;
+    x32: <S as Simd>::u16x32, <S as Simd>::f32x32;
 }

@@ -52,6 +52,7 @@ macro_rules! int8_common {
         diff_binary!($label, $ut, $rf, add, Tol::Exact);
         diff_binary!($label, $ut, $rf, sub, Tol::Exact);
         diff_binary!($label, $ut, $rf, mul, Tol::Exact);
+        diff_int_div!($label, $ut);
         diff_binary!($label, $ut, $rf, mulhi, Tol::Exact);
         diff_binary!($label, $ut, $rf, mullo, Tol::Exact);
         diff_binary!($label, $ut, $rf, min, Tol::Exact);
@@ -106,7 +107,46 @@ macro_rules! native8 {
     }};
 }
 
+/// Every `(a, b)` u8 pair through `div`, against `a / b` with `x / 0 == 0`. The
+/// SIMD lowerings divide by a reciprocal estimate (`rcpps`, `vrcp14ps`), exact by
+/// proof. This also checks the running CPU's estimate tables.
+#[inline(always)]
+fn div_u8_exhaustive<R: thermite::register::NumericRegister<Element = u8>>(label: &str) {
+    let n = <R::Lanes as Unsigned>::USIZE;
+    for a in 0..=255u8 {
+        for b0 in (0..256).step_by(n) {
+            let b: Vec<u8> = (0..n).map(|i| (b0 + i) as u8).collect();
+            let q = harness::read::<R>(&R::div(
+                harness::make_array::<R>(&vec![a; n]),
+                harness::make_array::<R>(&b),
+            ));
+            for i in 0..n {
+                let want = if b[i] == 0 { 0 } else { a / b[i] };
+                assert_eq!(q[i], want, "{label}: {a} / {}", b[i]);
+            }
+        }
+    }
+}
+
 for_each_backend! {
     fn native_i8xN<S: Simd>() { native8!(S, i8xN, i8, signed) }
     fn native_u8xN<S: Simd>() { native8!(S, u8xN, u8, unsigned) }
+    fn div_u8x16_exhaustive<S: Simd>() { div_u8_exhaustive::<S::u8x16>(&harness::label::<S>("u8x16")) }
+    fn div_u8_native_exhaustive<S: Simd>() { div_u8_exhaustive::<S::u8xN>(&harness::label::<S>("u8xN")) }
+    fn div_i8_native_exhaustive<S: Simd>() { harness::div_i8_exhaustive::<S::i8xN>(&harness::label::<S>("i8xN")) }
+}
+
+/// The AVX-512 `i8x32` register is no `Simd` slot (`i8xN` is `i8x64` there), so it
+/// is reached directly.
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "avx512-tier1"))]
+#[thermite::dispatch(S)]
+fn div_i8x32_v4_body<S: Simd>() {
+    harness::div_i8_exhaustive::<thermite::backend::x86_v4::registers::I8x32V4>("x86_v4 i8x32");
+}
+
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "avx512-tier1"))]
+#[test]
+fn x86_v4_div_i8x32_exhaustive() {
+    type V4 = thermite::backend::x86_v4::X86V4Default;
+    harness::run::<V4>(div_i8x32_v4_body::<V4>);
 }

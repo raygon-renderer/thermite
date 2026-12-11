@@ -1,6 +1,6 @@
 //! The slice-taking reductions against their const-length originals.
 //!
-//! `hypot_s`, `inv_hypot`, `harmonic_mean`, `inv_sum_inv` and `logsumexp` are the
+//! `hypot_s`, `inv_hypot_s`, `harmonic_mean`, `inv_sum_inv` and `logsumexp` are the
 //! runtime-length forms of `*_n`. The const form is the tested one, so the useful
 //! assertion is agreement between the two rather than a fresh reference table: any
 //! disagreement is a defect in the loop rewrite, which is the only new machinery here.
@@ -31,9 +31,9 @@ fn single_chunk_is_exact() {
     );
 
     assert_eq!(
-        D::inv_hypot(&arr).extract::<0>(),
+        D::inv_hypot_s(&arr).extract::<0>(),
         D::inv_hypot_n(arr).extract::<0>(),
-        "inv_hypot disagrees with inv_hypot_n within one chunk"
+        "inv_hypot_s disagrees with inv_hypot_n within one chunk"
     );
 
     assert_eq!(
@@ -65,10 +65,10 @@ fn multiple_chunks_agree() {
     );
 
     close(
-        D::inv_hypot(&arr).extract::<0>(),
+        D::inv_hypot_s(&arr).extract::<0>(),
         D::inv_hypot_n(arr).extract::<0>(),
         1e-15,
-        "inv_hypot",
+        "inv_hypot_s",
     );
 
     close(
@@ -130,7 +130,7 @@ fn empty_slice_is_the_identity() {
     let none: [D; 0] = [];
 
     assert_eq!(D::hypot_s(&none).extract::<0>(), 0.0);
-    assert_eq!(D::inv_hypot(&none).extract::<0>(), f64::INFINITY);
+    assert_eq!(D::inv_hypot_s(&none).extract::<0>(), f64::INFINITY);
     assert_eq!(D::logsumexp(&none).extract::<0>(), f64::NEG_INFINITY);
     assert_eq!(D::inv_sum_inv(&none).extract::<0>(), f64::INFINITY);
     assert!(D::harmonic_mean(&none).extract::<0>().is_nan());
@@ -183,12 +183,14 @@ fn float32_agrees() {
     assert!((a - b).abs() <= 1e-5 * b.abs(), "f32 logsumexp: {a} vs {b}");
 }
 
-/// `poly_primal` and `poly_rev_primal`: the slice twins of the `GenericArray` forms.
+/// `Primal` slices against element slices, both runtime-length.
 ///
 /// A real vector is its own primal, so the coefficients arrive pre-splatted and the check
 /// is against `poly`/`poly_rev` over the same values as elements.
 #[test]
 fn primal_poly_slices_agree() {
+    use thermite::math::Primal;
+
     let coeffs = [1.5, -0.75, 0.25, 2.0, -1.25, 0.5, 0.125];
     let splatted: [D; 7] = coeffs.map(v);
 
@@ -196,19 +198,19 @@ fn primal_poly_slices_agree() {
         let a = D::splat(x);
 
         assert_eq!(
-            a.poly_primal(&splatted).extract::<0>(),
-            a.poly(&coeffs).extract::<0>(),
-            "poly_primal at x={x}"
+            a.poly(Primal(&splatted[..])).extract::<0>(),
+            a.poly(&coeffs[..]).extract::<0>(),
+            "primal poly at x={x}"
         );
 
         assert_eq!(
-            a.poly_rev_primal(&splatted).extract::<0>(),
-            a.poly_rev(&coeffs).extract::<0>(),
-            "poly_rev_primal at x={x}"
+            a.poly_rev(Primal(&splatted[..])).extract::<0>(),
+            a.poly_rev(&coeffs[..]).extract::<0>(),
+            "primal poly_rev at x={x}"
         );
     }
 
     let none: [D; 0] = [];
-    assert_eq!(D::splat(2.0).poly_primal(&none).extract::<0>(), 0.0);
-    assert_eq!(D::splat(2.0).poly_rev_primal(&none).extract::<0>(), 0.0);
+    assert_eq!(D::splat(2.0).poly(Primal(&none[..])).extract::<0>(), 0.0);
+    assert_eq!(D::splat(2.0).poly_rev(Primal(&none[..])).extract::<0>(), 0.0);
 }

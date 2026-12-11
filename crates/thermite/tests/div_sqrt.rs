@@ -104,6 +104,7 @@ impl Policy for FlushAverage {
         max_iterations: 50,
         use_compensation: false,
         denormal_behavior: DenormalBehavior::FlushToZero,
+        ..PolicyParameters::DEFAULT
     };
 }
 
@@ -119,6 +120,7 @@ impl Policy for FlushWorst {
         max_iterations: 50,
         use_compensation: false,
         denormal_behavior: DenormalBehavior::FlushToZero,
+        ..PolicyParameters::DEFAULT
     };
 }
 
@@ -155,11 +157,10 @@ fn matches_a_reference_at_every_tier() {
 
 /// At `Best` and above the kernel must be **bit-identical** to `self / denom.sqrt()`.
 ///
-/// This started life as the opposite assertion, that a Karp-Markstein correction beat the
-/// naive spelling, and it came back strictly better on 0 of 4096 inputs. A hardware divide
-/// already returns the correctly rounded `$a/s$`, so there is nothing there to recover.
-/// The equality is the design now: anything clever appearing on that path is either a
-/// regression or needs to re-argue the case this test closed.
+/// A Karp-Markstein correction is strictly better than the naive spelling on 0 of 4096
+/// inputs. A hardware divide already returns the correctly rounded `$a/s$`, so there is
+/// nothing there to recover. The equality is the design: anything clever appearing on
+/// that path is either a regression or needs to re-argue that measurement.
 fn the_best_tier_is_exactly_the_naive_spelling() {
     let mut total = 0;
 

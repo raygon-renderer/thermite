@@ -4,7 +4,7 @@
 //! The runtime forms exist so a caller with a runtime degree (the Python bridge above all)
 //! does not need a ladder of const instantiations. Their contract is that they compute the
 //! same thing: same arithmetic, same table entries, same special cases, so the check is
-//! equality of bits, not a tolerance, at every degree the ladder used to cover and beyond.
+//! equality of bits, not a tolerance, at every degree a const ladder would cover and beyond.
 
 #![cfg(any(
     target_arch = "x86",
@@ -17,7 +17,7 @@ mod harness;
 
 use thermite::Vector;
 use thermite::math::TranscendentalMathWithPolicy;
-use thermite::math::policy::policies::{Performance, Precision};
+use thermite::math::policy::policies::{HighPerformance, Performance, Precision, UltraPerformance};
 use thermite::prelude::*;
 use thermite::simd::Simd;
 
@@ -109,6 +109,21 @@ fn nth_root_matches_the_const_form() {
                 d.nth_root_p::<Performance>(n).extract::<0>(),
                 const_form!(d, nth_root_n_p, Performance, n).extract::<0>(),
             );
+            // The low tiers take `nth_root_approx` (bit seed + Halley) instead.
+            same_bits_f64(
+                "nth_root/UltraPerformance",
+                n,
+                x,
+                d.nth_root_p::<UltraPerformance>(n).extract::<0>(),
+                const_form!(d, nth_root_n_p, UltraPerformance, n).extract::<0>(),
+            );
+            same_bits_f64(
+                "nth_root/HighPerformance",
+                n,
+                x,
+                d.nth_root_p::<HighPerformance>(n).extract::<0>(),
+                const_form!(d, nth_root_n_p, HighPerformance, n).extract::<0>(),
+            );
 
             let xf = x as f32;
             let f = F::splat(xf);
@@ -118,6 +133,13 @@ fn nth_root_matches_the_const_form() {
                 xf,
                 f.nth_root_p::<Precision>(n).extract::<0>(),
                 const_form!(f, nth_root_n_p, Precision, n).extract::<0>(),
+            );
+            same_bits_f32(
+                "nth_root/f32 HighPerformance",
+                n,
+                xf,
+                f.nth_root_p::<HighPerformance>(n).extract::<0>(),
+                const_form!(f, nth_root_n_p, HighPerformance, n).extract::<0>(),
             );
         }
     }

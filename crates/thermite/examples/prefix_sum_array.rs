@@ -41,7 +41,7 @@ use thermite::simd::{FloatSimd, SizedSimd};
 /// In-place inclusive prefix sum over an `f32` slice, at the native width of whatever
 /// ISA is selected at runtime.
 ///
-/// `#[thermite::dispatch(S)]` is load-bearing, not decoration: without a dispatch
+/// `#[thermite::dispatch(S)]` is critical, not decoration: without a dispatch
 /// ancestor the body compiles at the base ISA and every intrinsic stays out-of-line.
 #[thermite::dispatch(S)]
 pub fn prefix_sum_f32<S: FloatSimd<f32>>(data: &mut [f32]) {

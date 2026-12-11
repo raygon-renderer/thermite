@@ -2,7 +2,7 @@
 //! `PackedFloatRegister<Fp16, ...>` must agree with the scalar `Fp16` oracle (and hence with the
 //! generic branchless fallback, which `tests/packed_float.rs` already pins to that oracle).
 //!
-//! Built only for x86_64 with the `avx2-f16c` feature (the gate the override impls live behind).
+//! Built only for x86_64 with the `x86v3_full` feature (the gate the override impls live behind).
 //! The test calls the native register methods directly, the same pattern the other x86
 //! differential suites use, so the host must support F16C (every AVX2 CPU does).
 //!
@@ -12,7 +12,7 @@
 //!
 //! NaN on the f32 side compares NaN-to-NaN (payload is not contractual); the packed code point
 //! must match the oracle exactly.
-#![cfg(all(target_arch = "x86_64", feature = "avx2-f16c"))]
+#![cfg(all(target_arch = "x86_64", feature = "x86v3_full"))]
 
 use thermite::backend::x86_v3::registers::half16::U16x4V3;
 use thermite::backend::x86_v3::registers::{F32x4V3, F32x8V3, U16x8V3, U16x16V3};

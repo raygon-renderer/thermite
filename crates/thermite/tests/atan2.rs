@@ -81,8 +81,8 @@ const TIER_NAMES: [&str; 7] = [
 
 /// Absolute tolerance in radians, per tier, in `TIER_NAMES` order.
 ///
-/// **Per tier on purpose.** A single loose bound sized for `UltraPerformance` would have
-/// passed the complement bug at every tier, since the complement of an angle in
+/// **Per tier on purpose.** A single loose bound sized for `UltraPerformance` would pass a
+/// complement bug (numerator and denominator swapped) at every tier, since the complement of an angle in
 /// `[0, pi]` is still in `[0, pi]` and never more than `pi` away. The fast tiers are
 /// allowed to be imprecise. They are not allowed to be a different function.
 const TOL: [f32; 7] = [
@@ -113,15 +113,15 @@ fn ang_close(got: f32, want: f64, tol: f32) -> bool {
 for_each_backend_concrete! {
 
 // ---------------------------------------------------------------------------
-// 1. The dense grid. This is what would have caught the bug on day one.
+// 1. The dense grid, the first line of defence against a swapped ratio.
 // ---------------------------------------------------------------------------
 
 /// Every quadrant, every ratio, at every tier.
 ///
-/// The grid deliberately includes `|y| < |x|` and `|y| > |x|` in quantity: the bug lived
-/// entirely in which of the two got put in the numerator, so a grid that only sampled one
-/// side of `|y| == |x|` would have missed half of it and a grid that only sampled
-/// `|y| == |x|` would have missed all of it.
+/// The grid deliberately includes `|y| < |x|` and `|y| > |x|` in quantity: a swapped ratio
+/// lives entirely in which of the two goes in the numerator, so a grid that only samples one
+/// side of `|y| == |x|` misses half of it and a grid that only samples `|y| == |x|` misses
+/// all of it.
 fn dense_grid_every_quadrant_every_tier() {
     let mut pts: Vec<(f32, f32)> = Vec::new();
     for i in -32..=32 {
@@ -221,7 +221,7 @@ fn dense_grid_f64_every_quadrant_every_tier() {
 
 /// `atan2(y, x) + atan2(x, y) == pi/2` for positive `x`, `y`.
 ///
-/// **This is the single check that makes the complement bug impossible.** Swapping the
+/// **This is the single check that rules out a complement bug.** Swapping the
 /// numerator and denominator maps an angle to its complement, and a complement is
 /// indistinguishable from the truth by any bound-on-the-error test that is loose enough
 /// for a fast tier. Here it is not: the sum is `pi/2` for the correct orientation and
@@ -345,9 +345,8 @@ fn signed_zero_selects_the_branch() {
 }
 
 /// The origin. `atan2(0, 0) == 0` by convention at EVERY tier, since it is the function's
-/// value there rather than an overflow edge, so it is not behind `check_overflow`. The
-/// float32 Medium branch used to gate it and return NaN, while the float32 `Best` branch
-/// and every float64 tier returned 0.
+/// value there rather than an overflow edge, so it is not behind `check_overflow`. Gating
+/// it in one branch (float32 Medium) gives NaN there while every other tier gives 0.
 fn the_origin_is_zero_at_every_tier() {
     let mut ti = 0;
     for_each_tier!(|P, tol| {
@@ -367,11 +366,11 @@ fn the_origin_is_zero_at_every_tier() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Extremes, which is where the NaNs were.
+// 4. Extremes, where an inverted ratio overflows into NaN.
 // ---------------------------------------------------------------------------
 
-/// Ratios far past what a float can represent. These returned NaN before the fix,
-/// because an inverted ratio squared overflows once `max/min > 1.8e19`.
+/// Ratios far past what a float can represent. An inverted ratio squared overflows once
+/// `max/min > 1.8e19`, which turns these into NaN.
 fn extreme_magnitude_ratios() {
     let cases: [(f32, f32); 10] = [
         (3.7e-21, 207761.0),
@@ -502,6 +501,36 @@ fn every_width_agrees() {
             );
         }
     }
+}
+
+
+/// Two subnormal arguments: the angle is that of their ratio, at every tier. Tiers that
+/// flush denormals would turn such a pair into 0 / 0 and return NaN (`atan2(1e-320,
+/// -1e-320)` giving NaN, not 3 pi / 4), so the kernel lifts a tiny pair by an exact power
+/// of two first. The reference is std's atan2 of the same pair (in f64), and the
+/// tolerances are those of the dense grids above.
+fn subnormal_pairs_every_tier() {
+    let s32 = [1e-40f32, -1e-40, 3e-44, -7e-45, 1.2e-38, -2.5e-39];
+    let s64 = [1e-310f64, -1e-320, 5e-324, -3e-317, 2.2e-308, -1.5e-309];
+
+    let mut ti = 0;
+    for_each_tier!(|P, tol| {
+        for &y in &s32 {
+            for &x in &s32 {
+                let got = f32x8::splat(y).atan2_p::<P>(f32x8::splat(x)).into_array()[0];
+                let want = (y as f64).atan2(x as f64);
+                assert!(ang_close(got, want, tol), "{} f32: atan2({y:e}, {x:e}) = {got}, want {want}", TIER_NAMES[ti]);
+            }
+        }
+        for &y in &s64 {
+            for &x in &s64 {
+                let got = f64x4::splat(y).atan2_p::<P>(f64x4::splat(x)).into_array()[0];
+                let want = y.atan2(x);
+                assert!((got - want).abs() <= 1.0e-9, "{} f64: atan2({y:e}, {x:e}) = {got}, want {want}", TIER_NAMES[ti]);
+            }
+        }
+        ti += 1;
+    });
 }
 
 }

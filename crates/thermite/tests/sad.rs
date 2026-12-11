@@ -258,6 +258,65 @@ fn wider_native_dispatch() {
     assert_eq!(got, want32, "native u32 sad64");
 }
 
+/// The 32-lane slots, through whichever backend this CPU dispatches to.
+#[test]
+fn x32_native_dispatch() {
+    let a8: Vec<u8> = (0..32).map(|i| (i * 37 + 11) as u8).collect();
+    let b8: Vec<u8> = (0..32).map(|i| (i * 101 + 200) as u8).collect();
+    let want8: u64 = a8.iter().zip(&b8).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+    let (a, b) = (&a8[..], &b8[..]);
+
+    let got = thermite::dispatch_dyn!(for<S> |a: &[u8], b: &[u8]| -> [u64; 3] {
+        let (va, vb) = (u8x32::from_slice(a), u8x32::from_slice(b));
+        [u64::from(va.sad16(vb).sum_elements()), u64::from(va.sad32(vb).sum_elements()), va.sad64(vb).sum_elements()]
+    });
+    assert_eq!(got, [want8; 3], "u8x32 sad16/32/64");
+
+    let a16: Vec<u16> = (0..32).map(|i| (i * 8191) as u16).collect();
+    let b16: Vec<u16> = (0..32).map(|i| (i * 7919 + 3) as u16).collect();
+    let want16: u64 = a16.iter().zip(&b16).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+    let (a, b) = (&a16[..], &b16[..]);
+
+    let got = thermite::dispatch_dyn!(for<S> |a: &[u16], b: &[u16]| -> [u64; 2] {
+        let (va, vb) = (u16x32::from_slice(a), u16x32::from_slice(b));
+        [u64::from(va.sad32(vb).sum_elements()), va.sad64(vb).sum_elements()]
+    });
+    assert_eq!(got, [want16; 2], "u16x32 sad32/64");
+
+    let a32: Vec<u32> = (0..32).map(|i| i * 100_000_007).collect();
+    let b32: Vec<u32> = (0..32).map(|i| i * 17 + 5).collect();
+    let want32: u64 = a32.iter().zip(&b32).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+    let (a, b) = (&a32[..], &b32[..]);
+
+    let got = thermite::dispatch_dyn!(for<S> |a: &[u32], b: &[u32]| -> u64 {
+        u32x32::from_slice(a).sad64(u32x32::from_slice(b)).sum_elements()
+    });
+    assert_eq!(got, want32, "u32x32 sad64");
+}
+
+/// The two-lane `u8x2` / `u16x2` slots: every grouping is partial, so the single output
+/// lane sums both lanes. Runs on whichever backend this CPU dispatches to.
+#[test]
+fn two_lane_slots_dispatch() {
+    let (a8, b8) = (&[255u8, 3][..], &[0u8, 200][..]);
+    let want8: u64 = a8.iter().zip(b8).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+    let (a, b) = (a8, b8);
+    let got = thermite::dispatch_dyn!(for<S> |a: &[u8], b: &[u8]| -> [u64; 3] {
+        let (va, vb) = (u8x2::from_slice(a), u8x2::from_slice(b));
+        [u64::from(va.sad16(vb).extractv(0)), u64::from(va.sad32(vb).extractv(0)), va.sad64(vb).extractv(0)]
+    });
+    assert_eq!(got, [want8; 3], "u8x2 sad16/32/64");
+
+    let (a16, b16) = (&[65535u16, 7][..], &[0u16, 60000][..]);
+    let want16: u64 = a16.iter().zip(b16).map(|(p, q)| u64::from(p.abs_diff(*q))).sum();
+    let (a, b) = (a16, b16);
+    let got = thermite::dispatch_dyn!(for<S> |a: &[u16], b: &[u16]| -> [u64; 2] {
+        let (va, vb) = (u16x2::from_slice(a), u16x2::from_slice(b));
+        [u64::from(va.sad32(vb).extractv(0)), va.sad64(vb).extractv(0)]
+    });
+    assert_eq!(got, [want16; 2], "u16x2 sad32/64");
+}
+
 /// The accumulating forms are what a blocked SAD loop actually uses.
 #[test]
 fn accumulate_forms() {

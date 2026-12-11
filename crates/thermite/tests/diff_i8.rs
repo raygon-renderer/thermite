@@ -48,6 +48,7 @@ macro_rules! int8_common {
         diff_binary!($label, $ut, $rf, add, Tol::Exact);
         diff_binary!($label, $ut, $rf, sub, Tol::Exact);
         diff_binary!($label, $ut, $rf, mul, Tol::Exact);
+        diff_int_div!($label, $ut);
         diff_binary!($label, $ut, $rf, min, Tol::Exact);
         diff_binary!($label, $ut, $rf, max, Tol::Exact);
         diff_binary!($label, $ut, $rf, saturating_add, Tol::Exact);
@@ -110,6 +111,7 @@ macro_rules! cast8 {
 }
 
 for_each_backend! {
+    fn div_i8x16_exhaustive<S: Simd>() { harness::div_i8_exhaustive::<S::i8x16>(&harness::label::<S>("i8x16")) }
     fn i8x2<S: Simd>() { int8_ops!(S, i8x2, signed) }
     fn i8x4<S: Simd>() { int8_ops!(S, i8x4, signed) }
     fn i8x8<S: Simd>() { int8_ops!(S, i8x8, signed) }

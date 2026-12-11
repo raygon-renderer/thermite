@@ -266,6 +266,20 @@ macro_rules! reduced_suite {
                 // indexed / is_all_zero / is_zero.
                 numx!(<S as Simd3A>::f32x3A, f32, harness::label::<S>("f32x3A"));
                 numx!(<S as Simd3A>::i32x3A, i32, harness::label::<S>("i32x3A"));
+                numx!(<S as Simd3A>::i64x3A, i64, harness::label::<S>("i64x3A"));
+                numx!(<S as Simd3A>::u64x3A, u64, harness::label::<S>("u64x3A"));
+            }
+
+            fn dead_lanes_ignored() {
+                // `splat` fills every physical lane, `from_slice` only the live ones,
+                // so the difference is zero in the live lanes and nonzero above.
+                dead_lanes!(<S as Simd>::i8x4, i8, 4, harness::label::<S>("i8x4"));
+                dead_lanes!(<S as Simd>::u8x4, u8, 4, harness::label::<S>("u8x4"));
+                dead_lanes!(<S as Simd>::i16x4, i16, 4, harness::label::<S>("i16x4"));
+                dead_lanes!(<S as Simd>::u16x4, u16, 4, harness::label::<S>("u16x4"));
+                dead_lanes!(<S as Simd3A>::i64x3A, i64, 3, harness::label::<S>("i64x3A"));
+                dead_lanes!(<S as Simd3A>::u64x3A, u64, 3, harness::label::<S>("u64x3A"));
+                dead_lanes!(<S as Simd3A>::i32x3A, i32, 3, harness::label::<S>("i32x3A"));
             }
 
             fn swizzle_ops() {
@@ -972,6 +986,17 @@ macro_rules! numx {
 
         let got = mbools!(V, $e, V::from_slice(&[0 as $e, 5 as $e, 0 as $e]).is_zero());
         assert_eq!(got, [true, false, true], "{} is_zero", $l);
+    }};
+}
+
+/// Live lanes zero, dead lanes nonzero: `is_all_zero` must see only the live lanes.
+macro_rules! dead_lanes {
+    ($reg:ty, $e:ty, $n:expr, $l:expr) => {{
+        type V = Vector<$reg>;
+        let ones = [1 as $e; $n];
+        let v = V::splat(1 as $e) - V::from_slice(&ones);
+        assert!(v.is_all_zero(), "{} is_all_zero(splat - from_slice)", $l);
+        assert!(!V::splat(1 as $e).is_all_zero(), "{} is_all_zero(ones)", $l);
     }};
 }
 

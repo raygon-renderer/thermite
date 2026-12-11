@@ -52,18 +52,13 @@ where
             let m2 = <R::Mask as MaskRegister>::set(m.0, i, !pat[i]);
             assert_eq!(<R::Mask as MaskRegister>::test(m2, i), !pat[i], "{label} set lane {i}");
         }
-        // value<->mask conversions: from_mask gives all-1-bits where true (MSB set,
-        // bitwise-nonzero), so into_mask and msb_to_mask both round-trip it back.
+        // value<->mask conversions: from_mask gives all-1-bits where true
+        // (bitwise-nonzero), so into_mask round-trips it back.
         let truthy_val = <R as CoreRegister>::from_mask(m.0); // from_mask
         assert_eq!(
             harness::read_mask::<R>(<R as Register>::into_mask(truthy_val), n),
             pat,
             "{label} into_mask"
-        );
-        assert_eq!(
-            harness::read_mask::<R>(<R as Register>::msb_to_mask(truthy_val), n),
-            pat,
-            "{label} msb_to_mask"
         );
 
         // bitwise identities (GenericMask)
@@ -79,6 +74,65 @@ where
         );
         assert!((m ^ m).none(), "{label} ^ self");
         assert_eq!(harness::read_mask::<R>((!!m).0, n), pat, "{label} double-not");
+    }
+
+    check_blendv_msb::<R>(label);
+}
+
+/// An element from the low `size_of::<E>()` bytes of `bits` (little-endian).
+fn elem_from_bits<E: Copy>(bits: u64) -> E {
+    assert!(core::mem::size_of::<E>() <= 8);
+    let bytes = bits.to_le_bytes();
+    unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const E) }
+}
+
+/// The bit pattern of an element, zero-extended to 64 bits (little-endian).
+fn elem_to_bits<E: Copy>(value: E) -> u64 {
+    assert!(core::mem::size_of::<E>() <= 8);
+    let mut bytes = [0u8; 8];
+    unsafe { core::ptr::write_unaligned(bytes.as_mut_ptr() as *mut E, value) };
+    u64::from_le_bytes(bytes)
+}
+
+/// `blendv_msb(sel, a, b)` takes `b` exactly where the lane MSB of `sel` is
+/// set and `a` elsewhere, whatever the selector's other bits hold. Checked on
+/// bit patterns, since several selectors are NaN for float lanes.
+#[inline(always)]
+fn check_blendv_msb<R: Register>(label: &str) {
+    let n = <R::Lanes as generic_array::typenum::Unsigned>::USIZE;
+    let width = core::mem::size_of::<R::Element>() * 8;
+    let all = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let msb = 1u64 << (width - 1);
+    // MSB only, MSB + others, others only, zero, low bit only, MSB + low bit
+    let sels = [msb, all, all & !msb, 0, 1, msb | 1];
+
+    // rotate the selector patterns so every lane position sees each of them
+    for rot in 0..sels.len() {
+        let mut sel = Vec::with_capacity(n);
+        let mut a = Vec::with_capacity(n);
+        let mut b = Vec::with_capacity(n);
+        for i in 0..n {
+            sel.push(elem_from_bits::<R::Element>(sels[(i + rot) % sels.len()]));
+            a.push(elem_from_bits::<R::Element>((0x5A5A_5A5A_5A5A_5A5A ^ i as u64) & all));
+            b.push(elem_from_bits::<R::Element>((0x2424_2424_2424_2424 ^ i as u64) & all));
+        }
+
+        let got = <R as Register>::blendv_msb(
+            harness::make_array::<R>(&sel),
+            harness::make_array::<R>(&a),
+            harness::make_array::<R>(&b),
+        );
+        let got = harness::read::<R>(&got);
+
+        for i in 0..n {
+            let sel_bits = elem_to_bits(sel[i]);
+            let want = if sel_bits & msb != 0 { b[i] } else { a[i] };
+            assert_eq!(
+                elem_to_bits(got[i]),
+                elem_to_bits(want),
+                "{label} blendv_msb lane {i} sel {sel_bits:#x}"
+            );
+        }
     }
 }
 
@@ -145,8 +199,11 @@ for_each_backend! {
     fn reg_u64x4<S: Simd>() { reg!(S, u64x4) }
     fn reg_u64x8<S: Simd>() { reg!(S, u64x8) }
     fn reg_i16x8<S: Simd>() { reg!(S, i16x8) }
+    fn reg_u16x8<S: Simd>() { reg!(S, u16x8) }
+    fn reg_i16x16<S: Simd>() { reg!(S, i16x16) }
     fn reg_u16x16<S: Simd>() { reg!(S, u16x16) }
     fn reg_i8x16<S: Simd>() { reg!(S, i8x16) }
+    fn reg_u8x16<S: Simd>() { reg!(S, u8x16) }
     fn reg_u8x8<S: Simd>() { reg!(S, u8x8) }
 
     fn reduced_f32x3a<S: Simd3A>() { reg3!(S, f32x3A) }

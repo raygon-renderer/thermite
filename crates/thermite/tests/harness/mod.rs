@@ -194,6 +194,27 @@ macro_rules! impl_diff_int {
                     <$t>::MAX - 1,
                     <$t>::MIN + 1,
                     <$t>::MAX / 2,
+                    // Narrowing-cast boundaries (each narrower type's MAX and MAX + 1,
+                    // MIN and MIN - 1), wrapped into this width. Random draws almost
+                    // never land here.
+                    0x7Fi128 as $t,
+                    0x80i128 as $t,
+                    0xFFi128 as $t,
+                    0x100i128 as $t,
+                    -0x80i128 as $t,
+                    -0x81i128 as $t,
+                    0x7FFFi128 as $t,
+                    0x8000i128 as $t,
+                    0xFFFFi128 as $t,
+                    0x1_0000i128 as $t,
+                    -0x8000i128 as $t,
+                    -0x8001i128 as $t,
+                    0x7FFF_FFFFi128 as $t,
+                    0x8000_0000i128 as $t,
+                    0xFFFF_FFFFi128 as $t,
+                    0x1_0000_0000i128 as $t,
+                    -0x8000_0000i128 as $t,
+                    -0x8000_0001i128 as $t,
                 ]
             }
             fn rand(rng: &mut SmallRng) -> Self {
@@ -578,6 +599,88 @@ macro_rules! diff_reduce {
 /// emulated paths wrap) and a differential against the scalar oracle would be
 /// asserting a guarantee that was explicitly not made. Widening this range
 /// tests the docs, not the code.
+
+/// Integer `div`/`rem` against a pure-Rust oracle, not the scalar backend. They never
+/// panic: overflow wraps (`MIN / -1 == MIN`, `MIN % -1 == 0`), and a zero divisor
+/// gives `x / 0 == 0`, `x % 0 == x`. Lane 0 of every input is the overflow case
+/// (`0 / MAX` when unsigned), lane 1 has a zero divisor, and lanes 2 and 3 are
+/// `MAX / 1` and `MIN / 1`: the full-range quotients a float-path division has to
+/// convert back (unsigned quotients reach `2^31` only when dividing by 1).
+#[macro_export]
+macro_rules! diff_int_div {
+    ($label:expr, $ut:ty) => {{
+        let mut rng = $crate::harness::rng();
+        let lanes = <<$ut as ::thermite::register::CoreRegister>::Lanes as ::generic_array::typenum::Unsigned>::USIZE;
+        let corpus = $crate::harness::corpus::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
+        for (x, y) in corpus.iter().zip(corpus.iter().rev()) {
+            let mut x = x.clone();
+            let mut y = y.clone();
+            x[0] = <<$ut as ::thermite::register::Register>::Element>::MIN;
+            y[0] = (0 as <$ut as ::thermite::register::Register>::Element).wrapping_sub(1);
+            if lanes > 1 {
+                y[1] = 0;
+            }
+            if lanes > 3 {
+                (x[2], y[2]) = (<<$ut as ::thermite::register::Register>::Element>::MAX, 1);
+                (x[3], y[3]) = (<<$ut as ::thermite::register::Register>::Element>::MIN, 1);
+            }
+            let (vx, vy) = (
+                $crate::harness::make_array::<$ut>(&x),
+                $crate::harness::make_array::<$ut>(&y),
+            );
+            let q: Vec<_> = x
+                .iter()
+                .zip(&y)
+                .map(|(&a, &b)| if b == 0 { 0 } else { a.wrapping_div(b) })
+                .collect();
+            let r: Vec<_> = x
+                .iter()
+                .zip(&y)
+                .map(|(&a, &b)| if b == 0 { a } else { a.wrapping_rem(b) })
+                .collect();
+            let inputs = [x.as_slice(), y.as_slice()];
+            let got_q = $crate::harness::read::<$ut>(&<$ut>::div(vx, vy));
+            let got_r = $crate::harness::read::<$ut>(&<$ut>::rem(vx, vy));
+            $crate::harness::assert_lanes_eq(
+                &format!("{} [div]", $label),
+                &inputs,
+                &got_q,
+                &q,
+                $crate::harness::Tol::Exact,
+            );
+            $crate::harness::assert_lanes_eq(
+                &format!("{} [rem]", $label),
+                &inputs,
+                &got_r,
+                &r,
+                $crate::harness::Tol::Exact,
+            );
+        }
+    }};
+}
+
+/// Every `(a, b)` i8 pair through `div`, against `a.wrapping_div(b)` with
+/// `x / 0 == 0` (so `-128 / -1 == -128`). The SIMD lowerings divide by reciprocal
+/// estimates, whose margin this checks on every divisor. The divisors are rotated so
+/// each pair lands in every byte position of a dword, which some lowerings treat
+/// differently.
+#[inline(always)]
+pub fn div_i8_exhaustive<R: thermite::register::NumericRegister<Element = i8>>(label: &str) {
+    let n = <R::Lanes as Unsigned>::USIZE;
+    for a in i8::MIN..=i8::MAX {
+        let va = make_array::<R>(&vec![a; n]);
+        for r in 0..n.min(4) {
+            for b0 in (0..256).step_by(n) {
+                let b: Vec<i8> = (0..n).map(|i| (b0 + r + i) as u8 as i8).collect();
+                let q = read::<R>(&R::div(va, make_array::<R>(&b)));
+                for i in 0..n {
+                    let want = if b[i] == 0 { 0 } else { a.wrapping_div(b[i]) };
+                    assert_eq!(q[i], want, "{label}: {a} / {} (lane {i})", b[i]);
+                }
+            }
+        }
+    }
+}
 
 #[macro_export]
 macro_rules! diff_varshift {

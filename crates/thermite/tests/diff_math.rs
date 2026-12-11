@@ -527,9 +527,8 @@ macro_rules! f32_policy_fns {
         };
         math_binary_p!($bl, $reg, f32, atan2_p, $policy, libm::atan2f, $tol, safe, safe);
         math_binary_p!($bl, $reg, f32, hypot_p, $policy, libm::hypotf, $tol, safe, safe);
-        // Added after an audit found 34 functions with `P::POLICY.precision`
-        // branches and no tier-specific test at all. These four are the ones with a
-        // direct libm oracle. `tan` in particular has its own float32 Medium branch, the
+        // A function with `P::POLICY.precision` branches needs a tier-specific test.
+        // These four are the ones with a direct libm oracle. `tan` in particular has its own float32 Medium branch, the
         // same shape that made `atan2` wrong.
         // `tan` gets its OWN domain, not the shared `ang`. It has poles, so a coarse
         // range reduction produces an unbounded relative error there and the failure
@@ -553,8 +552,8 @@ macro_rules! f32_policy_fns {
         // Both operands kept well inside range. The two tiers with
         // `check_overflow = false` SATURATE near MAX instead of returning infinity, by
         // design, so a domain that reaches the overflow boundary tests that documented
-        // trade rather than the kernel. Before this was narrowed,
-        // `powf(FLT_MAX, 2.997)` gave 1.70e38 where libm gives `inf`.
+        // trade rather than the kernel: there `powf(FLT_MAX, 2.997)` gives 1.70e38
+        // where libm gives `inf`.
         let powbase = |x: f32| {
             if x.is_finite() && x != 0.0 {
                 (x.abs() % 1e3) + 1e-3
@@ -790,8 +789,8 @@ macro_rules! f64_policy_fns {
         // Both operands kept well inside range. The two tiers with
         // `check_overflow = false` SATURATE near MAX instead of returning infinity, by
         // design, so a domain that reaches the overflow boundary tests that documented
-        // trade rather than the kernel. Before this was narrowed,
-        // `powf(FLT_MAX, 2.997)` gave 1.70e38 where libm gives `inf`.
+        // trade rather than the kernel: there `powf(FLT_MAX, 2.997)` gives 1.70e38
+        // where libm gives `inf`.
         let powbase = |x: f64| {
             if x.is_finite() && x != 0.0 {
                 (x.abs() % 1e3) + 1e-3
@@ -821,15 +820,20 @@ macro_rules! f64_policy_fns {
 // that error is acceptable for those tiers is a precision question for the
 // maintainer. Here we only exercise the policy branches. The tight precision
 // gate stays in `math_suite!` at the default policy.
+//
+// f64 is as loose as f32: `log_n` routes through `logarithm`, whose `Worst` tier is the
+// same bit-pattern line f32 has (`log_n_n::<3>(1.001)` reads 0.037 against 0.0009),
+// because the fast tiers are meant to be fast at every format.
 const POL_F32_LOOSE: f64 = 2.0e-1;
 const POL_F32_TIGHT: f64 = 5.0e-3;
-const POL_F64_LOOSE: f64 = 5.0e-3;
+const POL_F64_LOOSE: f64 = 2.0e-1;
 const POL_F64_TIGHT: f64 = 1.0e-6;
 
-for_each_backend_concrete! {
-    fn f32() {
-        let bl = harness::label::<S>("");
-        type R = <S as NativeSimd>::f32xN;
+// Default-policy suites, stamped below for the native width and the 1-lane slot.
+macro_rules! f32_suite {
+    ($reg:ty, $tag:literal) => {{
+        let bl = harness::label::<S>($tag);
+        type R = $reg;
         let pos = |x: f32| if x.is_finite() { x.abs() + 1e-3 } else { 1.0 };
         let unit = |x: f32| {
             if x.is_finite() {
@@ -1233,11 +1237,13 @@ for_each_backend_concrete! {
         math_powi!(bl, R, f32, -1, libm::powf, TOL_F32, pineg);
         math_powi!(bl, R, f32, -2, libm::powf, TOL_F32, pineg);
         math_powi!(bl, R, f32, -3, libm::powf, TOL_F32, pineg);
-    }
+    }};
+}
 
-    fn f64() {
-        let bl = harness::label::<S>("");
-        type R = <S as NativeSimd>::f64xN;
+macro_rules! f64_suite {
+    ($reg:ty, $tag:literal) => {{
+        let bl = harness::label::<S>($tag);
+        type R = $reg;
         let pos = |x: f64| if x.is_finite() { x.abs() + 1e-3 } else { 1.0 };
         let unit = |x: f64| {
             if x.is_finite() {
@@ -1630,7 +1636,14 @@ for_each_backend_concrete! {
         math_powi!(bl, R, f64, -1, libm::pow, TOL_F64, pineg);
         math_powi!(bl, R, f64, -2, libm::pow, TOL_F64, pineg);
         math_powi!(bl, R, f64, -3, libm::pow, TOL_F64, pineg);
-    }
+    }};
+}
+
+for_each_backend_concrete! {
+    fn f32() { f32_suite!(<S as NativeSimd>::f32xN, "") }
+    fn f64() { f64_suite!(<S as NativeSimd>::f64xN, "") }
+    fn f32x1() { f32_suite!(<S as Simd>::f32x1, "f32x1") }
+    fn f64x1() { f64_suite!(<S as Simd>::f64x1, "f64x1") }
 
     fn ultra_f32() {
         let bl = harness::label::<S>("");

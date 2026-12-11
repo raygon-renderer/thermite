@@ -111,6 +111,9 @@ fn float_element_f32_rounding_exhaustive() {
         assert!(same_f32(FloatElement::round(x), x.round_ties_even()), "roundf({x:e})");
 
         let neg = f32::from_bits(bits | 0x8000_0000);
+        assert!(same_f32(FloatElement::floor(neg), neg.floor()), "floorf({neg:e})");
+        assert!(same_f32(FloatElement::ceil(neg), neg.ceil()), "ceilf({neg:e})");
+        assert!(same_f32(FloatElement::trunc(neg), neg.trunc()), "truncf({neg:e})");
         assert!(
             same_f32(FloatElement::round(neg), neg.round_ties_even()),
             "roundf({neg:e})"

@@ -193,6 +193,53 @@ macro_rules! float_to_float {
     }};
 }
 
+// 1-lane slots exist only for the 32/64-bit elements, so the x1 matrix is the 6x6
+// block of those, plus the bare 8/16-bit scalars cast into each slot.
+#[rustfmt::skip]
+macro_rules! x1_int_src {
+    ($row:ident) => {{
+        $row!(i32x1, i32, [f32x1, f64x1, u32x1, i64x1, u64x1]);
+        $row!(u32x1, u32, [f32x1, f64x1, i32x1, i64x1, u64x1]);
+        $row!(i64x1, i64, [f32x1, f64x1, i32x1, u32x1, u64x1]);
+        $row!(u64x1, u64, [f32x1, f64x1, i32x1, u32x1, i64x1]);
+    }};
+}
+
+#[rustfmt::skip]
+macro_rules! x1_float_src_cast_in_range {
+    () => {{
+        cast_dom!(f32x1, f32, i32x1, -2.0e9, 2.0e9);
+        cast_dom!(f32x1, f32, u32x1, 0.0, 4.0e9);
+        cast_dom!(f32x1, f32, i64x1, -9.0e18, 9.0e18);
+        cast_dom!(f32x1, f32, u64x1, 0.0, 1.8e19);
+        cast_dom!(f64x1, f64, i32x1, -2.0e9, 2.0e9);
+        cast_dom!(f64x1, f64, u32x1, 0.0, 4.0e9);
+        cast_dom!(f64x1, f64, i64x1, -9.0e18, 9.0e18);
+        cast_dom!(f64x1, f64, u64x1, 0.0, 1.8e19);
+    }};
+}
+
+#[rustfmt::skip]
+macro_rules! x1_from_narrow {
+    ($($se:ident),*) => {{$(
+        x1_from_narrow!(@row $se, [f32x1, f64x1, i32x1, u32x1, i64x1, u64x1]);
+    )*}};
+    (@row $se:ident, [$($dst:ident),*]) => {{$(
+        cast_diff!(
+            harness::label::<S>(concat!(stringify!($se), "->", stringify!($dst))),
+            $se, <S as Simd>::$dst,
+            $se, <Scalar as Simd>::$dst,
+            $se, id!($se), Tol::Exact
+        );
+    )*}};
+}
+
+// The whole one-lane row, 8- and 16-bit slots included.
+macro_rules! x1 {
+    ($m:ident) => {
+        $m!(f32x1, f64x1, i8x1, u8x1, i16x1, u16x1, i32x1, u32x1, i64x1, u64x1)
+    };
+}
 macro_rules! x2 {
     ($m:ident) => {
         $m!(f32x2, f64x2, i8x2, u8x2, i16x2, u16x2, i32x2, u32x2, i64x2, u64x2)
@@ -215,8 +262,31 @@ macro_rules! x16 {
         )
     };
 }
+macro_rules! x32 {
+    ($m:ident) => {
+        $m!(
+            f32x32, f64x32, i8x32, u8x32, i16x32, u16x32, i32x32, u32x32, i64x32, u64x32
+        )
+    };
+}
 
 for_each_backend_concrete! {
+    fn x1_int_src_cast() { x1_int_src!(row_cast) }
+    fn x1_int_src_saturating() { x1_int_src!(row_sat) }
+    fn x1_float_src_saturating() {
+        row_sat!(f32x1, f32, [i32x1, u32x1, i64x1, u64x1]);
+        row_sat!(f64x1, f64, [i32x1, u32x1, i64x1, u64x1]);
+    }
+    fn x1_float_src_cast_in_range() { x1_float_src_cast_in_range!() }
+    // Only the 32/64-bit idents are read by these two bodies.
+    fn x1_fast_cast_in_domain() { fast_cast_in_domain!(f32x1, f64x1, _a, _b, _c, _d, i32x1, u32x1, i64x1, u64x1) }
+    fn x1_float_to_float() { float_to_float!(f32x1, f64x1, _a, _b, _c, _d, i32x1, u32x1, i64x1, u64x1) }
+    fn x1_from_narrow() { x1_from_narrow!(i8, u8, i16, u16) }
+    fn x1_row_int_src_cast() { x1!(int_src_cast) }
+    fn x1_row_int_src_saturating() { x1!(int_src_saturating) }
+    fn x1_row_float_src_saturating() { x1!(float_src_saturating) }
+    fn x1_row_float_src_cast_in_range() { x1!(float_src_cast_in_range) }
+
     fn x2_int_src_cast() { x2!(int_src_cast) }
     fn x2_int_src_saturating() { x2!(int_src_saturating) }
     fn x2_float_src_saturating() { x2!(float_src_saturating) }
@@ -244,4 +314,11 @@ for_each_backend_concrete! {
     fn x16_float_src_cast_in_range() { x16!(float_src_cast_in_range) }
     fn x16_fast_cast_in_domain() { x16!(fast_cast_in_domain) }
     fn x16_float_to_float() { x16!(float_to_float) }
+
+    fn x32_int_src_cast() { x32!(int_src_cast) }
+    fn x32_int_src_saturating() { x32!(int_src_saturating) }
+    fn x32_float_src_saturating() { x32!(float_src_saturating) }
+    fn x32_float_src_cast_in_range() { x32!(float_src_cast_in_range) }
+    fn x32_fast_cast_in_domain() { x32!(fast_cast_in_domain) }
+    fn x32_float_to_float() { x32!(float_to_float) }
 }

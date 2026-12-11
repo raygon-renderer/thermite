@@ -53,8 +53,8 @@ macro_rules! region_values {
             -<$e>::NAN,
             // All-ones-mantissa NaNs: the inputs where a broken NaN guard
             // wraps the increment out of NaN-space entirely (0x7F..F + 1 =
-            // sign bit = -0.0; 0xFF..F + 1 = 0 = +0.0). Caught a real v3 bug:
-            // its `is_nan` used `_CMP_NEQ_OQ`, which is constant-false.
+            // sign bit = -0.0, and 0xFF..F + 1 = 0 = +0.0). An `is_nan` built on
+            // `_CMP_NEQ_OQ`, which is constant-false, fails exactly here.
             <$e>::from_bits(<$bits>::MAX >> 1),
             <$e>::from_bits(<$bits>::MAX),
             <$e>::INFINITY,

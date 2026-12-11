@@ -185,3 +185,36 @@ fn series_sum_and_prod() {
     let perr = prod_f::<V, Performance, _>(tol, GenericMask::TRUTHY, 0, 8, |_| V::TWO);
     assert!(perr.is_err(), "doubling product must not converge");
 }
+
+#[test]
+fn halley_converges_cubically() {
+    use thermite::math::algorithms::{RootFinder, StandardNewton};
+    type V = Vector<<Scalar as Simd>::f64x4>;
+    type Cap = MaxIterations<Performance, 4>;
+    // Cube roots of a from x0 = 1.5: x^3 - a, 3x^2, 6x. In f64, Newton needs
+    // 4-5 steps to |f| <= 1e-14 and Halley 3 (checked by hand iteration), so
+    // under a four-iteration cap (three steps, then the residual test) only
+    // Halley finishes every lane.
+    let a = V::new([2.0, 3.0, 5.0, 7.0]);
+    let (x0, tol) = (V::splat(1.5), V::splat(1e-14));
+    let cube = |x: V| (x * x * x - a, V::splat(3.0) * x * x, V::splat(6.0) * x);
+    let (root, conv) = StandardNewton::new(tol).solve_halley::<Cap, _>(x0, GenericMask::TRUTHY, cube);
+    assert!(conv.all(), "halley lanes {:?}", conv.bitmask());
+    for (r, a) in root.into_array().iter().zip([2.0f64, 3.0, 5.0, 7.0]) {
+        assert!((r - a.cbrt()).abs() <= 4.0 * f64::EPSILON * a.cbrt(), "cbrt({a}) = {r}");
+    }
+    let (_, conv) = StandardNewton::new(tol).solve::<Cap, _>(x0, GenericMask::TRUTHY, |x: V| {
+        let (f, d, _) = cube(x);
+        (f, d)
+    });
+    assert!(!conv.all(), "newton should still be running");
+    // Bracketed, with a start the Halley step overshoots from: f'' large
+    // relative to f' near 0 sends the step out, and bisection takes over.
+    let (root, conv) = StandardNewton::new(tol)
+        .bounded(V::splat(1e-3), V::splat(3.0))
+        .solve_halley::<Precision, _>(V::splat(1e-3), GenericMask::TRUTHY, cube);
+    assert!(conv.all());
+    for (r, a) in root.into_array().iter().zip([2.0f64, 3.0, 5.0, 7.0]) {
+        assert!((r - a.cbrt()).abs() <= 1e-13, "bracketed cbrt({a}) = {r}");
+    }
+}

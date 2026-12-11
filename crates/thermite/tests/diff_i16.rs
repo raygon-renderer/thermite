@@ -54,6 +54,7 @@ macro_rules! int16_common {
         diff_binary!($label, $ut, $rf, add, Tol::Exact);
         diff_binary!($label, $ut, $rf, sub, Tol::Exact);
         diff_binary!($label, $ut, $rf, mul, Tol::Exact);
+        diff_int_div!($label, $ut);
         diff_binary!($label, $ut, $rf, mulhi, Tol::Exact);
         diff_binary!($label, $ut, $rf, mullo, Tol::Exact);
         diff_binary!($label, $ut, $rf, min, Tol::Exact);
@@ -140,7 +141,77 @@ macro_rules! cast16 {
     }};
 }
 
+/// Bit patterns `(a, b)` for the 16-bit division sweep: every `a` against a set of
+/// divisors, every `b` against a set of dividends, and exact multiples `k * b` near
+/// both ranges' tops (plus neighbours and negations), where estimates go wrong.
+fn div16_pairs() -> Vec<(u16, u16)> {
+    const DIVISORS: [u16; 18] = [
+        0, 1, 2, 3, 7, 10, 255, 256, 257, 1000, 12345, 32767, 32768, 32769, 40000, 65533, 65534, 65535,
+    ];
+    const DIVIDENDS: [u16; 12] = [0, 1, 7, 100, 12345, 32767, 32768, 32769, 40000, 65534, 65535, 2];
+    let mut pairs = Vec::new();
+    for x in 0..=u16::MAX {
+        pairs.extend(DIVISORS.iter().map(|&b| (x, b)));
+        pairs.extend(DIVIDENDS.iter().map(|&a| (a, x)));
+        for top in [u16::MAX, i16::MAX as u16] {
+            if x != 0 {
+                let a = top / x * x;
+                pairs.extend([
+                    (a, x),
+                    (a.wrapping_sub(x), x),
+                    (a.wrapping_neg(), x),
+                    (a.wrapping_sub(1), x),
+                ]);
+            }
+        }
+    }
+    pairs
+}
+
+#[inline(always)]
+fn div16_sweep<R: thermite::register::NumericRegister>(
+    label: &str,
+    from: fn(u16) -> R::Element,
+    oracle: fn(u16, u16) -> R::Element,
+) {
+    let n = <R::Lanes as Unsigned>::USIZE;
+    for c in div16_pairs().chunks(n) {
+        let lane = |i: usize| c.get(i).copied().unwrap_or((1, 1));
+        let a: Vec<R::Element> = (0..n).map(|i| from(lane(i).0)).collect();
+        let b: Vec<R::Element> = (0..n).map(|i| from(lane(i).1)).collect();
+        let q = harness::read::<R>(&R::div(harness::make_array::<R>(&a), harness::make_array::<R>(&b)));
+        for i in 0..n {
+            let (x, y) = lane(i);
+            assert!(q[i] == oracle(x, y), "{label}: {:?} / {:?} = {:?}", a[i], b[i], q[i]);
+        }
+    }
+}
+
+fn i16_bits(x: u16) -> i16 {
+    x as i16
+}
+fn u16_bits(x: u16) -> u16 {
+    x
+}
+fn i16_div(a: u16, b: u16) -> i16 {
+    if b == 0 { 0 } else { (a as i16).wrapping_div(b as i16) }
+}
+fn u16_div(a: u16, b: u16) -> u16 {
+    if b == 0 { 0 } else { a / b }
+}
+
 for_each_backend! {
+    fn div_i16_sweep<S: Simd>() {
+        div16_sweep::<S::i16x8>(&harness::label::<S>("i16x8"), i16_bits, i16_div);
+        div16_sweep::<S::i16x16>(&harness::label::<S>("i16x16"), i16_bits, i16_div);
+        div16_sweep::<S::i16xN>(&harness::label::<S>("i16xN"), i16_bits, i16_div);
+    }
+    fn div_u16_sweep<S: Simd>() {
+        div16_sweep::<S::u16x8>(&harness::label::<S>("u16x8"), u16_bits, u16_div);
+        div16_sweep::<S::u16x16>(&harness::label::<S>("u16x16"), u16_bits, u16_div);
+        div16_sweep::<S::u16xN>(&harness::label::<S>("u16xN"), u16_bits, u16_div);
+    }
+
     fn i16x2<S: Simd>() { int16_ops!(S, i16x2, signed) }
     fn i16x4<S: Simd>() { int16_ops!(S, i16x4, signed) }
     fn i16x8<S: Simd>() { int16_ops!(S, i16x8, signed) }

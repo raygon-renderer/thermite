@@ -135,7 +135,7 @@ fn run_shard<S: Simd>(shard: usize) {
 macro_rules! divide_shards {
     ($($name:ident = $shard:expr),+ $(,)?) => {
         for_each_backend_concrete! {
-            // Edge case that failed before it was fixed
+            // Edge case: numerators at and just below a divisor near `u32::MAX`
             fn test_failure1() {
                 let d = 4294967168u32;
                 let n = u32x4::new([4294967165, 4294967166, 4294967167, 4294967168]);

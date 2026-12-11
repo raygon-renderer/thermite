@@ -117,7 +117,7 @@ Which backends are compiled in the first place is covered under
 
 ## Feature flags
 
-Default: `document_registers`, `bitvec`, `avx2-f16c`, `avx2-pclmul`.
+Default: `document_registers`, `bitvec`, `x86v3_full`.
 
 ### Numerics, and what they change about results
 
@@ -128,7 +128,7 @@ These change the numbers coming out, not just the speed.
 | `strict_ieee754` | Follow the spec exactly where SIMD instructions intentionally do not. Implies `preserve_denormals`, and turns off the approximate `rcp` / `rsqrt` estimates on backends that have them. Significantly slower |
 | `preserve_denormals` | Every default math policy keeps denormal inputs instead of flushing them. Slow on denormal-heavy data, and required for strict IEEE-754 |
 | `ignore_denormals` | The opposite assumption: the hardware already flushes, so skip the checks. Also drops the subnormal machinery from the emulated FMA on non-FMA backends (~20% faster `mul_add` there, and normal-range results stay bit-identical to hardware FMA while subnormal-scale ones become faithful). Ignored when `preserve_denormals` is also on |
-| `algebraic-scalar` | The 1-lane scalar backend uses LLVM's `algebraic_*` float ops instead of strict `+ - * /`, which is what lets a loop written against the scalar backend autovectorize at all. Costs exact cancellation, so `thermite-compensated` is incompatible and rejects the combination at compile time. Needs `nightly` for now |
+| `algebraic-scalar` | The 1-lane scalar backend uses LLVM's `algebraic_*` float ops instead of strict `+ - * /`, so a loop written against the scalar backend can autovectorize at all. LLVM may then re-bracket a float expression, so anything that recovers a rounding residual has to spell that out: use the `FloatVectorWithBits` transformations (`two_sum`, `two_diff`, `two_prod`, `two_quot`), which the scalar backend overrides strict. `thermite-compensated` and `thermite-interval` are built on those and work with the feature on. Needs `nightly` for now |
 
 Combinations resolve rather than conflict, which matters because Cargo unifies
 features across an entire dependency graph and an unrelated crate can switch one
@@ -142,8 +142,7 @@ re-deriving the precedence itself.
 
 | Feature | Effect |
 |---|---|
-| `avx2-f16c` (default) | Assume `f16c` whenever AVX2 is present, true of every AVX2 CPU. Adds it to the `target_feature` set the dispatch macros emit, so half-precision conversion needs no separate runtime check. No effect off x86 |
-| `avx2-pclmul` (default) | Same bargain for `pclmulqdq`, which enables the CLMUL 2D-Morton fast path on `u64` lanes. No effect off x86 |
+| `x86v3_full` (default) | The x86-v3 backend targets the full x86-64-v3 level (AVX2, FMA, F16C, BMI1, BMI2, LZCNT, MOVBE) plus PCLMULQDQ, all present on every AVX2 CPU; runtime dispatch checks each one. Enables F16C half-precision conversion and the CLMUL 2D-Morton fast path on `u64` lanes. Off: base AVX2 + FMA. No effect off x86 |
 | `disable_dispatch` | Replace every static ISA dispatch with a plain `#[inline(always)]` signature. Only correct when the target ISA is pinned at compile time, and if a function then fails to inline it loses its target features and gets dramatically slower, which is the entire problem dispatch exists to solve |
 | `nightly` | Unlocks nightly-only paths (smarter const splat, wasm64 SIMD, SPIR-V) and then requires a nightly compiler |
 

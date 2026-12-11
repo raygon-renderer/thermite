@@ -6,17 +6,17 @@
 //! Nothing about supplying a value the function would have computed itself can
 //! legitimately move the result.
 //!
-//! It did move the result. The float32 `_ext` had no implementation above `Medium` and
-//! fell through to the naive `ln(1 - exp(-x))`, which cancels against the FLOAT GRID
-//! rather than against itself: near 1 the float32 spacing is 2^-24 = 5.96e-08, so
-//! `1 - exp(-x)` for x = 2.98e-08 snaps to exactly 2^-24, which is `2x`, and the answer
-//! came back `ln(2x)`, too large by `ln 2`.
+//! The failure this guards: an `_ext` with no implementation above `Medium` falls through
+//! to the naive `ln(1 - exp(-x))`, which cancels against the FLOAT GRID rather than
+//! against itself. Near 1 the float32 spacing is 2^-24 = 5.96e-08, so `1 - exp(-x)` for
+//! x = 2.98e-08 snaps to exactly 2^-24, which is `2x`, and the answer comes back `ln(2x)`,
+//! too large by `ln 2`.
 //!
-//! That bug is why this file tests an INVARIANT between two functions rather than
-//! comparing either one to a table. It was an inversion, with the cheap `Worst` and
-//! `Medium` minimax form correct and `Performance` upward wrong, so grading tiers against
-//! `precision` reports the RIGHT ones as broken. And `Reference` shared it, having no
-//! `is_reference` arm of its own, so a `precision`-vs-`reference` cross-check passed too.
+//! That is why this file tests an INVARIANT between two functions rather than comparing
+//! either one to a table. The failure is an inversion, with the cheap `Worst` and `Medium`
+//! minimax form correct and `Performance` upward wrong, so grading tiers against
+//! `precision` reports the RIGHT ones as broken. A `Reference` with no `is_reference` arm
+//! of its own shares the defect, so a `precision`-vs-`reference` cross-check passes too.
 #![cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
@@ -41,7 +41,7 @@ macro_rules! ctx {
         type F = Vector<<S as Simd>::f32x8>;
 
         /// Spread across the two branches of the underlying kernel (it splits at `ln 2`) and well
-        /// past the point where the naive form used to collapse.
+        /// past the point where the naive form collapses.
         #[allow(dead_code)]
         const PROBES: &[f64] = &[
             2.98123126185601e-08,
@@ -119,8 +119,8 @@ fn the_hint_does_not_change_the_answer_f32() {
             let ext = xv.ln1m_expnx_ext_p::<P>(lnx).extract::<0>() as f64;
 
             // Generous, because the two forms are allowed to differ in the last bits at a
-            // given tier, and are not required to be the same instructions. The bug this
-            // guards was off by `ln 2`, a factor of 8e6 past this bound.
+            // given tier, and are not required to be the same instructions. The failure this
+            // guards is off by `ln 2`, a factor of 8e6 past this bound.
             let rel = ((ext - plain) / plain).abs();
 
             assert!(

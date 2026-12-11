@@ -123,12 +123,12 @@ fn lentz_freezes_lanes_independently() {
 
 /// The tolerance is relative to the largest term, and the term that trips convergence is kept.
 ///
-/// Both are changes from the previous `sum_f`. This series fails under the old behaviour in
-/// the most misleading way available: it returns success with the wrong answer.
+/// An absolute test that checks before accumulating fails this series in the most misleading
+/// way available: it returns success with the wrong answer.
 ///
 /// Terms are `1e-20 * 0.5^n`, summing to `2e-20`. An **absolute** tolerance of `1e-15` is
-/// already satisfied by the very first term, so the old code stopped immediately. Because
-/// it tested before accumulating, it discarded that term too and returned `Ok(0.0)`.
+/// already satisfied by the very first term, so such a driver stops immediately, discards
+/// that term too, and returns `Ok(0.0)`.
 fn sum_f_tolerance_is_relative_to_the_largest_term() {
     #[allow(dead_code)]
     type V = Vector<<S as Simd>::f64x4>;
@@ -168,10 +168,10 @@ fn sum_f_converges_inside_one_check_stride() {
 
 /// `prod_f`'s tolerance applies to the FACTOR, not to the change in the product.
 ///
-/// Under the old absolute test on `new_prod - prod`, convergence depended on how large the
-/// product happened to be. Scaling the whole product down by `1e-12` made the same factors
-/// converge instantly. The delta was tiny because the product was tiny, not because the
-/// factors had settled.
+/// Under an absolute test on `new_prod - prod`, convergence depends on how large the
+/// product happens to be. Scaling the whole product down by `1e-12` makes the same factors
+/// converge instantly. The delta is tiny because the product is tiny, not because the
+/// factors have settled.
 fn prod_f_tolerance_applies_to_the_factor() {
     #[allow(dead_code)]
     type V = Vector<<S as Simd>::f64x4>;
@@ -203,8 +203,7 @@ fn prod_f_tolerance_applies_to_the_factor() {
 
 /// `prod_f` keeps the factor that trips convergence.
 ///
-/// The old version returned the product from _before_ that factor, discarding one it had
-/// already paid to compute.
+/// Returning the product from _before_ that factor discards one already paid to compute.
 fn prod_f_keeps_the_converging_factor() {
     #[allow(dead_code)]
     type V = Vector<<S as Simd>::f64x4>;

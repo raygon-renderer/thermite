@@ -1,7 +1,7 @@
 //! Byte and word bit ops on every backend: `reverse_bits`, rotates (runtime,
 //! const, per-lane, out-of-range), the immediate shifts, their masked
 //! variants, and the masked byte permutes, at every `Simd` width and the
-//! native width. AVX-512 tier 2 lowers these to GFNI affine transforms and
+//! native width, plus 32/64-bit per-lane rotates. AVX-512 tier 2 lowers these to GFNI affine transforms and
 //! VBMI2 funnel shifts (`backend/x86_v4/polyfills/{gfni,funnel}.rs`). Below
 //! that they are word-op polyfills, and every other backend takes the trait
 //! defaults. Oracles are Rust's scalar ops. Masked variants are checked
@@ -18,7 +18,7 @@ mod harness;
 use generic_array::typenum::Unsigned;
 use harness::Tol;
 use thermite::register::{BitshiftRegister, CoreRegister, Register, SignedIntegerRegister};
-use thermite::simd::{NativeSimd, Simd};
+use thermite::simd::{NativeSimd, Simd, Simd3A};
 
 macro_rules! lanes_of {
     ($ut:ty) => {
@@ -47,6 +47,27 @@ macro_rules! check_const {
             }
         }
     )*};
+}
+
+/// Per-lane rotates with counts at and past the width (including exact
+/// multiples), which reduce modulo the width like `rotate_left`.
+macro_rules! rotv_wide {
+    ($l:expr, $ut:ty, $e:ty, $ue:ty) => {{
+        let mut rng = harness::rng();
+        let lanes = lanes_of!($ut);
+        let bits = (core::mem::size_of::<$e>() * 8) as u32;
+        for (i, input) in harness::corpus::<$e>(lanes, &mut rng).iter().enumerate() {
+            let reg = harness::make_array::<$ut>(input);
+            let shifts: Vec<$ue> = (0..lanes).map(|j| ((i * 5 + j * 7) as u32 % (3 * bits)) as $ue).collect();
+            let sv = harness::make_array::<<$ut as Register>::Unsigned>(&shifts);
+            let got = harness::read::<$ut>(&<$ut>::rolv(reg, sv));
+            let want: Vec<$e> = input.iter().zip(&shifts).map(|(&x, &s)| x.rotate_left(s as u32)).collect();
+            harness::assert_lanes_eq(&format!("{} [rolv wide]", $l), &[input.as_slice()], &got, &want, Tol::Exact);
+            let got = harness::read::<$ut>(&<$ut>::rorv(reg, sv));
+            let want: Vec<$e> = input.iter().zip(&shifts).map(|(&x, &s)| x.rotate_right(s as u32)).collect();
+            harness::assert_lanes_eq(&format!("{} [rorv wide]", $l), &[input.as_slice()], &got, &want, Tol::Exact);
+        }
+    }};
 }
 
 /// Unmasked ops vs Rust: reverse, runtime/const/per-lane/out-of-range rotates,
@@ -88,6 +109,7 @@ macro_rules! bitperm {
 
             check_const!(l, $ut, $e, $ue, input, reg, bits; 0, 1, 3, 5, 7, 9, 12, 15);
         }
+        rotv_wide!(l, $ut, $e, $ue);
     }};
 }
 
@@ -293,6 +315,19 @@ for_each_backend_concrete! {
         bitperm_signed!(harness::label::<S>("i16x2"), <S as Simd>::i16x2, i16);
         bitperm_signed!(harness::label::<S>("i16x8"), <S as Simd>::i16x8, i16);
         bitperm_signed!(harness::label::<S>("i16xN"), <S as NativeSimd>::i16xN, i16);
+    }
+
+    fn wide_rotv() {
+        rotv_wide!(harness::label::<S>("i32x4"), <S as Simd>::i32x4, i32, u32);
+        rotv_wide!(harness::label::<S>("u32x8"), <S as Simd>::u32x8, u32, u32);
+        rotv_wide!(harness::label::<S>("i32x3A"), <S as Simd3A>::i32x3A, i32, u32);
+        rotv_wide!(harness::label::<S>("i32xN"), <S as NativeSimd>::i32xN, i32, u32);
+        rotv_wide!(harness::label::<S>("u32xN"), <S as NativeSimd>::u32xN, u32, u32);
+        rotv_wide!(harness::label::<S>("i64x2"), <S as Simd>::i64x2, i64, u64);
+        rotv_wide!(harness::label::<S>("u64x4"), <S as Simd>::u64x4, u64, u64);
+        rotv_wide!(harness::label::<S>("u64x3A"), <S as Simd3A>::u64x3A, u64, u64);
+        rotv_wide!(harness::label::<S>("i64xN"), <S as NativeSimd>::i64xN, i64, u64);
+        rotv_wide!(harness::label::<S>("u64xN"), <S as NativeSimd>::u64xN, u64, u64);
     }
 
     fn byte_masked() {

@@ -663,3 +663,63 @@ fn wide_backend_agrees_with_scalar() {
 }
 
 }
+
+/// `sinh` leaves float64 at |x| = 710.48, but `sinhc = sinh(x)/x` divides by something large
+/// and does not overflow until 717.2, so the direct form returns `inf` across the whole strip
+/// between them for values that are perfectly representable (2.6e305 at x = 710.5).
+///
+/// Same shape as `airy_bi`'s overflow and the same remedy: for large |x| this is
+/// `e^{|x|}/(2|x|)`, and halving the exponential across the division keeps every intermediate
+/// in range.
+#[test]
+fn sinhc_survives_past_its_numerators_overflow() {
+    type V = Vector<f64>;
+
+    for &x in &[710.5f64, 711.0, 713.0, 715.0, 717.0] {
+        let got = V::splat(x).sinhc().extract::<0>();
+        // sinh(x)/x = e^{x - ln 2x} out here, to far inside a ulp.
+        let want = (x - (2.0 * x).ln()).exp();
+        let err = ((got - want) / want).abs();
+
+        assert!(
+            got.is_finite(),
+            "sinhc({x}) = {got}, but the true value {want:e} is inside f64"
+        );
+        assert!(err < 1e-12, "sinhc({x}) = {got:e}, want {want:e} (rel {err:.3e})");
+    }
+
+    // Even, and the strip is symmetric.
+    let neg = V::splat(-715.0).sinhc().extract::<0>();
+    let pos = V::splat(715.0).sinhc().extract::<0>();
+    assert_eq!(neg, pos, "sinhc is even: sinhc(-715) = {neg:e}, sinhc(715) = {pos:e}");
+
+    // And it must still overflow where the function itself does, at 717.24.
+    assert!(
+        V::splat(718.0).sinhc().extract::<0>().is_infinite(),
+        "sinhc(718) should overflow"
+    );
+    assert!(V::splat(f64::INFINITY).sinhc().extract::<0>().is_infinite());
+
+    // The float32 twin: sinh gives up at 89.4, sinhc reaches 93.94.
+    type W = Vector<f32>;
+    for &x in &[89.5f32, 90.0, 92.0, 93.0] {
+        let got = W::splat(x).sinhc().extract::<0>();
+        let x64 = x as f64;
+        let want = (x64 - (2.0 * x64).ln()).exp() as f32;
+        let err = ((got - want) / want).abs();
+
+        assert!(
+            got.is_finite(),
+            "sinhc f32({x}) = {got}, true value {want:e} is inside f32"
+        );
+        assert!(err < 1e-5, "sinhc f32({x}) = {got:e}, want {want:e} (rel {err:.3e})");
+    }
+    assert!(
+        W::splat(95.0).sinhc().extract::<0>().is_infinite(),
+        "sinhc f32(95) should overflow"
+    );
+
+    // The guard must not have touched the singularity this file exists for.
+    assert_eq!(V::splat(0.0).sinhc().extract::<0>(), 1.0);
+    assert_eq!(V::splat(1e-300).sinhc().extract::<0>(), 1.0);
+}

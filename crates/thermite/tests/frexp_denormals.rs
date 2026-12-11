@@ -31,6 +31,7 @@ impl Policy for FlushPolicy {
         max_iterations: 10000,
         use_compensation: false,
         denormal_behavior: DenormalBehavior::FlushToZero,
+        ..PolicyParameters::DEFAULT
     };
 }
 
@@ -54,7 +55,7 @@ fn f32_cases() -> Vec<f32> {
         -1.0e-40,
         core::f32::consts::PI,
     ];
-    // a sweep across the subnormal range, where the old code was silently wrong
+    // a sweep across the subnormal range, where a frexp that skips renormalizing is silently wrong
     for k in 0..23 {
         v.push(f32::from_bits(1 << k));
         v.push(f32::from_bits((1 << k) | 0x8000_0000));

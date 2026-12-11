@@ -102,7 +102,7 @@ macro_rules! check_vector {
 /// AVX2-and-up rows take the F16C hardware path when the feature is on. Its fast unpack
 /// decodes the assumed-absent inf/NaN code points differently than the Unchecked oracle.
 fn f16c_hardware<S: thermite::simd::HasIsa>() -> bool {
-    cfg!(feature = "avx2-f16c") && S::ISA >= thermite::isa::InstructionSet::X86V3
+    cfg!(feature = "x86v3_full") && S::ISA >= thermite::isa::InstructionSet::X86V3
 }
 
 // 8-lane u16 <-> f32 on each backend (v3's f32x8 is native, on v1/v2 it's an ArrayRegister, so

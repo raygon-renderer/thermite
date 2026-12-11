@@ -4,7 +4,7 @@
 //! backend and width against an independent pure-Rust per-lane bit-interleave
 //! oracle, plus a `reverse(morton(x)) == x` roundtrip. This exercises the
 //! generic shift/mask cascade, the CLMUL `N == 2` fast path on u64-lane v3/v4
-//! registers (default `avx2-pclmul`), the x86 `pshufb` and wasm
+//! registers (default `x86v3_full`), the x86 `pshufb` and wasm
 //! `i8x16.swizzle` nibble-LUT paths on u16/u32 lanes, the `ArrayRegister`
 //! chunk delegation into those, and the reduced (half) registers' wide
 //! delegation.

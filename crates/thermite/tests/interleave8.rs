@@ -3,7 +3,7 @@
 //! Checks (1) the interleave lane layout, (2) that deinterleave inverts interleave, and
 //! (3) deinterleave directly against a scalar even/odd oracle. This guards the v2 `pshufb`
 //! deinterleave, the v3 AVX2 cross-lane `unpack`/`permute4x64` sequences, the v4
-//! `vpermb`/`vpermi2b` forms, and the v1 scalar fallback.
+//! `vpermb`/`vpermi2b` forms, and the v1 SSE2 mask-and-pack form.
 #![cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",

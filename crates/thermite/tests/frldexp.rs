@@ -619,6 +619,7 @@ impl Policy for TestPolicy {
         avoid_branching: false,
         max_iterations: 100,
         use_compensation: true,
+        ..PolicyParameters::DEFAULT
     };
 }
 

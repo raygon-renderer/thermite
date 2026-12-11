@@ -26,8 +26,21 @@ use thermite::register::{CoreRegister, Register};
 use thermite::simd::Simd;
 
 /// Round-trip + reference check for one register type at one `N`.
+///
+/// Each check runs in its own out-of-line, per-backend function (`$reg` names the
+/// outer `S`, which the nested fn redeclares). Inlined into one test body, the dozens
+/// of shapes per test form a single giant LLVM function whose superlinear optimizer
+/// passes blow up this binary's build, since the stage engines unroll their loops.
+/// One function per shape keeps it linear.
 macro_rules! check {
     ($label:expr, $reg:ty, $e:ty, $n:literal) => {{
+        #[thermite::dispatch(S)]
+        fn __shape<S: Simd>(label: &str) {
+            check!(@body label, $reg, $e, $n);
+        }
+        __shape::<S>(&$label);
+    }};
+    (@body $label:expr, $reg:ty, $e:ty, $n:literal) => {{
         let lanes = <<$reg as CoreRegister>::Lanes as Unsigned>::USIZE;
         let total = $n * lanes;
 

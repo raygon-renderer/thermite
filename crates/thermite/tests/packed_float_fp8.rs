@@ -184,9 +184,11 @@ macro_rules! fp8_tests {
                 reg_unpack!($spec, <S as Simd>::u8x4, <S as Simd>::f32x4);
                 reg_unpack!($spec, <S as Simd>::u8x8, <S as Simd>::f32x8);
                 reg_unpack!($spec, <S as Simd>::u8x16, <S as Simd>::f32x16);
+                reg_unpack!($spec, <S as Simd>::u8x32, <S as Simd>::f32x32);
                 reg_pack!($spec, <S as Simd>::u8x4, <S as Simd>::f32x4);
                 reg_pack!($spec, <S as Simd>::u8x8, <S as Simd>::f32x8);
                 reg_pack!($spec, <S as Simd>::u8x16, <S as Simd>::f32x16);
+                reg_pack!($spec, <S as Simd>::u8x32, <S as Simd>::f32x32);
                 vec_roundtrip!($spec, <S as Simd>::u8x8, <S as Simd>::f32x8);
             }
         )+}

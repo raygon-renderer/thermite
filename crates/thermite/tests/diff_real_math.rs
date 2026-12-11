@@ -425,3 +425,191 @@ real_suite! {
     f32: f32x4, f32, 2.0e-4,
     f64: f64x4, f64, 1.0e-10,
 }
+
+/// High-order smoothstep, its derivative and the centered form against mpmath (50 digits),
+/// in ulp of the true value. The monomial form these replace was 2400 ulp off at N = 6 and
+/// unusable by N = 10.
+#[test]
+fn smoothstep_high_order_accuracy() {
+    type V = Vector<f64>;
+    fn ulps(got: f64, want: f64) -> f64 {
+        (got - want).abs() / (want.abs() * f64::EPSILON)
+    }
+    macro_rules! check {
+        ($what:literal, $n:literal, $f:ident, $tol:expr, [$(($x:expr, $want:expr)),* $(,)?]) => {$(
+            let got = V::splat($x).$f::<$n>().extract::<0>();
+            assert!(ulps(got, $want) <= $tol, "{}<{}>({}) = {got}, want {} ({} ulp)", $what, $n, $x, $want, ulps(got, $want));
+        )*};
+    }
+    trait Unit {
+        fn s<const N: usize>(self) -> Self;
+        fn ds<const N: usize>(self) -> Self;
+    }
+    impl Unit for V {
+        fn s<const N: usize>(self) -> Self {
+            self.smoothstep::<N>(None)
+        }
+        fn ds<const N: usize>(self) -> Self {
+            self.smoothstep_derivative::<N>(None)
+        }
+    }
+    check!(
+        "smoothstep",
+        6,
+        s,
+        4.0,
+        [
+            (0.3, 0.078224790959999987431),
+            (0.575, 0.69561610861989715338),
+            (0.9, 0.99970429392000000036),
+            (0.999, 0.99999999999999953998)
+        ]
+    );
+    check!(
+        "smoothstep",
+        10,
+        s,
+        6.0,
+        [
+            (0.3, 0.032553356881300947854),
+            (0.575, 0.74738378903495793486),
+            (0.9, 0.99999607011767287201)
+        ]
+    );
+    check!(
+        "smoothstep",
+        20,
+        s,
+        10.0,
+        [
+            (0.3, 0.0043369321347843085717),
+            (0.575, 0.82847427418323402859),
+            (0.9, 0.99999999989660880556)
+        ]
+    );
+    check!(
+        "smoothstep_derivative",
+        6,
+        ds,
+        4.0,
+        [(0.3, 1.1321127971999998803), (0.9, 0.016368382799999983847)]
+    );
+    check!(
+        "smoothstep_derivative",
+        10,
+        ds,
+        6.0,
+        [(0.3, 0.73374002143059604035), (0.9, 0.00035789129932841936426)]
+    );
+    check!(
+        "smoothstep_derivative",
+        20,
+        ds,
+        10.0,
+        [(0.3, 0.18262592739530632334), (0.9, 1.8621022023175590903e-8)]
+    );
+    check!(
+        "smoothstep_centered",
+        2,
+        smoothstep_centered,
+        2.0,
+        [
+            (1e-6, 1.4999999999979999321e-6),
+            (0.1, 0.14800000000000000799),
+            (0.3, 0.39599999999999998934),
+            (0.499, 0.49999700199999999999)
+        ]
+    );
+    check!(
+        "smoothstep_centered",
+        6,
+        smoothstep_centered,
+        4.0,
+        [
+            (1e-6, 2.7070312499819530025e-6),
+            (0.1, 0.25349813248000001225),
+            (0.3, 0.48834579455999999677),
+            (0.499, 0.49999999999999953998)
+        ]
+    );
+    check!(
+        "smoothstep_centered",
+        10,
+        smoothstep_centered,
+        6.0,
+        [
+            (1e-6, 3.5239410399967750481e-6),
+            (0.1, 0.31390797858458830155),
+            (0.3, 0.4984208794508328953)
+        ]
+    );
+    check!(
+        "smoothstep_centered",
+        20,
+        smoothstep_centered,
+        10.0,
+        [
+            (1e-6, 5.014827504656127774e-6),
+            (0.1, 0.39794136871059180684),
+            (0.3, 0.49998664041826540458)
+        ]
+    );
+    // Odd, and the reflection S(t) + S(1 - t) = 1 holds exactly at the fold.
+    for x in [0.0, 0.125, 0.375, 0.5] {
+        let (a, b) = (
+            V::splat(x).smoothstep_centered::<7>(),
+            V::splat(-x).smoothstep_centered::<7>(),
+        );
+        assert_eq!(a.extract::<0>(), -b.extract::<0>(), "odd at {x}");
+    }
+    assert_eq!(V::splat(0.5).smoothstep::<9>(None).extract::<0>(), 0.5);
+    assert_eq!(V::splat(1.0).smoothstep::<9>(None).extract::<0>(), 1.0);
+    assert_eq!(V::splat(0.5).smoothstep_centered::<9>().extract::<0>(), 0.5);
+}
+
+/// `inverse_smoothstep` at high order against mpmath roots of `S(t) = y` at the binary `y`
+/// (bisection to 45 digits), in ulp of the root.
+#[test]
+fn inverse_smoothstep_high_order_accuracy() {
+    type V = Vector<f64>;
+    macro_rules! check {
+        ($n:literal, $tol:expr, [$(($y:expr, $want:expr)),* $(,)?]) => {$(
+            let got = V::splat($y).inverse_smoothstep::<$n>(None).extract::<0>();
+            let ulps = (got - $want).abs() / ($want * f64::EPSILON);
+            assert!(ulps <= $tol, "inverse_smoothstep<{}>({}) = {got}, want {} ({ulps} ulp)", $n, $y, $want);
+        )*};
+    }
+    check!(
+        6,
+        8.0,
+        [
+            (1e-30, 3.5966163960261295434e-6),
+            (0.01, 0.19397672057857813806),
+            (0.3, 0.42318027775467585366),
+            (0.7, 0.57681972224532412323),
+            (0.99, 0.80602327942142182845)
+        ]
+    );
+    check!(
+        10,
+        8.0,
+        [
+            (1e-30, 0.00031882799608401085135),
+            (0.01, 0.2539530795145170334),
+            (0.3, 0.44084258179591082746),
+            (0.7, 0.55915741820408915466),
+            (0.99, 0.74604692048548293675)
+        ]
+    );
+    check!(
+        20,
+        8.0,
+        [
+            (1e-30, 0.0091557606477885053358),
+            (0.01, 0.3211064089591568914),
+            (0.3, 0.45835525531645576872),
+            (0.7, 0.54164474468354421865),
+            (0.99, 0.67889359104084308525)
+        ]
+    );
+}

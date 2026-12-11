@@ -42,6 +42,7 @@ impl Policy for FlushPolicy {
         max_iterations: 10000,
         use_compensation: false,
         denormal_behavior: DenormalBehavior::FlushToZero,
+        ..PolicyParameters::DEFAULT
     };
 }
 

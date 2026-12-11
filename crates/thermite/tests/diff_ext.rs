@@ -19,7 +19,7 @@ use generic_array::typenum::Unsigned;
 use harness::Tol;
 
 use thermite::register::{
-    BitwiseRegister as _, CoreRegister, FloatRegister as _, NumericRegister as _, Register, SignedRegister as _,
+    BitwiseRegister as _, CoreRegister, FloatRegister as _, NumericRegister as _, Register,
 };
 use thermite::simd::{Simd, Simd3A};
 
@@ -211,16 +211,19 @@ macro_rules! signed_ext {
         let n = n_of!($ut);
         let xs = harness::corpus::<E>(n, &mut rng);
         let ys = harness::corpus::<E>(n, &mut rng);
+        // Trait-qualified: on the bare 1-lane oracle (`i32`) the unqualified call is the
+        // inherent `i32::is_positive` (`> 0`), not the register's (`>= 0`).
+        use thermite::register::SignedRegister as SR;
         for (k, x) in xs.iter().take(400).enumerate() {
             assert_eq!(
-                harness::read_mask::<$ut>(<$ut>::is_negative(harness::make_array::<$ut>(x)), n),
-                harness::read_mask::<$rf>(<$rf>::is_negative(harness::make_array::<$rf>(x)), n),
+                harness::read_mask::<$ut>(<$ut as SR>::is_negative(harness::make_array::<$ut>(x)), n),
+                harness::read_mask::<$rf>(<$rf as SR>::is_negative(harness::make_array::<$rf>(x)), n),
                 "{} [is_negative]",
                 $label,
             );
             assert_eq!(
-                harness::read_mask::<$ut>(<$ut>::is_positive(harness::make_array::<$ut>(x)), n),
-                harness::read_mask::<$rf>(<$rf>::is_positive(harness::make_array::<$rf>(x)), n),
+                harness::read_mask::<$ut>(<$ut as SR>::is_positive(harness::make_array::<$ut>(x)), n),
+                harness::read_mask::<$rf>(<$rf as SR>::is_positive(harness::make_array::<$rf>(x)), n),
                 "{} [is_positive]",
                 $label,
             );
@@ -293,33 +296,60 @@ macro_rules! min_max {
     }};
 }
 
-/// `pairwise_sum` / `relaxed_pairwise_sum` regroup lanes (relaxed even reorders
-/// per inner register), so the lane layout is structure-dependent and not
-/// comparable across backends. What IS invariant is the total: summing the
-/// result equals summing both inputs. Checked here for integers, where the
-/// wrapping total is exact and associative (this still exercises the array.rs
-/// override, which is generic over the element type).
-macro_rules! pairwise_inv {
-    ($label:expr, $ut:ty, $rf:ty, $method:ident) => {{
+/// `pairwise_sum` against the definition: `out[i] = c[2i] + c[2i+1]` over the
+/// concatenation `c = [lo, hi]`, wrapping. `relaxed_pairwise_sum` must return
+/// the same sums in any order, so it is compared as a sorted multiset.
+macro_rules! pairwise_exact {
+    ($label:expr, $ut:ty, $e:ty) => {{
         let mut rng = harness::rng();
-        type E = <$ut as Register>::Element;
         let n = n_of!($ut);
-        let xs = harness::corpus::<E>(n, &mut rng);
-        let ys = harness::corpus::<E>(n, &mut rng);
+        let xs = harness::corpus::<$e>(n, &mut rng);
+        let ys = harness::corpus::<$e>(n, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()).take(400) {
-            let gt = <$ut>::sum_elements(<$ut>::$method(
-                harness::make_array::<$ut>(x),
-                harness::make_array::<$ut>(y),
-            ));
-            let wt = <$rf>::sum_elements(<$rf>::$method(
-                harness::make_array::<$rf>(x),
-                harness::make_array::<$rf>(y),
-            ));
+            let c: Vec<$e> = x.iter().chain(y.iter()).copied().collect();
+            let mut want: Vec<$e> = (0..n).map(|i| c[2 * i].wrapping_add(c[2 * i + 1])).collect();
+            let (a, b) = (harness::make_array::<$ut>(x), harness::make_array::<$ut>(y));
+
+            let got = harness::read::<$ut>(&<$ut>::pairwise_sum(a, b));
             harness::assert_lanes_eq(
-                lbl!($label, " [", stringify!($method), " total]"),
+                lbl!($label, " [pairwise_sum]"),
                 &[x.as_slice(), y.as_slice()],
-                &[gt],
-                &[wt],
+                &got,
+                &want,
+                Tol::Exact,
+            );
+
+            let mut got = harness::read::<$ut>(&<$ut>::relaxed_pairwise_sum(a, b));
+            got.sort_unstable();
+            want.sort_unstable();
+            harness::assert_lanes_eq(
+                lbl!($label, " [relaxed_pairwise_sum, sorted]"),
+                &[x.as_slice(), y.as_slice()],
+                &got,
+                &want,
+                Tol::Exact,
+            );
+        }
+    }};
+}
+
+/// Float `pairwise_sum` against the definition (one rounding per lane, so exact).
+macro_rules! pairwise_exact_float {
+    ($label:expr, $ut:ty, $e:ty) => {{
+        let mut rng = harness::rng();
+        let n = n_of!($ut);
+        let xs = harness::corpus::<$e>(n, &mut rng);
+        let ys = harness::corpus::<$e>(n, &mut rng);
+        for (x, y) in xs.iter().zip(ys.iter()).take(400) {
+            let c: Vec<$e> = x.iter().chain(y.iter()).copied().collect();
+            let want: Vec<$e> = (0..n).map(|i| c[2 * i] + c[2 * i + 1]).collect();
+            let (a, b) = (harness::make_array::<$ut>(x), harness::make_array::<$ut>(y));
+            let got = harness::read::<$ut>(&<$ut>::pairwise_sum(a, b));
+            harness::assert_lanes_eq(
+                lbl!($label, " [pairwise_sum]"),
+                &[x.as_slice(), y.as_slice()],
+                &got,
+                &want,
                 Tol::Exact,
             );
         }
@@ -335,14 +365,10 @@ macro_rules! numred_basic {
     }};
 }
 
-/// Integer reductions on EVEN-width registers: pairwise-sum total invariant,
-/// `sort`, plus the basics. `pairwise_sum`/`sort` are not meaningful on the odd
-/// 3-lane reduced registers (pairwise halves the lane count, and the trait default
-/// itself drops lanes for odd counts), so those are wide-only.
+/// Integer reductions on EVEN-width registers: `sort` plus the basics. The
+/// pairwise sums have their own exact test (`pairwise_exact!`).
 macro_rules! numred_int {
     ($label:expr, $ut:ty, $rf:ty) => {{
-        pairwise_inv!($label, $ut, $rf, pairwise_sum);
-        pairwise_inv!($label, $ut, $rf, relaxed_pairwise_sum);
         diff_unary!($label, $ut, $rf, sort, Tol::Exact);
         numred_basic!($label, $ut, $rf, false);
     }};
@@ -529,6 +555,58 @@ mod ext {
                 fn casts() {
                     casts!();
                 }
+                fn pairwise() {
+                    use thermite::simd::NativeSimd;
+                    pairwise_exact!(harness::label::<S>("i8x16"), <S as Simd>::i8x16, i8);
+                    pairwise_exact!(harness::label::<S>("u8x16"), <S as Simd>::u8x16, u8);
+                    pairwise_exact!(harness::label::<S>("i8xN"), <S as NativeSimd>::i8xN, i8);
+                    pairwise_exact!(harness::label::<S>("u8xN"), <S as NativeSimd>::u8xN, u8);
+                    pairwise_exact!(harness::label::<S>("i16x8"), <S as Simd>::i16x8, i16);
+                    pairwise_exact!(harness::label::<S>("u16x16"), <S as Simd>::u16x16, u16);
+                    pairwise_exact!(harness::label::<S>("i16xN"), <S as NativeSimd>::i16xN, i16);
+                    pairwise_exact!(harness::label::<S>("u16xN"), <S as NativeSimd>::u16xN, u16);
+                    pairwise_exact!(harness::label::<S>("i32x4"), <S as Simd>::i32x4, i32);
+                    pairwise_exact!(harness::label::<S>("i32x16"), <S as Simd>::i32x16, i32);
+                    pairwise_exact!(harness::label::<S>("u32xN"), <S as NativeSimd>::u32xN, u32);
+                    pairwise_exact!(harness::label::<S>("i64x2"), <S as Simd>::i64x2, i64);
+                    pairwise_exact!(harness::label::<S>("u64x8"), <S as Simd>::u64x8, u64);
+                    pairwise_exact!(harness::label::<S>("i64xN"), <S as NativeSimd>::i64xN, i64);
+                    pairwise_exact_float!(harness::label::<S>("f32x4"), <S as Simd>::f32x4, f32);
+                    pairwise_exact_float!(harness::label::<S>("f32x16"), <S as Simd>::f32x16, f32);
+                    pairwise_exact_float!(harness::label::<S>("f64x8"), <S as Simd>::f64x8, f64);
+                    pairwise_exact_float!(harness::label::<S>("f32xN"), <S as NativeSimd>::f32xN, f32);
+
+                    // Reduced (padded) registers on the SIMD backends.
+                    pairwise_exact!(harness::label::<S>("i8x2"), <S as Simd>::i8x2, i8);
+                    pairwise_exact!(harness::label::<S>("u8x4"), <S as Simd>::u8x4, u8);
+                    pairwise_exact!(harness::label::<S>("i8x8"), <S as Simd>::i8x8, i8);
+                    pairwise_exact!(harness::label::<S>("i16x2"), <S as Simd>::i16x2, i16);
+                    pairwise_exact!(harness::label::<S>("u16x4"), <S as Simd>::u16x4, u16);
+                    pairwise_exact!(harness::label::<S>("i32x2"), <S as Simd>::i32x2, i32);
+                    pairwise_exact!(harness::label::<S>("i32x3A"), <S as Simd3A>::i32x3A, i32);
+                    pairwise_exact!(harness::label::<S>("u64x3A"), <S as Simd3A>::u64x3A, u64);
+                    pairwise_exact_float!(harness::label::<S>("f32x2"), <S as Simd>::f32x2, f32);
+                    pairwise_exact_float!(harness::label::<S>("f32x3A"), <S as Simd3A>::f32x3A, f32);
+                    pairwise_exact_float!(harness::label::<S>("f64x3A"), <S as Simd3A>::f64x3A, f64);
+                }
+                fn one_lane() {
+                    float_ext!(<S as Simd>::f32x1, <Scalar as Simd>::f32x1, harness::label::<S>("f32x1"));
+                    float_ext!(<S as Simd>::f64x1, <Scalar as Simd>::f64x1, harness::label::<S>("f64x1"));
+                    int_ext!(<S as Simd>::i32x1, <Scalar as Simd>::i32x1, harness::label::<S>("i32x1"));
+                    int_ext!(<S as Simd>::u32x1, <Scalar as Simd>::u32x1, harness::label::<S>("u32x1"));
+                    int_ext!(<S as Simd>::i64x1, <Scalar as Simd>::i64x1, harness::label::<S>("i64x1"));
+                    int_ext!(<S as Simd>::u64x1, <Scalar as Simd>::u64x1, harness::label::<S>("u64x1"));
+                    numred_basic!(harness::label::<S>("f32x1"), <S as Simd>::f32x1, <Scalar as Simd>::f32x1, true);
+                    numred_basic!(harness::label::<S>("f64x1"), <S as Simd>::f64x1, <Scalar as Simd>::f64x1, true);
+                    numred_int!(harness::label::<S>("i32x1"), <S as Simd>::i32x1, <Scalar as Simd>::i32x1);
+                    numred_int!(harness::label::<S>("u64x1"), <S as Simd>::u64x1, <Scalar as Simd>::u64x1);
+                    signed_ext!(harness::label::<S>("i32x1"), <S as Simd>::i32x1, <Scalar as Simd>::i32x1);
+                    signed_ext!(harness::label::<S>("i64x1"), <S as Simd>::i64x1, <Scalar as Simd>::i64x1);
+                    pairwise_exact!(harness::label::<S>("i32x1"), <S as Simd>::i32x1, i32);
+                    pairwise_exact!(harness::label::<S>("u64x1"), <S as Simd>::u64x1, u64);
+                    pairwise_exact_float!(harness::label::<S>("f32x1"), <S as Simd>::f32x1, f32);
+                    pairwise_exact_float!(harness::label::<S>("f64x1"), <S as Simd>::f64x1, f64);
+                }
                 fn reduced() {
                     float_ext!(
                         <S as Simd3A>::f32x3A,
@@ -568,4 +646,56 @@ mod ext {
     }
 
     suite!();
+}
+
+/// `pairwise_sum` over an odd lane count pairs across the `[lo, hi]` boundary:
+/// the pairs run over the concatenation, so the middle one is `lo[2] + hi[0]`.
+/// The scalar `ArrayRegister` indexed past `hi` here (C3). The SIMD 3-lane
+/// registers are covered by the `pairwise` suite.
+#[test]
+fn pairwise_sum_odd_lanes_scalar() {
+    use thermite::simd::Simd3;
+
+    type I = <Scalar as Simd3>::i32x3;
+    let lo = [i32::MAX, 1, 10];
+    let hi = [20, -3, 4];
+    let got = I::pairwise_sum(harness::make_array::<I>(&lo), harness::make_array::<I>(&hi));
+    let c = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
+    let want = [c[0].wrapping_add(c[1]), c[2] + c[3], c[4] + c[5]];
+    assert_eq!(I::as_slice(&got), &want[..]);
+
+    type U = <Scalar as Simd3>::u64x3;
+    let lo = [1u64, 2, 3];
+    let hi = [40u64, 50, u64::MAX];
+    let got = U::pairwise_sum(harness::make_array::<U>(&lo), harness::make_array::<U>(&hi));
+    let want = [lo[0] + lo[1], lo[2] + hi[0], hi[1].wrapping_add(hi[2])];
+    assert_eq!(U::as_slice(&got), &want[..]);
+}
+
+/// `ArrayRegister` concat/split between arbitrary `N` and `M` copy as many
+/// registers as fit and leave the rest empty. They panicked unless `M == 2N` (C4).
+#[test]
+fn array_concat_split_any_sizes() {
+    use thermite::register::ConcatRegister;
+    use thermite::register::array::ArrayRegister;
+
+    macro_rules! check {
+        ($n:literal, $m:literal, $lo:expr, $hi:expr => $whole:expr; $v:expr => $slo:expr, $shi:expr) => {{
+            type Half = ArrayRegister<i32, $n>;
+            type Whole = ArrayRegister<i32, $m>;
+            let c = <Whole as ConcatRegister<Half>>::concat(ArrayRegister($lo), ArrayRegister($hi));
+            assert_eq!(c.0, $whole, "concat N={} M={}", $n, $m);
+            let (lo, hi) = <Whole as ConcatRegister<Half>>::split(ArrayRegister($v));
+            assert_eq!((lo.0, hi.0), ($slo, $shi), "split N={} M={}", $n, $m);
+        }};
+    }
+
+    // M == 2N: the exact case.
+    check!(2, 4, [1, 2], [3, 4] => [1, 2, 3, 4]; [1, 2, 3, 4] => [1, 2], [3, 4]);
+    // N < M < 2N: `hi` is cut short.
+    check!(2, 3, [1, 2], [3, 4] => [1, 2, 3]; [1, 2, 3] => [1, 2], [3, 0]);
+    // M > 2N: padded.
+    check!(2, 6, [1, 2], [3, 4] => [1, 2, 3, 4, 0, 0]; [1, 2, 3, 4, 5, 6] => [1, 2], [3, 4]);
+    // M < N: only part of `lo` fits.
+    check!(3, 2, [1, 2, 3], [4, 5, 6] => [1, 2]; [1, 2] => [1, 2, 0], [0, 0, 0]);
 }

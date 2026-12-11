@@ -171,10 +171,23 @@ macro_rules! vdiv_check {
             }
         }
 
-        for _ in 0..64 {
+        // A branchfree divider of 0 divides everything to 0 (the SIMD `x / 0 == 0`).
+        let bf0 = (0 as $e).to_branchfree_divider();
+        for _ in 0..8 {
+            let mut a: Vec<$e> = (0..n).map(|_| rng.random()).collect();
+            a[0] = <$e>::MIN;
+            a[n - 1] = <$e>::MAX;
+            assert_eq!(rdv(V::from_slice(&a) / bf0), vec![0 as $e; n], "vec/BF {:?} / 0", a);
+        }
+
+        for iter in 0..64 {
             let a: Vec<$e> = (0..n).map(|_| rng.random()).collect();
             let den: Vec<$e> = (0..n)
-                .map(|_| {
+                .map(|j| {
+                    // Some zero lanes: the per-lane divider gives 0 there.
+                    if (iter + j) % 5 == 0 {
+                        return 0;
+                    }
                     let mut d: $e = rng.random();
                     while d == 0 || (!$signed && d == 1) {
                         d = rng.random();
@@ -185,7 +198,7 @@ macro_rules! vdiv_check {
             let vnum = V::from_slice(&a);
             let vden = V::from_slice(&den);
             let vdiv = vden.to_divider(); // VectorDivider (IntegerVector::to_divider)
-            let plain: Vec<$e> = (0..n).map(|i| a[i].wrapping_div(den[i])).collect();
+            let plain: Vec<$e> = (0..n).map(|i| if den[i] == 0 { 0 } else { a[i].wrapping_div(den[i]) }).collect();
             assert_eq!(rdv(vnum / vdiv), plain, "vec/VectorDivider");
 
             let src = V::from_slice(&(0..n).map(|_| rng.random::<$e>()).collect::<Vec<_>>());
@@ -222,6 +235,53 @@ for_each_backend_concrete! {
 fn d_zero_constructs() {
     let _ = 0u32.to_divider();
     let _ = 0i32.to_divider();
+}
+
+/// A divisor of 0: the branchfree dividers divide every value to 0 (free: only the
+/// constants differ), the branching one is unspecified, and every `try_` rejects it.
+#[test]
+fn zero_divisor() {
+    macro_rules! check {
+        ($t:ty, $bf:ident, $try_bf:ident, $try_d:ident) => {{
+            let bf = BranchfreeDivider::$bf(0);
+            let mut xs: Vec<$t> = vec![
+                0,
+                1,
+                2,
+                3,
+                100,
+                <$t>::MAX,
+                <$t>::MAX - 1,
+                <$t>::MIN,
+                <$t>::MIN.wrapping_add(1),
+            ];
+            xs.push((1 as $t).wrapping_neg());
+            let mut rng = harness::rng();
+            for _ in 0..200 {
+                xs.push(rng.random());
+            }
+            for x in xs {
+                assert_eq!(bf.divide(x), 0, "{} BranchfreeDivider(0).divide({})", stringify!($t), x);
+            }
+            assert!(
+                BranchfreeDivider::$try_bf(0).is_none(),
+                "{} BranchfreeDivider::try(0)",
+                stringify!($t)
+            );
+            assert!(Divider::$try_d(0).is_none(), "{} Divider::try(0)", stringify!($t));
+            assert!(Divider::$try_d(7).is_some(), "{} Divider::try(7)", stringify!($t));
+            assert!((0 as $t).try_to_divider().is_err());
+            assert!((0 as $t).try_to_branchfree_divider().is_err());
+        }};
+    }
+    check!(u8, u8, try_u8, try_u8);
+    check!(u16, u16, try_u16, try_u16);
+    check!(u32, u32, try_u32, try_u32);
+    check!(u64, u64, try_u64, try_u64);
+    check!(i8, i8, try_i8, try_i8);
+    check!(i16, i16, try_i16, try_i16);
+    check!(i32, i32, try_i32, try_i32);
+    check!(i64, i64, try_i64, try_i64);
 }
 
 #[test]

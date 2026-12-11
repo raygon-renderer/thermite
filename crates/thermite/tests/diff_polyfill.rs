@@ -1,14 +1,12 @@
 //! Polyfill-focused differential tests.
 //!
 //! Operations with no native hardware instruction are emulated by a *polyfill*
-//! (`backend/*/polyfills/`). These are the highest-risk code in the library -
-//! this audit found **six** production bugs here (all since fixed). Every
-//! polyfill-backed register op is checked against an **independent pure-Rust
+//! (`backend/*/polyfills/`). These are the highest-risk code in the library.
+//! Every polyfill-backed register op is checked against an **independent pure-Rust
 //! oracle** (not the scalar backend, which may route through the same generic
 //! polyfill and hide a shared bug).
 //!
-//! `fixed_*` are regression tests for the defects this file's audit found and
-//! that have been fixed (P1-P6). Everything runs on every backend: an op that
+//! `fixed_*` are regression tests for six specific polyfill defects (P1-P6). Everything runs on every backend: an op that
 //! is native on one backend is a polyfill on another, and the oracle does not
 //! care which.
 #![cfg(any(
@@ -134,6 +132,14 @@ macro_rules! for_lztz {
     ($S:ty; $($reg:ident: $e:ty),* $(,)?) => {$(
         oracle_unary!(l!($S, $reg), <$S as Simd>::$reg, $e, leading_zeros, |x| x.leading_zeros() as $e, Tol::Exact);
         oracle_unary!(l!($S, $reg), <$S as Simd>::$reg, $e, trailing_zeros, |x| x.trailing_zeros() as $e, Tol::Exact);
+    )*};
+}
+macro_rules! for_ilog2p1 {
+    ($S:ty; $($reg:ident: $e:ty),* $(,)?) => {$(
+        oracle_unary!(l!($S, $reg), <$S as Simd>::$reg, $e, ilog2p1,
+            |x: $e| (<$e>::BITS - x.leading_zeros()) as $e, Tol::Exact);
+        oracle_unary!(l!($S, $reg), <$S as Simd>::$reg, $e, next_power_of_two_m1,
+            |x: $e| <$e>::MAX.checked_shr(x.leading_zeros()).unwrap_or(0), Tol::Exact);
     )*};
 }
 macro_rules! for_signed {
@@ -326,7 +332,64 @@ macro_rules! limited_casts {
     }};
 }
 
+/// A register's lanes as bytes, lane 0 lowest (every test target is little-endian).
+fn lane_bytes<R: thermite::register::Register<Element: Copy>>(s: &thermite::register::Storage<R>) -> Vec<u8> {
+    let lanes = harness::read::<R>(s);
+    let len = lanes.len() * core::mem::size_of::<R::Element>();
+    // SAFETY: integer lanes, no padding, `len` bytes are in bounds.
+    unsafe { core::slice::from_raw_parts(lanes.as_ptr() as *const u8, len) }.to_vec()
+}
+
+/// The byte-array oracle for one count: the register is one little-endian
+/// integer, so `bshli` moves bytes up and `bshri` moves them down, zero-filling.
+fn check_bshift(label: &str, n: usize, bytes: &[u8], got_l: &[u8], got_r: &[u8]) {
+    let len = bytes.len();
+    let want_l: Vec<u8> = (0..len).map(|i| i.checked_sub(n).map_or(0, |j| bytes[j])).collect();
+    let want_r: Vec<u8> = (0..len).map(|i| if i + n < len { bytes[i + n] } else { 0 }).collect();
+    assert_eq!(got_l, want_l, "{label} bshli::<{n}>");
+    assert_eq!(got_r, want_r, "{label} bshri::<{n}>");
+}
+
+/// Whole-register byte shifts (`bshli`/`bshri`) on one register, against
+/// [`check_bshift`]. Catches per-128-bit-lane lowerings on 256-bit registers and
+/// sign-filling shifts in the element-wise default (which the scalar backend
+/// shared). Only the shift calls are stamped per count, and the oracle is shared.
+fn bshift_reg<R: thermite::register::BitshiftRegister>(label: &str) {
+    use generic_array::typenum::Unsigned;
+
+    let len = <R::Lanes as Unsigned>::USIZE * core::mem::size_of::<R::Element>();
+    // Distinct bytes, half of them with the top bit set.
+    let bytes: Vec<u8> = (0..len)
+        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0x81))
+        .collect();
+    // SAFETY: `bytes` holds exactly `LANES` integer elements.
+    let lanes: Vec<R::Element> = (0..<R::Lanes as Unsigned>::USIZE)
+        .map(|i| unsafe { (bytes.as_ptr() as *const R::Element).add(i).read_unaligned() })
+        .collect();
+    let v = harness::make_array::<R>(&lanes);
+
+    macro_rules! at {
+        ($($n:literal),*) => {$(
+            check_bshift(label, $n, &bytes, &lane_bytes::<R>(&R::bshli::<$n>(v)), &lane_bytes::<R>(&R::bshri::<$n>(v)));
+        )*};
+    }
+    at!(
+        0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 47, 57, 63, 64, 65
+    );
+}
+
+macro_rules! bshift_for {
+    ($S:ty; $($reg:ident),* $(,)?) => {{ $( bshift_reg::<<$S>::$reg>(&l!($S, $reg)); )* }};
+}
+
 for_each_backend! {
+    fn whole_register_byte_shifts<S: Simd>() {
+        // Fixed widths, then the native width, which reaches the 32/64-lane
+        // 8-bit registers on AVX2/AVX-512 that have no fixed-width slot.
+        bshift_for!(S; i8x16, u8x16, i16x8, u16x8, i16x16, u16x16, i32x4, u32x4, i32x8, u32x8,
+            i64x2, u64x2, i64x4, u64x4);
+        bshift_for!(S; i8xN, u8xN, i16xN, u16xN, i32xN, u32xN, i64xN, u64xN);
+    }
     fn mullo<S: Simd>() {
         mullo_for!(S; i32x4: i32, i32x8: i32, i32x16: i32, u32x4: u32, u32x8: u32, u32x16: u32,
             i64x2: i64, i64x4: i64, i64x8: i64, u64x2: u64, u64x4: u64, u64x8: u64);
@@ -359,6 +422,7 @@ for_each_backend! {
     fn bitscan<S: Simd>() {
         for_lztz!(S; i32x4: i32, i32x8: i32, i32x16: i32, u32x4: u32, u32x8: u32, u32x16: u32,
             i64x2: i64, i64x4: i64, i64x8: i64, u64x2: u64, u64x4: u64, u64x8: u64);
+        for_ilog2p1!(S; u32x4: u32, u32x8: u32, u32x16: u32, u64x2: u64, u64x4: u64, u64x8: u64);
     }
     fn signed_extras<S: Simd>() {
         for_signed!(S; i32x4: i32, i64, i32x8: i32, i64, i32x16: i32, i64,

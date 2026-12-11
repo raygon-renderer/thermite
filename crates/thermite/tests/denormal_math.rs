@@ -199,3 +199,71 @@ for_each_backend_concrete! {
         }
     }
 }
+
+/// The hardware flush guard: under `DisableDenormals`, a product below the normal range
+/// flushes to zero (FTZ / FPCR.FZ) and a denormal input reads as zero (DAZ / FPCR.FZ),
+/// in f32 and f64. A nested guard reports the flag already set and leaves it set when
+/// dropped, and the outer drop restores denormals. Unsupported backends skip the checks.
+fn check_flush_guard<S: thermite::simd::NativeIsa>() {
+    use core::hint::black_box;
+    use thermite::simd::DisableDenormals;
+
+    fn flushes() -> bool {
+        let out32 = black_box(f32::MIN_POSITIVE) * black_box(0.5f32) == 0.0;
+        let in32 = black_box(f32::from_bits(1)) * black_box(1.0f32) == 0.0;
+        let out64 = black_box(f64::MIN_POSITIVE) * black_box(0.5f64) == 0.0;
+        let in64 = black_box(f64::from_bits(1)) * black_box(1.0f64) == 0.0;
+        assert!(
+            out32 == in32 && in32 == out64 && out64 == in64,
+            "flush flags disagree: {out32} {in32} {out64} {in64}"
+        );
+        out32
+    }
+
+    assert!(!flushes(), "threads start with denormals enabled");
+    let outer = unsafe { DisableDenormals::<S>::disable_denormals() };
+    if !outer.is_disabled() {
+        return;
+    }
+    assert!(outer.was_enabled());
+    assert!(flushes(), "flushed under the guard");
+    {
+        let inner = unsafe { DisableDenormals::<S>::disable_denormals() };
+        assert!(inner.is_disabled() && !inner.was_enabled());
+    }
+    assert!(flushes(), "inner guard leaves the flag set");
+    drop(outer);
+    assert!(!flushes(), "outer guard restores denormals");
+}
+
+#[test]
+fn flush_guard_scalar() {
+    check_flush_guard::<thermite::backend::scalar::Scalar>();
+}
+
+/// Also reads FPCR: the guard sets FZ (bit 24), and FZ16 (bit 19) exactly when the CPU
+/// has FEAT_FP16, and its drop clears both.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn flush_guard_neon() {
+    use thermite::backend::neon::Neon;
+    use thermite::simd::DisableDenormals;
+
+    fn fpcr() -> u64 {
+        let v: u64;
+        unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) v, options(nostack, preserves_flags)) };
+        v
+    }
+    check_flush_guard::<Neon>();
+    let (fz, fz16) = (1u64 << 24, 1u64 << 19);
+    let want = if std::arch::is_aarch64_feature_detected!("fp16") {
+        fz | fz16
+    } else {
+        fz
+    };
+    assert_eq!(fpcr() & (fz | fz16), 0);
+    let guard = unsafe { DisableDenormals::<Neon>::disable_denormals() };
+    assert_eq!(fpcr() & (fz | fz16), want);
+    drop(guard);
+    assert_eq!(fpcr() & (fz | fz16), 0);
+}

@@ -25,10 +25,10 @@ use thermite::simd::NativeSimd;
 /// broken estimate or a missing refinement step.
 const RECIP_REL: f64 = 1.0e-3;
 
-for_each_backend_concrete! {
-
-    fn rcp_rsqrt_f32() {
-        type R = <S as NativeSimd>::f32xN;
+// Stamped below for the native width and the 1-lane slot (`rcpss`/`rsqrtss` on x86).
+macro_rules! rcp_rsqrt_f32 {
+    ($reg:ty) => {{
+        type R = $reg;
         let mut rng = harness::rng();
         let lanes = <Vector<R> as GenericVector>::LANES;
         for raw in harness::corpus::<f32>(lanes, &mut rng) {
@@ -61,10 +61,12 @@ for_each_backend_concrete! {
                 );
             }
         }
-    }
+    }};
+}
 
-    fn rcp_rsqrt_f64() {
-        type R = <S as NativeSimd>::f64xN;
+macro_rules! rcp_rsqrt_f64 {
+    ($r:ty) => {{
+        type R = $r;
         let mut rng = harness::rng();
         let lanes = <Vector<R> as GenericVector>::LANES;
         for raw in harness::corpus::<f64>(lanes, &mut rng) {
@@ -96,7 +98,15 @@ for_each_backend_concrete! {
                 );
             }
         }
-    }
+    }};
+}
+
+for_each_backend_concrete! {
+    fn rcp_rsqrt_f32() { rcp_rsqrt_f32!(<S as NativeSimd>::f32xN) }
+    fn rcp_rsqrt_f32x1() { rcp_rsqrt_f32!(<S as thermite::simd::Simd>::f32x1) }
+
+    fn rcp_rsqrt_f64() { rcp_rsqrt_f64!(<S as NativeSimd>::f64xN) }
+    fn rcp_rsqrt_f64x1() { rcp_rsqrt_f64!(<S as thermite::simd::Simd>::f64x1) }
 
     fn sum_elements_f32() {
         type R = <S as NativeSimd>::f32xN;

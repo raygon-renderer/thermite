@@ -7,16 +7,16 @@
 //! just takes ~53 iterations instead of ~5, and nothing in an accuracy test can see the
 //! difference.
 //!
-//! That is not hypothetical. The closure used to return `(fpx * dt_dx * xn1).min(HALF)`,
-//! capping the derivative at 0.5 where the true value peaks at 1.875 (N = 3) and rises
-//! with N. Every Newton step in the middle of the domain was inflated ~4x, overshot the
-//! bracket, and was thrown away, so the whole function ran as pure bisection. Over 2^21
-//! points that was **723 ms against 1.13 ms for the forward `smoothstep`**, and flat
+//! That is not hypothetical. A closure returning `(fpx * dt_dx * xn1).min(HALF)` caps
+//! the derivative at 0.5 where the true value peaks at 1.875 (N = 3) and rises with N.
+//! Every Newton step in the middle of the domain is then inflated ~4x, overshoots the
+//! bracket, and is thrown away, so the whole function runs as pure bisection. Over 2^21
+//! points that is **723 ms against 1.13 ms for the forward `smoothstep`**, and flat
 //! across N = 3, 5 and 8, which is the tell. A converging solver costs more for a
 //! higher-degree polynomial, while a bisecting one costs the same 53 halvings whatever it
 //! is bisecting.
 //!
-//! The derivative is now returned raw. Clamping it the other way (`.max(HALF)`) fixes the
+//! The derivative is returned raw. Clamping it the other way (`.max(HALF)`) fixes the
 //! middle and breaks the tails far worse, because a floored derivative makes the step
 //! tiny, a tiny step is inside the bracket, so the safeguard accepts it and the iteration
 //! starves. Mean/max iterations over y from 1e-15 to 1-1e-15: **13.7/29 unclamped, 130/200
@@ -63,6 +63,7 @@ impl Policy for TightBudget {
         max_iterations: 12,
         use_compensation: false,
         denormal_behavior: DenormalBehavior::FlushToZero,
+        ..PolicyParameters::DEFAULT
     };
 }
 
@@ -131,8 +132,8 @@ macro_rules! check_orders {
 
             /// With edges the inverse is the unit-space inverse rescaled once (`a + (b - a) t`),
             /// exact in the scaling and round-tripping through an independent forward
-            /// evaluation, including at y = 0 and y = 1 where the old edge-space bracket
-            /// (mapped through an approximate reciprocal) had no sign change.
+            /// evaluation, including at y = 0 and y = 1 where an edge-space bracket
+            /// (mapped through an approximate reciprocal) has no sign change.
             fn edges_are_a_single_exact_rescale() {
                 type D = Vector<<S as Simd>::f64x4>;
                 type F = Vector<<S as Simd>::f32x8>;
@@ -174,7 +175,7 @@ macro_rules! check_orders {
                             );
                         }
 
-                        // f32 at the edge case that used to trip the bracket assert.
+                        // f32 at the edge case that trips an edge-space bracket assert.
                         let xf = F::splat(y as f32).inverse_smoothstep_p::<TightBudget, 4>(ef).extract::<0>();
                         assert!(
                             ((a as f32)..=(b as f32)).contains(&xf),
@@ -220,4 +221,112 @@ check_orders! {
     inverse_smoothstep_n4_converges_in_12_iterations = 4,
     inverse_smoothstep_n5_converges_in_12_iterations = 5,
     inverse_smoothstep_n8_converges_in_12_iterations = 8,
+}
+
+/// The endpoint contract under `check_overflow`, at every order including the `N = 2`
+/// closed form: `S(0) = 0` and `S(1) = 1` exactly, so the inverse returns exactly 0 and 1
+/// there, and `y` outside `[0, 1]` clamps to the nearer endpoint rather than NaN.
+#[test]
+fn endpoints_are_exact_and_out_of_range_clamps() {
+    use thermite::math::policy::policies::Precision;
+
+    type D = Vector<f64>;
+
+    macro_rules! check {
+        ($($n:literal),+) => {$(
+            for (y, want) in [(0.0, 0.0), (1.0, 1.0), (-0.2, 0.0), (-1e300, 0.0), (1.2, 1.0), (1e300, 1.0)] {
+                let x = D::splat(y).inverse_smoothstep_p::<Precision, $n>(None).extract::<0>();
+                assert_eq!(x, want, "n={}: inverse_smoothstep({y}) = {x}, want {want}", $n);
+            }
+        )+};
+    }
+
+    check!(2, 3, 4, 5, 8);
+}
+
+/// The `N = 2` closed form at `Best` keeps its relative accuracy down to tiny `y`, where
+/// `1/2 - sin(asin(1 - 2y)/3)` cancels (it returned 5.6e-17 for `y = 1e-300`). Reference
+/// values from mpmath at 400 digits. The budget is twice the 4 ulp measured over a
+/// 4264-point sweep.
+#[test]
+#[allow(clippy::excessive_precision)]
+fn n2_closed_form_keeps_relative_accuracy_at_best() {
+    use thermite::math::policy::policies::Precision;
+
+    type D = Vector<f64>;
+
+    const REF: &[(f64, f64)] = &[
+        (1e-300, 5.77350269189625771743e-151),
+        (8.673617379884035e-19, 5.37699339252995374262e-10),
+        (1e-12, 5.77350380300790328205e-7),
+        (0.25, 3.26351822333069651148e-1),
+        (0.5, 5.0e-1),
+        (0.75, 6.73648177666930348852e-1),
+        (0.9999999999990905, 9.99999449395775648606e-1),
+    ];
+
+    for &(y, want) in REF {
+        let got = D::splat(y).inverse_smoothstep_p::<Precision, 2>(None).extract::<0>();
+        let ulps = (got - want).abs() / (f64::from_bits(want.to_bits() + 1) - want);
+        assert!(
+            ulps <= 8.0,
+            "inverse_smoothstep::<2>({y}) = {got}, want {want} ({ulps} ulp)"
+        );
+    }
+}
+
+/// The Newton path (N >= 3) at `Average` and above keeps its accuracy at the ends: tiny `y`
+/// (a relative stop plus a leading-term seed) and `y` near 1 (solved as the mirror on the
+/// exact `1 - y`). The absolute-stop solver it replaced read 1e18..1e23 ulp at `y = 2^-120`
+/// and ~9400 ulp at `y = 0.999` (N = 8). References from mpmath at 300 digits, and budgets are
+/// twice the worst measured over a 4264-point sweep (2 / 3 / 39 ulp at N = 3 / 5 / 8).
+#[test]
+#[allow(clippy::excessive_precision)]
+fn newton_path_keeps_accuracy_at_both_ends() {
+    use thermite::math::policy::policies::Precision;
+
+    type D = Vector<f64>;
+
+    fn ulps(got: f64, want: f64) -> f64 {
+        (got - want).abs() / (f64::from_bits(want.to_bits() + 1) - want)
+    }
+
+    macro_rules! check {
+        ($n:literal, $budget:expr, [$(($y:expr, $t:expr)),+ $(,)?]) => {$(
+            let got = D::splat($y).inverse_smoothstep_p::<Precision, $n>(None).extract::<0>();
+            let u = ulps(got, $t);
+            assert!(u <= $budget, "n={}: inverse_smoothstep({}) = {got}, want {} ({u} ulp)", $n, $y, $t);
+        )+};
+    }
+
+    check!(
+        3,
+        4.0,
+        [
+            (7.52316384526264e-37, 4.221500451980099220125364e-13),
+            (9.5367431640625e-07, 0.004579267365712712563014992),
+            (0.9990234375, 0.9528319037556661123539111),
+            (0.9999999403953552, 0.9981852323721720381692804),
+        ]
+    );
+    check!(
+        5,
+        6.0,
+        [
+            (7.52316384526264e-37, 2.265718765209831235162934e-8),
+            (9.5367431640625e-07, 0.02414694355194898343780875),
+            (0.9990234375, 0.8980002943157689191314365),
+            (0.9999999403953552, 0.9862282129275487065449384),
+        ]
+    );
+    check!(
+        8,
+        80.0,
+        [
+            (7.52316384526264e-37, 0.00001019729399844350929868098),
+            (9.5367431640625e-07, 0.06206883004046119150170671),
+            (0.9990234375, 0.8393915873109628510704672),
+            (0.9999999403953552, 0.9567778786862321412829299),
+        ]
+    );
 }

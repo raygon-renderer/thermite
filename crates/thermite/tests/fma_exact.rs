@@ -2,8 +2,8 @@
 //!
 //! `mul_add` on x86_v1 (SSE2) and x86_v2 (SSE4.2) lowers to the round-to-odd
 //! emulation (`fmadd_ro` / `fmadd_widen_ro`, Boldo-Melquiond 2008), which is
-//! correctly rounded for every input, unlike the old Dekker/TwoSum path,
-//! which was off by 1 ulp about once per 173k f64 triples.
+//! correctly rounded for every input. A Dekker/TwoSum emulation is off by
+//! 1 ulp about once per 173k f64 triples.
 //!
 //! Ground truth is the hardware FMA instruction, runtime-detected. Tests that
 //! need it skip (with a note) on machines without FMA3. The f32 tests also use
@@ -724,7 +724,7 @@ for_each_backend_concrete! {
     }
 
     /// f32 lanes against hardware, including the subnormal-product zone
-    /// where the old widen-without-round-to-odd path double-rounded and
+    /// where widening without round-to-odd double-rounds and
     /// libm's `fmaf` is outright wrong.
     fn f32_against_hardware() {
         ctx!();

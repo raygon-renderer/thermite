@@ -1,15 +1,9 @@
 //! Both lowerings of the 16-bit per-lane variable shift at v3 must agree.
 //!
-//! Only one of each pair is reachable from a register impl: the widen form
-//! wins everywhere except 256-bit `sllv`, where LLVM rewrites `vpackusdw`
-//! into a five-op shuffle chain and the decomposition comes out ahead
-//! (llvm-mca, znver3: 4.5 vs 5.5 cycles/iter). Testing the unreachable arm
-//! anyway keeps it from rotting: if the pick is ever revisited on another
-//! microarchitecture, the alternative is known-good rather than assumed-good.
-//!
-//! `packus` saturating instead of truncating is exactly the defect
-//! fearless_simd shipped (their #287/#289), and the widen form is where that
-//! hazard actually lives in Thermite, so it is the arm most worth pinning.
+//! The word-position split is the reachable lowering, and the conditional-shift
+//! decomposition is not. Testing the unreachable arm anyway keeps it from
+//! rotting: if the pick is ever revisited on another microarchitecture, the
+//! alternative is known-good rather than assumed-good.
 #![cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 
 use rand::rngs::SmallRng;
@@ -38,9 +32,7 @@ unsafe fn run() {
                 } else {
                     rng.random()
                 };
-                // In-range only: past 16 the two lowerings are both "unspecified"
-                // and are not required to agree (the decomposition ignores the high
-                // count bits, the widen form masks them off).
+                // In-range only: past 16 the result is unspecified by contract.
                 s[i] = if trial % 2 == 0 {
                     (i as u16) % 16
                 } else {
@@ -54,17 +46,17 @@ unsafe fn run() {
             let pairs: [(__m256i, __m256i, &str); 3] = [
                 (
                     arch::_mm256_sllv_epi16x_v3(a, b),
-                    arch::_mm256_sllv_epi16_widex_v3(a, b),
+                    arch::_mm256_sllv_epi16_splitx_v3(a, b),
                     "sllv",
                 ),
                 (
                     arch::_mm256_srlv_epi16x_v3(a, b),
-                    arch::_mm256_srlv_epi16_widex_v3(a, b),
+                    arch::_mm256_srlv_epi16_splitx_v3(a, b),
                     "srlv",
                 ),
                 (
                     arch::_mm256_srav_epi16x_v3(a, b),
-                    arch::_mm256_srav_epi16_widex_v3(a, b),
+                    arch::_mm256_srav_epi16_splitx_v3(a, b),
                     "srav",
                 ),
             ];
@@ -86,17 +78,17 @@ unsafe fn run() {
             let pairs128: [(__m128i, __m128i, &str); 3] = [
                 (
                     arch::_mm_sllv_epi16x_v1(a4, b4),
-                    arch::_mm_sllv_epi16_widex_v3(a4, b4),
+                    arch::_mm_sllv_epi16_splitx_v3(a4, b4),
                     "sllv",
                 ),
                 (
                     arch::_mm_srlv_epi16x_v1(a4, b4),
-                    arch::_mm_srlv_epi16_widex_v3(a4, b4),
+                    arch::_mm_srlv_epi16_splitx_v3(a4, b4),
                     "srlv",
                 ),
                 (
                     arch::_mm_srav_epi16x_v1(a4, b4),
-                    arch::_mm_srav_epi16_widex_v3(a4, b4),
+                    arch::_mm_srav_epi16_splitx_v3(a4, b4),
                     "srav",
                 ),
             ];

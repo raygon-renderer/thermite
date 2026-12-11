@@ -8,8 +8,8 @@
 //!
 //! The second is the Dekker residual guard. The Best-tier correction in all three functions
 //! forms `fma(n, l, -(n * l))`, which is `inf - inf` at the domain edge (`x = -1` here,
-//! `x = 0` for `powf_m1`) - so the corrected result was NaN at Precision while Performance,
-//! which skips the correction, returned the correct finite limit. The tier a caller picks
+//! `x = 0` for `powf_m1`), so unguarded the corrected result is NaN at Precision while
+//! Performance, which skips the correction, returns the correct finite limit. The tier a caller picks
 //! must not change the answer at the edge, so every edge case below runs at both.
 #![cfg(any(
     target_arch = "x86",
@@ -55,7 +55,7 @@ macro_rules! ctx {
 /// The last row's 256 is not slack, it is the measured state of the shared exponent: any
 /// absolute error in `n * ln(1 + x)` is relative error in the result, and at `n = 1e4` the
 /// single-width error of `ln_1p` itself is multiplied by ten thousand. `compound` carries
-/// the same figure (the precision audit records 247 ulp there, and `thermite-interval`
+/// the same figure (247 ulp there, and `thermite-interval`
 /// budgets 1024 for it); shrinking it needs the double-double log core, not a change here.
 #[rustfmt::skip]
 #[allow(dead_code)]

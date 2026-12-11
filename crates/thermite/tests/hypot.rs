@@ -1,4 +1,4 @@
-//! Exhaustive-ish gate for `hypot`, `hypot_n` and `inv_hypot_n`.
+//! Exhaustive-ish gate for `hypot`, `hypot_n`, `inv_hypot` and `inv_hypot_n`.
 //!
 //! `hypot` is a *range* function: its whole reason to exist is that
 //! `sqrt(x*x + y*y)` overflows and underflows long before the answer does. So the
@@ -208,18 +208,18 @@ fn f64_every_binade_pair_at_every_tier() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. The specific values that used to break.
+// 2. Range edges that break a hypot without range handling.
 // ---------------------------------------------------------------------------
 
-/// Every one of these returned a wrong answer somewhere before the rewrite.
+/// Each of these gives a wrong answer at some tier when the range handling is skipped.
 fn the_regressions_that_motivated_the_rewrite() {
-    // (x, y, what was wrong before)
+    // (x, y, what goes wrong without range handling)
     let cases: [(f32, f32, &str); 8] = [
-        (3.0e38, 4.0e37, "overflowed to inf at UltraPerformance"),
-        (1.0e30, 1.0e30, "overflowed to inf at UltraPerformance"),
-        (9.5e-23, 3.2e20, "wide spread overflowed at UltraPerformance"),
-        (1.0e-40, 1.0e-40, "underflowed to 0.0 at UltraPerformance"),
-        (7.0e-39, 1.0e-45, "underflowed to 0.0 at UltraPerformance"),
+        (3.0e38, 4.0e37, "overflows to inf at UltraPerformance"),
+        (1.0e30, 1.0e30, "overflows to inf at UltraPerformance"),
+        (9.5e-23, 3.2e20, "wide spread overflows at UltraPerformance"),
+        (1.0e-40, 1.0e-40, "underflows to 0.0 at UltraPerformance"),
+        (7.0e-39, 1.0e-45, "underflows to 0.0 at UltraPerformance"),
         (f32::from_bits(1), 0.0, "smallest subnormal"),
         (0.0, 0.0, "zero guard"),
         (f32::MAX, f32::MIN_POSITIVE, "widest finite spread"),
@@ -246,9 +246,9 @@ fn the_regressions_that_motivated_the_rewrite() {
 
 /// NaN must survive in EITHER operand position.
 ///
-/// The old kernel lost it asymmetrically: `maxps`/`minps` return their *second* operand
-/// when either input is NaN, so `hypot(NaN, 1.0)` came back **1.4142135** and
-/// `hypot(NaN, 0.0)` came back **0.0**, while `hypot(1.0, NaN)` was correctly NaN.
+/// A `min`/`max` kernel loses it asymmetrically: `maxps`/`minps` return their _second_
+/// operand when either input is NaN, so `hypot(NaN, 1.0)` comes back **1.4142135** and
+/// `hypot(NaN, 0.0)` comes back **0.0**, while `hypot(1.0, NaN)` is correctly NaN.
 fn nan_propagates_from_either_operand_at_every_tier() {
     let nan = f32::NAN;
     let others: [f32; 6] = [0.0, 1.0, -1.0, f32::MIN_POSITIVE, f32::MAX, nan];
@@ -317,8 +317,8 @@ fn the_result_is_never_negative() {
 
 /// `hypot` is symmetric in its arguments, exactly, not to a tolerance.
 ///
-/// The old `min`/`max` form was NOT: with a NaN operand the answer depended on which
-/// side it arrived on.
+/// A `min`/`max` form is NOT: with a NaN operand the answer depends on which side it
+/// arrives on.
 fn hypot_is_exactly_symmetric() {
     let mut vals: Vec<f32> = Vec::new();
     for e in (-149..=127).step_by(7) {
@@ -598,6 +598,54 @@ fn inv_hypot_n_normalizes_to_unit_length() {
             assert!(
                 (len - 1.0).abs() <= 2e-2,
                 "{}: normalizing {v:?} gave length {len}",
+                TIER_NAMES[ti]
+            );
+        }
+    });
+}
+
+/// The two-argument `inv_hypot` against a float64 reference, including the range the
+/// inverse exists for: `(FLT_MAX, FLT_MAX)` has a norm that overflows f32 but an
+/// inverse that is representable. It is documented as `inv_hypot_n` at `N = 2`, so the
+/// two must also agree bit for bit.
+fn inv_hypot_two_argument_form() {
+    let pairs: [[f32; 2]; 7] = [
+        [3.0, 4.0],
+        [-3.0, 4.0],
+        [1.0, 0.0],
+        [1e20, 1e-20],
+        [1e-30, 1e-30],
+        [f32::MAX, f32::MAX],
+        [0.0, 0.0],
+    ];
+
+    for_each_tier!(|P, ti| {
+        for &[a, b] in &pairs {
+            let (va, vb) = (f32x8::splat(a), f32x8::splat(b));
+            let got = va.inv_hypot_p::<P>(vb).into_array()[0];
+            let n_form = f32x8::inv_hypot_n_p::<P, 2>([va, vb]).into_array()[0];
+
+            assert_eq!(
+                got.to_bits(),
+                n_form.to_bits(),
+                "{}: inv_hypot({a}, {b}) = {got}, inv_hypot_n<2> = {n_form}",
+                TIER_NAMES[ti]
+            );
+
+            let n = (a as f64) * (a as f64) + (b as f64) * (b as f64);
+            if n == 0.0 {
+                // `1/0` is an edge case, so only the `check_overflow` tiers promise it.
+                if <P as thermite::math::policy::Policy>::POLICY.check_overflow {
+                    assert!(got.is_infinite(), "{}: inv_hypot(0, 0) = {got}", TIER_NAMES[ti]);
+                }
+                continue;
+            }
+
+            let want = (1.0 / n.sqrt()) as f32;
+            let rel = ((got - want) / want).abs();
+            assert!(
+                rel <= INV_REL_TOL,
+                "{}: inv_hypot({a}, {b}) = {got}, want {want} (rel {rel})",
                 TIER_NAMES[ti]
             );
         }

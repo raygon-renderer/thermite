@@ -2,7 +2,8 @@
 //! other suites don't reach: utility/accessor methods, the `square_*` and
 //! `div_*` **masked** variants, the `num_traits` impls implemented directly on
 //! `Vector<R>` (Zero/One/Saturating/Wrapping/Bounded/Sum/Product/Index/PartialEq),
-//! and `total_order`/`linear_order`.
+//! and `total_order`/`linear_order`, plus the three load/store alignment levels
+//! (`*_aligned`, element-aligned, `*_unaligned`) and streaming round-trips.
 //!
 //! These impls are generic over `R`, so one instantiation per impl covers its
 //! source lines. Running the same body on every backend additionally covers the
@@ -48,7 +49,114 @@ macro_rules! ctx {
     };
 }
 
+/// 64-byte aligned scratch: whole-vector aligned for every register width.
+#[repr(align(64))]
+struct Aligned64<T>([T; 32]);
+
+#[repr(align(64))]
+struct Bytes64([u8; 320]);
+
+macro_rules! align_levels {
+    ($reg:ty, $elem:ty) => {{
+        type V = Vector<$reg>;
+
+        const L: usize = <V as GenericVector>::LANES;
+        const SZ: usize = size_of::<$elem>();
+        assert!(L < 32 && L * SZ < 320, "scratch too small");
+        let name = stringify!($reg);
+
+        let stored: [$elem; 32] = core::array::from_fn(|i| (i + 1) as $elem);
+        let prior: [$elem; 32] = core::array::from_fn(|i| (i + 64) as $elem);
+        let src = Aligned64(stored);
+        let value = unsafe { V::load_unaligned(stored.as_ptr()) };
+
+        // `prior` with `stored[..L]` written at element offset `at`.
+        let written = |at: usize| -> [$elem; 32] {
+            core::array::from_fn(|j| {
+                if j >= at && j < at + L {
+                    stored[j - at]
+                } else {
+                    prior[j]
+                }
+            })
+        };
+
+        // Whole-vector aligned.
+        let v = unsafe { V::load_aligned(src.0.as_ptr()) };
+        assert_eq!(v.as_slice(), &stored[..L], "{name}: load_aligned");
+        let mut dst = Aligned64(prior);
+        unsafe { value.store_aligned(dst.0.as_mut_ptr()) };
+        assert_eq!(dst.0, written(0), "{name}: store_aligned");
+
+        let v = unsafe { V::load_streaming(src.0.as_ptr()) };
+        assert_eq!(v.as_slice(), &stored[..L], "{name}: load_streaming");
+        let mut dst = Aligned64(prior);
+        unsafe { value.store_streaming(dst.0.as_mut_ptr()) };
+        assert_eq!(dst.0, written(0), "{name}: store_streaming");
+
+        // Element aligned, one element past a vector boundary.
+        let v = unsafe { V::load(src.0.as_ptr().add(1)) };
+        assert_eq!(v.as_slice(), &stored[1..1 + L], "{name}: load at +1 element");
+        let mut dst = Aligned64(prior);
+        unsafe { value.store(dst.0.as_mut_ptr().add(1)) };
+        assert_eq!(dst.0, written(1), "{name}: store at +1 element");
+
+        // Byte misaligned: `stored[..L]` copied to byte offset 1.
+        let mut bytes = Bytes64([0xA5; 320]);
+        unsafe { core::ptr::copy_nonoverlapping(stored.as_ptr() as *const u8, bytes.0.as_mut_ptr().add(1), L * SZ) };
+        let v = unsafe { V::load_unaligned(bytes.0.as_ptr().add(1) as *const $elem) };
+        assert_eq!(v.as_slice(), &stored[..L], "{name}: load_unaligned at +1 byte");
+        let mut out = Bytes64([0xA5; 320]);
+        unsafe { value.store_unaligned(out.0.as_mut_ptr().add(1) as *mut $elem) };
+        assert_eq!(out.0, bytes.0, "{name}: store_unaligned at +1 byte");
+    }};
+}
+
 for_each_backend_concrete! {
+    fn load_store_alignment_levels() {
+        use thermite::simd::Simd3A;
+
+        align_levels!(<S as Simd>::f32x4, f32);
+        align_levels!(<S as Simd>::f32x8, f32);
+        align_levels!(<S as Simd>::f32x16, f32);
+        align_levels!(<S as Simd>::f64x2, f64);
+        align_levels!(<S as Simd>::f64x4, f64);
+        align_levels!(<S as Simd>::f64x8, f64);
+        align_levels!(<S as Simd>::i32x4, i32);
+        align_levels!(<S as Simd>::i32x8, i32);
+        align_levels!(<S as Simd>::i64x2, i64);
+        align_levels!(<S as Simd>::i64x4, i64);
+        align_levels!(<S as Simd>::i64x8, i64);
+        align_levels!(<S as Simd>::u32x4, u32);
+        align_levels!(<S as Simd>::u32x8, u32);
+        align_levels!(<S as Simd>::u64x2, u64);
+        align_levels!(<S as Simd>::u64x4, u64);
+        align_levels!(<S as Simd>::u64x8, u64);
+        align_levels!(<S as Simd>::u16x8, u16);
+        align_levels!(<S as Simd>::u8x16, u8);
+        align_levels!(<S as Simd>::i8x8, i8);
+        align_levels!(<S as Simd3A>::f32x3A, f32);
+        align_levels!(<S as Simd3A>::f64x3A, f64);
+    }
+
+    fn streaming_cached_round_trip() {
+        ctx!();
+        // `load_cached`/`store_cached` go through the whole-vector-aligned path.
+        let input: [f32; 32] = core::array::from_fn(|i| (i + 1) as f32);
+        let mut buf = Aligned64(input);
+
+        for (k, v) in VF::stream_aligned_slice(&buf.0[..8]).enumerate() {
+            assert_eq!(v.load_cached().as_slice(), &input[k * 4..k * 4 + 4]);
+        }
+
+        for mut v in VF::stream_aligned_slice_mut(&mut buf.0[..8]) {
+            let x = v.load_cached();
+            v.store_cached(x + x);
+        }
+        let expected: [f32; 32] = core::array::from_fn(|i| if i < 8 { input[i] * 2.0 } else { input[i] });
+        assert_eq!(buf.0, expected);
+    }
+
     fn utility_and_accessors() {
         ctx!();
         let v = VI::new([3, 1, 4, 1]);
@@ -61,10 +169,7 @@ for_each_backend_concrete! {
         m.as_mut_slice()[1] = 8;
         assert_eq!(m.as_slice(), &[9, 8, 4, 1]);
 
-        // splat_const (const fn, exercised at runtime), default, clone, Debug
-        const C: VI = VI::splat_const(7);
-        assert_eq!(C.as_slice(), &[7; 4]);
-        assert_eq!(VI::splat_const(5).as_slice(), &[5; 4]);
+        // default, clone, Debug
         assert!(VI::default().as_slice().iter().all(|&x| x == 0));
         #[allow(clippy::clone_on_copy)]
         let c = v.clone();

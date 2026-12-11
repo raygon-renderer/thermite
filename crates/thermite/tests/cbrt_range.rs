@@ -1,10 +1,10 @@
 //! `cbrt` at the extremes of the range.
 //!
-//! Two guard bugs lived here: the f64 kernel compared its HIGH word against
-//! `0x7F800000` (f32's infinity pattern) instead of `0x7FF00000`, so every
-//! finite value with exponent >= 1017 was treated as non-finite and returned
-//! unchanged. A `>` rather than `>=` in either kernel lets infinity itself
-//! fell through to the algorithm and came back NaN.
+//! Two guard mistakes to catch: comparing the f64 HIGH word against `0x7F800000`
+//! (f32's infinity pattern) instead of `0x7FF00000` treats every finite value with
+//! exponent >= 1017 as non-finite and returns it unchanged, and a `>` rather than
+//! `>=` in either kernel lets infinity itself fall through to the algorithm and
+//! come back NaN.
 #![cfg(any(
     target_arch = "x86",
     target_arch = "x86_64",
@@ -49,7 +49,7 @@ for_each_backend_concrete! {
     }
 
     /// Large FINITE f64 must be cube-rooted, not mistaken for non-finite.
-    /// `2^1017` is the exact value the old threshold cut at.
+    /// `2^1017` is the exact value the wrong threshold cuts at.
     fn large_finite_f64() {
         for x in [1e300f64, f64::from_bits(0x7F80_0000_0000_0000), 1e307, -1e307] {
             let got = Vector::<<S as Simd>::f64x4>::splat(x).cbrt().extract::<0>();

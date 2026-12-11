@@ -195,6 +195,20 @@ macro_rules! vec3_ops {
                 let label = if k < 0.0 { "[refract TIR]" } else { "[refract]" };
                 harness::assert_lanes_eq(label, &[], &got[..3], &want_r, Tol::Rel($tol));
             }
+
+            // eta = 1 is no refraction at all: with i facing the normal (d < 0), the
+            // result is i exactly. k = d^2 must come out as fl(d*d), since
+            // sqrt(fl(d*d)) == |d| exactly and eta*d + |d| then cancels to 0.
+            let d = inf[0] * nnf[0] + inf[1] * nnf[1] + inf[2] * nnf[2];
+            if d.abs() > 1.0e-3 {
+                let vf = if d > 0.0 { -vi } else { vi };
+                let got = rd(vf.refract(vn, 1.0 as $e));
+                assert_eq!(
+                    &got[..3],
+                    &rd(vf)[..3],
+                    "[refract eta=1] must return i exactly (d = {d})"
+                );
+            }
         }
     }};
 }

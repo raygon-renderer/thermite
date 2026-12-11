@@ -6,8 +6,8 @@
 //! edge-case + random corpus, on every backend.
 //!
 //! Note `is_nan` is implemented as `ne(value, value)`, so this is also the
-//! regression gate for the V3 `ne` fix (ordered `_CMP_NEQ_OQ` -> unordered
-//! `_CMP_NEQ_UQ`): before it, `is_nan(NaN)` was `false` on f32x8/f64x{2,4}.
+//! gate on V3 `ne` using the unordered `_CMP_NEQ_UQ`: with the ordered
+//! `_CMP_NEQ_OQ`, `is_nan(NaN)` is `false` on f32x8/f64x{2,4}.
 //!
 //! Semantics oracles match thermite's *comparison-based* definitions, which
 //! differ from the sign-bit ones for +-0.0:

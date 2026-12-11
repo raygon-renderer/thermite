@@ -50,6 +50,55 @@ macro_rules! diff_shift {
     }};
 }
 
+// `diff_binary!` / `diff_unary!` with the method spelled through its register trait. On
+// the bare 1-lane integer oracle (`i32`), `<i32>::min` is ambiguous with `Ord::min` and
+// `<i32>::abs` resolves to the inherent (overflow-panicking) method.
+macro_rules! diff_trait_binary {
+    ($label:expr, $ut:ty, $rf:ty, $tr:ident :: $method:ident) => {{
+        use thermite::register::$tr;
+        let mut rng = harness::rng();
+        let lanes = <<$ut as thermite::register::CoreRegister>::Lanes as generic_array::typenum::Unsigned>::USIZE;
+        let xs = harness::corpus::<<$ut as thermite::register::Register>::Element>(lanes, &mut rng);
+        let ys = harness::corpus::<<$ut as thermite::register::Register>::Element>(lanes, &mut rng);
+        for (x, y) in xs.iter().zip(ys.iter()) {
+            let got = harness::read::<$ut>(&<$ut as $tr>::$method(
+                harness::make_array::<$ut>(x),
+                harness::make_array::<$ut>(y),
+            ));
+            let want = harness::read::<$rf>(&<$rf as $tr>::$method(
+                harness::make_array::<$rf>(x),
+                harness::make_array::<$rf>(y),
+            ));
+            harness::assert_lanes_eq(
+                &format!("{} [{}]", $label, stringify!($method)),
+                &[x.as_slice(), y.as_slice()],
+                &got,
+                &want,
+                Tol::Exact,
+            );
+        }
+    }};
+}
+
+macro_rules! diff_trait_unary {
+    ($label:expr, $ut:ty, $rf:ty, $tr:ident :: $method:ident) => {{
+        use thermite::register::$tr;
+        let mut rng = harness::rng();
+        let lanes = <<$ut as thermite::register::CoreRegister>::Lanes as generic_array::typenum::Unsigned>::USIZE;
+        for input in harness::corpus::<<$ut as thermite::register::Register>::Element>(lanes, &mut rng) {
+            let got = harness::read::<$ut>(&<$ut as $tr>::$method(harness::make_array::<$ut>(&input)));
+            let want = harness::read::<$rf>(&<$rf as $tr>::$method(harness::make_array::<$rf>(&input)));
+            harness::assert_lanes_eq(
+                &format!("{} [{}]", $label, stringify!($method)),
+                &[input.as_slice()],
+                &got,
+                &want,
+                Tol::Exact,
+            );
+        }
+    }};
+}
+
 // Per-lane variable shift coverage now comes from the shared `diff_varshift!`
 // stamper in the harness, so the 8-bit suites can use it too.
 
@@ -110,16 +159,16 @@ macro_rules! float_ops {
 
 // ---------------------------------------------------------------------------
 // Integer register suite. Every op below is correct on every integer
-// width/backend. The two defects the harness originally found here were
-// 32-bit reductions and 64-bit `mul`.
+// width/backend. The two most defect-prone ops here are 32-bit reductions and
+// 64-bit `mul`.
 // ---------------------------------------------------------------------------
 macro_rules! int_ops {
     ($S:ty, $reg:ident, signed) => {{
         let label = harness::label::<$S>(stringify!($reg));
         let label = label.as_str();
         int_common!(label, <$S as Simd>::$reg, <Scalar as Simd>::$reg);
-        diff_unary!(label, <$S as Simd>::$reg, <Scalar as Simd>::$reg, neg, Tol::Exact);
-        diff_unary!(label, <$S as Simd>::$reg, <Scalar as Simd>::$reg, abs, Tol::Exact);
+        diff_trait_unary!(label, <$S as Simd>::$reg, <Scalar as Simd>::$reg, SignedRegister::neg);
+        diff_trait_unary!(label, <$S as Simd>::$reg, <Scalar as Simd>::$reg, SignedRegister::abs);
         // arithmetic (sign-extending) variable shift
         diff_varshift!(label, <$S as Simd>::$reg, <Scalar as Simd>::$reg, srav);
     }};
@@ -135,8 +184,9 @@ macro_rules! int_common {
         diff_binary!($label, $ut, $rf, add, Tol::Exact);
         diff_binary!($label, $ut, $rf, sub, Tol::Exact);
         diff_binary!($label, $ut, $rf, mul, Tol::Exact);
-        diff_binary!($label, $ut, $rf, min, Tol::Exact);
-        diff_binary!($label, $ut, $rf, max, Tol::Exact);
+        diff_int_div!($label, $ut);
+        diff_trait_binary!($label, $ut, $rf, NumericRegister::min);
+        diff_trait_binary!($label, $ut, $rf, NumericRegister::max);
         diff_binary!($label, $ut, $rf, bitand, Tol::Exact);
         diff_binary!($label, $ut, $rf, bitor, Tol::Exact);
         diff_binary!($label, $ut, $rf, bitxor, Tol::Exact);
@@ -160,6 +210,13 @@ macro_rules! int_common {
 // emulated on the rest. Both must agree with Scalar.
 // ---------------------------------------------------------------------------
 for_each_backend! {
+    fn float_f32x1<S: Simd>() { float_ops!(S, f32x1) }
+    fn float_f64x1<S: Simd>() { float_ops!(S, f64x1) }
+    fn int_i32x1<S: Simd>() { int_ops!(S, i32x1, signed) }
+    fn int_i64x1<S: Simd>() { int_ops!(S, i64x1, signed) }
+    fn int_u32x1<S: Simd>() { int_ops!(S, u32x1, unsigned) }
+    fn int_u64x1<S: Simd>() { int_ops!(S, u64x1, unsigned) }
+
     fn float_f32x4<S: Simd>() { float_ops!(S, f32x4) }
     fn float_f32x8<S: Simd>() { float_ops!(S, f32x8) }
     fn float_f32x16<S: Simd>() { float_ops!(S, f32x16) }

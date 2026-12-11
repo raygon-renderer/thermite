@@ -81,13 +81,13 @@ thermite::dispatch_dyn!(|xs: &[f32], ys: &mut [f32]| {
 
     // The leftovers go through the *same* function, using a 1-lane scalar `Vector<f32>` instead.
     for (x, y) in Iterator::zip(x_chunks.remainder().iter(), y_chunks.into_remainder()) {
-        *y = gaussian(x.as_vector()).extract::<0>(); // `as_vector` wraps the scalar in the `Vector` type
+        *y = gaussian::<Vector<f32>>(x.into_vector()).extract::<0>(); // `into_vector` broadcasts the scalar into a 1-lane `Vector`
     }
 });
 
 for (&x, &y) in xs.iter().zip(&ys) {
     // we can use the scalar path as a "ground truth" to ensure the vectorized kernel is correct
-    assert!((y - gaussian(x.as_vector()).extract::<0>()).abs() < 1e-6);
+    assert!((y - gaussian::<Vector<f32>>(x.into_vector()).extract::<0>()).abs() < 1e-6);
 }
 ```
 
@@ -130,11 +130,19 @@ true of every shipping AVX2 part, and they let Thermite skip a runtime check.
 
 One more needs a warning, not a description. **`algebraic-scalar`** lets LLVM
 reassociate float arithmetic on the scalar backend so its loops autovectorize, which is a
-real win where it applies. It is also fundamentally incompatible with compensated
-arithmetic, because reassociation is exactly what destroys the error terms double-double
-precision is built on, and `thermite-compensated` refuses to compile alongside it. Cargo
-unifies features across the whole dependency graph, so an unrelated crate switching this on
-can break a build that never asked for it.
+real win where it applies. What it costs is the guarantee that a float expression is
+evaluated as written, and any code that recovers a rounding residual depends on exactly
+that. Cargo unifies features across the whole dependency graph, so an unrelated crate can
+switch this on in a build that never asked for it.
+
+If you write that kind of code, spell the residual out instead of hoping: `two_sum`, `two_diff`,
+`two_prod` and `two_quot` on `FloatVectorWithBits` are overridden strict by the scalar
+backend, and taking the high word alone (`a.two_sum(b).0`) is a plain `+` that LLVM cannot
+re-bracket, with the residual dropped as dead code. `two_quot(a, b).0` is the same escape
+hatch for division, which is the one operation the feature changes per operation rather
+than by re-bracketing: the flag set includes `arcp`, so `x / 3.0` becomes a multiply by
+`fl(1/3)` and rounds twice. `thermite-compensated` and `thermite-interval` are both built
+this way and both pass with the feature on.
 
 The smallest thing that works, with no macros and no dispatch, is three lines:
 
@@ -890,12 +898,14 @@ more options than there look to be. They sort by what you already have.
 |---|---|
 | A slice, alignment unknown | `from_slice` / `copy_to_slice` |
 | A slice you're iterating | the `SimdSlice` iterators above |
-| An aligned pointer | `load` / `store` |
-| Any pointer | `load_unaligned` / `store_unaligned` |
+| A pointer to elements | `load` / `store` |
+| A pointer aligned to the whole vector, in a hot loop | `load_aligned` / `store_aligned` |
+| Any byte address | `load_unaligned` / `store_unaligned` |
 | A large write-once buffer, aligned | `load_streaming` / `store_streaming` |
 | Interleaved (AoS) data | `load_deinterleaved` / `store_interleaved` |
 | Scattered indices into a big slice | `gather` / `scatter` |
 | Indices into a small table | `lookup` |
+| A slice shorter than the vector (a ragged tail) | `from_slice_or` / `copy_to_slice_partial` |
 | Only some lanes are valid | `store_masked`, `load_m` / `load_z` |
 | No memory at all | `splat`, `single`, `new`, `indexed` |
 
@@ -920,11 +930,14 @@ checks break LLVM's scheduling around the surrounding SIMD, which is discussed i
 performance section and is worth taking seriously. In a loop, prefer the slice iterators,
 which do the checking once.
 
-`load` and `store` are the raw pointer forms, and **`load` is an aligned load**. This
-goes wrong constantly. A lookup table living in an ordinary `Box` or `Vec` is not
-aligned to a vector, so `load` on it faults, and faults based on where the allocator
-happened to put the data, which means it can pass every test you run. Use `load_unaligned`
-or hold the data in something aligned.
+`load` and `store` are the raw pointer forms. They need the pointer aligned only to the
+element, which any pointer into a `&[E]` is, so a lookup table in an ordinary `Box` or
+`Vec` is fine. `load_aligned` and `store_aligned` additionally need the pointer aligned to
+the whole vector. They are worth it in hot loops over memory you know is aligned, because
+older SSE targets can only fold an aligned load into the instruction that uses it. Be
+careful with them: on a misaligned pointer they fault, and whether a heap block happens to
+be aligned depends on the allocator, so a mistake can pass every test you run.
+`load_unaligned` and `store_unaligned` accept any byte address.
 
 `load_streaming` and `store_streaming` are the non-temporal forms, which move data without
 disturbing cache. They win on a large buffer you write once and won't revisit, and they lose
@@ -933,10 +946,12 @@ to forget given that you reached for them for the size of the buffer and not
 its layout. The streaming slice iterators enforce it for you by panicking on a misaligned or
 ragged slice, so you find out early.
 
-So three families need an aligned pointer: the plain `load` and `store`, the masked accesses,
-and the streaming pair. Only the `_unaligned` forms and the safe `from_slice` and
-`copy_to_slice` are exempt. `align_of::<V>()` is the value they all mean, and is
-dependable, as discussed under vector widths above.
+So two families need a vector-aligned pointer: `load_aligned` / `store_aligned` and the
+streaming pair. `align_of::<V>()` is the value they mean, and is dependable, as discussed
+under vector widths above. The plain `load` / `store` and the masked accesses need only
+element alignment, and the masked accesses need only the lanes whose mask is true to be
+in bounds: the others are never touched, so one masked access can read or write the
+ragged end of a slice.
 
 ### When the data isn't contiguous
 
@@ -1367,7 +1382,7 @@ callers that aren't Rust.
 Collected from the rest of the guide, plus the things that catch people who skipped it.
 
 **Bare `f32` and `f64` are not vectors.** They don't implement `FloatVector`. Wrap with
-`Vector::<f32>::splat(x)` or `x.as_vector()`, or use the `scalar_`-prefixed `ScalarMath`
+`Vector::<f32>::splat(x)` or `x.into_vector()` (see `IntoVector`), or use the `scalar_`-prefixed `ScalarMath`
 methods for one-off work.
 
 **Math trait names need an explicit import to be named.** The prelude brings them in
@@ -1378,9 +1393,9 @@ anonymously, so `x.exp()` resolves but `<V: TranscendentalMath>` does not compil
 want the sign bit filled. A `(x << 31) >> 31` sign-mask idiom silently folds to zero
 otherwise, and only assembly will tell you.
 
-**`load` is an aligned load.** Loading a table straight out of a plain `Box` or `Vec` will
-fault, nondeterministically, depending on where the allocator put it. Use `load_unaligned`
-or an aligned container.
+**`load_aligned` really means aligned.** Loading a table straight out of a plain `Box` or
+`Vec` with it will fault, nondeterministically, depending on where the allocator put it.
+Plain `load` needs only element alignment and is the right call there.
 
 **`bitandnot` negates its SECOND operand.** `a.bitandnot(b)` is `a & !b`, and
 `R::bitandnot(lhs, rhs)` is `lhs & !rhs`.
@@ -1422,11 +1437,11 @@ items `#[skip_dispatch]` to opt them out.
 **fp16, bf16, and fp8 exist as storage formats.** `PackedFloatVector` treats a `u16` or
 `u8` vector as packed floats and transcodes to and from a full `f32` vector, so memory
 holds half or a quarter of the bytes while the arithmetic runs at full precision. The
-`avx2-f16c` default makes the fp16 leg a hardware conversion on x86.
+`x86v3_full` default makes the fp16 leg a hardware conversion on x86.
 
 **Morton codes are built in.** `morton::<N>` interleaves the bits of `N` vectors into
 per-lane Z-order indices, and `reverse_morton` splits them back apart. Sorting by the
-result groups spatially near points together, and the `avx2-pclmul` default gives the 2D
+result groups spatially near points together, and the `x86v3_full` default gives the 2D
 form a carry-less-multiply fast path on `u64` lanes.
 
 **Polynomial evaluation is built in.** `poly` and `poly_rev` evaluate a const-sized
