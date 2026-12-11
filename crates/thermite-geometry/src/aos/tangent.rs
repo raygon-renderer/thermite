@@ -2,7 +2,7 @@
 
 use thermite::{prelude::*, simd::Simd3Vectors};
 
-use super::{AosFloat, Matrix4, Transform, V3, vector::Vector3Ext as _};
+use super::{AosFloat, Matrix4, Transform, V3, vector::VectorExt as _};
 
 /// An orthonormal shading frame (tangent, bitangent, normal).
 ///

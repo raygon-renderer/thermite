@@ -10,7 +10,7 @@
 use thermite::{prelude::*, simd::Simd3Vectors};
 
 use thermite_geometry::aos::{
-    self, AosFloat, Bounds3, Matrix4, Quaternion, Ray3, RayError3, TangentFrame, Transform, Vector3Ext as _,
+    self, AosFloat, Bounds3, Matrix4, Quaternion, Ray3, RayError3, TangentFrame, Transform, Vector3Ext as _, VectorExt as _,
     matrix::gamma,
 };
 
@@ -59,8 +59,8 @@ fn vector_norms_and_normalize() {
 
     assert!(close(a.norm_sqr(), 25.0));
     assert!(close(a.norm(), 5.0));
-    assert!(close(a.l1_norm3(), 7.0));
-    assert!(close(a.linf_norm3(), 4.0));
+    assert!(close(a.l1_norm_h(), 7.0));
+    assert!(close(a.linf_norm_h(), 4.0));
 
     assert_v3(a.normalize(), [0.6, 0.8, 0.0]);
 
@@ -350,6 +350,22 @@ fn quaternion_rotation_arc() {
     // cannot name one, so this is the degenerate case worth pinning.
     let flipped = Quat::from_rotation_arc(a, -a).rotate_vector::<false>(a);
     assert_v3(flipped, [-1.0, 0.0, 0.0]);
+
+    // Off the axes, where a fused cross product of `a` and `-a` can leave a
+    // rounding residual in place of an exact zero.
+    for p in [[1.0f32, 2.0, 3.0], [0.3, -0.7, 0.2], [-2.0, 0.5, 1.5]] {
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let a = v3(p[0] / n, p[1] / n, p[2] / n);
+
+        assert_v3_eq(Quat::from_rotation_arc(a, -a).rotate_vector::<false>(a), -a);
+    }
+
+    // Obtuse at |s||e| = 1e18 and 1e-18, near either end of the f32 range.
+    let (sin, cos) = 120.0f32.to_radians().sin_cos();
+    for m in [1e9f32, 1e-9] {
+        let q = Quat::from_rotation_arc(v3(m, 0.0, 0.0), v3(cos * m, sin * m, 0.0));
+        assert_v3(q.rotate_vector::<false>(a), [cos, sin, 0.0]);
+    }
 
     // Parallel: the identity.
     assert_v3_eq(Quat::from_rotation_arc(a, a).rotate_vector::<false>(a), a);
@@ -738,8 +754,8 @@ mod cross_layout {
 
         assert!(close(av.dot3(bv), sa.dot(&sb).extract::<0>()), "dot");
         assert!(close(av.norm(), sa.l2_norm().extract::<0>()), "norm");
-        assert!(close(av.l1_norm3(), sa.l1_norm().extract::<0>()), "l1");
-        assert!(close(av.linf_norm3(), sa.linf_norm().extract::<0>()), "linf");
+        assert!(close(av.l1_norm_h(), sa.l1_norm().extract::<0>()), "l1");
+        assert!(close(av.linf_norm_h(), sa.linf_norm().extract::<0>()), "linf");
 
         agree(arr(av.cross3::<false>(bv)), soa_arr(sa.cross(sb)), "cross");
         agree(arr(av.normalize()), soa_arr(sa.normalize()), "normalize");
@@ -1187,6 +1203,21 @@ fn quaternion_look_at_aims_plus_z() {
     let down = Quat::look_at(origin, v3(0.0, -1.0, 0.0));
     assert_v3(down.rotate_vector::<false>(v3(0.0, 0.0, 1.0)), [0.0, -1.0, 0.0]);
 
+    // The poles themselves, then directions a small tilt away from each, which
+    // must be aimed at exactly rather than snapped onto the pole.
+    for fz in [1.0f32, -1.0] {
+        let q = Quat::look_at(origin, v3(0.0, 0.0, fz));
+        assert_v3(q.rotate_vector::<false>(v3(0.0, 0.0, 1.0)), [0.0, 0.0, fz]);
+
+        for deg in [0.01f32, 0.5, 1.0, 2.5] {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let fwd = [sin * 0.6, sin * 0.8, fz * cos];
+
+            let q = Quat::look_at(origin, v3(fwd[0], fwd[1], fwd[2]));
+            assert_v3(q.rotate_vector::<false>(v3(0.0, 0.0, 1.0)), fwd);
+        }
+    }
+
     // A target coincident with the origin names no direction: identity, no NaN.
     let degenerate = Quat::look_at(origin, origin);
     assert!(degenerate.is_finite());
@@ -1283,4 +1314,22 @@ fn error_propagation_grows_the_bound() {
     for i in 0..3 {
         assert!(close(arr(none)[i], arr(fresh)[i]), "zero incoming error must match");
     }
+}
+
+#[test]
+fn matrix_and_quaternion_scalar_division_and_negation() {
+    let m = M4::from_scale(v3(2.0, 4.0, 8.0));
+
+    let halved = m / 2.0;
+    assert_v3(halved.transform_vector(v3(1.0, 1.0, 1.0)), [1.0, 2.0, 4.0]);
+    assert_eq!(halved, m * 0.5);
+
+    let negated = -m;
+    assert_v3(negated.transform_vector(v3(1.0, 1.0, 1.0)), [-2.0, -4.0, -8.0]);
+    assert_eq!(negated + m, m - m);
+
+    let q = Quat::new(2.0, 4.0, 6.0, 8.0);
+    let h = q / 2.0;
+    assert!(close(h.x(), 1.0) && close(h.y(), 2.0) && close(h.z(), 3.0) && close(h.w(), 4.0));
+    assert_eq!(h, q * 0.5);
 }

@@ -2,7 +2,7 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use thermite::{
     mask::{GenericMask, GenericSelectable},
-    math::{RealMath, SpatialMath, TranscendentalMath},
+    math::{CoreMath as _, RealMath, SpatialMath, TranscendentalMath, algorithms::reduce_with},
     vector::FloatVector,
 };
 
@@ -91,13 +91,7 @@ impl<V: FloatVector> Quaternion<V> {
     /// A mask that is set for the lanes whose every component is finite.
     #[inline(always)]
     pub fn is_finite(self) -> V::Mask {
-        let mut mask = self.0[0].is_finite();
-
-        for i in 1..4 {
-            mask &= self.0[i].is_finite();
-        }
-
-        mask
+        reduce_with::<_, 4, _, _>(|i| self.0[i].is_finite(), |a, b| a & b)
     }
 
     #[inline(always)]
@@ -378,17 +372,48 @@ impl<V: FloatVector + SpatialMath> Quaternion<V> {
     ///
     /// Half-angle construction:
     /// `$\mathbf{q} = [\mathbf{s} \times \mathbf{e},\; \|\mathbf{s}\|\|\mathbf{e}\| + \mathbf{s}\cdot\mathbf{e}]$`,
-    /// unnormalized. Antiparallel inputs collapse this to the zero quaternion (the
-    /// rotation is a half turn about an arbitrary perpendicular axis, which the
-    /// formula cannot name), and [`try_normalize`](Self::try_normalize) turns those
-    /// lanes into the identity.
+    /// unnormalized. Past a quarter turn `w` cancels, so it is taken instead as
+    /// `$\|\mathbf{s} \times \mathbf{e}\|^2 / (\|\mathbf{s}\|\|\mathbf{e}\| - \mathbf{s}\cdot\mathbf{e})$`,
+    /// the same value by Lagrange's identity.
+    ///
+    /// Antiparallel inputs collapse this to the zero quaternion, since the
+    /// rotation is a half turn about a perpendicular axis the formula cannot
+    /// name. Those lanes take a half turn about some perpendicular of `start`.
+    /// Zero-length inputs give the identity.
     #[inline(always)]
     pub fn from_rotation_arc(start: Vector<V, 3>, end: Vector<V, 3>) -> Self {
-        let cross = start.cross(end);
+        let [sx, sy, sz] = start.0;
+        let [ex, ey, ez] = end.0;
 
-        let w = (start.norm_sqr() * end.norm_sqr()).sqrt() + start.dot(&end);
+        // Compensated, so an exactly antiparallel pair crosses to exactly zero
+        // on FMA backends too, and a nearly antiparallel one keeps its axis.
+        let cross = Vector([
+            sy.difference_of_products(ez, sz, ey),
+            sz.difference_of_products(ex, sx, ez),
+            sx.difference_of_products(ey, sy, ex),
+        ]);
 
-        Self([cross[0], cross[1], cross[2], w]).try_normalize()
+        let norms = (start.norm_sqr() * end.norm_sqr()).sqrt();
+        let dot = start.dot(&end);
+
+        let obtuse = dot.cmp_lt(V::ZERO);
+
+        let w = obtuse.select(cross.norm_sqr() / (norms - dot), norms + dot);
+
+        let q = Self([cross[0], cross[1], cross[2], w]);
+
+        // Two perpendiculars of `start`. The chosen one is nonzero unless `start` is.
+        let perp = Vector::select(
+            sx.abs().cmp_gt(sz.abs()),
+            Vector([-sy, sx, V::ZERO]),
+            Vector([V::ZERO, -sz, sy]),
+        );
+
+        let half_turn = Self([perp[0], perp[1], perp[2], V::ZERO]);
+
+        let antiparallel = obtuse & q.norm_sqr().cmp_eq(V::ZERO);
+
+        antiparallel.select(half_turn, q).try_normalize()
     }
 }
 
@@ -444,42 +469,41 @@ impl<V: FloatVector + RealMath> Quaternion<V> {
     /// Matches [`Transform::look_at`](super::Transform::look_at) and the rest of
     /// the crate, where the camera looks down its own `+Z`.
     ///
+    /// This is the shortest arc from `+Z` to `$\mathbf{d}$`,
+    /// `$[-d_y,\; d_x,\; 0,\; \|\mathbf{d}\| + d_z]$` normalized, with `w` taken
+    /// as `$(d_x^2 + d_y^2) / (\|\mathbf{d}\| - d_z)$` in the lower hemisphere
+    /// so it does not cancel near `-Z`.
+    ///
     /// Two degeneracies, both handled by selects instead of early returns: a
     /// target coincident with the origin (no direction to look along, so the
-    /// identity), and a forward direction nearly parallel to `+/-Z`, where the
-    /// axis `$\hat{z} \times \mathbf{f}$` vanishes. Looking along `+Z` is
-    /// already the identity, and looking along `-Z` is a half turn, taken about
-    /// `+Y` since any perpendicular axis will do.
+    /// identity), and a direction exactly along `-Z`, where the formula
+    /// collapses to zero. That is a half turn about any perpendicular, taken
+    /// about `+Y`.
     #[inline(always)]
     pub fn look_at(origin: Point<V, 3>, target: Point<V, 3>) -> Self {
         let diff = target - origin;
+        let [dx, dy, dz] = diff.0;
 
         let len_sqr = diff.norm_sqr();
 
-        // 1e-12 keeps the reciprocal below from amplifying noise into a direction.
+        // 1e-12 keeps noise from being read as a direction.
         let tiny: V = thermite::const_splat!(ratio <V::Element>: 1, 1_000_000_000_000);
 
         let ok = len_sqr.cmp_gt(tiny) & len_sqr.is_finite();
 
-        let forward = diff * (V::ONE / ok.select(len_sqr, V::ONE).sqrt());
+        let len = len_sqr.sqrt();
+        let lateral = dx.mul_adde(dx, dy * dy);
 
-        let (fx, fy, fz) = (forward[0], forward[1], forward[2]);
+        let w = dz.cmp_lt(V::ZERO).select(lateral / (len - dz), len + dz);
 
-        // The rotation axis is z_hat x forward = (-fy, fx, 0), and the angle is
-        // the one between +Z and forward, so cos(angle) is just fz.
-        let axis = Vector([-fy, fx, V::ZERO]);
-        let general = Self::from_axis_angle_raw(axis.normalize(), fz.acos());
+        let norm_sqr = w.mul_adde(w, lateral);
+        let aimed = norm_sqr.cmp_gt(V::ZERO);
 
-        // At the poles that axis is zero. Looking along -Z is a half turn about
-        // any perpendicular, and +Y is as good as any.
-        let pole_angle = fz.cmp_lt(V::ZERO).select(V::PI, V::ZERO);
-        let pole = Self::from_axis_angle_raw(Vector::<V, 3>::Y, pole_angle);
+        let q = Self([-dy, dx, V::ZERO, w]) * (V::ONE / aimed.select(norm_sqr, V::ONE).sqrt());
 
-        let near_pole: V = thermite::const_splat!(ratio <V::Element>: 999, 1000);
+        let pole = Self([V::ZERO, V::ONE, V::ZERO, V::ZERO]);
 
-        let q = fz.abs().cmp_gt(near_pole).select(pole, general);
-
-        ok.select(q, Self::IDENTITY)
+        ok.select(aimed.select(q, pole), Self::IDENTITY)
     }
 }
 

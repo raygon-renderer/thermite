@@ -959,6 +959,18 @@ fn quaternion_look_at_aims_plus_z() {
     let q = Quaternion::<V>::look_at(origin, pt3(0.0, 0.0, -1.0));
     assert_vec3(q.rotate_vector(vec3(0.0, 0.0, 1.0)), [0.0, 0.0, -1.0]);
 
+    // A small tilt away from either pole must be aimed at exactly, not
+    // snapped onto the pole.
+    for fz in [1.0f32, -1.0] {
+        for deg in [0.01f32, 0.5, 1.0, 2.5] {
+            let (sin, cos) = deg.to_radians().sin_cos();
+            let fwd = [sin * 0.6, sin * 0.8, fz * cos];
+
+            let q = Quaternion::<V>::look_at(origin, pt3(fwd[0], fwd[1], fwd[2]));
+            assert_vec3(q.rotate_vector(vec3(0.0, 0.0, 1.0)), fwd);
+        }
+    }
+
     // A coincident target names no direction: identity, never NaN.
     let q = Quaternion::<V>::look_at(origin, origin);
     assert!(q.is_finite().all());
@@ -1083,4 +1095,141 @@ fn transform_decompose_moves_mirroring_into_the_scale() {
         diag.iter().any(|&d| d < 0.0),
         "the mirror must land in the scale factor: {diag:?}"
     );
+}
+
+#[test]
+fn bounds_vertices_in_two_and_three_dimensions() {
+    let b2 = Bounds::<V, 2>::from_corners(GVector::new([v(-1.0), v(-2.0)]), GVector::new([v(1.0), v(2.0)]));
+    let c = b2.vertices();
+    assert_eq!(c.len(), 4);
+    // bit 0 = x, bit 1 = y
+    assert_eq!(c[0].0.map(s), [-1.0, -2.0]);
+    assert_eq!(c[1].0.map(s), [1.0, -2.0]);
+    assert_eq!(c[2].0.map(s), [-1.0, 2.0]);
+    assert_eq!(c[3].0.map(s), [1.0, 2.0]);
+
+    let b3 = Bounds::<V, 3>::from_corners(vec3(-1.0, -2.0, -3.0), vec3(1.0, 2.0, 3.0));
+    let c = b3.vertices();
+    assert_eq!(c.len(), 8);
+    for (i, p) in c.iter().enumerate() {
+        assert_eq!(*p, b3.vertex(i), "corner {i}");
+    }
+}
+
+#[test]
+fn angle_between_project_and_reject() {
+    // (1, 0) and (0, 1) are a quarter turn apart, (1, 0) and (1, 1) an eighth.
+    let a = vec3(1.0, 0.0, 0.0);
+    assert!(close(s(a.angle_between(&vec3(0.0, 1.0, 0.0))), core::f32::consts::FRAC_PI_2));
+    assert!(close(s(a.angle_between(&vec3(1.0, 1.0, 0.0))), core::f32::consts::FRAC_PI_4));
+    assert!(close(s(a.angle_between(&vec3(-1.0, 0.0, 0.0))), core::f32::consts::PI));
+    assert!(close(s(a.angle_between(&a)), 0.0));
+
+    let a2 = GVector::<V, 2>::new([v(1.0), v(0.0)]);
+    let b2 = GVector::<V, 2>::new([v(1.0), v(1.0)]);
+    assert!(close(s(a2.angle_between(&b2)), core::f32::consts::FRAC_PI_4));
+
+    // Projection of (2, 2, 0) onto the x axis (which need not be unit), and the rest.
+    let p = vec3(2.0, 2.0, 0.0);
+    assert_vec3(p.project_onto(&vec3(3.0, 0.0, 0.0)), [2.0, 0.0, 0.0]);
+    assert_vec3(p.reject_from(&vec3(3.0, 0.0, 0.0)), [0.0, 2.0, 0.0]);
+}
+
+#[test]
+fn bounds_transform_and_union_all() {
+    let b = Bounds::<V, 3>::from_corners(vec3(-1.0, -1.0, -1.0), vec3(1.0, 2.0, 3.0));
+    let m = Matrix::<V, 4, 4>::from_translation(vec3(10.0, 0.0, 0.0));
+
+    // The method form is the matrix form.
+    assert_eq!(b.transform(&m), m.transform_bounds(&b));
+    assert_point3(b.transform(&m).min_point(), [9.0, -1.0, -1.0]);
+    assert_point3(b.transform(&m).max_point(), [11.0, 2.0, 3.0]);
+
+    let boxes = [
+        Bounds::<V, 3>::from_corners(vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)),
+        Bounds::<V, 3>::from_corners(vec3(-2.0, 0.5, 0.0), vec3(0.0, 4.0, 0.5)),
+    ];
+    let u = Bounds::union_all(boxes);
+    assert_point3(u.min_point(), [-2.0, 0.0, 0.0]);
+    assert_point3(u.max_point(), [1.0, 4.0, 1.0]);
+    assert_eq!(u, boxes.into_iter().collect::<Bounds<V, 3>>());
+}
+
+/// `N >= 4` has no cross product, so `angle_between` falls to Kahan's form
+/// `2*atan2(|a|b| - b|a||, |a|b| + b|a||)`. That arm is only reachable here.
+#[test]
+fn angle_between_in_four_dimensions() {
+    let v4 = |x: f32, y: f32, z: f32, w: f32| GVector::<V, 4>::new([v(x), v(y), v(z), v(w)]);
+
+    let e0 = v4(1.0, 0.0, 0.0, 0.0);
+
+    assert!(close(s(e0.angle_between(&v4(0.0, 1.0, 0.0, 0.0))), core::f32::consts::FRAC_PI_2));
+    assert!(close(s(e0.angle_between(&v4(1.0, 1.0, 0.0, 0.0))), core::f32::consts::FRAC_PI_4));
+    assert!(close(s(e0.angle_between(&v4(-1.0, 0.0, 0.0, 0.0))), core::f32::consts::PI));
+    assert!(close(s(e0.angle_between(&e0)), 0.0));
+
+    // Magnitudes cancel, so neither input needs normalizing: the answer is the
+    // same as for the unit pair above.
+    assert!(close(s(v4(3.0, 0.0, 0.0, 0.0).angle_between(&v4(0.0, 5.0, 0.0, 0.0))), core::f32::consts::FRAC_PI_2));
+
+    // The fourth axis participates: (1,1,1,1) is at acos(1/2) = pi/3 from any axis.
+    assert!(close(s(e0.angle_between(&v4(1.0, 1.0, 1.0, 1.0))), core::f32::consts::FRAC_PI_3));
+
+    // Embedding a 3D pair in 4D with a zero last component must give the same
+    // angle, which cross-checks the Kahan arm against the cross-product arm.
+    for (a, b) in [
+        ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        ((1.0, 2.0, 3.0), (-4.0, 5.0, 6.0)),
+        ((0.5, -0.25, 2.0), (0.5, -0.25, 2.0)),
+        ((1.0, 1.0, 0.0), (-1.0, -1.0, 0.0)),
+    ] {
+        let in3 = vec3(a.0, a.1, a.2).angle_between(&vec3(b.0, b.1, b.2));
+        let in4 = v4(a.0, a.1, a.2, 0.0).angle_between(&v4(b.0, b.1, b.2, 0.0));
+
+        assert!(close(s(in3), s(in4)), "3D {} != 4D {} for {a:?}, {b:?}", s(in3), s(in4));
+    }
+}
+
+/// The `atan2` form keeps its relative accuracy for nearly parallel vectors,
+/// which is the entire reason it is not `acos(dot)`.
+///
+/// Only the positive claim is asserted. A contrast assertion against
+/// `acos(dot)` is deliberately absent: the error of the `acos` form has a
+/// derivable _upper_ bound (`|d acos/dx| = 1/sin(theta)`, so roughly
+/// `eps/theta` relative) but no lower bound, and at `theta = 1e-7` the
+/// rounding of `cos(theta)` happens to land 50x better than that bound. A
+/// test that pins how bad another formula is pins luck.
+#[test]
+fn angle_between_is_accurate_near_parallel() {
+    type D = thermite::Vector<f64>;
+
+    let d = |x: f64| D::splat(x);
+
+    for theta in [1e-3_f64, 1e-5, 1e-7] {
+        let a = GVector::<D, 3>::new([d(1.0), d(0.0), d(0.0)]);
+        let b = GVector::<D, 3>::new([d(theta.cos()), d(theta.sin()), d(0.0)]);
+
+        let got = a.angle_between(&b).extract::<0>();
+        assert!(
+            (got - theta).abs() < theta * 1e-9,
+            "atan2 form: got {got:e} for theta {theta:e}"
+        );
+
+    }
+}
+
+#[test]
+fn angle_between_policy_variants_agree() {
+    use thermite::math::policy::policies::{HighPerformance, Performance, Precision};
+    use thermite_geometry::soa::prim::vector::VectorOpsWithPolicy as _;
+
+    let a = vec3(1.0, 2.0, 3.0);
+    let b = vec3(-4.0, 5.0, 6.0);
+
+    let precise = s(a.angle_between_p::<Precision>(&b));
+
+    // Every tier computes the same angle, the lower ones just carry fewer digits.
+    assert!(close(s(a.angle_between_p::<Performance>(&b)), precise));
+    assert!((s(a.angle_between_p::<HighPerformance>(&b)) - precise).abs() < 1e-3);
+    assert!(close(s(a.angle_between(&b)), precise));
 }

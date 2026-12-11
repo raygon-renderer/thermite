@@ -9,7 +9,7 @@
 
 use core::{
     marker::PhantomData,
-    ops::{Add, Mul, Sub},
+    ops::{Add, Div, Mul, Neg, Sub},
 };
 
 use thermite::{
@@ -404,6 +404,35 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Mul for Matrix4<S, E> {
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self(V4::<S, E>::mat4_product::<true>(&self.0, &rhs.0))
+    }
+}
+
+/// Dividing every entry by a scalar.
+impl<S: Simd3Vectors, E: AosFloat<S>> Div<E> for Matrix4<S, E> {
+    type Output = Self;
+
+    #[inline(always)]
+    fn div(mut self, rhs: E) -> Self {
+        let rhs = V4::<S, E>::splat(rhs);
+
+        for i in 0..4 {
+            self.0[i] /= rhs;
+        }
+
+        self
+    }
+}
+
+impl<S: Simd3Vectors, E: AosFloat<S>> Neg for Matrix4<S, E> {
+    type Output = Self;
+
+    #[inline(always)]
+    fn neg(mut self) -> Self {
+        for i in 0..4 {
+            self.0[i] = -self.0[i];
+        }
+
+        self
     }
 }
 

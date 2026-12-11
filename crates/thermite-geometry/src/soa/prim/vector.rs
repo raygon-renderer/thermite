@@ -2,7 +2,10 @@ use core::ops::{Add, AddAssign, Div, DivAssign, Index, IndexMut, Mul, MulAssign,
 
 use thermite::{
     mask::{GenericMask, GenericSelectable},
-    math::policy::{DefaultPolicy, Policy},
+    math::{
+        algorithms::reduce_with,
+        policy::{DefaultPolicy, Policy},
+    },
     vector::FloatVector,
 };
 
@@ -161,25 +164,13 @@ impl<V: FloatVector, const N: usize> Vector<V, N> {
     /// A mask that is set for the lanes whose every component is finite.
     #[inline(always)]
     pub fn is_finite(&self) -> V::Mask {
-        let mut mask = self.0[0].is_finite();
-
-        for i in 1..N {
-            mask &= self.0[i].is_finite();
-        }
-
-        mask
+        reduce_with::<_, N, _, _>(|i| self.0[i].is_finite(), |a, b| a & b)
     }
 
     /// A mask that is set for the lanes where any component is NaN.
     #[inline(always)]
     pub fn is_nan(&self) -> V::Mask {
-        let mut mask = self.0[0].is_nan();
-
-        for i in 1..N {
-            mask |= self.0[i].is_nan();
-        }
-
-        mask
+        reduce_with::<_, N, _, _>(|i| self.0[i].is_nan(), |a, b| a | b)
     }
 }
 
@@ -337,7 +328,7 @@ where
     }
 }
 
-use thermite::math::SpatialMathWithPolicy;
+use thermite::math::{RealMathWithPolicy, SpatialMathWithPolicy};
 
 pub trait VectorOpsWithPolicy<V: SpatialMathWithPolicy>: Sized {
     fn dot_p<P: Policy>(&self, other: &Self) -> V;
@@ -349,6 +340,22 @@ pub trait VectorOpsWithPolicy<V: SpatialMathWithPolicy>: Sized {
     fn refract_mask_p<P: Policy>(self, n: &Self, eta: V) -> (Self, V::Mask);
     /// Flips `n` to lie in the hemisphere opposing `incident`.
     fn faceforward_p<P: Policy>(self, incident: &Self, reference: &Self) -> Self;
+    /// The unsigned angle between two vectors in radians, in `[0, pi]`.
+    ///
+    /// Uses `atan2(|a x b|, a . b)` rather than `acos(a . b / (|a||b|))`. The
+    /// `acos` form needs both magnitudes divided out and then loses roughly
+    /// half its digits for nearly parallel inputs, because `acos` has an
+    /// unbounded derivative where the normalized dot product saturates. In the
+    /// `atan2` form the magnitudes are a common factor of both arguments and
+    /// cancel, so neither input has to be normalized, and the ratio stays well
+    /// conditioned across the whole range.
+    fn angle_between_p<P: Policy>(&self, other: &Self) -> V
+    where
+        V: RealMathWithPolicy;
+    /// The component of `self` parallel to `onto` (which need not be unit).
+    fn project_onto_p<P: Policy>(self, onto: &Self) -> Self;
+    /// The component of `self` perpendicular to `from`.
+    fn reject_from_p<P: Policy>(self, from: &Self) -> Self;
     /// Computes the Euclidean norm (hypotenuse) of the vector. If you need the squared norm, use [`norm_sqr`](VectorOps::norm_sqr) instead.
     fn l2_norm_p<P: Policy>(&self) -> V;
     fn l1_norm_p<P: Policy>(&self) -> V;
@@ -367,7 +374,7 @@ pub trait VectorOpsWithPolicy<V: SpatialMathWithPolicy>: Sized {
     /// signed infinity rather than `NaN`. Takes no policy, since exactness is the
     /// entire point.
     ///
-    /// [`reciprocal`](VectorOps::reciprocal) goes through the policy system,
+    /// [`approx_reciprocal`](VectorOps::approx_reciprocal) goes through the policy system,
     /// which on any backend with `HAS_APPROX_RCP` (every x86 one) computes `rcp`
     /// plus a Newton refinement below `Best` precision. That step is
     /// `$y(2 - dy)$`, and at `$d = 0$` it evaluates to `inf * (2 - 0 * inf)` =
@@ -413,6 +420,17 @@ pub trait VectorOps<V: SpatialMathWithPolicy>: VectorOpsWithPolicy<V> {
 
     /// Returns `self` flipped, if needed, to lie in the hemisphere opposing `incident`.
     #[inline(always)] fn faceforward(self, incident: &Self, reference: &Self) -> Self { self.faceforward_p::<DefaultPolicy>(incident, reference) }
+
+    /// The unsigned angle between two vectors in radians, in `[0, pi]`.
+    /// Neither input has to be normalized. See
+    /// [`angle_between_p`](VectorOpsWithPolicy::angle_between_p).
+    #[inline(always)] fn angle_between(&self, other: &Self) -> V where V: RealMathWithPolicy { self.angle_between_p::<DefaultPolicy>(other) }
+
+    /// The component of `self` parallel to `onto` (which need not be unit).
+    #[inline(always)] fn project_onto(self, onto: &Self) -> Self { self.project_onto_p::<DefaultPolicy>(onto) }
+
+    /// The component of `self` perpendicular to `from`.
+    #[inline(always)] fn reject_from(self, from: &Self) -> Self { self.reject_from_p::<DefaultPolicy>(from) }
 }
 
 impl<T, V: SpatialMathWithPolicy> VectorOps<V> for T where T: VectorOpsWithPolicy<V> {}
@@ -447,6 +465,82 @@ impl<V: SpatialMathWithPolicy, const N: usize> VectorOpsWithPolicy<V> for Vector
     }
 
     #[inline(always)]
+    fn angle_between_p<P: Policy>(&self, other: &Self) -> V
+    where
+        V: RealMathWithPolicy,
+    {
+        // `N` is a constant, so exactly one arm of this ladder survives
+        // monomorphization and the others fold away with their indices.
+        if const { N == 2 } {
+            // The perp-dot `x1 y2 - y1 x2`, as Kahan's compensated difference
+            // of products so it keeps its digits when the two terms nearly
+            // cancel, which is exactly the near-parallel case. The plain
+            // `cross` uses the cheaper one-sided form, which does not.
+            let sin_part = self.0[0]
+                .difference_of_products_p::<P>(other.0[1], self.0[1], other.0[0])
+                .abs();
+
+            return RealMathWithPolicy::atan2_p::<P>(sin_part, self.dot_p::<P>(other));
+        }
+
+        if const { N == 3 } {
+            // Compensated per component, matching the AoS twin, which reaches
+            // the same arithmetic through `cross3::<false>`.
+            let sin_part = SpatialMathWithPolicy::hypot_n_p::<P, 3>([
+                self.0[1].difference_of_products_p::<P>(other.0[2], self.0[2], other.0[1]),
+                self.0[2].difference_of_products_p::<P>(other.0[0], self.0[0], other.0[2]),
+                self.0[0].difference_of_products_p::<P>(other.0[1], self.0[1], other.0[0]),
+            ]);
+
+            return RealMathWithPolicy::atan2_p::<P>(sin_part, self.dot_p::<P>(other));
+        }
+
+        // No cross product in general position, so Kahan's form instead:
+        // `2 atan2(|a|b| - b|a||, |a|b| + b|a||)`. Scaling each vector by the
+        // other's norm makes the two equal in length, and equal lengths make the
+        // difference exact under Sterbenz when they are close, so this keeps
+        // its digits near parallel where a Lagrange-identity form
+        // (`sqrt(|a|^2 |b|^2 - (a.b)^2)`) cancels catastrophically. It costs
+        // four norms against the cross form's one, which is why the low
+        // dimensions do not use it.
+        let (na, nb) = (self.l2_norm_p::<P>(), other.l2_norm_p::<P>());
+
+        let (mut sa, mut sb) = (*self, *other);
+
+        for i in 0..N {
+            sa.0[i] *= nb;
+            sb.0[i] *= na;
+
+            unsafe { sa.0[i].block_autovectorization() };
+            unsafe { sb.0[i].block_autovectorization() };
+        }
+
+        let half = RealMathWithPolicy::atan2_p::<P>((sa - sb).l2_norm_p::<P>(), (sa + sb).l2_norm_p::<P>());
+
+        half * V::TWO
+    }
+
+    #[inline(always)]
+    fn project_onto_p<P: Policy>(self, onto: &Self) -> Self {
+        let k = self.dot_p::<P>(onto) / onto.dot_p::<P>(onto);
+
+        let mut out = *onto;
+
+        for x in &mut out.0 {
+            *x *= k;
+
+            unsafe { x.block_autovectorization() };
+        }
+
+        out
+    }
+
+    #[inline(always)]
+    fn reject_from_p<P: Policy>(self, from: &Self) -> Self {
+        self - self.project_onto_p::<P>(from)
+    }
+
+    #[inline(always)]
     fn reflect_p<P: Policy>(mut self, n: &Self) -> Self {
         // 2 * (n . i), subtracted by the negated-multiply FMA per component below.
         let coeff = self.dot_p::<P>(n) * V::TWO;
@@ -471,8 +565,11 @@ impl<V: SpatialMathWithPolicy, const N: usize> VectorOpsWithPolicy<V> for Vector
 
         // k = 1 - eta^2 * (1 - d^2). Negative k is total internal reflection:
         // the refracted ray does not exist and Snell's law has no solution.
-        let omd2 = d.nmul_adde(d, V::ONE);
-        let k = (eta * eta).nmul_adde(omd2, V::ONE);
+        // Evaluated as (1 - eta^2) + eta^2 * d^2, which only cancels where k is
+        // genuinely near zero, while the textbook form also cancels at eta ~ 1. See
+        // `LinAlg3Register::refract`.
+        let e2 = eta * eta;
+        let k = e2.mul_adde(d * d, V::ONE - e2);
 
         let refracted = k.cmp_ge(V::ZERO);
 

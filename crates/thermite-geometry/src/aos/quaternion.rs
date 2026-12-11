@@ -9,11 +9,11 @@
 //! (Giesen) method where shuffles are cheap, two dot products and a cross where
 //! they are not.
 
-use core::ops::{Add, Mul, Neg, Sub};
+use core::ops::{Add, Div, Mul, Neg, Sub};
 
 use thermite::{math::ScalarMath, prelude::*, simd::Simd3Vectors};
 
-use super::{AosFloat, Matrix4, V3, V4, vector::Vector3Ext as _};
+use super::{AosFloat, Matrix4, V3, V4, vector::VectorExt as _};
 
 /// A quaternion `$[x, y, z, w]$`, `w` scalar, stored in one 4-lane register.
 ///
@@ -273,12 +273,16 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
     /// Matches [`Transform::look_at`](super::Transform::look_at) and the rest of
     /// the crate, where the camera looks down its own `+Z`.
     ///
+    /// This is the shortest arc from `+Z` to the unit direction `$\mathbf{f}$`,
+    /// `$[-f_y,\; f_x,\; 0,\; 1 + f_z]$` normalized, with `w` taken as
+    /// `$(f_x^2 + f_y^2) / (1 - f_z)$` in the lower hemisphere so it does not
+    /// cancel near `-Z`.
+    ///
     /// Two degeneracies, both real branches here where the SoA twin must blend:
     /// a target coincident with the origin (no direction to look along, so the
-    /// identity), and a forward direction nearly parallel to `+/-Z`, where the
-    /// axis `$\hat{z} \times \mathbf{f}$` vanishes. Looking along `+Z` is
-    /// already the identity, and looking along `-Z` is a half turn, taken about
-    /// `+Y` since any perpendicular axis will do.
+    /// identity), and a direction exactly along `-Z`, where the formula
+    /// collapses to zero. That is a half turn about any perpendicular, taken
+    /// about `+Y`.
     #[inline(always)]
     pub fn look_at(origin: V3<S, E>, target: V3<S, E>) -> Self {
         let (forward, len) = (target - origin).normalize_norm();
@@ -294,25 +298,19 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
             return Self::IDENTITY;
         }
 
-        let fz = forward.extract::<2>();
+        let (fx, fy, fz) = (forward.extract::<0>(), forward.extract::<1>(), forward.extract::<2>());
 
-        let near_pole = E::from_ratio(999, 1000);
+        let lateral = fx * fx + fy * fy;
 
-        let up = V3::<S, E>::from_slice(&[E::ZERO, E::ONE, E::ZERO]);
+        let w = if fz < E::ZERO { lateral / (E::ONE - fz) } else { E::ONE + fz };
 
-        if fz.abs() > near_pole {
-            // At the poles the axis is zero. Looking along -Z is a half turn
-            // about any perpendicular, and +Y is as good as any.
-            let angle = if fz < E::ZERO { E::PI } else { E::ZERO };
+        let q = Self::new(-fy, fx, E::ZERO, w);
 
-            return Self::from_axis_angle_raw(up, angle);
+        if q.norm_sqr() > E::ZERO {
+            q.normalize()
+        } else {
+            Self::new(E::ZERO, E::ONE, E::ZERO, E::ZERO)
         }
-
-        // axis = z_hat x forward = (-fy, fx, 0), and the angle between +Z and
-        // forward has cosine fz.
-        let axis = V3::<S, E>::from_slice(&[-forward.extract::<1>(), forward.extract::<0>(), E::ZERO]);
-
-        Self::from_axis_angle_raw(axis.normalize(), fz.scalar_acos())
     }
 
     /// From Euler angles in radians as `$(yaw, pitch, roll) = (R_Y, R_X, R_Z)$`,
@@ -388,14 +386,19 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     ///
     /// Half-angle construction
     /// `$q = [s \times e,\; \|s\|\|e\| + s \cdot e]$`, left unnormalized until
-    /// the end. Antiparallel inputs collapse it to zero, since the rotation is a
-    /// half turn about an arbitrary perpendicular axis that the formula cannot
-    /// name, so those fall back to a turn about any perpendicular.
+    /// the end. Past a quarter turn `w` cancels, so it is taken instead as
+    /// `$\|s \times e\|^2 / (\|s\|\|e\| - s \cdot e)$`, the same value by
+    /// Lagrange's identity. Antiparallel inputs collapse it to zero, since the
+    /// rotation is a half turn about an arbitrary perpendicular axis that the
+    /// formula cannot name, so those fall back to a turn about any perpendicular.
     #[inline(always)]
     pub fn from_rotation_arc(start: V3<S, E>, end: V3<S, E>) -> Self {
         let cross = start.cross3::<false>(end);
 
-        let w = thermite::element::FloatElement::sqrt(start.norm_sqr() * end.norm_sqr()) + start.dot3(end);
+        let norms = thermite::element::FloatElement::sqrt(start.norm_sqr() * end.norm_sqr());
+        let dot = start.dot3(end);
+
+        let w = if dot < E::ZERO { cross.dot3(cross) / (norms - dot) } else { norms + dot };
 
         let q = Self::from_parts(cross, w);
 
@@ -471,6 +474,15 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Sub for Quaternion<S, E> {
     #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         Self(self.0 - rhs.0)
+    }
+}
+
+impl<S: Simd3Vectors, E: AosFloat<S>> Div<E> for Quaternion<S, E> {
+    type Output = Self;
+
+    #[inline(always)]
+    fn div(self, rhs: E) -> Self {
+        Self(self.0 / V4::<S, E>::splat(rhs))
     }
 }
 

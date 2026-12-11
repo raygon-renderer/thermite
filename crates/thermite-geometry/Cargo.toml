@@ -15,3 +15,7 @@ rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
 
 [dependencies]
 thermite = { workspace = true }
+
+[dev-dependencies]
+thermite-dual = { workspace = true }
+thermite-compensated = { workspace = true }

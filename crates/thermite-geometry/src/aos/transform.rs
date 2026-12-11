@@ -4,7 +4,7 @@ use core::ops::Mul;
 
 use thermite::{math::ScalarMath, prelude::*, simd::Simd3Vectors};
 
-use super::{AosFloat, Bounds3, Matrix4, Quaternion, V3, vector::Vector3Ext as _};
+use super::{AosFloat, Bounds3, Matrix4, Quaternion, V3, vector::VectorExt as _};
 
 /// A forward matrix paired with its inverse.
 ///

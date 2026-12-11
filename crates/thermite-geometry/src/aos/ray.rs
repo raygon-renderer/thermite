@@ -4,19 +4,22 @@ use core::ops::Neg;
 
 use thermite::{prelude::*, simd::Simd3Vectors};
 
-use super::{AosFloat, Matrix4, V3, matrix::gamma, vector::Vector3Ext as _};
+use super::{AosFloat, AosVector, Matrix4, V3, matrix::gamma, vector::VectorExt as _};
 
-/// A ray `$\mathbf{r}(t) = \mathbf{o} + t\,\mathbf{d}$`.
+/// A ray `$\mathbf{r}(t) = \mathbf{o} + t\,\mathbf{d}$` in `D` dimensions.
 ///
 /// There is no `t_max` field: a `t` range is the traversal state of whatever is
 /// consuming the ray, not part of the geometry. Carry it alongside, and note
 /// that [`transform_normalized`](Self::transform_normalized) hands back the
 /// scale factor precisely so that a caller holding a range can rescale it.
+///
+/// Spell it through the aliases: [`Ray3<S, E>`](super::Ray3) and
+/// [`Ray2<S, E>`](super::Ray2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
-pub struct Ray3<S: Simd3Vectors, E: AosFloat<S>> {
-    pub origin: V3<S, E>,
-    pub direction: V3<S, E>,
+pub struct Ray<V: AosVector<D>, const D: usize> {
+    pub origin: V,
+    pub direction: V,
 }
 
 /// Conservative floating-point error bounds on a transformed ray.
@@ -27,58 +30,58 @@ pub struct Ray3<S: Simd3Vectors, E: AosFloat<S>> {
 /// self-intersection acne without a magic epsilon.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
-pub struct RayError3<S: Simd3Vectors, E: AosFloat<S>> {
-    pub pos: V3<S, E>,
-    pub dir: V3<S, E>,
+pub struct RayError<V: AosVector<D>, const D: usize> {
+    pub pos: V,
+    pub dir: V,
 }
 
-impl<S: Simd3Vectors, E: AosFloat<S>> RayError3<S, E> {
+impl<V: AosVector<D>, const D: usize> RayError<V, D> {
     pub const ZERO: Self = Self {
-        pos: <V3<S, E> as NumericVector>::ZERO,
-        dir: <V3<S, E> as NumericVector>::ZERO,
+        pos: V::ZERO,
+        dir: V::ZERO,
     };
 
     #[inline(always)]
-    pub const fn new(pos: V3<S, E>, dir: V3<S, E>) -> Self {
+    pub const fn new(pos: V, dir: V) -> Self {
         Self { pos, dir }
     }
 
     /// Error on the position only, with the direction taken as exact.
     #[inline(always)]
-    pub const fn position(error: V3<S, E>) -> Self {
+    pub const fn position(error: V) -> Self {
         Self {
             pos: error,
-            dir: <V3<S, E> as NumericVector>::ZERO,
+            dir: V::ZERO,
         }
     }
 
     /// Error on the direction only, with the position taken as exact.
     #[inline(always)]
-    pub const fn direction(error: V3<S, E>) -> Self {
+    pub const fn direction(error: V) -> Self {
         Self {
-            pos: <V3<S, E> as NumericVector>::ZERO,
+            pos: V::ZERO,
             dir: error,
         }
     }
 }
 
-impl<S: Simd3Vectors, E: AosFloat<S>> Default for RayError3<S, E> {
+impl<V: AosVector<D>, const D: usize> Default for RayError<V, D> {
     #[inline(always)]
     fn default() -> Self {
         Self::ZERO
     }
 }
 
-impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
+impl<V: AosVector<D>, const D: usize> Ray<V, D> {
     #[inline(always)]
-    pub const fn new(origin: V3<S, E>, direction: V3<S, E>) -> Self {
+    pub const fn new(origin: V, direction: V) -> Self {
         Self { origin, direction }
     }
 
     /// Evaluates `$\mathbf{o} + t\,\mathbf{d}$`.
     #[inline(always)]
-    pub fn at(&self, t: E) -> V3<S, E> {
-        self.direction.mul_adde(V3::<S, E>::splat(t), self.origin)
+    pub fn at(&self, t: V::Element) -> V {
+        self.direction.mul_adde(V::splat(t), self.origin)
     }
 
     /// Advances the origin to `$\mathbf{r}(t)$`.
@@ -86,24 +89,24 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     /// Any `t` range the caller keeps must be shifted by `-t` to stay in the
     /// same parameterization. The ray itself carries none.
     #[inline(always)]
-    pub fn move_to(mut self, t: E) -> Self {
+    pub fn move_to(mut self, t: V::Element) -> Self {
         self.origin = self.at(t);
         self
     }
 
     /// The component-wise reciprocal of the direction: the precomputed input to
-    /// [`Bounds3::intersect_ray`](super::Bounds3::intersect_ray).
+    /// [`Bounds::intersect_ray`](super::Bounds::intersect_ray).
     ///
     /// Kept out of the ray so one ray tested against many boxes pays for it
     /// once, which is the whole reason the AoS layout exists. Axis-aligned
     /// components divide by zero on purpose, and the signed infinity is what makes
     /// the slab test's min/max produce the correct interval for that axis.
     ///
-    /// Deliberately [`reciprocal_exact`](super::Vector3Ext::reciprocal_exact)
+    /// Deliberately [`reciprocal_exact`](super::VectorExt::reciprocal_exact)
     /// and not `CoreMath::reciprocal`. See there for why the approximate one
     /// produces `NaN` at zero and silently drops every axis-aligned ray.
     #[inline(always)]
-    pub fn inv_direction(&self) -> V3<S, E> {
+    pub fn inv_direction(&self) -> V {
         self.direction.reciprocal_exact()
     }
 
@@ -119,14 +122,14 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     ///
     /// `normal` should point to the side the new ray leaves on. Flip it (or pass
     /// `direction` through
-    /// [`faceforward`](super::Vector3Ext::faceforward)) for a transmitted ray.
+    /// [`faceforward`](super::VectorExt::faceforward)) for a transmitted ray.
     #[inline(always)]
-    pub fn offset_origin(p: V3<S, E>, p_error: V3<S, E>, normal: V3<S, E>, direction: V3<S, E>) -> V3<S, E> {
-        let d = normal.abs().dot3(p_error);
+    pub fn offset_origin(p: V, p_error: V, normal: V, direction: V) -> V {
+        let d = normal.abs().dot(p_error);
 
         // The side test collapses to one scalar, so a real branch is right here -
         // there is one point, not a batch.
-        let offset = normal * V3::<S, E>::splat(if direction.dot3(normal) < E::ZERO { -d } else { d });
+        let offset = normal * V::splat(if direction.dot(normal) < V::Element::ZERO { -d } else { d });
 
         let out = p + offset;
 
@@ -151,7 +154,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
         // Measured on AVX2, the whole function: 230 instructions and 17 stack
         // references for the scalar `extractv`/`insertv` loop this replaced,
         // 66 and 11 for the chained masked form, 58 and 9 for the blend below.
-        let zero = <V3<S, E> as NumericVector>::ZERO;
+        let zero = V::ZERO;
 
         let up = out.next_up();
         let down = out.next_down();
@@ -164,7 +167,10 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     }
 }
 
-impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
+/// The transforms are generic over the matrix's `(S, E)` at the method rather
+/// than the impl: `V3<S, E>` is a projection, so an impl header naming it
+/// cannot constrain `S` and `E`, but the matrix argument can.
+impl<V: AosVector<3> + LinAlg3Vector> Ray<V, 3> {
     /// Transforms the ray by `m`: the origin as a point, the direction as a
     /// vector.
     ///
@@ -173,7 +179,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     /// for all `t`. This is the usual convention for instance transforms: a `t`
     /// found in object space is immediately a `t` in world space.
     #[inline(always)]
-    pub fn transform(self, m: &Matrix4<S, E>) -> Self {
+    pub fn transform<S: Simd3Vectors, E: AosFloat<S, V3 = V>>(self, m: &Matrix4<S, E>) -> Self {
         Self {
             origin: m.transform_point(self.origin),
             direction: m.transform_vector(self.direction),
@@ -183,7 +189,10 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     /// [`transform`](Self::transform), plus `$\gamma_3$` error bounds, with the
     /// origin's positional error absorbed into the ray parameter.
     #[inline(always)]
-    pub fn transform_with_error(self, m: &Matrix4<S, E>) -> (Self, RayError3<S, E>) {
+    pub fn transform_with_error<S: Simd3Vectors, E: AosFloat<S, V3 = V>>(
+        self,
+        m: &Matrix4<S, E>,
+    ) -> (Self, RayError<V, 3>) {
         let (d, de) = transform_vector_with_error(m, self.direction);
         let (o, oe) = transform_point_with_error(m, self.origin);
 
@@ -192,7 +201,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
             direction: d,
         };
 
-        (ray, RayError3 { pos: oe, dir: de })
+        (ray, RayError { pos: oe, dir: de })
     }
 
     /// [`transform_with_error`](Self::transform_with_error) for a ray that
@@ -203,7 +212,11 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     /// every step after the first, which is exactly when a spawned ray starts
     /// re-hitting its own surface.
     #[inline(always)]
-    pub fn transform_propagate_error(self, m: &Matrix4<S, E>, error: RayError3<S, E>) -> (Self, RayError3<S, E>) {
+    pub fn transform_propagate_error<S: Simd3Vectors, E: AosFloat<S, V3 = V>>(
+        self,
+        m: &Matrix4<S, E>,
+        error: RayError<V, 3>,
+    ) -> (Self, RayError<V, 3>) {
         let (d, de) = transform_vector_propagate_error(m, self.direction, error.dir);
         let (o, oe) = transform_point_propagate_error(m, self.origin, error.pos);
 
@@ -212,7 +225,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
             direction: d,
         };
 
-        (ray, RayError3 { pos: oe, dir: de })
+        (ray, RayError { pos: oe, dir: de })
     }
 
     /// Transforms the ray by `m` and renormalizes the direction, returning the
@@ -221,7 +234,10 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Ray3<S, E> {
     /// Because the direction is rescaled, `t` values do **not** carry across: a
     /// caller holding a `t` range must multiply it by the returned length.
     #[inline(always)]
-    pub fn transform_normalized(self, m: &Matrix4<S, E>) -> (Self, E) {
+    pub fn transform_normalized<S: Simd3Vectors, E: AosFloat<S, V3 = V>>(
+        self,
+        m: &Matrix4<S, E>,
+    ) -> (Self, V::Element) {
         let d = m.transform_vector(self.direction);
         let (o, oe) = transform_point_with_error(m, self.origin);
 
@@ -369,7 +385,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     }
 }
 
-impl<S: Simd3Vectors, E: AosFloat<S>> Neg for Ray3<S, E> {
+impl<V: AosVector<D>, const D: usize> Neg for Ray<V, D> {
     type Output = Self;
 
     #[inline(always)]

@@ -168,6 +168,57 @@ fn quaternion_rotation_arc() {
 
     // The shortest arc from +X to +Y must actually land on +Y.
     assert_vec3(q.rotate_vector(vec3(1.0, 0.0, 0.0)), [0.0, 1.0, 0.0]);
+
+    // Antiparallel: a half turn about some perpendicular, which carries `a`
+    // onto `-a` whichever perpendicular it picks.
+    for p in [[1.0f32, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 2.0, 3.0], [0.3, -0.7, 0.2]] {
+        let a = vec3(p[0], p[1], p[2]);
+        let q = Quaternion::from_rotation_arc(a, -a);
+
+        assert!(q.is_finite().all());
+        assert_vec3(q.rotate_vector(a), [-p[0], -p[1], -p[2]]);
+    }
+
+    // Nearly antiparallel: 179 degrees apart must still land on `end`.
+    let (sin, cos) = 179.0f32.to_radians().sin_cos();
+    let q = Quaternion::from_rotation_arc(vec3(1.0, 0.0, 0.0), vec3(cos, sin, 0.0));
+    assert_vec3(q.rotate_vector(vec3(1.0, 0.0, 0.0)), [cos, sin, 0.0]);
+
+    // Obtuse at |s||e| = 1e18 and 1e-18, near either end of the f32 range.
+    let (sin, cos) = 120.0f32.to_radians().sin_cos();
+    for m in [1e9f32, 1e-9] {
+        let q = Quaternion::from_rotation_arc(vec3(m, 0.0, 0.0), vec3(cos * m, sin * m, 0.0));
+        assert_vec3(q.rotate_vector(vec3(1.0, 0.0, 0.0)), [cos, sin, 0.0]);
+    }
+
+    // Zero-length input names no rotation: the identity.
+    let q = Quaternion::from_rotation_arc(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0));
+    assert_vec3(q.rotate_vector(vec3(1.0, 2.0, 3.0)), [1.0, 2.0, 3.0]);
+}
+
+/// The 1-lane test above runs without FMA on a default x86_64 build. On an FMA
+/// backend the fused cross product of `a` and `-a` can leave a rounding
+/// residual instead of an exact zero, which once read as a half turn about a
+/// non-perpendicular axis.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn quaternion_rotation_arc_antiparallel_on_fma() {
+    use thermite::backend::x86_v3::f32x8 as W;
+
+    let wide = |p: [f32; 3]| GVector::new([W::splat(p[0]), W::splat(p[1]), W::splat(p[2])]);
+
+    for p in [[1.0f32, 2.0, 3.0], [0.3, -0.7, 0.2], [-2.0, 0.5, 1.5]] {
+        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        let a = [p[0] / n, p[1] / n, p[2] / n];
+
+        let q = Quaternion::from_rotation_arc(wide(a), wide([-a[0], -a[1], -a[2]]));
+        let r = q.rotate_vector(wide(a));
+
+        for i in 0..3 {
+            let got = r[i].extract::<0>();
+            assert!(close(got, -a[i]), "{p:?} component {i}: {got} != {}", -a[i]);
+        }
+    }
 }
 
 // ------------------------------------------------------------- Transform ----

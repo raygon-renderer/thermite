@@ -2,7 +2,7 @@ use core::ops::{Add, Div, Index, IndexMut, Mul, Neg, Sub};
 
 use thermite::{
     mask::GenericMask,
-    math::{SpatialMathWithPolicy, TranscendentalMath},
+    math::{SpatialMathWithPolicy, TranscendentalMath, algorithms::reduce_with},
     vector::FloatVector,
 };
 
@@ -305,17 +305,16 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
     pub fn is_identity(&self, tolerance: V) -> V::Mask {
         let identity = Self::IDENTITY;
 
-        // Seeded from the truthy mask rather than from entry (0, 0), which the
-        // loop below already covers. Seeding with it tested that entry twice.
-        let mut mask = <V::Mask as GenericMask>::TRUTHY;
-
-        for c in 0..N {
-            for r in 0..N {
-                mask &= (self.0[c][r] - identity.0[c][r]).abs().cmp_le(tolerance);
-            }
-        }
-
-        mask
+        // Log-depth AND over the columns of log-depth ANDs over the rows.
+        reduce_with::<_, N, _, _>(
+            |c| {
+                reduce_with::<_, N, _, _>(
+                    |r| (self.0[c][r] - identity.0[c][r]).abs().cmp_le(tolerance),
+                    |a, b| a & b,
+                )
+            },
+            |a, b| a & b,
+        )
     }
 }
 
@@ -478,15 +477,15 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
     pub fn determinant(&self) -> V {
         // `N` is a constant, so exactly one arm of this ladder survives
         // monomorphization, and the others fold away with their indices.
-        if N == 1 {
+        if const { N == 1 } {
             return self.0[0][0];
         }
 
-        if N == 2 {
+        if const { N == 2 } {
             return self.0[0][0].mul_sube(self.0[1][1], self.0[0][1] * self.0[1][0]);
         }
 
-        if N == 3 {
+        if const { N == 3 } {
             // det = c0 . (c1 x c2)
             let c0 = [self.0[0][0], self.0[0][1], self.0[0][2]];
             let c1 = [self.0[1][0], self.0[1][1], self.0[1][2]];
@@ -497,7 +496,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
             return c0[0].mul_adde(k[0], c0[1].mul_adde(k[1], c0[2] * k[2]));
         }
 
-        if N == 4 {
+        if const { N == 4 } {
             return adjugate_det4(self.as_slice()).1;
         }
 
@@ -535,7 +534,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
     fn invert_det(&self) -> (Self, V) {
         let mut result = Self::splat(V::ZERO);
 
-        if N == 1 {
+        if const { N == 1 } {
             let det = self.0[0][0];
 
             result.0[0][0] = V::ONE / det;
@@ -543,7 +542,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
             return (result, det);
         }
 
-        if N == 2 {
+        if const { N == 2 } {
             let (a, b) = (self.0[0][0], self.0[0][1]);
             let (c, d) = (self.0[1][0], self.0[1][1]);
 
@@ -558,7 +557,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
             return (result, det);
         }
 
-        if N == 3 {
+        if const { N == 3 } {
             let c0 = [self.0[0][0], self.0[0][1], self.0[0][2]];
             let c1 = [self.0[1][0], self.0[1][1], self.0[1][2]];
             let c2 = [self.0[2][0], self.0[2][1], self.0[2][2]];
@@ -580,7 +579,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
             return (result, det);
         }
 
-        if N == 4 {
+        if const { N == 4 } {
             let (adj, det) = adjugate_det4(self.as_slice());
 
             let inv_det = V::ONE / det;

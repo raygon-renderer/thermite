@@ -1,28 +1,33 @@
-//! Vector and point operations on a bare 3-lane register.
+//! Vector and point operations on a bare register.
 //!
 //! These are extension traits with blanket impls, not newtypes: the register
-//! already has the arithmetic operators, and `Vector3Ext` only adds the
+//! already has the arithmetic operators, and [`VectorExt`] only adds the
 //! geometry (norms, normalization, reflection) on top. Import it and every
-//! 3-lane float register in scope gains the methods.
+//! [`AosVector`] register in scope gains the methods. [`Vector3Ext`] holds the
+//! few that only exist in 3D (anything with a cross product).
 
 use thermite::{
     element::FloatElement,
-    math::{ScalarMath, SpatialMath},
+    math::{
+        ScalarMathWithPolicy,
+        policy::{DefaultPolicy, Policy},
+    },
     prelude::*,
 };
 
-use super::Vec3;
+use super::AosVector;
 
-/// Geometric operations on a 3-lane register interpreted as a direction.
+/// Geometric operations on a register interpreted as a direction, in any
+/// dimension.
 ///
-/// Everything that reduces across the components (`dot3`, the norms) returns a
+/// Everything that reduces across the components (`dot`, the norms) returns a
 /// **scalar**, not a vector, since one object per register means one answer.
-pub trait Vector3Ext: Vec3 {
+pub trait VectorExt<const D: usize>: AosVector<D> {
     /// `$\|v\|^2 = v \cdot v$`. No square root, so prefer it whenever you only
     /// compare lengths.
     #[inline(always)]
     fn norm_sqr(self) -> Self::Element {
-        self.dot3(self)
+        self.dot(self)
     }
 
     /// `$\|v\| = \sqrt{v \cdot v}$`.
@@ -33,28 +38,27 @@ pub trait Vector3Ext: Vec3 {
 
     /// The sum of the absolute components, `$\sum_i |v_i|$`.
     ///
-    /// The `3` suffix follows the `dot3`/`sum_elements3` convention for a
-    /// **horizontal** reduction over the first three lanes, and distinguishes it
-    /// from [`SpatialMath::l1_norm`](thermite::math::SpatialMath::l1_norm),
-    /// which is per-lane and returns a vector.
+    /// A **horizontal** reduction to a scalar, unlike
+    /// [`SpatialMath::l1_norm`](thermite::math::SpatialMath::l1_norm), which is
+    /// per-lane and returns a vector.
     #[inline(always)]
-    fn l1_norm3(self) -> Self::Element {
-        self.abs().sum_elements3()
+    fn l1_norm_h(self) -> Self::Element {
+        self.abs().hsum()
     }
 
     /// The largest absolute component, `$\max_i |v_i|$`, the Chebyshev norm.
     ///
-    /// Horizontal, like [`l1_norm3`](Self::l1_norm3). See there on the naming.
+    /// Horizontal, like [`l1_norm_h`](Self::l1_norm_h).
     #[inline(always)]
-    fn linf_norm3(self) -> Self::Element {
-        self.abs().max_element3()
+    fn linf_norm_h(self) -> Self::Element {
+        self.abs().hmax()
     }
 
     /// `$\hat{v} = v / \|v\|$`. A zero-length input gives `NaN`; see
     /// [`try_normalize`](Self::try_normalize).
     #[inline(always)]
     fn normalize(self) -> Self {
-        // One reciprocal shared by all three components, rather than three divides.
+        // One reciprocal shared by all components, rather than one divide each.
         self * Self::splat(Self::Element::ONE / self.norm())
     }
 
@@ -89,7 +93,7 @@ pub trait Vector3Ext: Vec3 {
     /// The component-wise reciprocal by **exact IEEE division**, so `1/0` is a
     /// signed infinity rather than `NaN`.
     ///
-    /// Distinct from [`CoreMath::reciprocal`](thermite::math::CoreMath::reciprocal),
+    /// Distinct from [`CoreMath::approx_reciprocal`](thermite::math::CoreMath::approx_reciprocal),
     /// which is policy-based: on any backend with `HAS_APPROX_RCP` (every x86
     /// one) it computes `rcp` plus a Newton refinement below `Best` precision,
     /// and that step, `$y(2 - dy)$`, evaluates to `inf * (2 - 0 * inf)` =
@@ -98,7 +102,7 @@ pub trait Vector3Ext: Vec3 {
     ///
     /// Use this wherever a division by zero must yield an infinity that later
     /// min/max operations act on, above all
-    /// [`Bounds3::intersect_ray`](super::Bounds3::intersect_ray), whose
+    /// [`Bounds::intersect_ray`](super::Bounds::intersect_ray), whose
     /// empty-or-full interval per axis depends on exactly that behaviour.
     #[inline(always)]
     fn reciprocal_exact(self) -> Self {
@@ -119,13 +123,78 @@ pub trait Vector3Ext: Vec3 {
     /// [`soa`'s `reflect`](crate::soa::prim::vector::VectorOps::reflect).
     #[inline(always)]
     fn reflect(self, n: Self) -> Self {
-        // 2 (n.i) built at the vector level: `Self::TWO` is a const-folded splat,
-        // where the scalar `2` would need a splat of its own.
-        let coeff = self.dot3(n);
+        let coeff = self.dot(n);
 
         n.nmul_adde(Self::splat(coeff + coeff), self)
     }
 
+    /// Returns `self` flipped, if needed, to lie in the hemisphere opposing
+    /// `incident`.
+    ///
+    /// The test is against `reference` (usually the geometric normal), which is
+    /// what lets a geometric normal decide the orientation of a shading normal.
+    #[inline(always)]
+    fn faceforward(self, incident: Self, reference: Self) -> Self {
+        if incident.dot(reference) < Self::Element::ZERO {
+            self
+        } else {
+            -self
+        }
+    }
+
+    /// The component of `self` parallel to `onto` (which need not be unit).
+    #[inline(always)]
+    fn project_onto(self, onto: Self) -> Self {
+        onto * Self::splat(self.dot(onto) / onto.norm_sqr())
+    }
+
+    /// The component of `self` perpendicular to `from`.
+    #[inline(always)]
+    fn reject_from(self, from: Self) -> Self {
+        self - self.project_onto(from)
+    }
+
+    /// The unsigned angle between two vectors in radians, in `[0, pi]`.
+    ///
+    /// Uses `atan2(|a x b|, a . b)` rather than `acos(a . b / (|a||b|))`. The
+    /// `acos` form needs both magnitudes divided out and then loses roughly
+    /// half its digits for nearly parallel inputs, because `acos` has an
+    /// unbounded derivative where the normalized dot product saturates. In the
+    /// `atan2` form the magnitudes are a common factor of both arguments and
+    /// cancel, so neither input has to be normalized.
+    ///
+    /// The cross magnitude comes from [`AosVector::cross_norm`], which is the
+    /// perp-dot in 2D and a true cross product in 3D.
+    #[inline(always)]
+    fn angle_between_p<P: Policy>(self, other: Self) -> Self::Element
+    where
+        Self::Element: ScalarMathWithPolicy,
+    {
+        ScalarMathWithPolicy::scalar_atan2_p::<P>(self.cross_norm(other), self.dot(other))
+    }
+
+    /// The unsigned angle between two vectors in radians, in `[0, pi]`.
+    /// Neither input has to be normalized. See
+    /// [`angle_between_p`](Self::angle_between_p).
+    #[inline(always)]
+    fn angle_between(self, other: Self) -> Self::Element
+    where
+        Self::Element: ScalarMathWithPolicy,
+    {
+        self.angle_between_p::<DefaultPolicy>(other)
+    }
+
+    /// True when every component is finite.
+    #[inline(always)]
+    fn is_all_finite(self) -> bool {
+        FloatVector::is_finite(self).all()
+    }
+}
+
+impl<V: AosVector<D>, const D: usize> VectorExt<D> for V {}
+
+/// The 3D-only vector operations: everything that needs a cross product.
+pub trait Vector3Ext: AosVector<3> + LinAlg3Vector {
     // No `refract` here: [`LinAlg3Vector::refract`] already is the
     // implementation, a backend primitive that computes the replicated dot
     // product with the cross-product rotations rather than an extract-and-splat.
@@ -141,65 +210,41 @@ pub trait Vector3Ext: Vec3 {
         (LinAlg3Vector::refract(self, n, eta), k >= Self::Element::ZERO)
     }
 
-    /// Returns `self` flipped, if needed, to lie in the hemisphere opposing
-    /// `incident`.
+}
+
+impl<V: AosVector<3> + LinAlg3Vector> Vector3Ext for V {}
+
+/// The 2D-only vector operations: the planar analogues of the cross product.
+pub trait Vector2Ext: AosVector<2> {
+    /// The vector rotated a quarter turn counter-clockwise: `(-y, x)`.
+    #[inline(always)]
+    fn perp(self) -> Self {
+        let swapped = thermite::swizzle!(self, [1, 0]);
+
+        Self::Mask::from_native_bitmask(1).select(-swapped, swapped)
+    }
+
+    /// The 2D cross product `self.x * other.y - self.y * other.x`: the signed
+    /// area of the parallelogram the two span, positive when `other` is
+    /// counter-clockwise from `self`. The AoS twin of the SoA 2D `cross`.
     ///
-    /// The test is against `reference` (usually the geometric normal), which is
-    /// what lets a geometric normal decide the orientation of a shading normal.
+    /// Formed as a compensated difference of products, so it keeps its digits
+    /// when the two terms nearly cancel. Its absolute value is
+    /// [`AosVector::cross_norm`] at `D = 2`.
     #[inline(always)]
-    fn faceforward(self, incident: Self, reference: Self) -> Self {
-        if incident.dot3(reference) < Self::Element::ZERO {
-            self
-        } else {
-            -self
-        }
-    }
-
-    /// The angle between two vectors in radians, by the numerically stable
-    /// `atan2` form rather than `acos(dot)`.
-    ///
-    /// `acos` loses all precision for nearly-parallel inputs (its derivative is
-    /// unbounded at `+/-1`, and `dot` saturates there), while the cross/dot form stays
-    /// accurate across the whole range.
-    ///
-    /// `atan2` is the one operation here that `FloatElement` does not provide,
-    /// so the extra bound sits on this method rather than on the whole trait.
-    #[inline(always)]
-    fn angle_between(self, other: Self) -> Self::Element
-    where
-        Self: SpatialMath,
-        Self::Element: ScalarMath,
-    {
-        self.cross3::<false>(other).norm().scalar_atan2(self.dot3(other))
-    }
-
-    /// The component of `self` parallel to `onto` (which need not be unit).
-    #[inline(always)]
-    fn project_onto(self, onto: Self) -> Self {
-        onto * Self::splat(self.dot3(onto) / onto.norm_sqr())
-    }
-
-    /// The component of `self` perpendicular to `from`.
-    #[inline(always)]
-    fn reject_from(self, from: Self) -> Self {
-        self - self.project_onto(from)
-    }
-
-    /// True when every component is finite.
-    #[inline(always)]
-    fn is_all_finite(self) -> bool {
-        FloatVector::is_finite(self).all()
+    fn perp_dot(self, other: Self) -> Self::Element {
+        super::dim::perp_dot(self, other)
     }
 }
 
-impl<V: Vec3> Vector3Ext for V {}
+impl<V: AosVector<2>> Vector2Ext for V {}
 
-/// Operations on a 3-lane register interpreted as a position.
+/// Operations on a register interpreted as a position.
 ///
 /// A point and a vector share a representation here, so this trait exists for
 /// the operations whose *meaning* is affine: distances between positions rather
 /// than lengths of displacements.
-pub trait Point3Ext: Vec3 {
+pub trait PointExt<const D: usize>: AosVector<D> {
     /// The Euclidean distance between two points.
     #[inline(always)]
     fn distance(self, other: Self) -> Self::Element {
@@ -219,4 +264,4 @@ pub trait Point3Ext: Vec3 {
     }
 }
 
-impl<V: Vec3> Point3Ext for V {}
+impl<V: AosVector<D>, const D: usize> PointExt<D> for V {}

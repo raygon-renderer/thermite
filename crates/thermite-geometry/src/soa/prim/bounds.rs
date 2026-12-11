@@ -3,11 +3,11 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Mul, MulAssign};
 use thermite::{
     element::Element,
     mask::{GenericMask, GenericSelectable},
-    math::{SpatialMathWithPolicy, policy::Policy},
+    math::{SpatialMathWithPolicy, algorithms::reduce_with, policy::Policy},
     vector::{FloatVector, GenericVector, NumericVector},
 };
 
-use super::{Point, Vector, vector::VectorOpsWithPolicy as _};
+use super::{Matrix, Point, Vector, vector::VectorOpsWithPolicy as _};
 
 /// Axis-aligned bounds in N dimensions, where each dimension has a [min, max] coordinate pair.
 ///
@@ -100,6 +100,13 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
         self
     }
 
+    /// The box bounding a stream of boxes. The same fold as
+    /// `FromIterator<Bounds>`, named for symmetry with the AoS layout.
+    #[inline(always)]
+    pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
+        iter.into_iter().fold(Self::EMPTY, Self::union)
+    }
+
     /// Returns one of the vertices of the bounds, specified by the given index,
     /// where the index can be between 0 and 2^N - 1. Index 0 is the minimum corner,
     /// and index 2^N - 1 is the maximum corner, though if you need those specifically,
@@ -117,17 +124,6 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
         }
 
         Point(result)
-    }
-
-    /// All `2^N` corners at once, in [`vertex`](Self::vertex) order.
-    ///
-    /// `N` is a const generic, so the array length is fixed at compile time, and
-    /// this is the 3D case a box transform iterates.
-    #[inline(always)]
-    pub fn vertices(&self) -> [Point<V, N>; 8] {
-        debug_assert!(N == 3, "vertices() returns the 8 corners of a 3D box");
-
-        core::array::from_fn(|i| self.vertex(i))
     }
 
     #[inline(always)]
@@ -158,37 +154,25 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
     /// [`intersection`](Self::intersection) of two disjoint boxes.
     #[inline(always)]
     pub fn is_empty(&self) -> V::Mask {
-        let mut mask = self.0[0][1].cmp_lt(self.0[0][0]);
-
-        for i in 1..N {
-            mask |= self.0[i][1].cmp_lt(self.0[i][0]);
-        }
-
-        mask
+        reduce_with::<_, N, _, _>(|i| self.0[i][1].cmp_lt(self.0[i][0]), |a, b| a | b)
     }
 
     /// A mask set for the lanes whose box contains `point` (faces inclusive).
     #[inline(always)]
     pub fn contains(&self, point: Point<V, N>) -> V::Mask {
-        let mut mask = self.0[0][0].cmp_le(point[0]) & self.0[0][1].cmp_ge(point[0]);
-
-        for i in 1..N {
-            mask &= self.0[i][0].cmp_le(point[i]) & self.0[i][1].cmp_ge(point[i]);
-        }
-
-        mask
+        reduce_with::<_, N, _, _>(
+            |i| self.0[i][0].cmp_le(point[i]) & self.0[i][1].cmp_ge(point[i]),
+            |a, b| a & b,
+        )
     }
 
     /// A mask set for the lanes where `self` fully contains `other`.
     #[inline(always)]
     pub fn contains_bounds(&self, other: &Self) -> V::Mask {
-        let mut mask = self.0[0][0].cmp_le(other.0[0][0]) & self.0[0][1].cmp_ge(other.0[0][1]);
-
-        for i in 1..N {
-            mask &= self.0[i][0].cmp_le(other.0[i][0]) & self.0[i][1].cmp_ge(other.0[i][1]);
-        }
-
-        mask
+        reduce_with::<_, N, _, _>(
+            |i| self.0[i][0].cmp_le(other.0[i][0]) & self.0[i][1].cmp_ge(other.0[i][1]),
+            |a, b| a & b,
+        )
     }
 
     /// A mask set for the lanes whose boxes overlap (touching faces count).
@@ -197,13 +181,10 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
     /// so this is a conjunction across the axes, not a disjunction.
     #[inline(always)]
     pub fn overlaps(&self, other: &Self) -> V::Mask {
-        let mut mask = self.0[0][1].cmp_ge(other.0[0][0]) & self.0[0][0].cmp_le(other.0[0][1]);
-
-        for i in 1..N {
-            mask &= self.0[i][1].cmp_ge(other.0[i][0]) & self.0[i][0].cmp_le(other.0[i][1]);
-        }
-
-        mask
+        reduce_with::<_, N, _, _>(
+            |i| self.0[i][1].cmp_ge(other.0[i][0]) & self.0[i][0].cmp_le(other.0[i][1]),
+            |a, b| a & b,
+        )
     }
 
     /// The position of `point` within the box as a fraction of its extent: the
@@ -316,6 +297,66 @@ impl<V: SpatialMathWithPolicy, const N: usize> Bounds<V, N> {
         use super::vector::VectorOps as _;
 
         (self.closest_point(point) - point).norm_sqr()
+    }
+}
+
+/// The corner set of an `N`-dimensional box: `[Point<V, N>; 2^N]`.
+///
+/// Stable Rust cannot spell `2^N` as an array length, so the dimension names
+/// its corner array here, once per `N`, and [`Bounds::vertices`] returns
+/// `V::Corners`. Implemented for `N = 2` and `N = 3`. A box in another
+/// dimension still has [`Bounds::vertex`].
+pub trait BoxCorners<const N: usize>: FloatVector {
+    /// `[Point<Self, N>; 2^N]`.
+    type Corners: AsRef<[Point<Self, N>]> + AsMut<[Point<Self, N>]> + Copy;
+
+    /// All corners of `bounds`, in [`Bounds::vertex`] order.
+    fn corners(bounds: &Bounds<Self, N>) -> Self::Corners;
+}
+
+impl<V: FloatVector> BoxCorners<2> for V {
+    type Corners = [Point<V, 2>; 4];
+
+    #[inline(always)]
+    fn corners(b: &Bounds<V, 2>) -> Self::Corners {
+        [b.min_point(), b.vertex(1), b.vertex(2), b.max_point()]
+    }
+}
+
+impl<V: FloatVector> BoxCorners<3> for V {
+    type Corners = [Point<V, 3>; 8];
+
+    #[inline(always)]
+    fn corners(b: &Bounds<V, 3>) -> Self::Corners {
+        [
+            b.min_point(),
+            b.vertex(1),
+            b.vertex(2),
+            b.vertex(3),
+            b.vertex(4),
+            b.vertex(5),
+            b.vertex(6),
+            b.max_point(),
+        ]
+    }
+}
+
+impl<V: FloatVector> Bounds<V, 3> {
+    /// The AABB of this box transformed by `m`: the union of its eight
+    /// transformed corners, so conservative for any rotation. The same
+    /// operation as [`Matrix::transform_bounds`].
+    #[inline(always)]
+    pub fn transform(&self, m: &Matrix<V, 4, 4>) -> Self {
+        m.transform_bounds(self)
+    }
+}
+
+impl<V: BoxCorners<N>, const N: usize> Bounds<V, N> {
+    /// All `2^N` corners at once, in [`vertex`](Self::vertex) order: a
+    /// `[Point; 4]` in 2D, a `[Point; 8]` in 3D.
+    #[inline(always)]
+    pub fn vertices(&self) -> V::Corners {
+        V::corners(self)
     }
 }
 
