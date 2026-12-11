@@ -27,23 +27,17 @@ proc-macro2 = "1"
 [features]
 x86 = []
 # Emit the trace region-marker machinery (enter/exit + operand threading) in
-# the math_traits! forwarder bodies. Off = bodies identical to pre-marker code.
+# the math_traits! forwarder bodies. Off: the forwarder bodies carry no marker code.
 trace = []
 neon = []
 wasm = []
 spirv = []
 
-# Assume the `f16c` CPU feature is available whenever AVX2 is (the x86-v3 backend).
-# Adds `f16c` to the `#[target_feature(enable = ...)]` set emitted for the AVX2 backend
-# by both `#[dispatch]` and `dispatch_dyn!`, enabling half-precision conversion
-# intrinsics in dispatched code without a separate runtime detection step.
-avx2-f16c = []
-
-# Assume the `pclmulqdq` (carry-less multiply) CPU feature is available whenever AVX2 is.
-# PCLMULQDQ shipped with Westmere (2010), three years before AVX2 (Haswell), so every
-# AVX2-capable CPU has it. Adds `pclmulqdq` to the `#[target_feature(enable = ...)]` set
-# emitted for the AVX2 backend, enabling the CLMUL-based 2D Morton fast path.
-avx2-pclmul = []
+# With this feature, the x86-v3 backend targets the full x86-64-v3 level (AVX2, FMA, F16C, BMI1, BMI2,
+# LZCNT, MOVBE) plus PCLMULQDQ: the `#[target_feature(enable = ...)]` set emitted by both
+# `#[dispatch]` and `dispatch_dyn!` for that backend, and checked at runtime before it
+# is selected. Without it the backend is base AVX2 + FMA.
+x86v3_full = []
 
 # AVX-512 tier the x86-v4 backend compiles to; forwarded from thermite's
 # `avx512-tier*` features. Selects the `#[target_feature]` string the dispatch
@@ -58,5 +52,9 @@ avx512-tier3 = ["avx512-tier2"]
 # thermite's `outline_all_math`. `#[skip_dispatch]` methods stay inlined, since they
 # have no `#[target_feature]` trampoline and would compile at the baseline ISA.
 #
-# Diagnostic only; it costs a call per math op and blocks cross-function optimization.
+# Diagnostic only. It costs a call per math op and blocks cross-function optimization.
 outline_all_math = []
+
+# Temporary, for thermite-trace: `coarse_ops!` skips fns whose argument types it cannot
+# lower (bessel's `BesselOrder`) instead of failing. Remove once that lowering exists.
+temp-skip-unlowerable = []

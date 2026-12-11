@@ -3,8 +3,8 @@
 Procedural macros for [Thermite](https://github.com/raygon-renderer/thermite),
 the generic ISA-portable SIMD library.
 
-**You should not depend on this crate directly.** Depend on `thermite` instead;
-the user-facing macros are re-exported there, and `thermite` pins this crate to
+**You should not depend on this crate directly.** Depend on `thermite` instead.
+The user-facing macros are re-exported there, and `thermite` pins this crate to
 an exact version so the generated code always matches its internals.
 
 ## What's in here
@@ -16,8 +16,8 @@ The macros users interact with (via `thermite`):
   SIMD code stays fully optimized without forcing everything to inline.
 - **`dispatch_dyn!`** is the runtime dispatch boundary. It picks the best
   available ISA on the current CPU and monomorphizes the given closure for it.
-  Also has
-  a call form for invoking a `#[dispatch]` function directly:
+  Its inputs and output cannot name vector types, since those differ per ISA.
+  It also has a call form for invoking a `#[dispatch]` function directly:
   `dispatch_dyn!(my_kernel(a, b))`, or `dispatch_dyn!(for<S> my_kernel::<S, f32>(a, b))`
   when the callee has extra generics or is a method on a receiver
   (`for<S> kernel.run::<S>(&data)`).
@@ -30,7 +30,7 @@ The macros users interact with (via `thermite`):
 use thermite::prelude::*;
 
 let result = thermite::dispatch_dyn!(for<S> || -> f32 {
-    // Compiled per-ISA; runs at the widest width this CPU supports.
+    // Compiled once per ISA, and runs at the widest width this CPU supports.
     (f32xN::splat(0.5) * f32xN::splat(2.0)).extract::<0>()
 });
 ```

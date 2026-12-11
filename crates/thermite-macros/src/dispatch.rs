@@ -27,46 +27,57 @@ struct Backend {
     /// this backend (e.g. `"backend::x86_v3::X86V3"`).
     ///
     /// `None` when the backend does not yet have a complete, runtime-dispatchable `Simd`
-    /// implementation (e.g. NEON). Such backends are skipped by `dispatch_dyn!` and
-    /// their hardware falls through to the scalar fallback.
+    /// implementation (currently only SPIR-V). Such backends are skipped by `dispatch_dyn!` and
+    /// their hardware falls through to the `_ =>` fallback rung.
     simd_type: Option<&'static str>,
 }
 
 /// Target features for the x86-v3 (AVX2 + FMA) backend.
 ///
-/// Every CPU with AVX2 (Haswell, 2013) also has F16C (introduced one generation earlier
-/// with Ivy Bridge), so the `avx2-f16c` feature lets us assume F16C is present whenever the
-/// AVX2 backend is selected and unconditionally enable the half-precision conversion
-/// intrinsics in dispatched code without a separate runtime check. However, there are
-/// some AVX2-capable CPUs that do not have F16C, so this remains optional.
-/// `avx2-pclmul` additionally assumes PCLMULQDQ (present on every AVX2 CPU - it
-/// shipped with Westmere, three years before Haswell), enabling the CLMUL-based 2D
-/// Morton fast path on u64-lane registers.
+/// With `x86v3_full`, the whole x86-64-v3 level (F16C, BMI1, BMI2, LZCNT, MOVBE on top
+/// of AVX2 and FMA) plus PCLMULQDQ. Every AVX2 CPU has all of them. Runtime
+/// detection still checks each name, so a hypervisor that masks one off falls back
+/// to x86-v2.
+/// Without it, base AVX2 + FMA (with the x86-v2 set they imply).
 #[cfg(feature = "x86")]
 const X86V3_TARGET_FEATURE: &str = cfg_select! {
-    all(feature = "avx2-f16c", feature = "avx2-pclmul") => "avx2,fma,popcnt,f16c,pclmulqdq", feature = "avx2-f16c" => "avx2,fma,popcnt,f16c", feature = "avx2-pclmul" => "avx2,fma,popcnt,pclmulqdq",
+    feature = "x86v3_full" => "avx2,fma,popcnt,f16c,bmi1,bmi2,lzcnt,movbe,pclmulqdq",
     _ => "avx2,fma,popcnt",
 };
+
+/// Target features for the x86-v2 backend: the SSE3 / SSSE3 / SSE4.1 / SSE4.2 and
+/// POPCNT set (`addsubpd`, `pshufb`, `blendpd`, `popcnt`, ...). `sse4.2` implies the SSE
+/// levels below it; they are listed so the string reads as the level it targets.
+#[cfg(feature = "x86")]
+const X86V2_TARGET_FEATURE: &str = "sse3,ssse3,sse4.1,sse4.2,popcnt";
 
 /// Target features for the x86-v4 (AVX-512) backend, per compiled tier. Kept in
 /// lockstep BY HAND with the `Avx512Features` consts in `backend::x86_v4`: a
 /// const being `true` there does not make an intrinsic callable here. Every tier
-/// includes the full v3 set plus `pclmulqdq` (the u64x2 Morton path uses the
-/// legacy `_mm_clmulepi64_si128`) and `bmi2` (the opmask interleave uses `pdep`).
+/// includes the full v3 set (as with `x86v3_full`) plus `pclmulqdq` (the u64x2
+/// Morton path uses the legacy `_mm_clmulepi64_si128`). The opmask interleave needs
+/// `bmi2` for `pdep`.
 #[cfg(all(feature = "x86", feature = "avx512-tier1"))]
 const X86V4_TARGET_FEATURE: &str = cfg_select! {
-    feature = "avx512-tier3" => "avx2,fma,popcnt,f16c,pclmulqdq,bmi2,avx512f,avx512cd,avx512vl,avx512bw,avx512dq,avx512vbmi,avx512vbmi2,avx512vnni,avx512bitalg,avx512vpopcntdq,avx512ifma,gfni,vaes,vpclmulqdq,avx512bf16",
-    feature = "avx512-tier2" => "avx2,fma,popcnt,f16c,pclmulqdq,bmi2,avx512f,avx512cd,avx512vl,avx512bw,avx512dq,avx512vbmi,avx512vbmi2,avx512vnni,avx512bitalg,avx512vpopcntdq,avx512ifma,gfni,vaes,vpclmulqdq",
-    _ => "avx2,fma,popcnt,f16c,pclmulqdq,bmi2,avx512f,avx512cd,avx512vl,avx512bw,avx512dq",
+    feature = "avx512-tier3" => "avx2,fma,popcnt,f16c,bmi1,bmi2,lzcnt,movbe,pclmulqdq,avx512f,avx512cd,avx512vl,avx512bw,avx512dq,avx512vbmi,avx512vbmi2,avx512vnni,avx512bitalg,avx512vpopcntdq,avx512ifma,gfni,vaes,vpclmulqdq,avx512bf16",
+    feature = "avx512-tier2" => "avx2,fma,popcnt,f16c,bmi1,bmi2,lzcnt,movbe,pclmulqdq,avx512f,avx512cd,avx512vl,avx512bw,avx512dq,avx512vbmi,avx512vbmi2,avx512vnni,avx512bitalg,avx512vpopcntdq,avx512ifma,gfni,vaes,vpclmulqdq",
+    _ => "avx2,fma,popcnt,f16c,bmi1,bmi2,lzcnt,movbe,pclmulqdq,avx512f,avx512cd,avx512vl,avx512bw,avx512dq",
 };
 
+const SCALAR: Backend = Backend {
+    isa: "Scalar",
+    target_feature: "",
+    simd_type: Some("backend::scalar::Scalar"),
+};
+
+/// Every backend, lowest rung first. `dispatch_dyn!` relies on this order.
 static BACKENDS: &[Backend] = cfg_select! {
     feature = "x86" => &[
-        Backend { isa: "Scalar", target_feature: "", simd_type: Some("backend::scalar::Scalar") },
+        SCALAR,
         Backend { isa: "X86V1", target_feature: "sse2", simd_type: Some("backend::x86_v1::X86V1")  },
-        Backend { isa: "X86V2", target_feature: "sse4.2,popcnt", simd_type: Some("backend::x86_v2::X86V2")  },
+        Backend { isa: "X86V2", target_feature: X86V2_TARGET_FEATURE, simd_type: Some("backend::x86_v2::X86V2")  },
 
-        // See `X86V3_TARGET_FEATURE` for what the AVX2 rung assumes about F16C/PCLMULQDQ.
+        // See `X86V3_TARGET_FEATURE` for what `x86v3_full` adds to the AVX2 rung.
         Backend {
             isa: "X86V3", target_feature: X86V3_TARGET_FEATURE, simd_type: Some("backend::x86_v3::X86V3")
         },
@@ -81,64 +92,125 @@ static BACKENDS: &[Backend] = cfg_select! {
 
         // Without a tier feature the x86-v4 registers are not compiled, so V4
         // hardware deliberately maps to the _x86-v3_ backend. Without an arm here
-        // it would fall into the `_ =>` scalar fallback and the entire library
-        // would run one lane wide: correct, and roughly an order of magnitude
-        // slower (verified under Intel SDE on skx/icx/spr/gnr/dmr: `f32xN::LANES`
-        // came back 1). Every AVX-512F part is strictly newer than Haswell, so
+        // it would fall into the `_ =>` fallback rung, far below what the
+        // hardware supports. Every AVX-512F part is strictly newer than Haswell, so
         // the v3 trampoline's feature set is always satisfiable here.
         #[cfg(not(feature = "avx512-tier1"))]
         Backend {
             isa: "X86V4", target_feature: X86V3_TARGET_FEATURE, simd_type: Some("backend::x86_v3::X86V3")
         },
     ], feature = "neon" => &[
-        Backend { isa: "Scalar", target_feature: "", simd_type: Some("backend::scalar::Scalar") },
+        SCALAR,
         // NEON/AdvSIMD is mandatory on aarch64 (the only ARM target the backend
         // supports), so `InstructionSet::get()` is constant and the `neon`
-        // target feature is already in the target baseline - the trampoline
+        // target feature is already in the target baseline. The trampoline
         // attribute is a stable no-op.
         Backend { isa: "NEON", target_feature: "neon", simd_type: Some("backend::neon::Neon")     },
     ], feature = "wasm" => &[
-        Backend { isa: "Scalar", target_feature: "", simd_type: Some("backend::scalar::Scalar") },
+        SCALAR,
         Backend { isa: "WASM32", target_feature: "simd128", simd_type: Some("backend::wasm::Wasm")     },
     ], feature = "spirv" => &[
         Backend { isa: "SPIRV", target_feature: "", simd_type: None },
     ],
     _ => &[
-        Backend { isa: "Scalar", target_feature: "", simd_type: Some("backend::scalar::Scalar") },
+        SCALAR,
     ]
 };
 
-/// Associated type names declared on the `Simd` trait that correspond to `Vector<R>`
-/// user-facing types.  A bare, unqualified occurrence of any of these names as a type
-/// inside a `dispatch_dyn!` body is automatically rewritten to
-/// `#thermite::Vector<S::name>`.
-const SIMD_VECTOR_TYPES: &[&str] = &[
-    "f32x2", "f32x4", "f32x8", "f32x16", "i32x2", "i32x4", "i32x8", "i32x16", "u32x2", "u32x4", "u32x8", "u32x16",
-    "f64x2", "f64x4", "f64x8", "f64x16", "i64x2", "i64x4", "i64x8", "i64x16", "u64x2", "u64x4", "u64x8", "u64x16",
-    "usizex2", "usizex4", "usizex8", "usizex16", "f32xN", "i32xN", "u32xN", "f64xN", "i64xN", "u64xN", "usizexN",
-    "usizex3A", "f32x3A", "i32x3A", "u32x3A", "f64x3A", "i64x3A", "u64x3A", "usizex3", "f32x3", "i32x3", "u32x3",
-    "f64x3", "i64x3", "u64x3", "i16x2", "u16x2", "i16x4", "u16x4", "i16x8", "u16x8", "i16x16", "u16x16", "i8x2",
-    "u8x2", "i8x4", "u8x4", "i8x8", "u8x8", "i8x16", "u8x16", "i16xN", "u16xN", "i8xN", "u8xN",
-];
+/// One runtime-dispatchable backend as placed in a `dispatch_dyn!` expansion.
+struct DynRung {
+    backend: &'static Backend,
+    simd_ty: TokenStream,
+    /// `cfg` predicate: this rung keeps its own `InstructionSet` match arm.
+    arm_cfg: TokenStream,
+    /// `cfg` predicate: this rung is the `_ =>` fallback.
+    fallback_cfg: TokenStream,
+}
+
+/// The `dispatch_dyn!` rungs, lowest first, with the `cfg` predicates that place them.
+///
+/// A rung is _baseline_ when every feature in its `target_feature` list is enabled at
+/// compile time (`-C target-cpu`, `-C target-feature`, or the target's own defaults, such
+/// as SSE2 on x86_64). Runtime detection can never pick a rung below a baseline one, so
+/// those arms are dropped and the highest baseline rung becomes the `_ =>` fallback,
+/// replacing scalar. Scalar's empty list makes it baseline everywhere, so it is always the floor.
+///
+/// The predicates are emitted as `#[cfg]` and evaluated in the crate the macro expands
+/// into. This proc-macro is compiled for the host with the host's flags, so a `cfg!`
+/// here would answer for the wrong machine.
+fn dyn_rungs(thermite: &TokenStream) -> Vec<DynRung> {
+    let mut rungs: Vec<&'static Backend> = BACKENDS.iter().filter(|b| b.simd_type.is_some()).collect();
+    if rungs.first().is_none_or(|b| !b.target_feature.is_empty()) {
+        rungs.insert(0, &SCALAR);
+    }
+
+    let baseline: Vec<TokenStream> = rungs
+        .iter()
+        .map(|b| {
+            let feats = b.target_feature.split(',').filter(|f| !f.is_empty());
+            quote! { all(#(target_feature = #feats),*) }
+        })
+        .collect();
+
+    rungs
+        .iter()
+        .enumerate()
+        .map(|(i, &backend)| {
+            let this = &baseline[i];
+            let at_or_above = &baseline[i..];
+            let above = &baseline[i + 1..];
+            DynRung {
+                backend,
+                simd_ty: backend_type_path(thermite, backend.simd_type.expect("filtered to dispatchable rungs")),
+                arm_cfg: quote! { not(any(#(#at_or_above),*)) },
+                fallback_cfg: quote! { all(#this, not(any(#(#above),*))) },
+            }
+        })
+        .collect()
+}
+
+/// `target_features!(Rung)`: the rung's `target_feature` string from [`BACKENDS`].
+pub fn target_features_inner(input: TokenStream) -> TokenStream {
+    let isa: Ident = match syn::parse2(input) {
+        Ok(isa) => isa,
+        Err(e) => return e.to_compile_error(),
+    };
+
+    match BACKENDS.iter().find(|b| isa == b.isa) {
+        Some(b) => syn::LitStr::new(b.target_feature, isa.span()).into_token_stream(),
+        None => {
+            let known = BACKENDS.iter().map(|b| b.isa).collect::<Vec<_>>().join(", ");
+            syn::Error::new(isa.span(), format!("no dispatch backend `{isa}` in this build (known: {known})"))
+                .to_compile_error()
+        }
+    }
+}
 
 /// Holds the directly parsed attributes (no intermediate Punctuated tree).
 struct DispatchAttributes {
     simd: TokenStream,
-    /// `true` when the user did not explicitly specify a dispatch type - `S` is just the default.
+    /// `true` when the user did not explicitly specify a dispatch type, so `S` is the default.
     simd_is_default: bool,
     thermite: TokenStream,
+    /// Inline attribute for the per-backend trampolines: `#[inline]`, or
+    /// `#[inline(never)]` under `#[dispatch(.., outline)]`.
+    trampoline_inline: TokenStream,
 }
 
 pub fn dispatch_inner(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let mut simd = quote! { S };
     let mut simd_is_default = true;
     let mut thermite = quote! { ::thermite };
+    let mut outline = false;
 
     let attr_parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("thermite") {
             let s: syn::LitStr = meta.value()?.parse()?;
             let path = quote::format_ident!("{}", s.value());
             thermite = quote! { #path };
+            Ok(())
+        } else if meta.path.is_ident("outline") {
+            outline = true;
             Ok(())
         } else if meta.path.get_ident().is_some() {
             let path = &meta.path;
@@ -158,6 +230,11 @@ pub fn dispatch_inner(attr: proc_macro::TokenStream, item: proc_macro::TokenStre
         simd,
         simd_is_default,
         thermite,
+        trampoline_inline: if outline {
+            quote! { #[inline(never)] }
+        } else {
+            quote! { #[inline] }
+        },
     };
 
     let mut item = syn::parse_macro_input!(item as Item);
@@ -246,7 +323,7 @@ impl VisitMut for SelfTraitVisitor {
                     {
                         let mut path = self.trait_.clone();
 
-                        // syn 2.0: turbofish is directly AngleBracketedGenericArguments
+                        // The turbofish is already `AngleBracketedGenericArguments`.
                         let arguments = match &m.turbofish {
                             None => PathArguments::None,
                             Some(tf) => PathArguments::AngleBracketed(tf.clone()),
@@ -352,16 +429,15 @@ impl VisitMut for DemutSelfVisitor {
 /// `#[dispatch]` re-emits each function as one `#[target_feature]` copy per backend
 /// plus a const-folded ISA match. Two properties are incompatible with that:
 ///
-/// - **`const`** - a `#[target_feature]` fn cannot be `const`, so the per-backend
+/// - **`const`**: a `#[target_feature]` fn cannot be `const`, so the per-backend
 ///   copies could never be const even if the trampolines did forward it.
-/// - **variadic `...`**. Only legal in an `extern` fn, the generated trampolines
+/// - **variadic `...`**: only legal in an `extern` fn, so the generated trampolines
 ///   would not be well-formed.
 ///
-/// Neither was ever forwarded, so both used to be dropped _silently_: a
-/// `#[dispatch] const fn` came out non-const with no diagnostic, and only failed
-/// later at some unrelated const-context call site. Reject them here instead,
-/// in the spirit of syn 3's `Modifiers::require_empty()`. Refuse syntax the macro
-/// does not understand rather than quietly eating it.
+/// Neither can be forwarded, and dropping them _silently_ would turn a
+/// `#[dispatch] const fn` non-const with no diagnostic, failing only later at
+/// some unrelated const-context call site. They are rejected here instead,
+/// in the spirit of syn 3's `Modifiers::require_empty()`.
 ///
 /// Checked _after_ `skip_dispatch`, so a skipped function keeps both. Nothing is
 /// rebuilt for it, and the item is emitted from the mutated AST unchanged.
@@ -413,6 +489,7 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
 
     let simd = &attr.simd;
     let thermite = &attr.thermite;
+    let trampoline_inline = &attr.trampoline_inline;
 
     let mut tyv = TypeVisitor {
         self_ty: item_impl.self_ty.clone(),
@@ -512,7 +589,7 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
                 };
 
                 quote! {
-                    #[inline] #[allow(clippy::missing_safety_doc)]
+                    #trampoline_inline #[allow(clippy::missing_safety_doc)]
                     #target_feature_attr
                     #asyncness unsafe #abi fn #dispatch_ident #fn_impl_generics(#inputs) #output #fn_where_clause {
                         <Self as #helper_trait_name #type_generics>::#ident #tf(#(#forward_args,)*)
@@ -530,25 +607,22 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
                 }
             };
 
-            let branches = BACKENDS.iter().map(|b| {
-                let dispatch_ident = format_backend(b.isa);
-                let backend_ident = quote::format_ident!("{}", b.isa);
-
-                quote! {
-                    #thermite::InstructionSet::#backend_ident => unsafe {
-                        <Self as #helper_trait_name #type_generics>::#dispatch_ident #tf(#(#forward_args,)*)
-                    }
-                }
-            });
+            let select = isa_select(
+                thermite,
+                simd,
+                BACKENDS.iter().map(|b| {
+                    let dispatch_ident = format_backend(b.isa);
+                    (b.isa, quote! {
+                        unsafe { <Self as #helper_trait_name #type_generics>::#dispatch_ident #tf(#(#forward_args,)*) }
+                    })
+                }),
+            );
 
             f.block = syn::parse_quote! {{
                 #dispatch_trait
                 #dispatch_impl
 
-                match const { <#simd as #thermite::HasIsa>::ISA } {
-                    #(#branches)*
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
-                }
+                #select
             }};
         }
     }
@@ -565,6 +639,7 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
     }
 
     let thermite = &attr.thermite;
+    let trampoline_inline = &attr.trampoline_inline;
 
     let sig = &f.sig;
     let asyncness = &sig.asyncness;
@@ -581,13 +656,8 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
     let forward_tys = forward_tys(generics.params.iter(), inputs.iter(), generics.where_clause.as_ref());
     let tf = quote! { ::<#(#forward_tys),*> };
 
-    // When applied to a method inside an impl block, the function has a receiver (`&self`,
-    // `&mut self`, or `self`).  Free-function inner copies can't have receivers, so we
-    // replicate the helper-trait pattern from `gen_impl_block` here.  Unlike that path,
-    // we only see the method - not the surrounding `impl` block - so the concrete Self
-    // type is unknown.  The user must supply it via `#[dispatch(ConcreteType)]`; that
-    // ident is used both as the dispatch match type and as the impl target.
-    // `impl Trait for Self` is not valid inside a function body.
+    // A method with a receiver reuses the helper-trait pattern from `gen_impl_block`,
+    // and needs the concrete `Self` from `#[dispatch(Type)]` (see the `dispatch` docs).
     let has_receiver = inputs.iter().any(|arg| matches!(arg, FnArg::Receiver(_)));
     if has_receiver {
         if attr.simd_is_default {
@@ -654,7 +724,7 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
                 quote! { #[target_feature(enable = #feat)] }
             };
             quote! {
-                #[inline] #[allow(clippy::missing_safety_doc)]
+                #trampoline_inline #[allow(clippy::missing_safety_doc)]
                 #target_feature_attr
                 #asyncness unsafe #abi fn #dispatch_ident #impl_generics(#inputs) #output #where_clause {
                     <Self as #helper_trait_name>::#ident #tf(#(#forward_args,)*)
@@ -672,23 +742,21 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
             }
         };
 
-        let branches = BACKENDS.iter().map(|b| {
-            let dispatch_ident = format_backend(b.isa);
-            let backend_ident = quote::format_ident!("{}", b.isa);
-            quote! {
-                #thermite::InstructionSet::#backend_ident => unsafe {
-                    <Self as #helper_trait_name>::#dispatch_ident #tf(#(#forward_args,)*)
-                }
-            }
-        });
+        let select = isa_select(
+            thermite,
+            &simd,
+            BACKENDS.iter().map(|b| {
+                let dispatch_ident = format_backend(b.isa);
+                (b.isa, quote! {
+                    unsafe { <Self as #helper_trait_name>::#dispatch_ident #tf(#(#forward_args,)*) }
+                })
+            }),
+        );
 
         *f.block = syn::parse_quote! {{
             #dispatch_trait
             #dispatch_impl
-            match const { <#simd as #thermite::HasIsa>::ISA } {
-                #(#branches)*
-                _ => unsafe { ::core::hint::unreachable_unchecked() }
-            }
+            #select
         }};
 
         return;
@@ -707,7 +775,6 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
 
     for b in BACKENDS {
         let dispatch_ident = format_backend(b.isa);
-        let backend_ident = quote::format_ident!("{}", b.isa);
 
         let target_feature = if b.target_feature.is_empty() {
             quote! {}
@@ -716,25 +783,22 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
             quote! { #[target_feature(enable = #feat)] }
         };
 
-        branches.push(quote! {
-            #thermite::InstructionSet::#backend_ident => {
-                #[inline] #target_feature
-                #asyncness unsafe fn #dispatch_ident #impl_generics(#inputs) #output #where_clause {
-                    #ident #tf (#(#forward_args,)*)
-                }
-
-                unsafe { #dispatch_ident #tf (#(#forward_args,)*) }
+        branches.push((b.isa, quote! {
+            #trampoline_inline #target_feature
+            #asyncness unsafe fn #dispatch_ident #impl_generics(#inputs) #output #where_clause {
+                #ident #tf (#(#forward_args,)*)
             }
-        });
+
+            unsafe { #dispatch_ident #tf (#(#forward_args,)*) }
+        }));
     }
+
+    let select = isa_select(&attr.thermite, simd, branches);
 
     *f.block = syn::parse_quote! {{
         #inner
 
-        match const { <#simd as #thermite::HasIsa>::ISA } {
-            #(#branches,)*
-            _ => unsafe { ::core::hint::unreachable_unchecked() }
-        }
+        #select
     }};
 }
 
@@ -748,6 +812,40 @@ fn gen_trait_def(_attr: &DispatchAttributes, trait_item: &mut ItemTrait) {
 
 fn format_backend(backend: &str) -> Ident {
     quote::format_ident!("__dispatch_{}", backend.to_lowercase())
+}
+
+/// Selects one backend body by `<simd as HasIsa>::ISA`, as an `if const` chain.
+///
+/// Not a `match const`: a match on an enum constant lowers to a discriminant read, which
+/// rustc does not prune during monomorphization, so every arm (and everything it inlines)
+/// would be instantiated and optimized for every type. A `bool` `if const` is pruned.
+fn isa_select(
+    thermite: &TokenStream,
+    simd: &impl ToTokens,
+    arms: impl IntoIterator<Item = (&'static str, TokenStream)>,
+) -> TokenStream {
+    let arms = arms.into_iter().map(|(isa, body)| {
+        let pattern = isa_pattern(thermite, isa);
+        quote! {
+            if const { ::core::matches!(<#simd as #thermite::HasIsa>::ISA, #pattern) } { #body } else
+        }
+    });
+
+    quote! {
+        #(#arms)* { unsafe { ::core::hint::unreachable_unchecked() } }
+    }
+}
+
+/// Match pattern for a backend's `const ISA` arm. `Unknown` (emulated
+/// registers) shares the featureless `Scalar` arm.
+fn isa_pattern(thermite: &TokenStream, backend: &str) -> TokenStream {
+    let ident = quote::format_ident!("{}", backend);
+
+    if backend == "Scalar" {
+        quote! { #thermite::InstructionSet::Scalar | #thermite::InstructionSet::Unknown { .. } }
+    } else {
+        quote! { #thermite::InstructionSet::#ident }
+    }
 }
 
 fn forward_tys<'a>(
@@ -786,11 +884,11 @@ fn forward_args<'a>(inputs: impl IntoIterator<Item = &'a FnArg>, _inner: bool) -
     forward_args_impl(inputs, false)
 }
 
-/// Like [`forward_args`], but for argument-typed `&T` / `&mut T` parameters, emits
-/// `&ident` / `&mut ident` instead of a bare `ident`. Used at the outermost
-/// `dispatch_dyn!` call sites so the caller can pass an owned value (e.g. `Vec<T>`
-/// where the macro signature expects `&[T]`) and have Rust apply deref coercion.
-/// Calling `foo(vec)` with `foo(&[T])` does not coerce; `foo(&vec)` does.
+/// Like [`forward_args`], but emits a reborrow for reference parameters: `&*ident` /
+/// `&mut *ident` for DSTs, `&ident` / `&mut ident` for sized types. Used at the
+/// outermost `dispatch_dyn!` call sites so the caller can pass an owned value (e.g.
+/// `Vec<T>` where the macro signature expects `&[T]`) and have Rust apply deref
+/// coercion. Calling `foo(vec)` with `foo(&[T])` does not coerce, but `foo(&vec)` does.
 fn forward_args_reborrow<'a>(inputs: impl IntoIterator<Item = &'a FnArg>) -> Vec<TokenStream> {
     forward_args_impl(inputs, true)
 }
@@ -820,12 +918,12 @@ fn forward_args_impl<'a>(inputs: impl IntoIterator<Item = &'a FnArg>, reborrow: 
                     //   - Sized inner type (e.g. `&Vec<T>`, `&mut Vec<T>`, `&T`): emit
                     //     plain `&ident` / `&mut ident`. We deliberately avoid `&*ident`
                     //     here because it would invoke `Deref{,Mut}` and overshoot to
-                    //     the target type - e.g. `&mut Vec<T>` would dereference into
-                    //     `&mut [T]` and fail to match the parameter type.
+                    //     the target type. For example, `&mut Vec<T>` would dereference
+                    //     into `&mut [T]` and fail to match the parameter type.
                     //
                     // Trade-off: for a `&mut T` (sized) parameter, the caller's binding
                     // must be `mut`. A function parameter `fn foo(buf: &mut Vec<f64>)`
-                    // is *not* mut-bound by default - pass `mut buf: &mut Vec<f64>` in
+                    // is _not_ mut-bound by default. Pass `mut buf: &mut Vec<f64>` in
                     // the signature, or reborrow at the call site before invoking the
                     // macro (`let buf = &mut *buf;`).
                     match (reborrow, &*arg.ty) {
@@ -867,8 +965,10 @@ struct SimdTypeReplacer<'a> {
 }
 
 impl SimdTypeReplacer<'_> {
+    /// Whether a bare `ident` in a `dispatch_dyn!` body names a `Simd` associated type, to be
+    /// rewritten to `#thermite::Vector<S::ident>`.
     fn is_simd_vector_type(ident: &Ident) -> bool {
-        SIMD_VECTOR_TYPES.iter().any(|&name| ident == name)
+        crate::simd_grid::is_vector_type_name(&ident.to_string())
     }
 }
 
@@ -890,7 +990,7 @@ impl VisitMut for SimdTypeReplacer<'_> {
 
                 *ty = syn::parse_quote_spanned! { span => #thermite::Vector<#s::#ident> };
 
-                // Do not recurse - the replacement is already fully expanded.
+                // Do not recurse: the replacement is already fully expanded.
                 return;
             }
         }
@@ -901,7 +1001,7 @@ impl VisitMut for SimdTypeReplacer<'_> {
     /// Handles expression positions: `f32x4::splat(1.0)`, `f32x4::ZERO`, etc.
     ///
     /// `f32x4::method` is an `Expr::Path` with two segments; the SIMD name is NOT in a
-    /// type position so `visit_type_mut` never sees it.  We rewrite
+    /// type position so `visit_type_mut` never sees it. We rewrite
     /// `f32x4::rest` -> `<#thermite::Vector<S::f32x4>>::rest`.
     ///
     /// A bare `f32x4` with no further segments is not a valid standalone expression and
@@ -935,7 +1035,7 @@ impl VisitMut for SimdTypeReplacer<'_> {
     }
 }
 
-/// Input syntax for `dispatch_dyn!` - two forms sharing an optional prefix:
+/// Input syntax for `dispatch_dyn!`: two forms that share an optional prefix.
 ///
 /// ```text
 /// // Closure form: wraps an arbitrary body in per-backend #[target_feature] trampolines.
@@ -950,8 +1050,8 @@ impl VisitMut for SimdTypeReplacer<'_> {
 /// )
 ///
 /// // Call form: runtime-dispatches a call to a #[dispatch] function, which carries
-/// // its own trampolines. Bare form injects the backend as the sole generic argument;
-/// // the for<Ident> form substitutes `Ident` in the call expression.
+/// // its own trampolines. Bare form injects the backend as the sole generic argument.
+/// // The for<Ident> form substitutes `Ident` in the call expression.
 /// dispatch_dyn!([thermite = "path";] func(args...))
 /// dispatch_dyn!([thermite = "path";] for<Ident> expr)
 /// ```
@@ -1027,7 +1127,7 @@ impl Parse for DispatchDynInput {
             thermite = quote! { #path };
         }
 
-        // Optional `for<S>` or `for<S: Bound + Bound2>` - the dispatch type binding.
+        // Optional `for<S>` or `for<S: Bound + Bound2>`: the dispatch type binding.
         // Detected unambiguously: `for` keyword followed by `<`.
         let mut explicit_binder = None;
         if stream.peek(Token![for]) && stream.peek2(Token![<]) {
@@ -1101,7 +1201,7 @@ impl Parse for DispatchDynInput {
         // optional `-> ReturnType`
         let output: ReturnType = stream.parse()?;
 
-        // Optional `where ExtraWherePredicates` - attached to `extra_generics`.
+        // Optional `where ExtraWherePredicates`, attached to `extra_generics`.
         if stream.peek(Token![where]) {
             extra_generics.where_clause = Some(stream.parse()?);
         }
@@ -1186,8 +1286,8 @@ fn call_form_arm(binder: Option<&Ident>, expr: &Expr, simd_ty: &TokenStream) -> 
 /// backend's concrete `Simd` type. No `#[target_feature]` wrappers are generated here:
 /// a `#[dispatch]` callee already contains its own per-backend trampolines, and the
 /// runtime match discharges their feature preconditions. (Calling a non-`#[dispatch]`
-/// generic function this way is still *correct*, but its body is compiled without
-/// target features - use the closure form to wrap arbitrary code.)
+/// generic function this way is still _correct_, but its body is compiled without
+/// target features. Use the closure form to wrap arbitrary code.)
 fn dispatch_dyn_call(input: DispatchDynCall) -> proc_macro::TokenStream {
     let DispatchDynCall { thermite, binder, expr } = input;
 
@@ -1247,31 +1347,25 @@ fn dispatch_dyn_call(input: DispatchDynCall) -> proc_macro::TokenStream {
         }
     }
 
-    // One arm per backend with a concrete, runtime-dispatchable Simd type. The scalar
-    // backend (empty target-feature string) becomes the `_ =>` fallback arm.
-    let branches = BACKENDS.iter().filter_map(|b| {
-        let simd_path_str = b.simd_type?;
-        if b.target_feature.is_empty() {
-            return None;
+    // One arm per featured rung, plus one cfg-selected `_ =>` fallback (see `dyn_rungs`).
+    let rungs = dyn_rungs(&thermite);
+    let mut arms = Vec::new();
+    let mut fallbacks = Vec::new();
+    for r in &rungs {
+        let call = call_form_arm(binder.as_ref(), &expr, &r.simd_ty);
+        let fallback_cfg = &r.fallback_cfg;
+        if !r.backend.target_feature.is_empty() {
+            let isa_ident = quote::format_ident!("{}", r.backend.isa);
+            let arm_cfg = &r.arm_cfg;
+            arms.push(quote! { #[cfg(#arm_cfg)] #thermite::isa::InstructionSet::#isa_ident => #call, });
         }
-        let isa_ident = quote::format_ident!("{}", b.isa);
-        let simd_ty = backend_type_path(&thermite, simd_path_str);
-        let arm = call_form_arm(binder.as_ref(), &expr, &simd_ty);
-        Some(quote! { #thermite::isa::InstructionSet::#isa_ident => #arm })
-    });
-
-    let scalar_ty = BACKENDS
-        .iter()
-        .find(|b| b.target_feature.is_empty() && b.simd_type.is_some())
-        .and_then(|b| b.simd_type)
-        .unwrap_or("backend::scalar::Scalar");
-    let fallback_ty = backend_type_path(&thermite, scalar_ty);
-    let fallback = call_form_arm(binder.as_ref(), &expr, &fallback_ty);
+        fallbacks.push(quote! { #[cfg(#fallback_cfg)] _ => #call, });
+    }
 
     quote! {{
         match #thermite::isa::InstructionSet::get() {
-            #(#branches,)*
-            _ => #fallback
+            #(#arms)*
+            #(#fallbacks)*
         }
     }}
     .into()
@@ -1327,53 +1421,60 @@ fn dispatch_dyn_closure(input: DispatchDynClosure) -> proc_macro::TokenStream {
         quote! { ::<#simd_ty, #(#extra_fwd_tys),*> }
     };
 
-    // For each backend that has a concrete Simd type, generate a target-feature-annotated
-    // wrapper that instantiates the inner function for that backend's concrete Simd type.
-    let branches = BACKENDS.iter().filter_map(|b| {
-        let simd_path_str = b.simd_type?;
-        // Skip the scalar backend - it will be emitted as the `_ =>` fallback arm.
-        if b.target_feature.is_empty() {
-            return None;
+    // A `#[target_feature]` wrapper per featured rung, plus one cfg-selected fallback
+    // (see `dyn_rungs`). The fallback needs no `#[target_feature]`: its rung is either
+    // scalar or already enabled crate-wide.
+    let rungs = dyn_rungs(&thermite);
+    let mut branches = Vec::new();
+    let mut fallbacks = Vec::new();
+    for r in &rungs {
+        let itf = inner_tf(&r.simd_ty);
+        let fallback_cfg = &r.fallback_cfg;
+        fallbacks.push(quote! {
+            // Out of line like the featured arms, so the baseline ISA cannot inline
+            // the body into the caller's stack frame.
+            #[cfg(#fallback_cfg)]
+            #[inline(never)]
+            fn __dispatch_dyn_fallback <#extra_params> (#inputs) #output #where_clause {
+                __dispatch_dyn_inner #itf (#(#fwd_args,)*)
+            }
+        });
+
+        if r.backend.target_feature.is_empty() {
+            continue;
         }
-        let dispatch_ident = format_backend(b.isa);
-        let isa_ident = quote::format_ident!("{}", b.isa);
-        let simd_ty = backend_type_path(&thermite, simd_path_str);
-        let feat = b.target_feature;
-        let itf = inner_tf(&simd_ty);
-        Some(quote! {
+        let dispatch_ident = format_backend(r.backend.isa);
+        let isa_ident = quote::format_ident!("{}", r.backend.isa);
+        let feat = r.backend.target_feature;
+        let arm_cfg = &r.arm_cfg;
+        branches.push(quote! {
+            #[cfg(#arm_cfg)]
             #thermite::isa::InstructionSet::#isa_ident => {
-                #[inline]
+                #[inline(never)]
                 #[target_feature(enable = #feat)]
                 unsafe fn #dispatch_ident <#extra_params> (#inputs) #output #where_clause {
                     __dispatch_dyn_inner #itf (#(#fwd_args,)*)
                 }
                 unsafe { #dispatch_ident ::<#(#extra_fwd_tys),*> (#(#fwd_args_outer,)*) }
             }
-        })
-    });
-
-    // Scalar fallback used for the `_ =>` arm.
-    let scalar_ty = BACKENDS
-        .iter()
-        .find(|b| b.target_feature.is_empty() && b.simd_type.is_some())
-        .and_then(|b| b.simd_type)
-        .unwrap_or("backend::scalar::Scalar");
-    let fallback_ty = backend_type_path(&thermite, scalar_ty);
-    let fallback_tf = inner_tf(&fallback_ty);
+        });
+    }
 
     quote! {{
         use #thermite::prelude::*;
 
         // `#body` is a `syn::Block` and tokenizes as `{ stmts }`, so we use it as the
-        // function body directly - wrapping it in another `{ #body }` would produce
+        // function body directly. Wrapping it in another `{ #body }` would produce
         // `fn f() { { user_body } }` and trigger the `unused_braces` lint at the user's
         // call site.
         #[inline(always)]
         fn __dispatch_dyn_inner <#dispatch_ident: #dispatch_bound, #extra_params> (#inputs) #output #where_clause #body
 
+        #(#fallbacks)*
+
         match #thermite::isa::InstructionSet::get() {
             #(#branches,)*
-            _ => __dispatch_dyn_inner #fallback_tf (#(#fwd_args_outer,)*)
+            _ => __dispatch_dyn_fallback ::<#(#extra_fwd_tys),*> (#(#fwd_args_outer,)*)
         }
     }}
     .into()

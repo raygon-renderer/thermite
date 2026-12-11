@@ -17,12 +17,12 @@ mod simd_grid;
 /// Rewrites the annotated item so that every method/function body is wrapped in an
 /// `#[inline(always)]` inner copy and then called through a per-backend
 /// `#[target_feature(enable = "...")]` trampoline, selected at compile time by matching
-/// on `<S as HasIsa>::ISA` - a const that is resolved when `S` is monomorphized.
+/// on `<S as HasIsa>::ISA`, a const that is resolved when `S` is monomorphized.
 ///
 /// # Syntax
 ///
 /// ```rust,ignore
-/// // `S` is the default SIMD type parameter name; override with a positional ident:
+/// // `S` is the default SIMD type parameter name. Override it with a positional ident:
 /// #[dispatch]
 /// fn my_fn<S: HasIsa>(...) { ... }
 ///
@@ -37,7 +37,19 @@ mod simd_grid;
 /// // Both together:
 /// #[dispatch(V, thermite = "crate")]
 /// fn my_fn<V: HasIsa>(...) { ... }
+///
+/// // Force every per-backend trampoline out of line:
+/// #[dispatch(S, outline)]
+/// fn my_fn<S: HasIsa>(...) { ... }
 /// ```
+///
+/// # `outline`
+///
+/// Trampolines are `#[inline]` by default, so a trampoline whose features the caller
+/// already has (always the baseline ISA, and every backend from a dispatched caller)
+/// can inline into the caller and grow its stack frame. `outline` makes them
+/// `#[inline(never)]`. Prefer it over `#[inline(never)]` on the function itself, which
+/// outlines only the ISA `match` and costs dispatched callers a second call.
 ///
 /// # Supported items
 ///
@@ -59,10 +71,11 @@ mod simd_grid;
 ///
 /// 1. The original body is moved into an `#[inline(always)]` copy named `foo`.
 /// 2. For each backend a `#[target_feature(enable = "...")] unsafe fn __dispatch_<backend>`
-///    is generated that calls `foo` under the appropriate CPU feature flags.
-/// 3. The outer body becomes a `match <S as HasIsa>::ISA { ... }` that selects the
-///    right trampoline.  Because `ISA` is a const, LLVM folds the match away at
-///    monomorphization time - there is no runtime branch.
+///    is generated that calls `foo` under the appropriate CPU feature flags
+///    (`#[inline]`, or `#[inline(never)]` with `outline`).
+/// 3. The outer body becomes an `if const` chain on `<S as HasIsa>::ISA` that selects
+///    the right trampoline. Only the taken arm is instantiated at monomorphization,
+///    leaving no runtime branch.
 ///
 /// `impl` blocks use a private helper trait to allow the trampolines to call back into
 /// `Self` without recursion.
@@ -70,14 +83,14 @@ mod simd_grid;
 /// # Methods with receivers (`&self`, `&mut self`, `self`)
 ///
 /// Applying `#[dispatch]` directly to a single method that has a receiver requires
-/// supplying the **concrete implementing type** as the first attribute argument.  This
+/// supplying the **concrete implementing type** as the first attribute argument. This
 /// is necessary because the macro only sees the method, not the surrounding `impl`
-/// block, so it cannot infer `Self`.  `impl Trait for Self` is not valid inside a
+/// block, so it cannot infer `Self`. `impl Trait for Self` is not valid inside a
 /// function body.
 ///
 /// ```rust,ignore
 /// impl MyType {
-///     // OK - concrete type supplied explicitly:
+///     // OK: concrete type supplied explicitly.
 ///     #[dispatch(MyType)]
 ///     fn process(&self) { ... }
 /// }
@@ -87,7 +100,7 @@ mod simd_grid;
 /// (`<MyType as HasIsa>::ISA`) and as the impl target of the internal helper trait.
 ///
 /// **Prefer annotating the whole `impl` block** when all (or most) methods need
-/// dispatch - it is less repetitive and avoids repeating the type name per method:
+/// dispatch. It avoids repeating the type name on every method:
 ///
 /// ```rust,ignore
 /// #[dispatch(Self)]          // `Self` is resolved correctly at the impl-block level
@@ -106,26 +119,33 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 ///
 /// Comes in two forms:
 ///
-/// - **Closure form** - wraps an arbitrary body in an `#[inline(always)]` inner function
+/// - **Closure form**: wraps an arbitrary body in an `#[inline(always)]` inner function
 ///   generic over `S: Simd` (plus any caller-supplied extra generics), creates
 ///   `#[target_feature]`-annotated wrappers for each backend that has a complete
 ///   `Simd` implementation, then dispatches at runtime via `InstructionSet::get()`.
-///   The syntax is similar to closures, but captures are done via arguments, and must
-///   be typed.
-/// - **Call form** - runtime-dispatches a single call to a `#[dispatch]` function
+///   Every wrapper, the fallback included, is `#[inline(never)]`, so no branch
+///   inlines into the caller's stack frame. The syntax is similar to closures, but
+///   captures are done via arguments, and must be typed.
+/// - **Call form**: runtime-dispatches a single call to a `#[dispatch]` function
 ///   without any closure-like syntax: `dispatch_dyn!(my_kernel(a, b))`. See
-///   *"The call form"* below.
+///   _"The call form"_ below.
+///
+/// **The fallback is the best compile-time baseline.** A backend whose features are
+/// all enabled at compile time (`-C target-cpu`/`-C target-feature`, or the target's
+/// defaults, such as SSE2 on x86_64) needs no runtime check, and nothing below it can
+/// ever be selected. The highest such backend becomes the `_ =>` arm and the backends
+/// below it, scalar included, are not instantiated at all. This is decided by `#[cfg]`
+/// in the expansion, so it follows the calling crate's target flags, not the host's.
 ///
 /// # The dispatch boundary hides the chosen backend
 ///
-/// The whole point of `dispatch_dyn!` is to pick the best available ISA at runtime and
-/// run the body under it, so the **outside world cannot know which backend was chosen**,
-/// and therefore cannot mention its SIMD types. Concrete vector types like
-/// `Vector<<S as Simd>::f32x4>`, `f32xN`, etc. depend on the generic `S`, which only
-/// exists *inside* the body. The per-backend `#[target_feature]` trampolines and the
-/// outer `match` arm aren't generic over `S`; if a vector type appeared in the
-/// parameter list or return type, that type would have nowhere to come from and
-/// nowhere to go.
+/// `dispatch_dyn!` picks the best available ISA at runtime and runs the body under it,
+/// so the **outside world cannot know which backend was chosen**, and therefore cannot
+/// mention its SIMD types. Concrete vector types like `Vector<<S as Simd>::f32x4>`,
+/// `f32xN`, etc. depend on the generic `S`, which only exists _inside_ the body. The
+/// per-backend `#[target_feature]` trampolines and the outer `match` arm aren't generic
+/// over `S`, so a vector type in the parameter list or return type could not be named
+/// at the call site.
 ///
 /// In practice this means:
 ///
@@ -136,18 +156,13 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 ///   signature.
 /// - **All SIMD work happens inside the body.** Load from slices into vectors,
 ///   process, store back out. The body is where the SIMD rewriter and the generic
-///   `S` are in scope; the macro signature is the I/O contract with the surrounding
+///   `S` are in scope. The macro signature is the I/O contract with the surrounding
 ///   scalar world.
-///
-/// This is by design: a function that *returns* SIMD vectors couldn't have its
-/// return type spelled at the call site (the caller doesn't know which backend ran),
-/// so it couldn't be assigned to a variable or used in any way. The dispatch boundary
-/// is necessarily scalar-shaped.
 ///
 /// # Syntax
 ///
 /// ```rust,ignore
-/// // Basic form - no explicit dispatch binding. Signature uses only ISA-agnostic types.
+/// // Basic form, no explicit dispatch binding. Signature uses only ISA-agnostic types.
 /// dispatch_dyn!(|data: &[f32]| -> f32 { /* SIMD work here */ });
 ///
 /// // Explicit dispatch binding (recommended): `for<Ident>` names the backend type.
@@ -158,7 +173,7 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 ///     /* ... */
 /// });
 ///
-/// // Custom bound - restrict or widen the set of usable Simd traits:
+/// // Custom bound, to restrict or widen the set of usable Simd traits:
 /// dispatch_dyn!(for<S: Simd> |data: &[f32]| -> f32 { /* ... */ });
 /// dispatch_dyn!(for<S: Simd3 + MyCustomTrait> |data: &[f32]| { /* ... */ });
 ///
@@ -170,8 +185,11 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 /// ```
 ///
 /// When `for<Ident>` is present, `Ident` is in scope inside `body` as a generic type
-/// satisfying the stated bound (or `Simd3` by default).  When omitted, no explicit
-/// dispatch binding is in scope - rely on the automatic SIMD type rewriting below.
+/// satisfying the stated bound (or `Simd3` by default). When omitted, no explicit
+/// dispatch binding is in scope, so rely on the automatic SIMD type rewriting below.
+///
+/// Any extra generic parameters from `<...>` are assumed to be in scope at the macro call
+/// site, and the macro passes them through as explicit turbofish arguments.
 ///
 /// # The call form
 ///
@@ -189,7 +207,7 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 /// //   match InstructionSet::get() {
 /// //       InstructionSet::X86V3 => dot::<X86V3>(&a, &b),
 /// //       /* ...one arm per backend... */
-/// //       _ => dot::<Scalar>(&a, &b),
+/// //       _ => dot::<X86V1>(&a, &b), // best compile-time baseline (Scalar without SSE2)
 /// //   }
 /// let r = dispatch_dyn!(dot(&a, &b));
 ///
@@ -217,22 +235,19 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 ///   Do all other work outside the macro (`dispatch_dyn!(dot(&a, &b)).sqrt()`, not
 ///   the other way around): any code inside the macro that isn't the `#[dispatch]`
 ///   callee is compiled without target features.
-/// - **Arguments are ordinary expressions**, evaluated in the selected arm - no
-///   capture-by-name or reborrow rules apply, unlike the closure form. `dot(&data[..n])`
+/// - **Arguments are ordinary expressions**, evaluated in the selected arm. Unlike the
+///   closure form, no capture-by-name or reborrow rules apply. `dot(&data[..n])`
 ///   works directly.
 /// - **The callee should be a `#[dispatch]` function.** The call form emits no
-///   `#[target_feature]` wrappers of its own; calling a plain generic function through
+///   `#[target_feature]` wrappers of its own. Calling a plain generic function through
 ///   it is still correct, but the body will be compiled without target features
-///   (i.e. with scalar-quality codegen). Wrap arbitrary code in the closure form
+///   (i.e. at the baseline ISA, SSE2 on x86_64). Wrap arbitrary code in the closure form
 ///   instead.
 /// - Trait bounds on the binder (`for<S: Bound>`) are rejected: the binder is replaced
 ///   by concrete backend types, so the callee's own bounds are what's checked.
-/// - No automatic SIMD type rewriting is performed in the call form; `f32xN` etc. are
+/// - No automatic SIMD type rewriting is performed in the call form. `f32xN` etc. are
 ///   only rewritten inside closure-form bodies.
 /// - The `thermite = "path";` prefix works the same as in the closure form.
-///
-/// Any extra generic parameters from `<...>` are assumed to be in scope at the macro call
-/// site; the macro passes them through as explicit turbofish arguments.
 ///
 /// # Automatic SIMD type rewriting
 ///
@@ -240,8 +255,8 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 /// known `Simd` associated-type name into its fully-qualified `Vector<S::...>` form.
 /// For example, `f32x4` becomes `::thermite::Vector<S::f32x4>`.
 ///
-/// The full set of names that trigger rewriting is every associated type declared on the
-/// `Simd` trait: `{f32,f64,i32,u32,i64,u64,usize}x{N,2,3A,4,8,16}`
+/// The names that trigger rewriting are the `{element}x{lanes}` associated types of the
+/// `Simd` family (see `simd_grid!`), such as `f32x4`, `u8x16`, `i32x3A` and `f64xN`.
 ///
 /// The rewriting fires in all standard Rust type positions (annotations, return types,
 /// generic arguments, `as` casts, trait bounds, `where` clauses, fn-pointer types) as
@@ -258,45 +273,45 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 ///
 /// # Argument forwarding and reborrow rules
 ///
-/// The macro captures call-site locals **by name** - each parameter must correspond
+/// The macro captures call-site locals **by name**: each parameter must correspond
 /// to an in-scope binding of the same identifier. Forwarding to the per-backend
 /// trampoline is type-driven, with different rules for slice DST parameters and
 /// sized reference parameters:
 ///
 /// | Declared parameter type | Emitted forwarding | What the caller may hold |
 /// |---|---|---|
-/// | `&[T]` / `&mut [T]` (slice DST)        | `&*ident` / `&mut *ident` | `Vec<T>`, `Box<[T]>`, `[T; N]`, `&[T]`, `&mut [T]` - any binding |
+/// | `&[T]` / `&mut [T]` (slice DST)        | `&*ident` / `&mut *ident` | `Vec<T>`, `Box<[T]>`, `[T; N]`, `&[T]`, `&mut [T]`, any binding |
 /// | `&str` / `&dyn Trait` (other DSTs)     | `&*ident` / `&mut *ident` | `String`, `Box<str>`, `Box<dyn Trait>`, `&str`, `&dyn Trait` |
 /// | `&T` (sized, e.g. `&Vec<U>`, `&f64`)    | `&ident`                | the value itself, any binding, or a reference to it (deref-coerces) |
 /// | `&mut T` (sized, e.g. `&mut Vec<U>`)   | `&mut ident`            | a `mut`-bound owned value **or** a `mut`-bound reference |
 /// | anything else (by-value)               | `ident`                 | the value itself (moved) or a `Copy` primitive |
 ///
 /// The slice-DST row uses `&*ident` rather than `&ident` so that `Vec<T>` / `Box<[T]>`
-/// can be passed where `&[T]` is expected - without that, the user would have to write
+/// can be passed where `&[T]` is expected. Without that, the user would have to write
 /// `&vec[..]` at the call site. For sized reference parameters the macro emits a plain
-/// borrow because `&*ident` would invoke `Deref{,Mut}` and overshoot - e.g. `&mut *vec`
+/// borrow because `&*ident` would invoke `Deref{,Mut}` and overshoot. For example, `&mut *vec`
 /// where `vec: Vec<f64>` produces `&mut [f64]`, which does **not** match a `&mut Vec<f64>`
 /// parameter.
 ///
 /// ## Recommendations
 ///
 /// 1. **Prefer slice / `str` parameters over wrapper types in the macro signature.**
-///    `|data: &[f32]|` is more flexible than `|data: &Vec<f32>|` - it accepts owners,
-///    boxed slices, and slice references uniformly without any binding gymnastics. Only
-///    use `&Vec<T>` / `&mut Vec<T>` when you genuinely need wrapper-specific methods
+///    `|data: &[f32]|` is more flexible than `|data: &Vec<f32>|`: it accepts owners,
+///    boxed slices, and slice references uniformly, with no extra bindings. Only
+///    use `&Vec<T>` / `&mut Vec<T>` when you need wrapper-specific methods
 ///    (e.g. `.push`, `.reserve`, `.clear`).
 ///
 /// 2. **For a sized `&mut T` parameter, mark the caller's binding `mut`.** If the
 ///    caller is a function parameter, write `mut` in the signature:
 ///
 ///    ```rust,ignore
-///    // Won't compile - `spectrum_buf` is not a `mut` binding, so the macro's
+///    // Won't compile: `spectrum_buf` is not a `mut` binding, so the macro's
 ///    // `&mut spectrum_buf` is rejected.
 ///    fn render(spectrum_buf: &mut Vec<f64>) {
 ///        dispatch_dyn!(|spectrum_buf: &mut Vec<f64>| { spectrum_buf.push(1.0); });
 ///    }
 ///
-///    // OK - one extra `mut` makes the binding itself mutable.
+///    // OK: one extra `mut` makes the binding itself mutable.
 ///    fn render(mut spectrum_buf: &mut Vec<f64>) {
 ///        dispatch_dyn!(|spectrum_buf: &mut Vec<f64>| { spectrum_buf.push(1.0); });
 ///    }
@@ -315,12 +330,10 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 ///    consumes the caller's `data`. Use a slice / reference parameter if you want
 ///    the caller to retain ownership.
 ///
-/// 4. **SIMD types belong only in the body - never in the signature.** See the
-///    *"The dispatch boundary hides the chosen backend"* section above. The macro
-///    cannot reasonably accept or return SIMD vector / mask types, because their
-///    identity depends on the runtime-selected backend (`S`) which the surrounding
-///    scalar code has no way to name. Treat each `dispatch_dyn!` invocation as a
-///    scalar-in / scalar-out island around a region of SIMD work:
+/// 4. **SIMD types belong only in the body, never in the signature.** See
+///    _"The dispatch boundary hides the chosen backend"_ above. Treat each
+///    `dispatch_dyn!` invocation as a scalar-in / scalar-out island around a region
+///    of SIMD work:
 ///
 ///    ```rust,ignore
 ///    // Pattern: load from slice, process with SIMD, store back to slice.
@@ -336,6 +349,16 @@ pub fn dispatch(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) ->
 #[proc_macro]
 pub fn dispatch_dyn(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     dispatch::dispatch_dyn_inner(input)
+}
+
+/// The `#[target_feature(enable = "...")]` string that `#[dispatch]` compiles the
+/// given `InstructionSet` rung with, as a string literal: `target_features!(X86V3)`
+/// is `"avx2,fma,popcnt,f16c,bmi1,bmi2,lzcnt,movbe,pclmulqdq"` with `x86v3_full`
+/// (thermite's default) and `"avx2,fma,popcnt"` without it. The ISA
+/// detector checks the CPU against this same string, so the two cannot drift.
+#[proc_macro]
+pub fn target_features(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    dispatch::target_features_inner(input.into()).into()
 }
 
 /// Derives `thermite::simd::HasIsa` by forwarding the `ISA` constant and the `Native`
