@@ -10,6 +10,9 @@ authors.workspace = true
 description = "SIMD linear-algebra (BLAS-style) routines built on Thermite"
 publish = false                                                             # not ready for release yet
 
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
+
 [dependencies]
 paste = "1"
 thermite = { workspace = true }

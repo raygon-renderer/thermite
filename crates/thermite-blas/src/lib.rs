@@ -1,7 +1,9 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 use thermite::{
     register::well_formed::WellFormedFloatElement,
     simd::{FloatSimd, Simd},
-    vector::FloatVector,
+    vector::{FloatVector, FloatVectorWithBits},
 };
 
 pub mod argmx;
@@ -173,7 +175,7 @@ pub trait BLAS<S: Simd> {
 
     /// Complex Dot Product using slices of `Complex<V>` structs.
     #[inline(always)]
-    fn complex_dot_product<V: FloatVector, const CONJ: bool>(
+    fn complex_dot_product<V: FloatVectorWithBits, const CONJ: bool>(
         a: &[Complex<V>],
         b: &[Complex<V>],
     ) -> (V::Element, V::Element) {

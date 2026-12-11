@@ -1,4 +1,5 @@
-use thermite::vector::FloatVector;
+use thermite::element::FloatElementWithBits;
+use thermite::vector::{FloatVector, FloatVectorWithBits};
 
 use super::MapKernel;
 
@@ -57,20 +58,20 @@ impl<'a, T, const N: usize, I: Loader<N>> Producer<'a, T, N, I> {
 }
 
 // ProducerKernel trait is automatically implemented for this
-impl<T, const N: usize, I: Loader<N>> MapKernel<T, 0, N> for Producer<'_, T, N, I>
+impl<T: FloatElementWithBits, const N: usize, I: Loader<N>> MapKernel<T, 0, N> for Producer<'_, T, N, I>
 where
     T: Copy,
 {
     const INTERMEDIATES: usize = 0;
 
     #[inline(always)]
-    fn remaining<V: FloatVector<Element = T>>(&self) -> usize {
+    fn remaining<V: FloatVectorWithBits<Element = T>>(&self) -> usize {
         // Calculate how many full vector loads remain
         self.len.saturating_sub(self.offset).div_ceil(V::LANES)
     }
 
     #[inline(always)]
-    fn map<V: FloatVector<Element = T>>(&self, _inputs: [V; 0]) -> [V; N] {
+    fn map<V: FloatVectorWithBits<Element = T>>(&self, _inputs: [V; 0]) -> [V; N] {
         self.inner
             .load::<V>(self.ptrs.map(|ptr| unsafe { ptr.add(self.offset) }))
     }

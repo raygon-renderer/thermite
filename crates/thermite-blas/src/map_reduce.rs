@@ -10,25 +10,25 @@ use thermite::{
 use crate::{LoadKernel, kernels::ProducerKernel};
 
 /// Generic map-reduce kernel trait for BLAS operations.
-pub trait MapReduceKernel<T, const I: usize, const O: usize>: Sized {
+pub trait MapReduceKernel<T: FloatElementWithBits, const I: usize, const O: usize>: Sized {
     /// Cleans output vectors before processing in some cases
     #[inline(always)]
-    fn filter<V: FloatVector<Element = T>>(&self, v: [V; O]) -> [V; O] {
+    fn filter<V: FloatVectorWithBits<Element = T>>(&self, v: [V; O]) -> [V; O] {
         v
     }
 
     /// Map input vectors to output vectors.
-    fn map<V: FloatVector<Element = T>>(&self, v: [V; I]) -> [V; O];
+    fn map<V: FloatVectorWithBits<Element = T>>(&self, v: [V; I]) -> [V; O];
     /// Reduce two sets of output vectors.
-    fn reduce<V: FloatVector<Element = T>>(&self, acc: [V; O], v: [V; O]) -> [V; O];
+    fn reduce<V: FloatVectorWithBits<Element = T>>(&self, acc: [V; O], v: [V; O]) -> [V; O];
     /// Reduce output vectors to scalar values.
-    fn reduce_scalar<V: FloatVector<Element = T>>(&self, v: [V; O]) -> [T; O];
+    fn reduce_scalar<V: FloatVectorWithBits<Element = T>>(&self, v: [V; O]) -> [T; O];
 
     const INTERMEDIATES: usize;
 
     /// Map and reduce in a single step. Can take advantage of fused operations.
     #[inline(always)]
-    fn map_reduce<V: FloatVector<Element = T>>(&self, acc: [V; O], v: [V; I]) -> [V; O] {
+    fn map_reduce<V: FloatVectorWithBits<Element = T>>(&self, acc: [V; O], v: [V; I]) -> [V; O] {
         self.reduce(acc, self.map(v))
     }
 
@@ -57,7 +57,7 @@ pub trait MapReduceKernel<T, const I: usize, const O: usize>: Sized {
     /// The "loader" is not a LoadKernel, but a simple function that loads I vectors from N input slices
     /// of an arbitrary type U.
     #[inline(always)]
-    fn run_simple<U: Copy, V: FloatVector<Element = T>, L, const N: usize>(
+    fn run_simple<U: Copy, V: FloatVectorWithBits<Element = T>, L, const N: usize>(
         &self,
         loader: L,
         values: [&[U]; N],
