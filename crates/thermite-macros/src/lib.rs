@@ -5,12 +5,15 @@ extern crate proc_macro;
 use proc_macro::TokenStream;
 
 mod coarse_ops;
+mod component;
 mod dispatch;
 mod internal;
 mod late_bound;
 mod math_traits;
+mod promote;
 mod region;
 mod simd_grid;
+mod unwrap;
 
 /// Compile-time ISA dispatch for functions, `impl` blocks, traits, and modules.
 ///
@@ -385,6 +388,90 @@ pub fn target_features(input: proc_macro::TokenStream) -> proc_macro::TokenStrea
 #[proc_macro_derive(HasIsa, attributes(isa, thermite))]
 pub fn derive_has_isa(input: TokenStream) -> TokenStream {
     internal::derive_has_isa_inner(input)
+}
+
+/// Derives `thermite::vector::ComponentVector` for a composite vector struct: the bag of
+/// every field's components, in field order.
+///
+/// Every field must be a `ComponentVector` (an array of `ComponentVector`s is one) with the
+/// same `Component`. `PhantomData` fields, and any marked `#[component(skip)]`, are not
+/// components: they are copied through and built with `Default`. Use `#[thermite("path")]`
+/// when the `thermite` crate is renamed.
+///
+/// # Example
+/// ```ignore
+/// #[derive(Clone, Copy, ComponentVector, ErrorNorm)]
+/// struct Dual<V, const N: usize> {
+///     re: V,
+///     dual: [V; N],
+/// }
+/// ```
+#[proc_macro_derive(ComponentVector, attributes(component, thermite))]
+pub fn derive_component_vector(input: TokenStream) -> TokenStream {
+    component::derive_component_vector(syn::parse_macro_input!(input as syn::DeriveInput)).into()
+}
+
+/// Derives `thermite::math::ErrorNorm` field by field: the error measure of each field,
+/// combined (`within` over all fields, the worst `error_ratio`, the `error_rms` over every
+/// field's terms). A field type that overrides `ErrorNorm` keeps its measure inside the
+/// composite. Needs `ComponentVector` too (usually derived alongside).
+#[proc_macro_derive(ErrorNorm, attributes(component, thermite))]
+pub fn derive_error_norm(input: TokenStream) -> TokenStream {
+    component::derive_error_norm(syn::parse_macro_input!(input as syn::DeriveInput)).into()
+}
+
+/// Derives `thermite::math::scalar::Unwrap` field by field, for structs and enums.
+///
+/// `Unwrapped` is the same type with every type parameter `T` replaced by
+/// `<T as Unwrap>::Unwrapped` (lifetimes and const parameters pass through), and each
+/// field converts with its own `Unwrap`. Every type parameter gets a `T: Unwrap` bound.
+///
+/// - `PhantomData` fields are rebuilt fresh.
+/// - `#[unwrap(skip)]` on a field moves it through unchanged; its type must not depend on
+///   a type parameter.
+/// - `#[unwrap(identity)]` on the type makes `Unwrapped = Self`, for types already built
+///   in a vector type at both layers.
+/// - `#[unwrap(bound = "...")]` replaces the default `T: Unwrap` bounds. Needed when the
+///   type's own bounds must also hold for the unwrapped parameters.
+/// - `#[thermite("path")]` when the `thermite` crate is renamed.
+///
+/// # Example
+/// ```ignore
+/// #[derive(Clone, Copy, Unwrap)]
+/// struct Spring<V> {
+///     omega: V,
+///     zeta: V,
+/// }
+/// // impl<V: Unwrap> Unwrap for Spring<V> { type Unwrapped = Spring<V::Unwrapped>; .. }
+/// ```
+#[proc_macro_derive(Unwrap, attributes(unwrap, thermite))]
+pub fn derive_unwrap(input: TokenStream) -> TokenStream {
+    unwrap::derive_unwrap(syn::parse_macro_input!(input as syn::DeriveInput)).into()
+}
+
+/// Derives `thermite::into_vector::Promote` for a struct generic over its parameter storage
+/// `S`: `Promoted<T>` is the struct with `S` replaced by `T`, each field converted by its type.
+///
+/// - `S` fields use `promote_value::<T>`, and `[S; K]` fields use `promote_array`.
+/// - Other field types that mention `S` (a nested span or window): their own `Promote`.
+/// - `PhantomData` is rebuilt; fields that mention no type parameter are cloned.
+/// - `S` is the only type parameter, or the one named by `#[promote(storage = S)]`. It must be
+///   unbounded on the struct. A field over another type parameter is an error: write the impl
+///   by hand (adapters over whole windows do).
+/// - `#[thermite("path")]` when the `thermite` crate is renamed.
+///
+/// # Example
+/// ```ignore
+/// #[derive(Clone, Copy, Promote)]
+/// struct Tukey<S> {
+///     span: Span<S>,
+///     taper: S,
+/// }
+/// // impl<S: IntoVector<P>, P> Promote<P> for Tukey<S> { type Promoted<T> = Tukey<T>; .. }
+/// ```
+#[proc_macro_derive(Promote, attributes(promote, thermite))]
+pub fn derive_promote(input: TokenStream) -> TokenStream {
+    promote::derive_promote(syn::parse_macro_input!(input as syn::DeriveInput)).into()
 }
 
 /// `math_traits!`: generates the full math-trait family (policy + default
