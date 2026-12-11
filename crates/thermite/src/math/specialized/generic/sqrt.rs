@@ -11,20 +11,19 @@ where
     P: Policy,
 {
     // At `Best` and above, take the exact route rather than refining an estimate.
-    // This mirrors `reciprocal` (specialized/mod.rs), which has always had the
-    // same escape, and closes an asymmetry that made the two functions disagree
-    // on identical input at identical policy.
+    // This mirrors `reciprocal` (specialized/mod.rs), so the two functions agree on
+    // identical input at identical policy.
     //
     // The approximate instruction is the reason. `rsqrtps` treats a denormal
     // operand as zero in hardware regardless of MXCSR, so the estimate comes back
-    // `+inf`; the Newton step below then evaluates `inf * (inf * -tiny + 1.5)`,
+    // `+inf`. The Newton step below then evaluates `inf * (inf * -tiny + 1.5)`,
     // which is `inf * -inf`, and the result is `-inf`. In f32, `inverse_sqrt(1e-38)`
-    // returned `-inf` at every tier where `1.0e19` is the answer and is perfectly
-    // representable. `ultra_performance` was the only tier with even the right sign,
-    // because its `gt(Worst)` gate skips the refinement.
+    // would return `-inf` at every refining tier, where the answer `1.0e19` is
+    // representable. Only `ultra_performance` gets the right sign, because its
+    // `gt(Worst)` gate skips the refinement.
     //
-    // f64 was never affected, since x86 has no approximate rsqrt for it before
-    // AVX-512, so `rsqrt()` is already exact there and `HAS_APPROX_RSQRT` is false.
+    // f64 is unaffected, since x86 has no approximate rsqrt for it before AVX-512, so
+    // `rsqrt()` is already exact there and `HAS_APPROX_RSQRT` is false.
     //
     // So two escapes to the exact form: `Best` wanting full precision, and `Preserve`
     // forbidding the estimate outright. Neither needs `HAS_APPROX_RSQRT`, since with no
@@ -50,20 +49,20 @@ where
 
         if const { P::POLICY.check_overflow && cfg!(not(target_arch = "aarch64")) } {
             // The step is only valid where the estimate is finite and nonzero, which is
-            // exactly the interior of the domain. At either end it manufactures a NaN out
-            // of an answer that was already right:
+            // the interior of the domain. At either end it turns a correct estimate into
+            // NaN:
             //
             //   x = 0    -> y0 = +inf, and the step is inf * (inf * -0.0 + 1.5)
             //   x = inf  -> y0 = 0,    and the step is 0   * (0   * -inf + 1.5)
             //
-            // Both are `inf * NaN`. `inverse_sqrt(0.0)` and `inverse_sqrt(inf)` both
-            // returned NaN at `Performance`, where `+inf` and `0` are the answers and both
-            // are exactly what `rsqrt` already produced.
+            // Both are `inf * NaN`. Without this select, `inverse_sqrt(0.0)` and
+            // `inverse_sqrt(inf)` return NaN at `Performance`, where the answers are `+inf`
+            // and `0`, which is exactly what `rsqrt` already produced.
             //
-            // Sibling of the denormal case documented above, one step further out. There
-            // the estimate itself is wrong, so the only fix is to avoid it. Here the
-            // estimate is right and the refinement is what breaks it, so keeping `y0` is
-            // both the cheapest fix and the exactly correct one.
+            // This is related to the denormal case documented above. There the estimate
+            // itself is wrong, so the only fix is to avoid it. Here the estimate is right
+            // and the refinement breaks it, so keeping `y0` is both the cheapest fix and
+            // exactly correct.
             y = y0.is_finite().bitandnot(y0.is_zero()).select(y, y0);
         }
     }
@@ -73,7 +72,7 @@ where
         // NEON's register-level `rsqrt` already carries a `vrsqrts` step and is NaN at
         // both ends of the domain itself (`0 * inf` inside the step), so the estimate
         // cannot be kept as on x86 and even the raw tier needs the patch. `rsqrt` stays
-        // raw by design; the policy fixes it here: `+-0 -> +-inf`, `+inf -> +0`.
+        // raw by design, and the policy fixes it here: `+-0 -> +-inf`, `+inf -> +0`.
         let zero = x.is_zero();
         let fixed = zero.select(V::INFINITY, V::ZERO).copysign(x);
         y = (zero | x.cmp_eq(V::INFINITY)).select(fixed, y);

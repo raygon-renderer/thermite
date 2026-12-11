@@ -5,15 +5,17 @@ use super::*;
 // Public so the module docs are reachable: they carry the three-discipline table explaining
 // which driver a given kernel wants, which is the part that is easy to get wrong.
 pub mod iterate;
+pub mod roots;
 
 pub use iterate::{lentz, prod_f, sum_counted, sum_f, sum_pair, sum_pair_counted, sum_ratio};
+pub use roots::{Bounded, RelativeNewton, RootFinder, StandardNewton};
 
 /// Newton's method for finding roots of a function.
 ///
 /// Returns `(root, converged)`, where `converged` is a per-lane mask: a lane is `true` when it
-/// reached `tolerance` -- in function space (`|f(x)| <= tolerance`) or, when bounds are given,
-/// once the bracket shrank to within `tolerance` or collapsed to floating-point resolution --
-/// within `P::POLICY.max_iterations`. Use `converged.all()` to test for full convergence.
+/// reached `tolerance` within `P::POLICY.max_iterations`. That means `|f(x)| <= tolerance`
+/// or, when bounds are given, a bracket that shrank to within `tolerance` or collapsed to
+/// floating-point resolution. Use `converged.all()` to test for full convergence.
 ///
 /// `root` always holds the best per-lane estimate; lanes that did not converge contain the latest
 /// iterate. Each lane is tracked independently, so partial convergence is reported precisely.
@@ -29,109 +31,27 @@ pub use iterate::{lentz, prod_f, sum_counted, sum_f, sum_pair, sum_pair_counted,
 /// is made about whether the function is increasing or decreasing. When `P::POLICY.check_overflow`
 /// is set, a non-finite `f(x)` will not move the bracket, preventing a NaN/Inf from discarding the
 /// root; otherwise `f` is assumed finite on the bracket.
+///
+/// This is [`StandardNewton`], wrapped in [`Bounded`] when `bounds` is `Some`. For roots that
+/// span many binades, or tiny roots, use [`RelativeNewton`] from [`roots`] instead: the absolute
+/// `|f(x)| <= tolerance` test can stop far from a root wherever `f` is small.
 #[inline(always)]
 pub fn newtons_method<V: FloatVector, P: Policy, F>(
-    mut x: V,
+    x: V,
     tolerance: V,
     active: V::Mask,
-    mut bounds: Option<(V, V)>,
-    mut f: F,
+    bounds: Option<(V, V)>,
+    f: F,
 ) -> (V, V::Mask)
 where
     F: FnMut(V) -> (V, V),
 {
-    // Determine which side of the bracket has f < 0. This is evaluated once and used
-    // throughout to shrink-wrap the bounds without assuming function monotonicity.
-    let min_is_negative = match bounds.as_ref() {
-        None => V::Mask::FALSY,
-        Some((min, max)) => {
-            // Clamp initial guess into the bracket to prevent breaking the invariant.
-            x = x.clamp(*min, *max);
+    let finder = StandardNewton::new(tolerance);
 
-            let min_neg = f(*min).0.is_negative();
-
-            // Precondition: f(min) and f(max) must have opposite signs so the bracket
-            // actually contains a root. We otherwise never evaluate f(max) (its sign is
-            // inferred from this invariant), so this extra call is debug-only.
-            debug_assert!(
-                (min_neg ^ f(*max).0.is_negative()).all(),
-                "newtons_method: bounds do not bracket a root (f(min) and f(max) must have opposite signs)"
-            );
-
-            min_neg
-        }
-    };
-
-    let mut converged = V::Mask::FALSY;
-
-    if active.none() {
-        return (x, active);
+    match bounds {
+        Some((min, max)) => finder.bounded(min, max).solve::<P, F>(x, active, f),
+        None => finder.solve::<P, F>(x, active, f),
     }
-
-    for _ in 0..P::POLICY.max_iterations {
-        V::_loop_hint();
-
-        let (y, y_prime) = f(x);
-
-        // Lanes within tolerance in function space (|f(x)| <= tolerance) have converged.
-        // An inactive lane counts as converged so it cannot extend the iteration. Its value
-        // is left wherever it started and must be discarded by the caller.
-        let mut stop = y.abs().cmp_le(tolerance) | !active;
-
-        let next_x = if let Some((ref mut min, ref mut max)) = bounds {
-            // Shrink-wrap: replace the bound whose sign matches f(x), preserving the bracket.
-            // `x` is always inside [min, max] (clamped guess; every later step is bisection or an
-            // in-bracket Newton step), so the update can never widen the bracket -- no guard needed.
-            // XOR: true where y has the same sign as f(max), so x replaces max; else x replaces min.
-            let same_sign_as_max = y.is_negative() ^ min_is_negative;
-
-            if const { P::POLICY.check_overflow } {
-                // A non-finite f(x) has no meaningful sign; leave the bracket untouched on those
-                // lanes so a transient NaN/Inf cannot misclassify and discard the root.
-                let live = y.is_finite();
-                *min = ((!same_sign_as_max) & live).select(x, *min);
-                *max = (same_sign_as_max & live).select(x, *max);
-            } else {
-                *min = same_sign_as_max.select(*min, x);
-                *max = same_sign_as_max.select(x, *max);
-            }
-
-            let width = *max - *min;
-
-            // Midpoint: min + (max - min) * 0.5 avoids overflow and cancellation.
-            let x_bisection = width.mul_adde(V::HALF, *min);
-
-            // Converged where the bracket is within tolerance, or where it has collapsed to FP
-            // resolution -- the midpoint no longer lands strictly inside, so it cannot shrink
-            // further. The latter guarantees termination even when tolerance is below the ULP.
-            stop |= width.cmp_le(tolerance);
-            stop |= x_bisection.cmp_le(*min) | x_bisection.cmp_ge(*max);
-
-            if stop.all() {
-                return (x, stop);
-            }
-
-            // Newton step, computed only once at least one lane is still live -- the division is
-            // the costliest op in the loop. If y_prime is 0 this yields +/-Inf; SIMD handles it
-            // non-trapping and `inside_bounds` rejects it, falling back to bisection. This also
-            // implicitly handles overshoot and the zero-derivative case.
-            let x_newton = x - (y / y_prime);
-            let inside_bounds = x_newton.cmp_gt(*min) & x_newton.cmp_lt(*max);
-            inside_bounds.select(x_newton, x_bisection)
-        } else {
-            if stop.all() {
-                return (x, stop);
-            }
-
-            // No bounds provided? We must trust Newton, even if it explodes.
-            x - (y / y_prime)
-        };
-
-        converged = stop;
-        x = stop.select(x, next_x);
-    }
-
-    (x, converged)
 }
 
 /// Accelerates a linearly converging series using Aitken's Δ^2 process.
@@ -257,7 +177,7 @@ where
         let denom = d2 - d1; // Δ^2S_n = second forward difference
 
         // Where |denom| is too small, the sequence has effectively converged
-        // or the extrapolation is numerically unstable -- fall back to raw sum.
+        // or the extrapolation is numerically unstable, so fall back to the raw sum.
         let denom_ok = denom.abs().cmp_gt(tolerance);
         let a0 = (d2 * d2) / denom;
         let accelerated = s2 - a0;
@@ -322,6 +242,37 @@ where
     F: FnMut(V, V) -> V,
 {
     reduce_in_place(&mut values, op);
+
+    values[0]
+}
+
+/// [`reduce_array`] over values produced on demand: `at(i)` is called once for
+/// each `i in 0..N`, in order, and the results are reduced with `op` at
+/// O(log n) dependency depth.
+///
+/// This is the shape for reducing across several arrays indexed in lockstep
+/// (`|i| lo[i].cmp_le(p[i])`) without materializing the intermediate array by
+/// hand. It uses a plain index loop rather than `core::array::from_fn`,
+/// which does not reliably inline inside `target_feature` code.
+#[inline(always)]
+pub fn reduce_with<V: Copy, const N: usize, G, F>(mut at: G, op: F) -> V
+where
+    G: FnMut(usize) -> V,
+    F: FnMut(V, V) -> V,
+{
+    let mut values = [const { core::mem::MaybeUninit::<V>::uninit() }; N];
+
+    let mut i = 0;
+    while i < N {
+        values[i].write(at(i));
+        i += 1;
+    }
+
+    // SAFETY: every slot 0..N was written above, and `V: Copy` so there is
+    // nothing to drop.
+    let values: &mut [V; N] = unsafe { &mut *values.as_mut_ptr().cast::<[V; N]>() };
+
+    reduce_in_place(values, op);
 
     values[0]
 }

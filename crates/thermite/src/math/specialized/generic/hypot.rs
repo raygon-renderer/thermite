@@ -1,22 +1,23 @@
 //! Norms: every `hypot` lowering, at a const count and at a runtime one.
 //!
-//! # There are two hypot implementation pairs, and both have to exist
+//! # Two hypot implementation pairs
 //!
 //! This file carries `hypot_n_pow2_scaled`/`hypot_slice_pow2_scaled` AND
-//! `hypot_n_recip_scaled`/`hypot_slice_recip_scaled`, which look like duplicates and are
-//! not. The split is a *capability* one, named for how each rescales and visible in the
-//! bounds:
+//! `hypot_n_recip_scaled`/`hypot_slice_recip_scaled`. They look like duplicates, but they
+//! differ in what the element type can do. Each pair is named for how it rescales, and the
+//! difference shows in the bounds:
 //!
 //! | | bound | how it rescales |
 //! |---|---|---|
 //! | `*_pow2_scaled` | `FloatVectorWithBits` | exponent-field surgery: `s = 2^-k`, **exact** |
 //! | `*_recip_scaled` | `SpecializedSpatialMath` only | `max_abs.approx_reciprocal_p()`, a rounded divide |
 //!
-//! A norm is a range problem, so the whole kernel is scaling. Real f32/f64 vectors can
-//! take the exponent apart and scale by an exact power of two, which is both faster and
-//! free of rounding. `Complex`, `Dual`, `Interval` and `Compensated` have no exponent
-//! field to take apart (there is no `FloatVectorWithBits` for them), so they scale by a
-//! reciprocal and eat the extra rounding. Neither body can serve the other's callers.
+//! The difficulty in a norm is range, so most of each kernel is scaling. Real f32/f64
+//! vectors can take the exponent apart and scale by an exact power of two, which is both
+//! faster and free of rounding. `Complex`, `Dual`, `Interval` and `Compensated` have no
+//! exponent field to take apart (there is no `FloatVectorWithBits` for them), so they
+//! scale by a reciprocal and accept the extra rounding. Neither body can serve the other's
+//! callers.
 //!
 //! `ps.rs`/`pd.rs` override the trait methods to reach the `*_pow2_scaled` pair.
 //! Everything else falls through to the trait defaults in `specialized/mod.rs`, which
@@ -25,14 +26,13 @@
 //! body is in one file, not because real vectors reach it.)
 //!
 //! All four use `approx_div_sqrt` on the inverse path. For the `*_recip_scaled` pair the
-//! reason is plain, since its scale factor is a rounded reciprocal and folding the
-//! multiply into the divide removes a rounding outright. For `*_pow2_scaled` it looks
-//! unnecessary, because an exact power-of-two scale makes `s * (1/sqrt(acc))` and
-//! `s / sqrt(acc)` bit-identical across the entire normal range (measured: 0 differences
-//! in 11940 cases, and none at any approximate tier). It is not unnecessary, because the
-//! inverse path's whole purpose is to stay representable where the norm overflows, and
-//! those answers are **subnormal**, at which point the multiply rounds as well and the
-//! separate form rounds twice.
+//! scale factor is a rounded reciprocal, so folding the multiply into the divide removes a
+//! rounding. For `*_pow2_scaled` it looks unnecessary, because an exact power-of-two scale
+//! makes `s * (1/sqrt(acc))` and `s / sqrt(acc)` bit-identical across the entire normal
+//! range (measured: 0 differences in 11940 cases, and none at any approximate tier). It
+//! is still needed: the inverse path exists to stay representable where the norm
+//! overflows, and those answers are **subnormal**. There the multiply rounds as well, so
+//! the separate form rounds twice.
 
 use crate::math::specialized::*;
 
@@ -82,7 +82,7 @@ where
 }
 
 /// Runtime-length form of [`hypot_n_pow2_scaled`], behind the slice-taking
-/// [`hypot_s`](SpecializedSpatialMath::hypot_s)/[`inv_hypot`](SpecializedSpatialMath::inv_hypot).
+/// [`hypot_s`](SpecializedSpatialMath::hypot_s)/[`inv_hypot_s`](SpecializedSpatialMath::inv_hypot_s).
 ///
 /// Identical scaling, identical constants, identical guards. Read that function for why
 /// any of it is the way it is. The differences are only what a runtime length forces: the
@@ -101,7 +101,11 @@ where
     if rest.is_empty() {
         // sqrt(x^2) == |x|, with none of the scaling needed.
         let res = first.abs();
-        return if INV { res.approx_reciprocal_p::<P>() } else { res };
+        return if const { INV } {
+            res.approx_reciprocal_p::<P>()
+        } else {
+            res
+        };
     }
 
     let mut m = first.abs();
@@ -117,7 +121,7 @@ where
         acc = u.mul_adde(u, acc);
     }
 
-    let mut res = if INV {
+    let mut res = if const { INV } {
         // Fused rather than `s * acc.inverse_sqrt_p::<P>()`, for the reason recorded on
         // the same line in `hypot_n_pow2_scaled`.
         s.approx_div_sqrt_p::<P>(acc)
@@ -140,13 +144,11 @@ where
 /// Power-of-two-rescaled `sqrt(sum x_i^2)`, the real-vector override behind
 /// [`SpecializedSpatialMath::hypot_n`] and [`SpecializedSpatialMath::inv_hypot_n`].
 ///
-/// **This kernel is policy-invariant on purpose.** `hypot` exists to answer "the naive
-/// form overflows", so a tier that skips the range handling is not a faster `hypot`, it
-/// is a `sqrt` of a sum of squares wearing `hypot`'s name. On the `precision <= Worst`
-/// fast path this replaces, float32 `hypot(3e38, 4e37)`, `hypot(1e30, 1e30)` and
-/// `hypot(9.5e-23, 3.2e20)` all returned `inf`, and `hypot(1e-40, 1e-40)` returned
-/// **0.0**. The underflow half is the one that hands a renderer a zero-length direction
-/// vector.
+/// **This kernel is policy-invariant on purpose.** The reason to call `hypot` instead of
+/// `sqrt(x*x + y*y)` is that the naive form overflows, so no tier skips the range
+/// handling. Without it, float32 `hypot(3e38, 4e37)`, `hypot(1e30, 1e30)` and
+/// `hypot(9.5e-23, 3.2e20)` all return `inf`, and `hypot(1e-40, 1e-40)` returns **0.0**.
+/// The underflow case gives a renderer a zero-length direction vector.
 ///
 /// # Why a power of two rather than dividing by the largest element
 ///
@@ -156,41 +158,31 @@ where
 /// exponent field is **exact** (the significand is untouched, so no rounding happens at
 /// all), needs no division, and is branchless.
 ///
-/// It measured *faster than the divide form it replaces* on znver3, AVX2 256-bit, via
-/// llvm-mca against the shipped kernels:
+/// It is _faster than the divide form_ on AVX2, in both throughput and latency. The
+/// divide and the square root both run on FP1 on Zen 3, so the divide form's throughput
+/// is set by the two sharing that pipe. Dropping the divide leaves the sqrt alone there.
+/// The few extra instructions cost nothing because they run on FP0/FP2/FP3, which the
+/// divide form leaves idle. It also ties the _naive_ path on throughput, paying only
+/// some latency.
 ///
-/// | | uOps | RThroughput | latency |
-/// |---|---|---|---|
-/// | f32 old `min/max` | 17 | 8.0 | 49 |
-/// | f32 this | 18 | **5.0** | 45 |
-/// | f64 old `min/max` | 17 | 14.0 | 57 |
-/// | f64 this | 18 | **9.0** | 51 |
-///
-/// The divide and the square root are both FP1 on Zen 3, so the old form pinned FP1 at
-/// exactly 14.00, which *was* its throughput. Dropping the divide leaves the sqrt alone
-/// at 9.00, and the extra instructions are free because they land on FP0/FP2/FP3, which
-/// the old form left idle. It also ties the *naive* path on throughput, paying only
-/// latency (33 -> 45 cycles at f32).
-///
-/// # How the clamp makes the edge cases disappear
+/// # How the clamp handles the edge cases
 ///
 /// The scale comes from `max |x_i|` clamped into `[2^(1-bias), 2^(bias-1)]` **in the
 /// float domain**, which clamps its exponent field into the range where both `2^k` and
 /// `2^-k` are normal. Clamping the integer field instead is equivalent but needs
 /// `vpmaxq`/`vpminq`, which **AVX2 does not have**. LLVM then emits a
-/// `vpcmpgtq` + `vpblendvb` pair per bound and float64 costs 21 uOps and 59 cycles
-/// instead of 18 and 51.
+/// `vpcmpgtq` + `vpblendvb` pair per bound, which costs float64 both uOps and latency.
 ///
 /// Three edge cases then need no code at all:
 ///
 /// - **Zero.** Everything clamps to the low bound, `0 * 2^(bias-1)` is `0`, and
-///   `sqrt(0) * 2^(1-bias)` is `0`. The old form needed a `cmp_eq`/`select` to stop
+///   `sqrt(0) * 2^(1-bias)` is `0`. The divide form needs a `cmp_eq`/`select` to stop
 ///   `min/max` becoming `0/0`.
 /// - **Subnormals.** The low clamp lifts them into the normal range before squaring.
-/// - **NaN.** The sum below uses the ORIGINAL values, never `min`/`max`, so a NaN cannot
-///   be voted away. The old form lost it: `maxps`/`minps` both return their *second*
-///   operand when either is NaN, so `hypot(NaN, 1.0)` returned **1.4142135** and
-///   `hypot(NaN, 0.0)` returned **0.0**, while `hypot(1.0, NaN)` was correctly NaN.
+/// - **NaN.** The sum below uses the ORIGINAL values, never `min`/`max`, so a NaN always
+///   reaches the result. The divide form loses it: `maxps`/`minps` both return their _second_
+///   operand when either is NaN, so there `hypot(NaN, 1.0)` returns **1.4142135** and
+///   `hypot(NaN, 0.0)` returns **0.0**, while `hypot(1.0, NaN)` is correctly NaN.
 ///
 /// Whatever the clamp decides for a NaN or infinite input is irrelevant for the same
 /// reason: the scale is always a finite power of two, and `inf * 2^-k` is still `inf`.
@@ -198,7 +190,7 @@ where
 /// # What still needs a guard
 ///
 /// `hypot(+-inf, y) == +inf` for **any** `y`, NaN included (C99 F.10.4.3, and IEEE 754-2019
-/// clause 9.2 for the same function). That does not fall out of the arithmetic, because
+/// clause 9.2 for the same function). The arithmetic alone does not give this, because
 /// `inf` and `NaN` in the same sum give `NaN`. It is gated on `check_overflow` like every
 /// other edge patch-up in this tree, so the tiers that opt out get `NaN` there.
 #[inline(always)]
@@ -215,7 +207,11 @@ where
     if const { N == 1 } {
         // sqrt(x^2) == |x|, with none of the scaling needed.
         let res = values[0].abs();
-        return if INV { res.approx_reciprocal_p::<P>() } else { res };
+        return if const { INV } {
+            res.approx_reciprocal_p::<P>()
+        } else {
+            res
+        };
     }
 
     // The general body below is already correct at this length (one max and two FMAs), so
@@ -234,7 +230,7 @@ where
         let v = y * s;
         let acc = u.mul_adde(u, v * v);
 
-        let mut res = if INV {
+        let mut res = if const { INV } {
             // Fused for the subnormal tail, as in the general path below.
             s.approx_div_sqrt_p::<P>(acc)
         } else {
@@ -273,7 +269,7 @@ where
         i += 1;
     }
 
-    let mut res = if INV {
+    let mut res = if const { INV } {
         // `s * acc.inverse_sqrt_p::<P>()` is bit-identical to this across the whole normal
         // range, since `s` is an exact power of two and scaling by it adds no rounding. It
         // is NOT equivalent where the result underflows, which is the regime this path
@@ -303,7 +299,7 @@ where
 }
 
 /// Runtime-length form of [`hypot_n_recip_scaled`], the default behind the slice-taking
-/// `hypot_s`/`inv_hypot`.
+/// `hypot_s`/`inv_hypot_s`.
 ///
 /// The same function as [`hypot_n_recip_scaled`]'s N-ary path with the array passes
 /// rewritten as slice passes: identical scaling, identical zero and infinity guards,
@@ -316,7 +312,7 @@ where
 ///
 /// This mirrors [`hypot_slice_pow2_scaled`], which is the same rewrite of the
 /// real-vector kernel. Real vectors never arrive here: `ps`/`pd` override `hypot_s` and
-/// `inv_hypot` with that one, so this is the composite path exclusively.
+/// `inv_hypot_s` with that one, so this is the composite path exclusively.
 ///
 /// # What a composite override owes
 ///
@@ -354,7 +350,11 @@ where
 
     if rest.is_empty() {
         // sqrt(x^2) == |x|, with none of the scaling needed. Matches `N = 1`.
-        return if INV { first.approx_reciprocal_p::<P>() } else { first };
+        return if const { INV } {
+            first.approx_reciprocal_p::<P>()
+        } else {
+            first
+        };
     }
 
     // Computed from the operands rather than from the running max: `max` returns its second
@@ -384,7 +384,7 @@ where
         acc = u.mul_adde(u, acc);
     }
 
-    let mut res = if INV {
+    let mut res = if const { INV } {
         // Scaled, so the norm itself is never formed: this stays representable at
         // magnitudes where `max_abs * sqrt(acc)` would overflow.
         scale * acc.inverse_sqrt_p::<P>()
@@ -418,7 +418,7 @@ where
     }
 
     if const { N == 0 } {
-        if INV {
+        if const { INV } {
             return V::INFINITY; // 1/0 == infinity
         }
 
@@ -428,7 +428,7 @@ where
     if const { N == 1 } {
         let mut res = values[0].abs(); // sqrt(x^2) == abs(x)
 
-        if INV {
+        if const { INV } {
             res = res.approx_reciprocal_p::<P>();
         }
 
@@ -440,11 +440,10 @@ where
         let x = values[0];
         let y = values[1];
 
-        // NO precision gate. `hypot` solves a RANGE problem, so a tier that skips the
-        // scaling is not a cheaper `hypot`, it is `sqrt(x*x + y*y)` under another name.
-        // On the float32 fast path this replaces, `hypot(3e38, 4e37)` and
-        // `hypot(9.5e-23, 3.2e20)` both returned `inf`, and `hypot(1e-40, 1e-40)`
-        // returned 0.0. Real float vectors take the power-of-two form in
+        // NO precision gate. The point of `hypot` is RANGE, and without the scaling it
+        // is just `sqrt(x*x + y*y)`. Float32 `hypot(3e38, 4e37)` and
+        // `hypot(9.5e-23, 3.2e20)` would both return `inf`, and `hypot(1e-40, 1e-40)`
+        // would return 0.0. Real float vectors take the power-of-two form in
         // `hypot_n_pow2_scaled`, which is both faster and range-safe. This is the
         // fallback for composites with no exponent field.
         let x = x.abs();
@@ -461,7 +460,7 @@ where
         let s = t.mul_adde(t, V::ONE); // 1 + t^2
 
         let mut res;
-        if INV {
+        if const { INV } {
             res = s.inverse_sqrt_p::<P>() / max;
         } else {
             res = max * s.sqrt();
@@ -511,7 +510,7 @@ where
 
     let mut res;
 
-    if INV {
+    if const { INV } {
         // `scale` is a rounded reciprocal here, not the exact power of two the real-vector
         // kernel uses, so `scale * (1/sqrt(acc))` would round twice. One kernel rounds once.
         res = scale.approx_div_sqrt_p::<P>(values[0]);

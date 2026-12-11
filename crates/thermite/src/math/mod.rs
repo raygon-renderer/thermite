@@ -10,17 +10,27 @@
 //! of the functions at the call site.
 
 mod consts;
+mod error_norm;
 pub mod policy;
 
 pub use consts::FloatConsts;
+pub use error_norm::ErrorNorm;
 
 use crate::element::{Element, ElementExt, FloatElement, FloatElementWithBits};
-use crate::vector::{FloatVector, FloatVectorWithBits};
+use crate::vector::{FloatVector, FloatVectorWithBits, IntegerVector, NumericVector, RawIntegerVector};
 
 use generic_array::{ArrayLength, GenericArray};
 
 pub mod algorithms;
+pub mod base;
+pub mod poly;
 pub mod specialized;
+
+pub use poly::{PerLane, PolyCoeffs, Primal};
+
+use base::{Base, PowerBase};
+
+pub(crate) mod base_consts;
 
 use policy::{DefaultPolicy, Policy};
 
@@ -45,94 +55,23 @@ pub trait Coefficients<T, const N: usize> {
     const COEFFICIENTS: [T; N];
 }
 
-// #[macro_export]
-// macro_rules! poly {
-//     ()
-// }
+pub use crate::vector::PrimalProjection;
 
-// Helper macro to declare math traits and implementations
-// for both policy and default policy versions. This reduces
-// boilerplate and ensures consistency between the two traits,
-
-#[cfg(test)]
-mod tests {
-    use super::ScalarMath;
-
-    #[test]
-    fn test_f32_scalar_math() {
-        let x: f32 = 1.0;
-        let _ = x.scalar_sin();
-
-        assert_eq!(4.0f32.scalar_sqrt(), 2.0);
-        assert_eq!(4.0f64.scalar_sqrt(), 2.0);
-    }
-}
-
-/// Projection from a float vector down to its unaugmented "primal" value type.
+/// A float vector whose [`Primal`](PrimalProjection::Primal) carries the full real
+/// math suite: every plain float vector and every composite built over one.
 ///
-/// [`Primal`](Self::Primal) is `Self` for plain vectors, and the (recursive)
-/// primal of the inner value vector for composites like `Dual` or `Complex`.
-/// It is the natural type for precomputed constants and coefficient tables: a
-/// constant's derivative and imaginary parts are identically zero, so storing
-/// them wastes lanes. Generate and cache tables in `Self::Primal`, and let the
-/// composite's kernels lift entries as needed.
+/// [`PrimalProjection`] itself only promises a [`NumericVector`] primal, so integer
+/// vectors can project too. Code that evaluates in `V::Primal` (node tables,
+/// quadrature, coefficient generation) bounds on this instead.
 ///
-/// `Compensated` is deliberately its own primal: the error half of a
-/// double-double constant carries real precision, not augmentation.
-///
-/// This trait is the _single_ owner of the `Primal` projection. Both the
-/// public math traits ([`CoreMathWithPolicy`]) and the specialized backing
-/// traits ([`specialized::SpecializedCoreMath`]) inherit it, so `Self::Primal`
-/// means the same thing on either side by construction.
-///
-/// The target of the projection must itself be a primal type with the full
-/// real math suite ([`PrimalMath`]); `PrimalMath` in turn states the fixpoint
-/// (`PrimalProjection<Primal = Self>`), so a primal type is always its own
-/// primal and the projection collapses in one step.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` does not declare a primal (unaugmented) value type",
-    label = "needs an `impl PrimalProjection for {Self}`",
-    note = "Every type carrying the math traits has to answer this, because coefficient tables are stored in `Self::Primal`. There are two answers. A wide composite, one that adds fields which are zero or degenerate for a constant (`Dual`'s derivatives, `Complex`'s imaginary part, `Interval`'s width), projects to its inner vector's primal: `type Primal = V::Primal`, recursively, so towers collapse in one step. A deep composite, one that carries the same value to more precision (`Compensated`), is its own primal: `type Primal = Self`, since dropping the extra digits would throw away the thing the type exists for.",
-    note = "If `{Self}` is a type parameter that is always its own primal, this is probably the projection-shadowing trap rather than a missing impl. The rigid `PrimalProjection` supertrait shadows the fixpoint blanket impl, so `{Self}::Primal` will not normalize to `{Self}` until you add an explicit `PrimalProjection<Primal = {Self}>` bound."
-)]
-pub trait PrimalProjection: Sized {
-    /// The unaugmented value type of `Self`. See the trait docs.
-    type Primal: PrimalMath;
+pub trait PrimalFloatProjection: FloatVector + PrimalProjection<Primal: PrimalMath> {}
 
-    /// Embeds a primal value as a constant of `Self`: every non-primal field
-    /// (derivative parts, imaginary part) is initialized to zero. The identity
-    /// for primal types.
-    ///
-    /// This is the load path for tables stored in [`Primal`](Self::Primal) form.
-    fn from_primal(p: Self::Primal) -> Self;
+/// An integer vector whose [`Primal`](PrimalProjection::Primal) is a plain integer
+/// vector. The integer twin of [`PrimalFloatProjection`].
+pub trait PrimalIntegerProjection: IntegerVector + PrimalProjection<Primal: RawIntegerVector> {}
 
-    /// Projects `self` down to its primal value, discarding every non-primal
-    /// field. The identity for primal types.
-    ///
-    /// Lossy by design: for `Dual` this drops the derivatives, for `Complex`
-    /// the imaginary part.
-    fn to_primal(self) -> Self::Primal;
-}
-
-// Anything declared primal is its own primal projection: keying the blanket on
-// `SpecializedPrimalMath` (the "is primal" marker, implemented for real
-// `f32`/`f64` vectors and `Compensated`) covers every fixpoint type in one impl
-// and is exactly the assumption needed to prove `Self: PrimalMath` for the
-// associated-type bound. Wide composites (`Dual`, `Complex`) deliberately do
-// not implement `SpecializedPrimalMath` and provide their own projections.
-impl<E: FloatElement, V: FloatVector<Element = E> + specialized::SpecializedPrimalMath<E>> PrimalProjection for V {
-    type Primal = Self;
-
-    #[inline(always)]
-    fn from_primal(p: Self::Primal) -> Self {
-        p
-    }
-
-    #[inline(always)]
-    fn to_primal(self) -> Self::Primal {
-        self
-    }
-}
+impl<V> PrimalFloatProjection for V where V: FloatVector + PrimalProjection<Primal: PrimalMath> {}
+impl<V> PrimalIntegerProjection for V where V: IntegerVector + PrimalProjection<Primal: RawIntegerVector> {}
 
 thermite_macros::math_traits! {
     #![thermite(crate)]
@@ -166,16 +105,17 @@ thermite_macros::math_traits! {
         /// `(+-0, 0)`, and infinities and NaNs pass through unchanged.
         ///
         /// Unless the [`DenormalBehavior`](policy::DenormalBehavior) is set to `Ignore`,
-        /// denormal/subnormal values are properly handled regardless, not flushed. Mixed
-        /// workloads of normal and denormal values will be slower than all-similar workloads
-        /// due to branch prediction misprediction. This was the fastest approach overall.
+        /// denormal/subnormal values are handled correctly, not flushed. Mixed workloads of
+        /// normal and denormal values will be slower than all-similar workloads due to branch
+        /// misprediction. This was the fastest approach overall.
         fn frexp(self) -> (Self, Self::SignedBits);
 
         /// Removes denormal/subnormal values, flushing them to zero.
         ///
-        /// If the precision policy is less than [`Best`](policy::PrecisionPolicy::Best),
-        /// this will NOT preserve -0.0. However, at higher precision policies the
-        /// negative zero will be correctly preserved.
+        /// At [`Average`](policy::PrecisionPolicy::Average) precision and above, a flushed
+        /// value keeps its sign, so `-0.0` and negative denormals give `-0.0`. Below
+        /// `Average`, or under [`Crush`](policy::DenormalBehavior::Crush), the sign of a
+        /// zero result is not preserved.
         ///
         /// The crate feature `preserve_denormals` will disable this for default policies,
         /// which may be useful when targeting hardware or applications where the processor
@@ -184,6 +124,70 @@ thermite_macros::math_traits! {
         /// See [`DenormalBehavior`](policy::DenormalBehavior) for more options for how to control
         /// this function, as it is used extensively internally.
         fn flush_denormals(self) -> Self;
+
+        /// Floating-point remainder of `self / y`, rounding the quotient toward zero, as C's
+        /// `fmod`.
+        ///
+        /// The result is `self - n * y` for the integer `n = trunc(self / y)`, has the sign
+        /// of `self` (including a signed zero) and magnitude below `|y|`. It is always
+        /// representable, so where the algorithm applies it is **exact**, bit-identical to
+        /// libm.
+        ///
+        /// - At [`Best`](policy::PrecisionPolicy::Best) and above this holds for every input,
+        ///   up to 13 passes for f32 and 42 for f64 in the worst case.
+        /// - Below `Best` it holds while `|self / y| < 2^64`: 3 passes for f32, 2 for f64,
+        ///   the later ones skipped when no lane needs them. Larger quotients give an
+        ///   unspecified finite value.
+        ///
+        /// Inputs go through [`flush_denormals`](FloatMath::flush_denormals) first, so under
+        /// a flushing policy a subnormal `y` reads as zero and gives NaN.
+        ///
+        /// `fmod(x, +-inf)` is `x`. An infinite `self`, a zero `y` or a NaN give NaN.
+        ///
+        /// This is [`rem_quot`](crate::vector::FloatVectorWithBits::rem_quot) with
+        /// [`Trunc`](crate::rem::Trunc) rounding. Use that directly for the other rounding
+        /// modes, the quotient bits, or a range of your own. The `%` operator is a separate,
+        /// cheaper operation that does not make these guarantees.
+        fn fmod(self, y: Self) -> Self;
+
+        /// IEEE 754 remainder of `self / y`, rounding the quotient to nearest with ties to
+        /// even, as C's `remainder`.
+        ///
+        /// The result is `self - n * y` for the integer `n` nearest `self / y`, so its
+        /// magnitude is at most `|y| / 2` and its sign can differ from `self`'s. A zero
+        /// result has the sign of `self`. Like [`fmod`](FloatMath::fmod) it is always
+        /// representable and **exact**, bit-identical to libm, under the same precision
+        /// tiers (every quotient at `Best` and above, `|self / y| < 2^64` below), the same
+        /// denormal flush, and the same special values.
+        ///
+        /// This is [`rem_quot`](crate::vector::FloatVectorWithBits::rem_quot) with
+        /// [`Nearest`](crate::rem::Nearest) rounding. Use that for the quotient bits
+        /// (C's `remquo`).
+        fn remainder(self, y: Self) -> Self;
+
+        /// Remainder of `self / y` with the quotient rounded per the mode `M`, a marker
+        /// from [`crate::rem`]:
+        ///
+        /// | `M` | quotient | result |
+        /// |---|---|---|
+        /// | [`Trunc`](crate::rem::Trunc) | toward zero | [`fmod`](FloatMath::fmod), sign of `self` |
+        /// | [`Nearest`](crate::rem::Nearest) | nearest, ties to even | [`remainder`](FloatMath::remainder) |
+        /// | [`Floor`](crate::rem::Floor) | toward `-inf` | sign of `y`, as Python's `%` |
+        /// | [`Euclid`](crate::rem::Euclid) | so the result is `>= 0` | as Rust's `rem_euclid` |
+        ///
+        /// Precision tiers, denormal flush and special values are those of `fmod`. `Trunc`
+        /// and `Nearest` are exact. `Floor` and `Euclid` move a result of the wrong sign by
+        /// `|y|`, which is correctly rounded and, like `rem_euclid`, can land on `|y|` itself
+        /// when the result is tiny.
+        fn modulo<M: crate::rem::RemMode>(self, y: Self) -> Self;
+
+        /// [`modulo`](FloatMath::modulo) together with its quotient, as `(n, r)` with
+        /// `self = n * y + r`: Python's `divmod`, with the rounding chosen by `M`.
+        ///
+        /// `n` has the sign of `self / y` and is exact while `|n| < 2^m` (`2^23` for f32,
+        /// `2^52` for f64). Past that it is `n`'s magnitude reduced mod `2^m`, the low bits
+        /// `remquo`-style argument reduction needs. It is 0 where `r` is NaN.
+        fn divmod<M: crate::rem::RemMode>(self, y: Self) -> (Self::SignedBits, Self);
     }
 
     /// This is the core set of mathematical operations that form the basis for more advanced functions.
@@ -193,89 +197,25 @@ thermite_macros::math_traits! {
     )]
     #[element(FloatElement)]
     pub trait CoreMath: FloatVector + PrimalProjection {
-        /// [`poly`](CoreMath::poly) with the coefficients held in [`Primal`](PrimalProjection::Primal) form.
+        /// Computes the polynomial with the given coefficients at `self`, constant term first.
         ///
-        /// The augmented fields of a constant (a `Dual`'s derivatives, a `Complex`'s
-        /// imaginary part) are identically zero, so carrying coefficients in `Self`
-        /// stores those zeros and then adds them at every Horner step. Neither the
-        /// storage nor the addition can be optimized away: `x + 0.0` is not `x` when
-        /// `x` is `-0.0`, so the adds survive to run time.
+        /// The coefficient source decides where the coefficients live (see [`PolyCoeffs`]):
         ///
-        /// Taking them as `Self::Primal` removes both. The coefficient array shrinks by
-        /// the augmentation factor (4x for `Dual<V, 3>`, 2x for `Complex`), and each
-        /// Horner step adds to the primal component alone.
+        /// - `&[E; N]` or `&[E]`: elements, shared by every lane, `x.poly(&[1.0, 2.0, 3.0])`.
+        /// - [`PerLane`]`(&[Self; N])` or `PerLane(&[Self])`: one polynomial per lane.
+        /// - [`Primal`]`(..)`: constants without their augmented fields, for composites.
         ///
-        /// For a type that is its own primal this is exactly [`poly`](CoreMath::poly) with
-        /// pre-splatted coefficients, and the default impl reduces to it.
-        ///
-        /// Coefficients are _vectors_, not elements: a caller with a constant table has
-        /// usually splatted it once already, and the composites that benefit most are
-        /// the ones for which splatting per call would be the expensive part.
-        ///
-        /// The length is a [`typenum`](generic_array::typenum) length rather than a
-        /// `const N: usize` so that a coefficient table can be supplied by a type that
-        /// knows its own length only as an associated type. Literal call sites spell it
-        /// [`GenericArray::from_array`].
-        #[vector_only] #[skip_dispatch] fn poly_n_primal<N: ArrayLength>(self, coeffs: &GenericArray<Self::Primal, N>) -> Self;
+        /// A const-length source unrolls, and on real vectors takes the Estrin lowering below
+        /// `Best` precision on ISAs with ILP; a runtime slice keeps the lowering but not the
+        /// unrolling. Fused multiply-adds are used where available. The empty polynomial is `0`.
+        #[vector_only] #[skip_dispatch] #[compose] fn poly<C: PolyCoeffs<Self>>(self, coeffs: C) -> Self;
 
-        /// [`poly_rev`](CoreMath::poly_rev) with the coefficients held in [`Primal`](PrimalProjection::Primal) form.
-        ///
-        /// Same trade as [`poly_n_primal`](CoreMath::poly_n_primal) (the constants carry no
-        /// augmented fields to store or add), with the coefficients in reverse order.
-        #[vector_only] #[skip_dispatch] fn poly_rev_n_primal<N: ArrayLength>(self, coeffs: &GenericArray<Self::Primal, N>) -> Self;
-
-        /// [`poly_n_primal`](CoreMath::poly_n_primal) over a runtime-length slice.
-        ///
-        /// A plain slice rather than a `GenericArray`, since the length is no longer
-        /// carried in the type, which is also why this one has no reason to reach for
-        /// `typenum`. Same primal-Horner step and the same saving on the addend. What
-        /// the runtime length costs is the unrolling and, for real vectors, the ILP
-        /// lowering, exactly as in [`poly`](CoreMath::poly).
-        ///
-        /// The empty polynomial is `0`.
-        #[vector_only] #[skip_dispatch] #[compose] fn poly_primal(self, coeffs: &[Self::Primal]) -> Self;
-
-        /// [`poly_rev_n_primal`](CoreMath::poly_rev_n_primal) over a runtime-length slice.
-        ///
-        /// Same trade as [`poly_primal`](CoreMath::poly_primal), coefficients descending.
-        #[vector_only] #[skip_dispatch] #[compose] fn poly_rev_primal(self, coeffs: &[Self::Primal]) -> Self;
-
-
-        /// Computes the polynomial with the given coefficients at `self`.
-        ///
-        /// This will use fused multiply-add instructions where available for improved performance and accuracy, but
-        /// falls back to standard operations if not.
-        ///
-        /// If you know the length of your coefficient array at compile time,
-        /// **strongly** consider using [`poly_n`](CoreMath::poly_n) instead,
-        /// which can be optimized more aggressively.
-        #[skip_dispatch] #[compose] fn poly(self, coeffs: &[Self::Element]) -> Self;
-
-        /// Computes the polynomial with the given coefficients at `self`, but with the coefficients in reverse order.
-        ///
-        /// This will use fused multiply-add instructions where available for improved performance and accuracy, but
-        /// falls back to standard operations if not.
-        ///
-        /// If you know the length of your coefficient array at compile time,
-        /// **strongly** consider using [`poly_rev_n`](CoreMath::poly_rev_n) instead,
-        /// which can be optimized more aggressively.
-        #[skip_dispatch] #[compose] fn poly_rev(self, coeffs: &[Self::Element]) -> Self;
-
-        /// Computes the polynomial with the given coefficients at `self`.
-        ///
-        /// This will use fused multiply-add instructions where available for improved performance and accuracy, but
-        /// falls back to standard operations if not.
-        #[skip_dispatch] #[compose] fn poly_n<const N: usize>(self, coeffs: &[Self::Element; N]) -> Self;
-
-        /// Computes the polynomial with the given coefficients at `self`, but with the coefficients in reverse order.
-        ///
-        /// This will use fused multiply-add instructions where available for improved performance and accuracy, but
-        /// falls back to standard operations if not.
-        #[skip_dispatch] #[compose] fn poly_rev_n<const N: usize>(self, coeffs: &[Self::Element; N]) -> Self;
+        /// [`poly`](CoreMath::poly) with the coefficients in reverse order, leading term first.
+        #[vector_only] #[skip_dispatch] #[compose] fn poly_rev<C: PolyCoeffs<Self>>(self, coeffs: C) -> Self;
 
         /// Computes the ratio of two polynomials at `self`, given the numerator and denominator coefficients.
         ///
-        /// Equivalent to `poly_n(numerator) / poly_n(denominator)`, but with improved numerical stability in some cases.
+        /// Equivalent to `poly(numerator) / poly(denominator)`, but with improved numerical stability in some cases.
         ///
         /// This will use fused multiply-add instructions where available for improved performance and accuracy, but
         /// falls back to standard operations if not.
@@ -350,7 +290,7 @@ thermite_macros::math_traits! {
         /// what an unsuffixed call gets. Without FMA the naive form is both the
         /// cheapest available _and_ the only one with the exactness property, so it
         /// runs at every precision rather than emulating a fused multiply.
-        fn difference_of_products(self, b: Self, c: Self, d: Self) -> Self;
+        #[skip_dispatch] #[compose] fn difference_of_products(self, b: Self, c: Self, d: Self) -> Self;
 
         /// `$ab + cd$`, spelled `a.sum_of_products(b, c, d)`.
         ///
@@ -359,7 +299,7 @@ thermite_macros::math_traits! {
         /// cancels exactly as badly as a difference when the two terms have opposite
         /// signs, which is the ordinary case for the imaginary half of a complex
         /// multiply.
-        fn sum_of_products(self, b: Self, c: Self, d: Self) -> Self;
+        #[skip_dispatch] #[compose] fn sum_of_products(self, b: Self, c: Self, d: Self) -> Self;
 
         /// The harmonic mean of `N` values, `$N / \sum_i 1/x_i$`.
         ///
@@ -474,9 +414,9 @@ thermite_macros::math_traits! {
 
         /// Returns `$\frac{1 - \cos(x)}{x^2}$`, finite at `x = 0` where it takes the value `1/2`.
         ///
-        /// The `$x^2$` denominator is the one worth naming: `$\frac{1-\cos x}{x}$` is simply zero at the
-        /// origin and carries no removable singularity, while this ratio tends to `1/2` and is what
-        /// actually appears in practice.
+        /// The denominator is `$x^2$`, not `$x$`: `$\frac{1-\cos x}{x}$` is simply zero at the
+        /// origin and has no removable singularity, while this ratio tends to `1/2` and is the one
+        /// that appears in practice.
         ///
         /// Written directly, `$1 - \cos x$` has already lost half the mantissa by `x` of order `1e-4`.
         /// Evaluated here as `$\tfrac{1}{2}\,\mathrm{sinc}^2(x/2)$`, an exact identity that needs no series
@@ -516,6 +456,33 @@ thermite_macros::math_traits! {
         fn exp(self) -> Self;
         /// The Half exponential function, returns `0.5 * e^(self)`.
         fn exph(self) -> Self;
+
+        /// `e^self * 2^-SCALE`, the exponential with a power-of-two bias folded into it,
+        /// for kernels whose answer is representable when `e^x` is not.
+        ///
+        /// [`exph`](crate::math::TranscendentalMath::exph) is this at `SCALE = 1`. The shift
+        /// costs nothing: the kernel already builds its result as `poly(r) * 2^k`, and
+        /// `SCALE` is subtracted from `k` before that scale is formed, so the result is `exp`
+        /// times an **exact** power of two rather than an approximation of one. Both ends of
+        /// the domain move with it. At `SCALE = 32` the float64 ceiling is 731.96 instead of
+        /// 709.78.
+        ///
+        /// It exists because several functions divide the exponential straight back down,
+        /// so forming it whole is the only step that overflows: `sinhc(x)` is `e^x / (2x)`
+        /// in the tail, `phi_n(z)` is `e^z / z^n`, and the unscaled `I_nu` is `e^x` times
+        /// something below one. Compute the quotient from the scaled exponential, then
+        /// scale back with `ldexp`, which is exact.
+        ///
+        /// # Fallback
+        ///
+        /// Composite types get a default that forms `e^x` and multiplies afterwards. That is
+        /// correct wherever `exp` is, but it has `exp`'s range, which the real implementations
+        /// extend. So a composite still fails in the range this function is for, and not
+        /// always with an infinity: a double-double forms `inf - inf` for its error term once
+        /// the high word overflows, so the fallback can return NaN there. Treat the
+        /// fallback's domain as `exp`'s, not this one's.
+        fn exp_scaled<const SCALE: i32>(self) -> Self;
+
         /// The base-2 exponential function, returns `2^(self)`.
         fn exp2(self) -> Self;
         /// The base-10 exponential function, returns `10^(self)`.
@@ -541,6 +508,11 @@ thermite_macros::math_traits! {
         /// Bussi-Parrinello thermostats, and the variance-preserving schedules used by diffusion models.
         fn sqrt1mexp(self) -> Self;
         /// Returns `self` raised to the power of `e`.
+        ///
+        /// Below `Best`, the error grows with `$|e \log_2 x|$`: the logarithm's rounding is
+        /// multiplied by the exponent. `f32` at `Average` reaches ~12 ulp for results near
+        /// `2^125`. Use a `Best` policy (`powf_p::<Precision>`) where large results must stay
+        /// within about one ulp.
         fn powf(self, e: Self) -> Self;
         /// Returns `$x^e - 1$` where `x = self`, computed accurately as `$e^{e \ln(x)}$`-style `expm1`.
         ///
@@ -785,7 +757,17 @@ thermite_macros::math_traits! {
         /// especially for larger N, and is more resistant to overflow and underflow when using average or higher precision policies.
         ///
         /// At lower precision policies, we can take advantage of fast approximate inverse square root implementations for better performance.
+        ///
+        /// Check out [`inv_hypot`](SpatialMath::inv_hypot) for two values
+        /// and [`inv_hypot_s`](SpatialMath::inv_hypot_s) for a runtime-length slice.
         fn inv_hypot_n<const N: usize>(values: [Self; N]) -> Self;
+
+        /// Computes the inverse Euclidean norm of `self` and `other`, i.e., `1/sqrt(self^2 + other^2)`,
+        /// without forming the norm, so it stays representable where the norm overflows.
+        ///
+        /// [`inv_hypot_n`](SpatialMath::inv_hypot_n) at `N = 2`, as [`hypot`](SpatialMath::hypot)
+        /// is [`hypot_n`](SpatialMath::hypot_n).
+        fn inv_hypot(self, other: Self) -> Self;
 
         /// [`hypot_n`](SpatialMath::hypot_n) over a runtime-length slice.
         ///
@@ -801,7 +783,7 @@ thermite_macros::math_traits! {
         ///
         /// Same trade as [`hypot_s`](SpatialMath::hypot_s). The inverse norm of no
         /// values is infinity, matching `1/0`.
-        #[skip_dispatch] #[compose] fn inv_hypot(values: &[Self]) -> Self;
+        #[skip_dispatch] #[compose] fn inv_hypot_s(values: &[Self]) -> Self;
 
         /// L1 Norm, or the "Manhattan" distance from the origin.
         ///
@@ -965,7 +947,7 @@ thermite_macros::math_traits! {
         /// SciPy's and catches people out in both directions.
         ///
         /// The `$+\infty$` covers `$y = 0$` at positive `x` (an event the model assigns zero
-        /// probability but the data observed, which is genuinely infinite surprise) as well as
+        /// probability but the data observed, which is an infinite surprise) as well as
         /// negative inputs, which are out of domain.
         fn rel_entr(self, y: Self) -> Self;
 
@@ -982,13 +964,14 @@ thermite_macros::math_traits! {
         /// [`rel_entr`](RealMath::rel_entr), whose sum over a *normalized* pair equals this
         /// one's because the tails cancel.
         ///
-        /// That tail is also why the written form cannot be evaluated as written. With
+        /// That tail is also why the formula cannot be evaluated as written. With
         /// `$y = x(1+u)$` the log term is `$-xu + xu^2/2$` and the tail is `$+xu$`: two
         /// first-order quantities cancelling to a second-order answer, so near `$x = y$` the
-        /// direct spelling is not imprecise but **entirely wrong**. Evaluated here as the
-        /// identity `$-x \cdot \mathrm{log1pmx}((y-x)/x)$`, which moves the cancellation inside
-        /// [`log1pmx`](TranscendentalMath::log1pmx), where it belongs. Same identity as the
-        /// Poisson deviance; `bd0` in `thermite-special` is this function under another name.
+        /// direct form has **no correct digits**. Evaluated here as the identity
+        /// `$-x \cdot \mathrm{log1pmx}((y-x)/x)$`, which moves the cancellation inside
+        /// [`log1pmx`](TranscendentalMath::log1pmx), which is built to absorb it. Same identity
+        /// as the Poisson deviance: `bd0` in `thermite-special` is this function under another
+        /// name.
         fn kl_div(self, y: Self) -> Self;
 
         /// Generalized smoothstep function of Order `2N-1`. Note: The "smoothness"
@@ -1018,6 +1001,30 @@ thermite_macros::math_traits! {
         /// assert!((y.extract::<0>() - 0.15625).abs() < 1e-15);
         /// ```
         fn smoothstep<const N: usize>(self, edges: Option<(Self, Self)>) -> Self;
+
+        /// The order-`N` [`smoothstep`](RealMath::smoothstep) centered on its midpoint,
+        /// `$S_N(\tfrac12 + x) - \tfrac12$` for `x` in `[-1/2, 1/2]`: odd in `x`, from `-1/2` to
+        /// `1/2`.
+        ///
+        /// Evaluated directly rather than as `smoothstep(x + 1/2) - 1/2`, which cancels near
+        /// `x = 0` and loses the relative accuracy of small results. With `z = 1/4 - x^2` it is
+        /// `x P(z)`, `P` of degree `N - 1` whose coefficients are odd integers times powers of
+        /// two, exact once `N` is known: `z` and `N` multiply-adds, and a few ulp through
+        /// `N = 20`. The same orders as `smoothstep` are supported. Outside `[-1/2, 1/2]` it
+        /// follows the polynomial.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use thermite::prelude::*;
+        ///
+        /// type V = Vector<f64>;
+        ///
+        /// // N = 2: S(1/2 + x) - 1/2 = 3x/2 - 2x^3.
+        /// let y = V::splat(0.25).smoothstep_centered::<2>();
+        /// assert!((y.extract::<0>() - 0.34375).abs() < 1e-15);
+        /// ```
+        fn smoothstep_centered<const N: usize>(self) -> Self;
 
         /// Returns the inverse smoothstep of `self`, which is the value that would produce `self` when passed to `smoothstep`.
         ///
@@ -1074,6 +1081,93 @@ thermite_macros::math_traits! {
         fn step(self, edge: Self) -> Self;
     }
 
+    /// **Experimental.** Designs that are not settled yet, kept out of the shipped traits so
+    /// they can move without a breaking change.
+    ///
+    /// Nothing here is stable: methods may change signature, be renamed, or be deleted. When a
+    /// design settles it graduates into the trait it belongs in and the entry here goes away.
+    #[element(FloatElement)]
+    pub trait ExperimentalMath: CoreMathWithPolicy {
+        /// **Experimental.** `base^self * 2^-SCALE`, or `(base^self - 1) * 2^-SCALE` if `M1`.
+        ///
+        /// One entry point for the whole exponential family. `B` picks the base (see
+        /// [`base`]). `SCALE` and `M1` work the same for every base, so
+        /// they are const parameters instead of more types.
+        ///
+        /// | shipped spelling | here |
+        /// |---|---|
+        /// | `exp(x)` | `exponential::<BaseE, 0, false>` |
+        /// | `exp_m1(x)` | `exponential::<BaseE, 0, true>` |
+        /// | `exph(x)` | `exponential::<BaseE, 1, false>` |
+        /// | `exp_scaled::<S>(x)` | `exponential::<BaseE, S, false>` |
+        /// | `exp2(x)` | `exponential::<Base2, 0, false>` |
+        /// | `exp10_m1(x)` | `exponential::<Base10, 0, true>` |
+        /// | *(does not exist)* | `exponential::<Base2, S, false>` |
+        ///
+        /// The last row has no shipped equivalent. `2^x` overflows at `x = 1024`, while
+        /// `exponential::<Base2, S, false>` stays finite up to `x = 1024 + S`.
+        ///
+        /// With `M1` the scale applies to the difference, `(base^x - 1) * 2^-SCALE`, which is
+        /// what `phi_n(z) = expm1(z)/z^n` wants past `expm1`'s own overflow at 709.78.
+        fn exponential<B: Base<Self::Element>, const SCALE: i32, const M1: bool>(self) -> Self;
+
+        /// **Experimental.** `base^y * 2^-shift`, or `(base^y - 1) * 2^-shift` if `M1`, where the base is
+        /// `self` ([`Dynamic`](crate::math::base::Dynamic)), `1 + self`
+        /// ([`OnePlus`](crate::math::base::OnePlus)), or a constant
+        /// ([`Fixed<B>`](crate::math::base::Fixed)).
+        ///
+        /// The whole power family as one kernel: `x^y = 2^(y log2 x)`, the integer part of
+        /// the exponent extracted once, the fraction through one polynomial. The three
+        /// modifiers act on that:
+        ///
+        /// | shipped spelling | here |
+        /// |---|---|
+        /// | `powf(x, y)` | `power::<Dynamic, false>(x, y, 0)` |
+        /// | `powf_m1(x, y)` | `power::<Dynamic, true>(x, y, 0)` |
+        /// | `compound(x, n)` | `power::<OnePlus, false>(x, n, 0)` |
+        /// | `compound_m1(x, n)` | `power::<OnePlus, true>(x, n, 0)` |
+        /// | `exp(x)` | `power::<Fixed<BaseE>, false>(_, x, 0)` |
+        /// | *(does not exist)* | `power::<Dynamic, false>(x, y, k)`: `x^y / 2^k` without forming `x^y` |
+        ///
+        /// `shift` is integer-valued and per lane: it is subtracted from the result's
+        /// exponent before the exponent field is written, so `x^y * 2^-shift` is exact
+        /// where `x^y` alone would have overflowed or underflowed. `M1` takes the small
+        /// answer straight from the polynomial where `y log2(base)` rounds to zero, so it
+        /// never cancels. With a shift it is the scaled difference, `(x^y - 1) * 2^-shift`,
+        /// the form `exp_m1` past its overflow wants (`e^x - 1` is `e^x` there).
+        ///
+        /// The `exp` family is this over a fixed base: `exp(x)` is
+        /// `power::<Fixed<BaseE>, false>(_, x, 0)`, `exph` the same with `shift = 1`,
+        /// `exp_scaled::<S>` with `shift = S`, `exp2`/`exp10` over `Base2`/`Base10`, and
+        /// the `_m1` forms with `M1`. The base decides the unit of its reduced fraction
+        /// ([`BaseKind::NATURAL`](crate::math::base::BaseKind::NATURAL)), and the kernel evaluates
+        /// the matching series.
+        ///
+        /// On a real vector type the base kinds carry their extra precision inside the
+        /// kernel (`1 + x` as two words for `OnePlus`, the two-word log core for
+        /// `Dynamic`). A composite takes the kinds' one-word reductions.
+        fn power<K: PowerBase<Self::Element>, const M1: bool>(self, y: Self, shift: Self) -> Self;
+
+        /// The logarithm to the base `K` names: the inverse of
+        /// [`power`](crate::math::ExperimentalMath::power).
+        ///
+        /// `self` is the operand the kind reads its base from, exactly as for `power`
+        /// (ignored by a fixed base), `y` the argument. `M1` takes `log_base(1 + y)`
+        /// without forming `1 + y`.
+        ///
+        /// | function | as `logarithm` |
+        /// |---|---|
+        /// | `log(y, x)` | `logarithm::<Dynamic, false>(x, y)` |
+        /// | `log_{1+x}(y)` | `logarithm::<OnePlus, false>(x, y)` |
+        /// | `log2(y)` / `log10(y)` / `ln(y)` | `logarithm::<Fixed<Base2 / Base10 / BaseE>, false>(_, y)` |
+        /// | `log2(1 + y)`, `ln_1p(y)` | the same with `M1` |
+        ///
+        /// On f32/f64 the integer part of `log2 y` is exact, so `log2(2^k) == k` for every
+        /// `k` (the `ln(y) * log2(e)` spelling misses a sixth of them), and the fixed
+        /// bases multiply by a two-part constant.
+        fn logarithm<K: PowerBase<Self::Element>, const M1: bool>(self, y: Self) -> Self;
+    }
+
     /// "Primal" math for _single-value_ real numbers: plain float vectors and
     /// `Compensated`, but never derivative- or component-carrying composites like
     /// `Dual` or `Complex`. Effectively a stricter form of real-valued math.
@@ -1110,5 +1204,70 @@ thermite_macros::math_traits! {
         fn scalar_sqrt(self) -> Self {
             ScalarMathWithPolicy::scalar_sqrt_p::<DefaultPolicy>(self)
         }
+
+        /// Scalar form of [`CoreMathWithPolicy::poly_p`], over the width-1 `Vector<Self>`.
+        ///
+        /// Written by hand because the coefficient source is bounded on the vector type,
+        /// which the generated scalar forms cannot spell.
+        #[inline(always)]
+        fn scalar_poly_p<P: Policy, C: PolyCoeffs<crate::Vector<Self>>>(self, coeffs: C) -> Self
+        where
+            Self: crate::register::FloatRegister<Storage = Self>,
+            crate::Vector<Self>: CoreMathWithPolicy,
+        {
+            crate::Vector::<Self>(self).poly_p::<P, C>(coeffs).0
+        }
+
+        /// Scalar form of [`CoreMathWithPolicy::poly_rev_p`]. See [`ScalarMathWithPolicy::scalar_poly_p`].
+        #[inline(always)]
+        fn scalar_poly_rev_p<P: Policy, C: PolyCoeffs<crate::Vector<Self>>>(self, coeffs: C) -> Self
+        where
+            Self: crate::register::FloatRegister<Storage = Self>,
+            crate::Vector<Self>: CoreMathWithPolicy,
+        {
+            crate::Vector::<Self>(self).poly_rev_p::<P, C>(coeffs).0
+        }
+
+        /// Scalar form of [`CoreMath::poly`]. See [`ScalarMathWithPolicy::scalar_poly_p`].
+        #[inline(always)]
+        fn scalar_poly<C: PolyCoeffs<crate::Vector<Self>>>(self, coeffs: C) -> Self
+        where
+            Self: crate::register::FloatRegister<Storage = Self>,
+            crate::Vector<Self>: CoreMathWithPolicy,
+        {
+            ScalarMathWithPolicy::scalar_poly_p::<DefaultPolicy, C>(self, coeffs)
+        }
+
+        /// Scalar form of [`CoreMath::poly_rev`]. See [`ScalarMathWithPolicy::scalar_poly_p`].
+        #[inline(always)]
+        fn scalar_poly_rev<C: PolyCoeffs<crate::Vector<Self>>>(self, coeffs: C) -> Self
+        where
+            Self: crate::register::FloatRegister<Storage = Self>,
+            crate::Vector<Self>: CoreMathWithPolicy,
+        {
+            ScalarMathWithPolicy::scalar_poly_rev_p::<DefaultPolicy, C>(self, coeffs)
+        }
+    }
+}
+// #[macro_export]
+// macro_rules! poly {
+//     ()
+// }
+
+// Helper macro to declare math traits and implementations
+// for both policy and default policy versions. This reduces
+// boilerplate and ensures consistency between the two traits,
+
+#[cfg(test)]
+mod tests {
+    use super::ScalarMath;
+
+    #[test]
+    fn test_f32_scalar_math() {
+        let x: f32 = 1.0;
+        let _ = x.scalar_sin();
+
+        assert_eq!(4.0f32.scalar_sqrt(), 2.0);
+        assert_eq!(4.0f64.scalar_sqrt(), 2.0);
     }
 }

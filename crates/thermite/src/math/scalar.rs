@@ -1,8 +1,19 @@
+pub use thermite_macros::Unwrap;
+
 pub trait Unwrap {
     type Unwrapped;
 
     fn wrap(value: Self::Unwrapped) -> Self;
     fn unwrap(self) -> Self::Unwrapped;
+}
+
+/// The inverse direction of [`Unwrap`]: names the vector form of a scalar value
+/// (`Cubic<f64>` -> `Cubic<Vector<f64>>`). Rust cannot invert an associated type, so this
+/// is what lets a `Scalar*` math trait take a scalar request, wrap it into its width-1
+/// vector form, evaluate on the vector-only backend, then unwrap the result.
+pub trait WrapTo {
+    /// The vector form whose `Unwrapped` is `Self`.
+    type Wrapped: Unwrap<Unwrapped = Self>;
 }
 
 impl<R> Unwrap for crate::Vector<R>
@@ -50,7 +61,7 @@ where
 ///
 /// This is why the identity impl below is bounded on [`Element`](crate::element::Element)
 /// rather than blanket over `T`: a blanket `&[T]` would overlap this one, and the two
-/// cases are genuinely different. `&[Self::Element]` (a coefficient list, `poly`) is the
+/// cases differ. `&[Self::Element]` (a coefficient list, `poly`) is the
 /// same type at both layers and passes through. `&[Self]` (a value list, `hypot_s`) is
 /// `&[Vector<E>]` at the vector layer and `&[E]` at the scalar one.
 impl<'a, R> Unwrap for &'a [crate::Vector<R>]
@@ -187,4 +198,66 @@ impl_tuple_unwrap! {
     (A, B, C, D, E, F,),
     (A, B, C, D, E, F, G,),
     (A, B, C, D, E, F, G, H,),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unwrap;
+    use crate::Vector;
+    use core::marker::PhantomData;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Unwrap)]
+    #[thermite("crate")]
+    struct Named<V, const N: usize> {
+        a: V,
+        b: [V; N],
+        c: Option<V>,
+        #[unwrap(skip)]
+        n: usize,
+        _p: PhantomData<V>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Unwrap)]
+    #[thermite("crate")]
+    struct Tuple<V>(V, Named<V, 2>);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Unwrap)]
+    #[thermite("crate")]
+    enum Either<V, S> {
+        Left(V),
+        Right { s: S },
+        Neither,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Unwrap)]
+    #[thermite("crate")]
+    #[unwrap(identity)]
+    struct Same<V>(V);
+
+    #[test]
+    fn derive_unwrap_round_trips() {
+        let named = Named {
+            a: 1.0f64,
+            b: [2.0, 3.0],
+            c: Some(4.0),
+            n: 7,
+            _p: PhantomData,
+        };
+        let t: Tuple<Vector<f64>> = Unwrap::wrap(Tuple(5.0, named));
+        assert_eq!(t.0, Vector(5.0));
+        assert_eq!(t.1.b, [Vector(2.0), Vector(3.0)]);
+        assert_eq!(t.1.c, Some(Vector(4.0)));
+        assert_eq!(t.1.n, 7);
+        assert_eq!(t.unwrap(), Tuple(5.0, named));
+
+        let e: Either<Vector<f32>, i32> = Unwrap::wrap(Either::Left(1.5f32));
+        assert_eq!(e, Either::Left(Vector(1.5)));
+        assert_eq!(e.unwrap(), Either::Left(1.5f32));
+        let e: Either<Vector<f32>, i32> = Unwrap::wrap(Either::Right { s: 3 });
+        assert_eq!(e.unwrap(), Either::<f32, i32>::Right { s: 3 });
+        assert_eq!(Either::<Vector<f32>, i32>::Neither.unwrap(), Either::Neither);
+
+        let s = Same(Vector(2.0f64));
+        assert_eq!(<Same<Vector<f64>> as Unwrap>::wrap(s.unwrap()), s);
+    }
 }

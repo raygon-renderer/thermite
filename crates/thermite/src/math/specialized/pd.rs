@@ -3,12 +3,13 @@ use crate::vector::ops::{AddMasked as _, MulMasked as _, SubMasked as _};
 use core::f64::consts::{LN_10, LOG2_E, SQRT_2};
 
 use super::*;
+use crate::math::base::{Base, Base2, Base10, BaseE, Dynamic, Fixed, OnePlus, PowerBase, PowerBaseKind, PowerKind};
 
 use super::reference::{is_reference, map1, map1x2, map2};
 
 // The `PrimalProjection<Primal = V>` pin: the rigid `PrimalProjection` supertrait
 // of `SpecializedCoreMath` shadows the fixpoint blanket impl on a generic `V`, so
-// without it `V::Primal` would not normalize to `V` in the `poly_n_primal` body.
+// without it `V::Primal` would not normalize to `V` for `Primal` coefficient sources.
 impl<V: FloatVectorWithBits<Element = f64> + PrimalProjection<Primal = V>> SpecializedCoreMath<f64> for V {
     // Scaled by the smallest input so a denormal cannot overflow the reciprocal sum. See
     // `generic::inv_sum_inv_internal` for why the composites keep the direct form.
@@ -44,56 +45,16 @@ impl<V: FloatVectorWithBits<Element = f64> + PrimalProjection<Primal = V>> Speci
         super::generic::sum_of_products_internal::<V, f64, P>(self, b, c, d)
     }
 
-    /// `Primal = Self`, so the coefficients are already this vector type, which means
-    /// the ILP lowering [`poly`](SpecializedCoreMath::poly) uses applies unchanged, and
-    /// the primal-Horner default would be a straight downgrade for real vectors.
-    ///
-    /// The one difference from `poly` is that these coefficients arrive pre-splatted, so
-    /// the per-term `splat` disappears too.
+    /// Estrin, Horner or compensated Horner by policy, for every coefficient source.
+    /// `Primal = Self` here, so primal coefficients take this lowering too.
     #[inline(always)]
-    fn poly_n_primal<P: Policy, N: ArrayLength>(self, coeffs: &GenericArray<Self::Primal, N>) -> Self {
-        super::generic::poly_n_primal_internal::<V, P, N>(self, coeffs)
+    fn poly<P: Policy, C: PolyCoeffs<Self>>(self, coeffs: C) -> Self {
+        super::generic::poly_internal::<V, P, false, C>(self, coeffs)
     }
 
     #[inline(always)]
-    fn poly_n<P: Policy, const N: usize>(self, coeffs: &[f64; N]) -> Self {
-        super::generic::poly_n_internal::<V, f64, P, N>(self, coeffs)
-    }
-
-    #[inline(always)]
-    fn poly_rev_n<P: Policy, const N: usize>(self, coeffs: &[f64; N]) -> Self {
-        super::generic::poly_rev_n_internal::<V, f64, P, N>(self, coeffs)
-    }
-
-    #[inline(always)]
-    fn poly<P: Policy>(self, coeffs: &[f64]) -> Self {
-        super::generic::poly_slice_internal::<V, f64, P, false>(self, coeffs)
-    }
-
-    #[inline(always)]
-    fn poly_rev<P: Policy>(self, coeffs: &[f64]) -> Self {
-        super::generic::poly_slice_internal::<V, f64, P, true>(self, coeffs)
-    }
-
-    /// The reverse-order twin of [`poly_n_primal`](SpecializedCoreMath::poly_n_primal), with
-    /// the same reasoning: pre-splatted coefficients over the ILP lowering of
-    /// [`poly_rev`](SpecializedCoreMath::poly_rev).
-    #[inline(always)]
-    fn poly_rev_n_primal<P: Policy, N: ArrayLength>(self, coeffs: &GenericArray<Self::Primal, N>) -> Self {
-        super::generic::poly_rev_n_primal_internal::<V, P, N>(self, coeffs)
-    }
-
-    /// Slice twin of [`poly_n_primal`](SpecializedCoreMath::poly_n_primal): same ILP
-    /// lowering, length no longer constant.
-    #[inline(always)]
-    fn poly_primal<P: Policy>(self, coeffs: &[Self::Primal]) -> Self {
-        super::generic::poly_primal_slice_internal::<V, P, false>(self, coeffs)
-    }
-
-    /// Slice twin of [`poly_rev_n_primal`](SpecializedCoreMath::poly_rev_n_primal).
-    #[inline(always)]
-    fn poly_rev_primal<P: Policy>(self, coeffs: &[Self::Primal]) -> Self {
-        super::generic::poly_primal_slice_internal::<V, P, true>(self, coeffs)
+    fn poly_rev<P: Policy, C: PolyCoeffs<Self>>(self, coeffs: C) -> Self {
+        super::generic::poly_internal::<V, P, true, C>(self, coeffs)
     }
 
     #[inline(always)]
@@ -123,11 +84,11 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedRealMath<f64> for V {
             return n.nmul_adde(Self::TAU, x);
         }
 
-        // Cody-Waite against the TRUE 2 pi, not against fl(2 pi). The dominant error at
-        // large |x| is not the rounding of `n * TAU` (a fused step makes that
-        // single-rounded for free), it is that TAU is only 2 pi to half an ulp, so even a
-        // perfectly fused `x - n * TAU` drifts by `n * 2.45e-16`. That is 0.04 rad by
-        // x = 1e15, a WRONG angle once it crosses the +-pi seam.
+        // Cody-Waite against the true 2 pi rather than fl(2 pi). At large |x| the rounding
+        // of `n * TAU` is minor, since a fused step rounds it once. The dominant error is
+        // that TAU matches 2 pi only to half an ulp, so even a fused `x - n * TAU` drifts
+        // by `n * 2.45e-16`. That is 0.04 rad at x = 1e15, which gives the wrong angle
+        // once the result crosses the +-pi seam.
         let mut r = if const { matches!(Self::HAS_NATIVE_FMA, tribool::True) } {
             // Two fused steps: tau_hi is fl(2 pi) == TAU (full mantissa, so the FMA
             // multiplies it exactly), tau_lo the next 53 bits, together 2 pi to ~1e-32
@@ -184,8 +145,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedSpatialMath<f64> for V {
     // one, which has no exponent field to read.
     #[inline(always)]
     fn hypot_n<P: Policy, const N: usize>(values: [Self; N]) -> Self {
-        // See `ps.rs`: `libm` covers `N = 2` only, and this arm moved here when the
-        // two-argument `hypot` method was removed.
+        // `libm` covers `N = 2` only.
         if const { is_reference::<P>() && N == 2 } {
             return map2(values[0], values[1], libm::hypot);
         }
@@ -204,7 +164,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedSpatialMath<f64> for V {
     }
 
     #[inline(always)]
-    fn inv_hypot<P: Policy>(values: &[Self]) -> Self {
+    fn inv_hypot_s<P: Policy>(values: &[Self]) -> Self {
         super::generic::hypot_slice_pow2_scaled::<Self, f64, P, true>(values)
     }
 
@@ -483,15 +443,22 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         let mut y2 = V::EMPTY;
 
         if const { P::POLICY.avoid_branching } || !x_small.all() {
-            y2 = ((x2 + V::ONE).sqrt() + x).ln_p::<P>();
+            // asinh(x) = ln(sqrt(x^2 + 1) + x), except that `x^2` overflows above
+            // sqrt(DBL_MAX) = 1.34e154 and the whole upper half of the exponent range then
+            // saturates at ln(DBL_MAX). Above 1e20, `x^2 + 1` rounds to `x^2` and its square
+            // root is exactly `x`, so the large-|x| form `ln(2x) = ln(x) + ln 2` gives the
+            // same number as the full form there.
+            //
+            // The `ln 2` is folded into the argument rather than computed by a second `ln`,
+            // which keeps this to one transcendental and no dynamic branch. It applies at
+            // every tier, since saturating to a constant over half the range is an error
+            // rather than an accuracy loss.
+            let x_huge = x.cmp_gt(crate::const_splat!(f64: 1e20));
 
-            if const { P::POLICY.check_overflow || !P::POLICY.avoid_precision_branches() } {
-                let x_huge = x.cmp_gt(crate::const_splat!(f64: 1e20));
-
-                if crate::unlikely(x_huge.any()) {
-                    y2 = x_huge.select(x.ln_p::<P>() + V::LN_2, y2);
-                }
-            }
+            y2 = x_huge
+                .select(x, (x2 + V::ONE).sqrt() + x)
+                .ln_p::<P>()
+                .add_c(x_huge, V::LN_2);
         }
 
         if const { P::POLICY.avoid_branching } || x_small.any() {
@@ -534,15 +501,16 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         let mut y2 = V::EMPTY;
 
         if const { P::POLICY.avoid_branching } || !x_small.all() {
-            y2 = (x0.mul_sube(x0, V::ONE).sqrt() + x0).ln_p::<P>();
+            // See `asinh`: `x0*x0 - 1` overflows above sqrt(DBL_MAX) and saturates the whole
+            // upper half of the range at ln(DBL_MAX). Above 1e20 `ln(2x)` is the identical
+            // number, so folding it into the log's argument costs one compare and one masked
+            // add and removes both the second `ln` and its branch.
+            let x_huge = x1.cmp_gt(crate::const_splat!(f64: 1e20));
 
-            if const { P::POLICY.check_overflow && !P::POLICY.avoid_precision_branches() } {
-                let x_huge = x1.cmp_gt(crate::const_splat!(f64: 1e20));
-
-                if crate::unlikely(x_huge.any()) {
-                    y2 = x_huge.select(x0.ln_p::<P>() + V::LN_2, y2);
-                }
-            }
+            y2 = x_huge
+                .select(x0, x0.mul_sube(x0, V::ONE).sqrt() + x0)
+                .ln_p::<P>()
+                .add_c(x_huge, V::LN_2);
 
             if const { P::POLICY.avoid_precision_branches() } {
                 // certain overflow checks can still be important even if precision is not
@@ -606,7 +574,17 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
             }
 
             if const { P::POLICY.avoid_precision_branches() } {
-                return y2.mul_sign(x0);
+                // `atanh(x) = x` for tiny `|x|`. In the float32 twin the error comes from the
+                // `ln` fit. Here float64's fit is exact at these points, and the error comes
+                // from `(1 + x)/(1 - x)` itself. The quotient rounds to a relative eps on a
+                // value near 1, so the log inherits an _absolute_ eps and `atanh` half of
+                // one. Once `x` is small enough that error exceeds `x` itself
+                // (`atanh(1e-17)` would be exactly 0).
+                // The two errors cross where `x^3/3 = eps/2`, at 6.9e-6, and 5e-6 keeps the
+                // neglected `x^2/3` relative term at 8e-12, inside this tier's budget.
+                let x_tiny = x.cmp_lt(crate::const_splat!(f64: 5e-6));
+
+                return x_tiny.select(x, y2).mul_sign(x0);
             }
         }
 
@@ -640,17 +618,35 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
     }
 
     #[inline(always)]
+    // The exponential family is `power` over a fixed base: the base's own
+    // reduction, the matching Taylor series, and the power kernel's reconstruction.
+    // `exph` and `exp_scaled` are the shift, and the `_m1` forms are `M1`.
     fn exp<P: Policy>(self) -> Self {
         if const { is_reference::<P>() } {
             return map1(self, libm::exp);
         }
 
-        exp_d_internal::<Self, P, EXP_MODE_EXP>(self)
+        exponential_d::<Self, P, BaseE, false>(self, Self::ZERO)
     }
 
     #[inline(always)]
     fn exph<P: Policy>(self) -> Self {
-        exp_d_internal::<Self, P, EXP_MODE_EXPH>(self)
+        if const { is_reference::<P>() } {
+            return map1(self, |x| libm::ldexp(libm::exp(x), -1));
+        }
+
+        exponential_d::<Self, P, BaseE, false>(self, Self::ONE)
+    }
+
+    #[inline(always)]
+    fn exp_scaled<P: Policy, const SCALE: i32>(self) -> Self {
+        if const { is_reference::<P>() } {
+            // `ldexp` rather than a multiply: the bias is exact and must stay that way even
+            // where the unscaled `exp` it is applied to has already overflowed.
+            return map1(self, |x| libm::ldexp(libm::exp(x), -SCALE));
+        }
+
+        exponential_d::<Self, P, BaseE, false>(self, Self::splat(SCALE as f64))
     }
 
     #[inline(always)]
@@ -659,7 +655,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
             return map1(self, libm::exp2);
         }
 
-        exp_d_internal::<Self, P, EXP_MODE_POW2>(self)
+        exponential_d::<Self, P, Base2, false>(self, Self::ZERO)
     }
 
     #[inline(always)]
@@ -668,7 +664,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
             return map1(self, libm::exp10);
         }
 
-        exp_d_internal::<Self, P, EXP_MODE_POW10>(self)
+        exponential_d::<Self, P, Base10, false>(self, Self::ZERO)
     }
 
     #[inline(always)]
@@ -677,231 +673,155 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
             return map1(self, libm::expm1);
         }
 
-        exp_d_internal::<Self, P, EXP_MODE_EXPM1>(self)
+        exponential_d::<Self, P, BaseE, true>(self, Self::ZERO)
     }
 
     #[inline(always)]
     fn exp2_m1<P: Policy>(self) -> Self {
-        exp_d_internal::<Self, P, EXP_MODE_POW2M1>(self)
+        exponential_d::<Self, P, Base2, true>(self, Self::ZERO)
     }
 
     #[inline(always)]
     fn exp10_m1<P: Policy>(self) -> Self {
-        exp_d_internal::<Self, P, EXP_MODE_POW10M1>(self)
+        exponential_d::<Self, P, Base10, true>(self, Self::ZERO)
     }
 
     #[inline(always)]
     fn powf<P: Policy>(self, y: Self) -> Self {
-        if const { is_reference::<P>() } {
-            return map2(self, y, libm::pow);
+        power_d_internal::<Self, P, Dynamic, false>(self, y, Self::ZERO)
+    }
+
+    #[inline(always)]
+    fn powf_m1<P: Policy>(self, y: Self) -> Self {
+        power_d_internal::<Self, P, Dynamic, true>(self, y, Self::ZERO)
+    }
+
+    #[inline(always)]
+    fn compound<P: Policy>(self, n: Self) -> Self {
+        power_d_internal::<Self, P, OnePlus, false>(self, n, Self::ZERO)
+    }
+
+    #[inline(always)]
+    fn compound_m1<P: Policy>(self, n: Self) -> Self {
+        power_d_internal::<Self, P, OnePlus, true>(self, n, Self::ZERO)
+    }
+
+    #[inline(always)]
+    fn pow_reduce<P: Policy, const ONE_PLUS: bool>(self, y: Self) -> (Self, Self, Self) {
+        pow_reduce_d::<Self, P, ONE_PLUS>(self, y)
+    }
+
+    #[inline(always)]
+    fn log_reduce<P: Policy, const ONE_PLUS: bool, const NATURAL: bool>(self) -> (Self, Self) {
+        log_reduce_d::<Self, P, ONE_PLUS, NATURAL>(self)
+    }
+
+    #[inline(always)]
+    fn nth_root_approx<P: Policy, const N: usize>(self, n: u32) -> Option<Self> {
+        if const { N != 0 } {
+            // SAFETY: the const-degree caller passes `N as u32`. A hint, so the Divider and
+            // step constants below fold as if `n` were the literal.
+            unsafe { core::hint::assert_unchecked(n == N as u32) };
         }
 
-        let x0 = self;
-
-        // define constants
-        let ln2d_hi = crate::const_splat!(f64: 0.693145751953125); // log(2) in extra precision, high bits
-        let ln2d_lo = crate::const_splat!(f64: 1.42860682030941723212E-6); // low bits of log(2)
-
-        // A subnormal base has no exponent field to split, so `fraction2`/`exponent`
-        // cannot reduce it and the kernel hands back garbage. `powf(1.375e-39, -1.33e-16)`
-        // returned `inf` where the answer is 1.0. Harmless while denormals are flushed
-        // (the call below), which is the default, and wrong the moment they are preserved.
-        // Same fix and shape as `ln_d_internal`: lift into the normal range by 2^54, then
-        // take those 54 powers of two back out of the exponent, where a masked subtract on
-        // `ef` costs nothing that was not already happening.
-        let mut x1 = x0.abs().flush_denormals::<P>();
-
-        let mut lifted = GenericMask::FALSY;
-
-        if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
-            lifted = x1.is_subnormal();
-            x1 = x1.mul_c(lifted, crate::const_splat!(f64: hexf::hexf64!("0x1.0p54")));
+        // Max relative error at n = 5 / 8 / 16 / 32 (measured): the bit seed is 6.1% off at
+        // every n. One Halley step leaves 4e-4 / 1e-3 / 4e-3 / 1.3e-2, two leave 1e-10 / 6e-9 /
+        // 1.5e-6 / 2e-4, and three reach 1 ulp for n <= 16. Worst takes one step, Medium two,
+        // Average three (the caller only sends it n <= 8, where that is measured at 1 ulp).
+        // Past n = 32 the seed stops converging quickly and the general path is the accurate one.
+        if n > 32 {
+            return None;
         }
 
-        let mut x = fraction2(x1);
+        let x = self.flush_denormals::<P>();
 
-        let blend = x.cmp_gt(crate::const_splat!(f64: SQRT_2 / 2.0));
-
-        x.add_assign_c(!blend, x); // conditional assign, only if blend is false
-        x -= V::ONE;
-
-        let x2 = x * x;
-
-        #[rustfmt::skip]
-        let lg1 = (x2 * x) * x.poly_rational_n_p::<P, _, _>(
-            &[
-                2.0039553499201281259648E1,
-                5.7112963590585538103336E1,
-                6.0949667980987787057556E1,
-                2.9911919328553073277375E1,
-                6.5787325942061044846969E0,
-                4.9854102823193375972212E-1,
-                4.5270000862445199635215E-5,
-            ],
-            &[
-                6.0118660497603843919306E1,
-                2.1642788614495947685003E2,
-                3.0909872225312059774938E2,
-                2.2176239823732856465394E2,
-                8.3047565967967209469434E1,
-                1.5062909083469192043167E1,
-                1.0,
-            ],
-        );
-
-        let mut ef = exponent_f(x1).add_c(blend, V::ONE); // conditional add, only if blend is true
-
-        if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
-            ef = ef.sub_c(lifted, crate::const_splat!(f64: 54.0));
-        }
-
-        // multiply exponent by y, nearest integer e1 goes into exponent of result, remainder yr is added to log
-        let e1 = (ef * y).round();
-        let yr = ef.mul_sube(y, e1); // calculate remainder yr. precision very important here
-
-        // add initial terms to expansion
-        let lg = V::HALF.nmul_adde(x2, x) + lg1; // lg = (x - 0.5f * x2) + lg1;
-
-        // calculate rounding errors in lg
-        // rounding error in multiplication 0.5*x*x
-        let x2err = (V::HALF * x).mul_sube(x, V::HALF * x2);
-
-        // rounding error in additions and subtractions
-        let lgerr = V::HALF.mul_adde(x2, lg - x) - lg1; // lgerr = ((lg - x) + 0.5f * x2) - lg1;
-
-        // extract something for the exponent
-        let e2 = (lg * y).scale(FloatConsts::LOG2_E).round();
-
-        // subtract this from lg, with extra precision
-        let mut v = e2.nmul_adde(ln2d_lo, lg.mul_sube(y, e2 * ln2d_hi));
-
-        // add remainder from ef * y
-        v = yr.mul_adde(V::LN_2, v); // v += yr * VM_LN2;
-
-        // correct for previous rounding errors
-        v = (lgerr + x2err).nmul_adde(y, v); // v -= (lgerr + x2err) * y;
-
-        // extract something for the exponent if possible
-        let mut x = v;
-        let e3 = x.scale(FloatConsts::LOG2_E).round();
-
-        // high precision multiplication not needed here because abs(e3) <= 1
-        x = e3.nmul_adde(V::LN_2, x); // x -= e3 * VM_LN2;
-
-        // Taylor coefficients for exp function, 1/n!
-        let z = x.poly_rev_n_p::<P, _>(&[
-            1.0 / 6227020800.0,
-            1.0 / 479001600.0,
-            1.0 / 39916800.0,
-            1.0 / 3628800.0,
-            1.0 / 362880.0,
-            1.0 / 40320.0,
-            1.0 / 5040.0,
-            1.0 / 720.0,
-            1.0 / 120.0,
-            1.0 / 24.0,
-            1.0 / 6.0,
-            1.0 / 2.0,
-            1.0, // 1x
-            1.0, // + 1
-        ]);
-
-        // contributions to exponent
-        let ee = e1 + e2 + e3;
-        let ei: V::SignedBits = ee.fast_cast();
-
-        // biased exponent of result:
-        let ej = ei + (V::SignedBits::from_bits(z.abs()) >> 52);
-
-        // add exponent by signed integer addition
-        let mut z = V::from_bits(V::SignedBits::from_bits(z) + (ei << 52));
-
-        if const { !P::POLICY.check_overflow } {
-            // x^0 == 1, kept even on the fast path (exponent-split otherwise
-            // leaves x's exponent in for y == 0).
-            return y.cmp_eq(V::ZERO).select(V::ONE, z);
-        }
-
-        // check exponent for overflow and underflow
-        let overflow =
-            ej.cmp_ge(V::SignedBits::splat(0x07FF)).cast::<V::Mask>() | ee.cmp_gt(crate::const_splat!(f64: 3000.0));
-        let underflow =
-            ej.cmp_le(V::SignedBits::splat(0x0000)).cast::<V::Mask>() | ee.cmp_lt(crate::const_splat!(f64: -3000.0));
-
-        // check for special cases
-        let xfinite = x0.is_finite();
-        let yfinite = y.is_finite();
-        let efinite = ee.is_finite();
-
-        // `is_zero_or_subnormal` is right only while denormals are FLUSHED, where a
-        // subnormal base really has become zero by this point. Under `Preserve` it would
-        // route every subnormal base into the `x == 0` rule below, throwing away the log
-        // the lift above went to the trouble of computing.
-        let xzero = if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
-            x0.is_zero()
+        // The bit pattern is linear over the subnormals, not logarithmic. Only Preserve lets
+        // one through the flush (Ignore disregards them by definition), so only there are they
+        // scaled into the normal range by 2^(n s) and the root back down by the exact 2^-s.
+        let (sub, xs, down) = if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+            let s = (54 + n - 1) / n;
+            let up = Self::splat(f64::from_bits((1023 + (n * s) as u64) << 52));
+            let down = Self::splat(f64::from_bits((1023 - s as u64) << 52));
+            let sub = x.cmp_lt(Self::splat(f64::MIN_POSITIVE));
+            (sub, sub.select(x * up, x), down)
         } else {
-            x0.is_zero_or_subnormal()
+            (GenericMask::FALSY, x, Self::ONE)
         };
-        let xsign = x0.is_negative();
 
-        if crate::unlikely((overflow | underflow).any()) {
-            z = underflow.select(V::ZERO, z);
-            z = overflow.select(V::INFINITY, z);
+        // The top of the range: the seed overshoots by up to 6.1%, and 1.061^32 < 8, so for
+        // x >= 2^1021 the first y^n can overflow to inf (and 1/x is subnormal). Scale those by
+        // the exact 2^-n and the root back by exactly 2.
+        let big = xs.cmp_ge(Self::splat(f64::from_bits(0x7FC0000000000000)));
+        let xs = big.select(xs * Self::splat(f64::from_bits((1023 - n as u64) << 52)), xs);
+
+        // bits(x^(1/n)) ~ bits(1) + (bits(x) - bits(1)) / n, a float's bit pattern being
+        // roughly a scaled log2 of its value. Kept unsigned as bits(x)/n + (bits(1) - bits(1)/n).
+        const ONE: u64 = 0x3FF0000000000000;
+        let hx: V::Bits = xs.into_bits();
+        let mut y = Self::from_bits(hx / Divider::u64(n as u64) + V::Bits::splat(ONE - ONE / n as u64));
+
+        let np1 = Self::splat((n + 1) as f64);
+        let nm1 = Self::splat((n - 1) as f64);
+
+        let steps = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
+            1
+        } else if const { P::POLICY.precision.le(PrecisionPolicy::Medium) } {
+            2
+        } else {
+            3
+        };
+
+        // The dimensionless Halley step of the general path, t = (1 - q) / (q(n+1) + (n-1))
+        // with q = y^n / x, arranged to run on two divisions however many steps it takes
+        // (1 ulp, at markedly higher throughput than powf + one step):
+        //
+        // - 1/x is hoisted. q only ever feeds the correction, where a 1-ulp error in it moves
+        //   the result by ~ulp/n.
+        // - Every step but the last multiplies by an estimated reciprocal of d. d = q(n+1) +
+        //   (n-1) sits in [n, 3n] for any seed this close, so a bit-trick estimate and two
+        //   Newton steps (or the hardware estimate and one) suffice: each Halley step cubes the
+        //   error, so the next one cleans up what the estimate leaves. The last divides exactly.
+        // Exact, not approx_reciprocal: it runs in parallel with the seed and the first powi
+        // and is ready before q needs it (mca timeline), so an estimate saves nothing here.
+        let rx = Self::ONE / xs;
+
+        let mut i = 0;
+        while i < steps {
+            let q = y.powi_p::<P>(n as i32) * rx;
+            let d = q.mul_adde(np1, nm1);
+
+            let t = if i + 1 < steps {
+                let r = if const { Self::HAS_APPROX_RCP } {
+                    let r = d.rcp();
+                    r * d.nmul_adde(r, Self::TWO)
+                } else {
+                    // bits(1/d) ~ magic - bits(d), within 12% (the f64 "fast reciprocal").
+                    let r = Self::from_bits(V::Bits::splat(0x7FDE623822FC16E6) - d.into_bits());
+                    let r = r * d.nmul_adde(r, Self::TWO);
+                    r * d.nmul_adde(r, Self::TWO)
+                };
+                (Self::ONE - q) * r
+            } else {
+                (Self::ONE - q) / d
+            };
+
+            y = t.mul_adde(y + y, y);
+            i += 1;
         }
 
-        let yzero = y.cmp_eq(V::ZERO);
-        let yneg = y.cmp_lt(V::ZERO);
+        y = big.select(y + y, y);
 
-        // pow_case_x0
-        z = xzero.select(yneg.select(V::INFINITY, yzero.select(V::ONE, V::ZERO)), z);
-
-        let mut yodd = V::ZERO;
-
-        if xsign.any() {
-            let yint = y.cmp_eq(y.round());
-            yodd = V::from_bits(y.into_bits::<V::Bits>() << 63);
-
-            let z1 = yint.select(z | yodd, x0.cmp_eq(V::ZERO).select(z, V::NAN));
-
-            yodd = yint.select(yodd, V::ZERO);
-
-            z = xsign.select(z1, z);
+        if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+            y = sub.select(y * down, y);
         }
 
-        // x^0 == 1 for every (finite) x, and line 534 only covered x == 0, so without
-        // this the `not_special` fast return below leaks x's exponent for y == 0.
-        z = yzero.select(V::ONE, z);
-
-        let not_special = xfinite & yfinite & (efinite | xzero);
-
-        if crate::likely(not_special.all()) {
-            return z; // fast return
+        if const { P::POLICY.check_overflow } {
+            // 0 and +inf are their own roots, and an even root of a negative (including -inf) is NaN.
+            y = (x.cmp_eq(Self::ZERO) | x.cmp_eq(Self::INFINITY)).select(x, y);
+            y = x.cmp_lt(Self::ZERO).select(Self::NAN, y);
         }
 
-        // handle special error cases: y infinite
-        let z1 = (yfinite & efinite).select(
-            z,
-            x1.cmp_eq(V::ONE).select(
-                V::ONE,
-                (x1.cmp_gt(V::ONE) ^ y.is_negative()).select(V::INFINITY, V::ZERO),
-            ),
-        );
-
-        // handle x infinite
-        let z1 = xfinite.select(
-            z1,
-            yzero.select(
-                V::ONE,
-                yneg.select(
-                    yodd & z,         // 0.0 with the sign of z from above
-                    x1 | (x0 & yodd), // get sign of x0 only if y is odd integer
-                ),
-            ),
-        );
-
-        // Always propagate nan:
-        // Deliberately differing from the IEEE-754 standard which has pow(0,nan)=1, and pow(1,nan)=1
-        (x0.is_nan() | y.is_nan()).select(x0 + y, z1)
+        Some(y)
     }
 
     #[inline(always)]
@@ -939,7 +859,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
 
         let r = (t * t) * (t / x); // encourage ILP
 
-        t *= r.poly_n_p::<P, _>(&[
+        t *= r.poly_p::<P, _>(&[
             1.87595182427177009643,   /* 0x3ffe03e6, 0x0f61e692 */
             -1.88497979543377169875,  /* 0xbffe28e0, 0x92f02420 */
             1.621429720105354466140,  /* 0x3ff9f160, 0x4a49d6c2 */
@@ -962,8 +882,8 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         } {
             // original form, 5 simple ops, 2 divisions. Every intermediate is
             // provably well-behaved (`t*t` exact, `t+t` exact, `r-t` exact,
-            // |r| < |t|), which is what buys the <0.667 ulp bound. fdlibm,
-            // musl and Rust's own libm all use exactly this and never form t^3.
+            // |r| < |t|), which gives the <0.667 ulp bound. fdlibm, musl and
+            // Rust's own libm use this same form and never form t^3.
             let xtt = x / (t * t);
             (xtt - t) / ((t + t) + xtt)
         } else if const { P::POLICY.precision.ge(PrecisionPolicy::Average) } {
@@ -995,11 +915,10 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         // cbrt(NaN, INF, +-0) is itself.
         //
         // `hx0` is the HIGH word of the f64, so the non-finite threshold is
-        // 0x7FF00000 (f64's infinity there), NOT 0x7F800000 - that is f32's
-        // pattern, and using it misclassified every finite value with exponent
-        // >= 1017 (|x| > ~1.4e306, `f64::MAX` included) as non-finite and
-        // handed it straight back. `>=` rather than `>` so infinity itself is
-        // caught, matching musl.
+        // 0x7FF00000 (f64's infinity there). The f32 pattern 0x7F800000 would
+        // misclassify every finite value with exponent >= 1017 (|x| > ~1.4e306,
+        // `f64::MAX` included) as non-finite and hand it straight back. `>=`
+        // rather than `>` so infinity itself is caught, matching musl.
         //
         // The zero test is on the float for the same reason: `hx0 == 0` is also
         // true for every subnormal below 2^-1043, which would return those
@@ -1064,6 +983,30 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
     }
 }
 
+impl<V: FloatVectorWithBits<Element = f64> + PrimalProjection<Primal = V>> SpecializedExperimentalMath<f64> for V {
+    #[inline(always)]
+    fn exponential<P: Policy, B: Base<f64>, const SCALE: i32, const M1: bool>(self) -> Self {
+        exponential_d::<V, P, B, M1>(self, V::splat(SCALE as f64))
+    }
+
+    #[inline(always)]
+    fn power<P: Policy, K: PowerBase<f64>, const M1: bool>(self, y: Self, shift: Self) -> Self {
+        power_d_internal::<V, P, K, M1>(self, y, shift)
+    }
+
+    #[inline(always)]
+    fn power_reduced<P: Policy, K: PowerKind, const M1: bool>(
+        x0: Self,
+        y: Self,
+        k: Self,
+        f: Self,
+        f_lo: Self,
+        shift: Self,
+    ) -> Self {
+        power_reduced_d::<V, P, K, M1>(x0, y, k, f, f_lo, shift)
+    }
+}
+
 #[inline(always)]
 fn fraction2<V: FloatVectorWithBits<Element = f64>>(x: V) -> V {
     // set exponent to 0 + bias
@@ -1092,12 +1035,12 @@ fn ln_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const P1: boo
     let mut x1 = if P1 { x0 + V::ONE } else { x0 };
 
     // A subnormal has no exponent field to split, so `fraction2`/`exponent` cannot
-    // reduce it and the tail below hands every one of them back as -inf. That is the
-    // right answer only because denormals are flushed by default. Under `Preserve`,
-    // scale them into the normal range by 2^54 and take those 54 powers of two back
-    // out of the exponent. The correction then rides the `ln2_hi`/`ln2_lo` multiplies
-    // that were happening anyway, so it keeps the full double-word accuracy and costs
-    // nothing beyond the scale itself: `ln(5e-324)` is -744.44, not -inf.
+    // reduce it and the tail below returns -inf for all of them. That is correct only
+    // when denormals are flushed, which is the default. Under `Preserve`, they are
+    // scaled into the normal range by 2^54 and those 54 powers of two are taken back
+    // out of the exponent. The correction goes through the existing `ln2_hi`/`ln2_lo`
+    // multiplies, so it keeps full double-word accuracy and costs only the scale
+    // itself (`ln(5e-324)` is -744.44 instead of -inf).
     let mut scaled = GenericMask::FALSY;
 
     if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
@@ -1131,14 +1074,14 @@ fn ln_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const P1: boo
     let x3 = x * x2;
 
     let mut res =
-        x3 * x.poly_n_p::<P, _>(&[
+        x3 * x.poly_p::<P, _>(&[
             7.70838733755885391666E0,
             1.79368678507819816313E1,
             1.44989225341610930846E1,
             4.70579119878881725854E0,
             4.97494994976747001425E-1,
             1.01875663804580931796E-4,
-        ]) / x.poly_n_p::<P, _>(&[
+        ]) / x.poly_p::<P, _>(&[
             2.31251620126765340583E1,
             7.11544750618563894466E1,
             8.29875266912776603211E1,
@@ -1151,26 +1094,25 @@ fn ln_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const P1: boo
     res += x2.nmul_adde(V::HALF, x); // res += x - 0.5 * x2;
     res = fe.mul_adde(ln2_hi, res); // res += fe * ln2_hi;
 
-    if P1 {
-        // Restore the sign of a zero result. `ln_1p(x)` has the SAME SIGN as `x` for
-        // every point of its domain, so OR-ing `x`'s sign bit in is a no-op everywhere
-        // except the one place it is not: `x = -0.0` gives `x1 = 1.0`, `fe = +0.0`, and
-        // the final `fe * ln2_hi + res` is `+0.0 + -0.0`, which IEEE rounds to **+0.0**.
-        // C99 Annex F wants `-0.0`, libm gives `-0.0`, and `cbrt`/`sqrt1pm1` in this tree
-        // give `-0.0`.
+    if const { P1 } {
+        // Restore the sign of a zero result. `ln_1p(x)` has the same sign as `x` over its
+        // whole domain, so OR-ing in `x`'s sign bit changes nothing except at `x = -0.0`.
+        // There `x1 = 1.0`, `fe = +0.0`, and the final `fe * ln2_hi + res` is
+        // `+0.0 + -0.0`, which IEEE rounds to **+0.0**. C99 Annex F wants `-0.0`, libm
+        // gives `-0.0`, and `cbrt`/`sqrt1pm1` in this tree give `-0.0`.
         //
-        // Not only a pedantic edge. `ln1m_expnx(x) = ln(1 - e^-x)` reaches this path with
-        // `-e^-x`, which underflows to `-0.0` far enough out in the tail, and the answer
-        // there is a negative number too small to represent. `-0.0` represents it and
-        // `+0.0` does not.
+        // This matters in practice. `ln1m_expnx(x) = ln(1 - e^-x)` reaches this path with
+        // `-e^-x`, which underflows to `-0.0` far enough out in the tail, where the answer
+        // is a negative number too small to represent. `-0.0` represents it and `+0.0`
+        // does not.
         //
         // Placed here rather than in the `check_overflow` block below, which early-returns
-        // on `likely((overflow | underflow).none())`. A signed zero is neither, so
-        // anything written there runs only for inputs that already took an edge path.
+        // on `likely((overflow | underflow).none())`. A signed zero is neither, so code
+        // there runs only for inputs that already took an edge path.
         //
         // Two bitwise ops, on FP pipes the surrounding multiplies leave idle, and only in
-        // the P1 monomorph. The sign agreement is total rather than conditional, so this
-        // needs no comparison and no select.
+        // the P1 monomorph. The sign always agrees, so this needs no comparison and no
+        // select.
         res = res | (x0 & <V as FloatConsts>::NEG_ZERO);
     }
 
@@ -1202,8 +1144,25 @@ fn atan_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ATAN2: 
     let mut swapxy = GenericMask::FALSY;
 
     let t = if ATAN2 {
-        let x1 = x.abs().flush_denormals::<P>();
-        let y1 = y.abs().flush_denormals::<P>();
+        let (mut xa, mut ya) = (x.abs(), y.abs());
+        if const {
+            !matches!(
+                P::POLICY.denormal_behavior,
+                DenormalBehavior::Preserve | DenormalBehavior::Ignore
+            )
+        } {
+            // The angle depends only on the ratio, but flushing would turn a pair of
+            // subnormals into 0 / 0. Lift a pair whose larger part is below 2^-900 by
+            // 2^200 (exact) first: every subnormal becomes normal and nothing overflows.
+            let tiny = xa.max(ya).cmp_lt(crate::const_splat!(f64: hexf::hexf64!("0x1p-900")));
+            if crate::unlikely(tiny.any()) {
+                let lift: V = crate::const_splat!(f64: hexf::hexf64!("0x1p200"));
+                xa = tiny.select(xa * lift, xa);
+                ya = tiny.select(ya * lift, ya);
+            }
+        }
+        let x1 = xa.flush_denormals::<P>();
+        let y1 = ya.flush_denormals::<P>();
 
         swapxy = y1.cmp_gt(x1);
 
@@ -1241,13 +1200,13 @@ fn atan_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ATAN2: 
 
     let zz = z * z;
 
-    let re0 = zz.poly_n_p::<P, _>(&[
+    let re0 = zz.poly_p::<P, _>(&[
         -6.485021904942025371773E1,
         -1.228866684490136173410E2,
         -7.500855792314704667340E1,
         -1.615753718733365076637E1,
         -8.750608600031904122785E-1,
-    ]) / zz.poly_n_p::<P, _>(&[
+    ]) / zz.poly_p::<P, _>(&[
         1.945506571482613964425E2,
         4.853903996359136964868E2,
         4.328810604912902668951E2,
@@ -1286,7 +1245,7 @@ fn asin_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ACOS: b
 
     // if not all are big (if any are small)
     if const { P::POLICY.avoid_branching } || !is_big.all() {
-        px = x1.poly_rev_n_p::<P, _>(&[
+        px = x1.poly_rev_p::<P, _>(&[
             4.253011369004428248960E-3,
             -6.019598008014123785661E-1,
             5.444622390564711410273E0,
@@ -1295,7 +1254,7 @@ fn asin_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ACOS: b
             -8.198089802484824371615E0,
         ]);
 
-        qx = x1.poly_rev_n_p::<P, _>(&[
+        qx = x1.poly_rev_p::<P, _>(&[
             1.0,
             -1.474091372988853791896E1,
             7.049610280856842141659E1,
@@ -1309,7 +1268,7 @@ fn asin_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ACOS: b
     if const { P::POLICY.avoid_branching } || is_big.any() {
         xb = (x1 + x1).sqrt();
 
-        rx = x1.poly_n_p::<P, _>(&[
+        rx = x1.poly_p::<P, _>(&[
             2.853665548261061424989E1,
             -2.556901049652824852289E1,
             6.968710824104713396794E0,
@@ -1317,7 +1276,7 @@ fn asin_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ACOS: b
             2.967721961301243206100E-3,
         ]);
 
-        sx = x1.poly_n_p::<P, _>(&[
+        sx = x1.poly_p::<P, _>(&[
             3.424398657913078477438E2,
             -3.838770957603691357202E2,
             1.470656354026814941758E2,
@@ -1354,10 +1313,9 @@ fn pow2n_d<V: FloatVectorWithBits<Element = f64>>(n: V) -> V {
 }
 
 /// Split 2^n into two multiplications so neither one leaves normal range, the
-/// counterpart of `ps.rs`'s `pow2n_f_safe`. This is what lets the Best-tier exp
-/// family cover its entire domain: one `pow2n_d` caps the scale at `2^1023`, which
-/// forfeits results in `(2^1023 * 1.42, DBL_MAX]` and every subnormal, while two
-/// halves reach both ends exactly.
+/// counterpart of `ps.rs`'s `pow2n_f_safe`. The Best-tier exp family uses it to cover
+/// its entire domain. A single `pow2n_d` caps the scale at `2^1023`, which loses results
+/// in `(2^1023 * 1.42, DBL_MAX]` and every subnormal. Two halves reach both ends exactly.
 #[inline(always)]
 fn pow2n_d_safe<V: FloatVectorWithBits<Element = f64>>(n: V) -> (V, V) {
     // Split n into two halves, each comfortably inside the exponent range
@@ -1367,202 +1325,13 @@ fn pow2n_d_safe<V: FloatVectorWithBits<Element = f64>>(n: V) -> (V, V) {
     (pow2n_d(half), pow2n_d(other))
 }
 
-#[inline(always)]
-fn exp_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const MODE: u8>(x0: V) -> V {
-    let mut x = x0.flush_denormals::<P>();
-    let mut r;
-
-    let max_x;
-
-    match MODE {
-        EXP_MODE_POW2 | EXP_MODE_POW2M1 => {
-            max_x = 1022.0;
-
-            r = x.round();
-
-            x -= r;
-            x *= V::LN_2;
-        }
-        EXP_MODE_POW10 | EXP_MODE_POW10M1 => {
-            max_x = 307.65;
-
-            let log10_2_hi: V = crate::const_splat!(f64: -0.30102999554947019); // log10(2) in two parts
-            let log10_2_lo: V = crate::const_splat!(f64: -1.1451100899212592E-10);
-
-            r = (x * crate::const_splat!(f64: LN_10 * LOG2_E)).round();
-
-            x = r.mul_adde(log10_2_hi, x); // x -= r * log10_2_hi;
-            x = r.mul_adde(log10_2_lo, x); // x -= r * log10_2_lo;
-            x *= V::LN_10;
-        }
-        _ => {
-            // The single-`pow2n_d` bound: `round(x * log2 e)` (minus one for EXPH)
-            // must stay <= 1023, and `(1 + z) * 2^1023` tops out at ~1.42 * 2^1023,
-            // safely below DBL_MAX. The Best tier replaces these bounds with the
-            // true per-mode domain below, using the two-part `pow2n_d_safe`.
-            max_x = const {
-                match MODE {
-                    EXP_MODE_EXPH => 710.11, // round(x log2 e) <= 1024, minus one after the shift
-                    _ => 709.42,             // EXP / EXPM1: round(x log2 e) <= 1023
-                }
-            };
-
-            let ln2d_hi: V = crate::const_splat!(f64: -0.693145751953125);
-            let ln2d_lo: V = crate::const_splat!(f64: -1.42860682030941723212E-6);
-
-            r = (x * crate::const_splat!(f64: LOG2_E)).round();
-
-            x = r.mul_adde(ln2d_hi, x); // x -= r * ln2_hi;
-            x = r.mul_adde(ln2d_lo, x); // x -= r * ln2_lo;
-
-            if MODE == EXP_MODE_EXPH {
-                r -= V::ONE;
-            }
-        }
-    }
-
-    // Taylor coefficients, 1/n!
-    // Not using minimax approximation because we prioritize precision close to x = 0
-    let mut z = x.poly_n_p::<P, _>(&[
-        0.0,
-        1.0,
-        1.0 / 2.0,
-        1.0 / 6.0,
-        1.0 / 24.0,
-        1.0 / 120.0,
-        1.0 / 720.0,
-        1.0 / 5040.0,
-        1.0 / 40320.0,
-        1.0 / 362880.0,
-        1.0 / 3628800.0,
-        1.0 / 39916800.0,
-        1.0 / 479001600.0,
-        1.0 / 6227020800.0,
-    ]);
-
-    // `Medium`, not `Average`. The single-scale form caps `r` at the top exponent,
-    // which caps the INPUT at 88.3 (f32) / 709.42 (f64), short of `ln(MAX)` by 0.42
-    // and 0.36, so every result above 2.24e38 / 1.25e308 came back `inf` when the
-    // true answer was finite. That is a wrong answer rather than reduced precision,
-    // and `Average` is `DefaultPolicy` on x86. The two-scale form is also *cheaper*,
-    // at f32 8.0 -> 7.5 and f64 8.5 -> 8.0 cycles RThroughput for +4 uOps (llvm-mca,
-    // znver3), because the two independent scale constructions spread over FP pipes
-    // the serialized single-scale chain leaves idle. It costs 3 cycles of latency
-    // (46 -> 49). The fast tiers keep the single scale, since they have
-    // `check_overflow = false` and saturate by design.
-    z = if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) } {
-        // Two-part scaling reaches the full domain: results past `1.42 * 2^1023`
-        // (which one `pow2n_d` cannot form) and the whole subnormal range, matching
-        // the f32 Best path. The extra multiply is nothing next to this tier's
-        // polynomial.
-        // See the f32 twin: each half of the split must stay in `[-1023, 1023]`, and
-        // without the range gate below nothing else keeps it there.
-        let r = if const { P::POLICY.check_overflow } {
-            r
-        } else {
-            r.clamp(crate::const_splat!(f64: -2046.0), crate::const_splat!(f64: 2046.0))
-        };
-
-        let (n2a, n2b) = pow2n_d_safe::<V>(r);
-
-        match MODE {
-            EXP_MODE_EXPM1 | EXP_MODE_POW2M1 | EXP_MODE_POW10M1 => {
-                z.mul_adde(n2a, n2a - V::ONE).mul_adde(n2b, n2b - V::ONE)
-            }
-            _ => z.mul_adde(n2a, n2a) * n2b, // (z + 1) * n2a * n2b
-        }
-    } else {
-        // `pow2n_d` builds the exponent field with an integer add, so an `r` outside
-        // `[-1023, 1023]` carries into the _sign_ bit and the result wraps to a negative
-        // number rather than saturating: `exp(800)` returned -8.436e-270, `exph(-709)`
-        // returned -9.8e307, and `exp_m1(-709.5)` garbage instead of -1.
-        //
-        // The low side wraps _inside_ the range gate (EXPH's `r - 1` and EXPM1's wider
-        // gate both reach -1024), so it is saturated unconditionally. `r = -1023` is the
-        // all-zero exponent field, i.e. +0, which makes every underflow land on exactly
-        // zero, and on exactly -1 for the M1 modes, since `z * 0 + (0 - 1)` is -1
-        // whatever `z` holds.
-        //
-        // The high side only wraps past the gate, whose select repairs it under
-        // `check_overflow`. The clamp stays for the policies that turn that off
-        // (`UltraPerformance`, `HighPerformance`). Deliberately 1023 and not 1024,
-        // because the all-ones field would be infinity and the recombination is
-        // `z * n2 + n2`, where `z` is exactly zero whenever the reduced argument is
-        // (every integer input to `exp2`, for one), so `0 * inf` would hand back NaN for
-        // the cleanest inputs in the range. Saturating one exponent lower keeps
-        // everything finite, the same contract the f32 path has always had.
-        let mut rc = r.max(crate::const_splat!(f64: -1023.0));
-
-        if const { !P::POLICY.check_overflow } {
-            rc = rc.min(crate::const_splat!(f64: 1023.0));
-        }
-
-        let n2 = pow2n_d::<V>(rc);
-
-        match MODE {
-            EXP_MODE_EXPM1 | EXP_MODE_POW2M1 | EXP_MODE_POW10M1 => z.mul_adde(n2, n2 - V::ONE),
-            _ => z.mul_adde(n2, n2), // (z + 1.0f) * n2
-        }
-    };
-
-    if const { P::POLICY.check_overflow } {
-        let mut in_range = x0.is_finite();
-
-        // Matches the reconstruction gate above.
-        if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) } {
-            // With `pow2n_d_safe` the kernel is exact over the whole domain, so the
-            // gate can sit at the true per-mode bounds (as the f32 path does): the
-            // high end is where the result overflows the format, the low end where
-            // it underflows to zero (or saturates at -1 for the M1 modes).
-            #[rustfmt::skip]
-            let (min_x, max_x) = const { match MODE {
-                EXP_MODE_EXP => (-745.2, 709.78),      // (ln(2^-1075), ln(DBL_MAX))
-                EXP_MODE_EXPM1 => (-708.39, 709.78),   // (below: exactly -1, ln(DBL_MAX))
-                EXP_MODE_EXPH => (-744.5, 710.47),     // EXP shifted by ln 2 either side
-                EXP_MODE_POW2 => (-1075.0, 1024.0),    // (2^-1075 rounds to 0, log2(DBL_MAX))
-                EXP_MODE_POW2M1 => (-1075.0, 1024.0),
-                EXP_MODE_POW10 => (-323.6, 308.25),    // (log10(2^-1075), log10(DBL_MAX))
-                EXP_MODE_POW10M1 => (-323.6, 308.25),
-
-                _ => panic!("Invalid MODE for exp_d_internal"),
-            }};
-
-            in_range &= x0.cmp_ge(V::splat(min_x)) & x0.cmp_le(V::splat(max_x));
-        } else {
-            in_range &= x0.abs().cmp_lt(V::splat(max_x));
-        }
-
-        if crate::likely(in_range.all()) {
-            return z;
-        }
-
-        let underflow_value = const {
-            if MODE == EXP_MODE_EXPM1 || MODE == EXP_MODE_POW2M1 || MODE == EXP_MODE_POW10M1 {
-                V::NEG_ONE
-            } else {
-                V::ZERO
-            }
-        };
-
-        r = x0.select_negative(underflow_value, V::INFINITY);
-        z = in_range.select(z, r);
-        z = x0.is_nan().select(x0, z);
-    }
-
-    z
-}
-
-/// Cody-Waite range reduction for double-precision trig, the counterpart to `ps.rs`'s.
+/// Payne-Hanek reduction of `xa` (absolute value, flushed) modulo pi/2 for large
+/// double-precision arguments, returning `(x_hi, x_lo, quadrant)`.
 ///
-/// Reduces `xa` (absolute value, flushed) modulo pi/2, returning `(x_hi, x_lo, quadrant)`.
-/// `x_lo` is always zero here: unlike f32 there is no Payne-Hanek fallback, so beyond
-/// the limit below the argument is zeroed rather than reduced. Three-part pi/2 is
-/// enough that the arguments this gives up on are rare enough not to pay for on every
-/// call.
-///
-/// When `PI` is true this performs the sinpi/cospi reduction instead: the argument is
-/// reduced in units of one half turn and scaled by pi afterwards, which needs no
-/// extended-precision split at all.
+/// Multiplies the 53-bit significand by a 128-bit window of 2/pi taken from
+/// `INVPI_TABLE` at the argument's exponent, so the reduction is accurate for every
+/// finite `xa`. [`trig_range_reduction`] calls it above the Cody-Waite limit, at
+/// `Best` and above only.
 #[thermite_macros::dispatch(V, thermite = "crate")]
 fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &V) -> (V, V, V::Bits) {
     let xa_bits: V::Bits = xa.into_bits();
@@ -1668,23 +1437,39 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
     (x_hi, x_lo, q_ph)
 }
 
+/// Shared Cody-Waite range reduction for double-precision trig functions, the
+/// counterpart to `ps.rs`'s.
+///
+/// Reduces `xa` (absolute value, flushed) modulo pi/2 with a three-part pi/2, returning
+/// `(x_hi, x_lo, quadrant_bits)`. Above the limit below, `Best` and higher hand off to
+/// [`payne_hanek_reduction`], and `x_lo` is nonzero only for those lanes. Lower tiers
+/// zero out-of-range lanes under `check_overflow` instead.
+///
+/// When `PI` is true this performs the sinpi/cospi reduction instead: the argument is
+/// reduced in units of one half turn and scaled by pi afterwards, which needs no
+/// extended-precision split.
 #[inline(always)]
 pub(crate) fn trig_range_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>, const PI: bool>(
     mut xa: V,
 ) -> (V, V, V::Bits) {
     let mut is_large = V::Mask::FALSY;
 
-    let y = if PI {
-        xa + xa // 2x for sinpi/cospi
+    let y = if const { PI } {
+        // sinpi/cospi have period 2, a power of two, so `x mod 2` is exact without a
+        // division: `x - 2 trunc(x/2)`. Taken first, it keeps `2x` below 4, so the
+        // quadrant cast below (only valid under 2^52 on some backends) never sees an
+        // out-of-range value and `2x` cannot overflow.
+        xa = (xa * V::HALF).trunc().nmul_adde(V::TWO, xa);
+        xa + xa
     } else {
-        // These two limits answer DIFFERENT questions and do not share an answer.
+        // The limit means something different in each tier, so the two values differ.
         //
-        // At Best+ it is a HANDOFF: above it, Payne-Hanek takes over, so the right
-        // value is the last point where Cody-Waite is still ~1 ulp.
+        // At Best+ it is a handoff: above it, Payne-Hanek takes over, so the limit is
+        // the last point where Cody-Waite is still ~1 ulp.
         //
-        // At <= Average it is a CLAMP to zero (there is no Payne-Hanek at those
-        // tiers), so the right value is the last point where Cody-Waite produces
-        // a usable number at all, considerably further out.
+        // At <= Average it is a clamp to zero (there is no Payne-Hanek at those
+        // tiers), so the limit is the last point where Cody-Waite still produces a
+        // usable number, which is considerably further out.
         //
         // Ulp figures below are against mpmath, 400 points per binade, in ulp of the
         // output scale.
@@ -1707,15 +1492,15 @@ pub(crate) fn trig_range_reduction<P: Policy, V: FloatVectorWithBits<Element = f
             crate::const_splat!(<V> = <V: FloatVectorWithBits> f64: {
                 match V::HAS_NATIVE_FMA {
                     // Unclamped Cody-Waite still delivers ~35 bits through the
-                    // 2^51 binade and detonates at 2^52 (2.1e5 ulp -> 8.6e15 ulp).
-                    // 2^52 is also where consecutive f64 values become >= 1 apart
-                    // and the quotient stops being representable at all.
+                    // 2^51 binade and fails abruptly at 2^52 (2.1e5 ulp -> 8.6e15
+                    // ulp). 2^52 is also where consecutive f64 values become >= 1
+                    // apart and the quotient stops being representable at all.
                     tribool::True => 4503599627370496.0, // 2^52
-                    // NOT a validity limit: without FMA there is no cliff to find.
-                    // Error grows strictly proportional to x (5.3e11 ulp at 2^40,
-                    // doubling per binade) right up to 2^52. This is a BITS BUDGET,
-                    // where 1e13 corresponds to roughly 11 bits of the result, and
-                    // it is a choice rather than a measurement. Indeterminate too.
+                    // Without FMA the error has no sudden jump. It grows in
+                    // proportion to x (5.3e11 ulp at 2^40, doubling per binade) up
+                    // to 2^52. So this is a chosen bits budget rather than a
+                    // measured validity limit: 1e13 keeps roughly 11 bits of the
+                    // result. Indeterminate takes this arm too.
                     _ => 1e13,
                 }
             })
@@ -1723,9 +1508,11 @@ pub(crate) fn trig_range_reduction<P: Policy, V: FloatVectorWithBits<Element = f
 
         // At Average precision and below there is no Payne-Hanek fallback (it is
         // reserved for Best+; these tiers stay fast): zero out-of-range lanes so
-        // they at least produce a bounded result.
+        // they at least produce a bounded result. Finite ones only: an infinite
+        // angle must stay infinite and reduce to NaN (IEEE 754), since it is
+        // almost always an upstream overflow that a finite answer would hide.
         if const { P::POLICY.check_overflow && P::POLICY.precision.le(PrecisionPolicy::Average) } {
-            xa = xa.nz(is_large); // set to zero if too large
+            xa = xa.nz(is_large & xa.is_finite()); // set to zero if too large
         }
 
         xa.scale(FloatConsts::FRAC_2_PI)
@@ -1744,7 +1531,7 @@ pub(crate) fn trig_range_reduction<P: Policy, V: FloatVectorWithBits<Element = f
     // x = ((xa - y * DP1) - y * DP2) - y * DP3;
     // or if calculating sinpi/cospi:
     // x = pi * (xa - y * 0.5)
-    let mut x = if PI {
+    let mut x = if const { PI } {
         y.nmul_adde(V::HALF, xa).scale(FloatConsts::PI)
     } else if const { matches!(V::HAS_NATIVE_FMA, tribool::True) } {
         // if true FMA is available, we only have to do two FMAs
@@ -1786,7 +1573,7 @@ fn sincos_d_internal<P: Policy, V: FloatVectorWithBits<Element = f64>, const PI:
     let x2 = x * x;
     let x4 = x2 * x2;
 
-    let mut s = x2.poly_rev_n_p::<P, _>(&[
+    let mut s = x2.poly_rev_p::<P, _>(&[
         1.58962301576546568060E-10,
         -2.50507477628578072866E-8,
         2.75573136213857245213E-6,
@@ -1795,7 +1582,7 @@ fn sincos_d_internal<P: Policy, V: FloatVectorWithBits<Element = f64>, const PI:
         -1.66666666666666307295E-1,
     ]);
 
-    let mut c = x2.poly_rev_n_p::<P, _>(&[
+    let mut c = x2.poly_rev_p::<P, _>(&[
         -1.13585365213876817300E-11,
         2.08757008419747316778E-9,
         -2.75573141792967388112E-7,
@@ -1834,9 +1621,1018 @@ fn sincos_d_internal<P: Policy, V: FloatVectorWithBits<Element = f64>, const PI:
     let sin1 = swap.select(c, s);
     let cos1 = swap.select(s, c);
 
-    let signsin = V::from_bits(q << 62) ^ xx;
     let signcos = V::from_bits(((q + V::Bits::ONE) & V::Bits::splat(2)) << 62);
+
+    if const { PI && is_reference::<P>() } {
+        // IEEE 754-2019 zero signs (as C23 `sinpi`/`cospi`): `sinPi(n)` takes `x`'s sign and
+        // `cosPi(n + 1/2)` is `+0`, where the quadrant sign alone would give `-0` for odd
+        // `n`. Apply the quadrant sign, turn any `-0` into `+0` with a strict `+ 0` (a plain
+        // add is `nsz`-foldable under `algebraic-scalar`), then `x`'s sign.
+        let sin = sin1.mul_sign(V::from_bits(q << 62)).two_sum(V::ZERO).0.mul_sign(xx);
+        let cos = (cos1 ^ signcos).two_sum(V::ZERO).0;
+        return (sin, cos);
+    }
+
+    let signsin = V::from_bits(q << 62) ^ xx;
 
     // combine signs
     (sin1.mul_sign(signsin), cos1 ^ signcos)
+}
+
+/// `base^y * 2^-shift` for a fixed base (`- 1` with `M1`): the exp family's entry, with
+/// the backend's native `exp`/`exp2` at the policy's level. `Transcendentals` takes the
+/// plain forms. `M1` as the native value minus one (cancelling near zero) needs `All`.
+#[inline(always)]
+fn exponential_d<V, P, B, const M1: bool>(y: V, shift: V) -> V
+where
+    V: FloatVectorWithBits<Element = f64>,
+    P: Policy,
+    B: Base<f64>,
+{
+    if const {
+        !is_reference::<P>()
+            && P::POLICY
+                .use_native
+                .ge(if M1 { UseNative::All } else { UseNative::Transcendentals })
+            && V::NATIVE_CAP.has(NativeCapability::EXP2)
+    } {
+        let s = pow2n_d::<V>(-shift);
+        let r = if const { !B::NATURAL } {
+            // Base 2: `y - shift` is the whole argument.
+            unsafe { (y - shift).native_exp2::<P>() }
+        } else if const { B::LOG_FACTOR == 1.0 && V::NATIVE_CAP.has(NativeCapability::EXP) } {
+            (unsafe { y.native_exp::<P>() }) * s
+        } else {
+            // `log2(base) = ln 2 / log_base(e)`, folded at compile time.
+            unsafe {
+                y.mul_adde(V::splat(const { core::f64::consts::LN_2 / B::LOG_FACTOR }), -shift)
+                    .native_exp2::<P>()
+            }
+        };
+        return if const { M1 } { r - s } else { r };
+    }
+
+    power_d_internal::<V, P, Fixed<B>, M1>(V::ZERO, y, shift)
+}
+
+/// `base^y * 2^-shift`, minus one if `M1`, for float64: the whole power family.
+///
+/// `x^y = 2^(y log2 x)`. The base kind `K` decides where `log2(base)` comes from, and the
+/// tail is common: the total `y log2(base)` is split into an integer `ee` (which becomes
+/// the result's exponent field, less `shift`) and a fraction `f` in `[-1/2, 1/2]` through
+/// `2^f`'s Taylor series. `M1` takes the small answer straight from the polynomial on the
+/// lanes where `ee - shift` is zero, so `x^y - 1` never cancels.
+///
+/// Two log cores: `Average` and above take fdlibm's `atanh` form as two words (f64
+/// `Average` is what people reach for by default, so it gets the accurate log), and `Medium`
+/// and below Agner's rational polynomial as one word. `OnePlus` forms `1 + x` as two words
+/// and adds `lo / (hi ln 2)` to the log. `Fixed` skips the core, `log2(base)` being a
+/// two-word constant.
+///
+/// The two-word path uses strict error-free transformations for its residuals: an
+/// estimating `mul_sube` is two roundings on a backend without a hardware FMA, and a
+/// residual formed that way is noise. The `ef * y` remainder at `ef * y ~ 770` is then off
+/// by an ulp of 770, hundreds of ulp of the result (237 on the scalar backend without
+/// `+fma`, `thermite-special/tests/audit_ulps.rs`). With a hardware FMA the strict
+/// primitives are the same single instruction as the estimating ones.
+#[inline(always)]
+fn power_d_internal<V, P, K, const M1: bool>(x: V, y: V, shift: V) -> V
+where
+    V: FloatVectorWithBits<Element = f64>,
+    P: Policy,
+    K: PowerBase<f64>,
+{
+    if const { is_reference::<P>() } {
+        let r = if const { matches!(K::KIND, PowerBaseKind::Dynamic) } {
+            map2(x, y, libm::pow)
+        } else if const { matches!(K::KIND, PowerBaseKind::OnePlus) } {
+            map2(x, y, |x, y| libm::exp(y * libm::log1p(x)))
+        } else {
+            // PowerBaseKind::Fixed: the base's own reduction is the reference here,
+            // exponentiated through libm in the unit the base keeps.
+            let (k, f, f_lo) = K::reduce::<P, V>(x, y);
+            let f = f + f_lo;
+            if const { K::NATURAL } {
+                map2(k, f, |k, f| libm::exp2(k) * libm::exp(f))
+            } else {
+                map2(k, f, |k, f| libm::exp2(k + f))
+            }
+        };
+        // `(base^y - 1) * 2^-shift`: the unit is scaled too.
+        let s = map1(-shift, libm::exp2);
+        let r = r * s;
+        return if const { M1 } { r - s } else { r };
+    }
+
+    // A dynamic base on the backend's native `powf` (or `exp2(y log2 x)` without one),
+    // only at `All`: the one-word `1 + x` and the `M1` cancellation are the price.
+    if const {
+        P::POLICY.use_native.ge(UseNative::All)
+            && !matches!(K::KIND, PowerBaseKind::Fixed)
+            && V::NATIVE_CAP.has(NativeCapability::EXP2 | NativeCapability::LOG2)
+    } {
+        let x1 = if const { matches!(K::KIND, PowerBaseKind::OnePlus) } {
+            x + V::ONE
+        } else {
+            x
+        };
+        let s = pow2n_d::<V>(-shift);
+        let r = if const { V::NATIVE_CAP.has(NativeCapability::POWF) } {
+            (unsafe { x1.native_powf::<P>(y) }) * s
+        } else {
+            unsafe { y.mul_adde(x1.native_log2::<P>(), -shift).native_exp2::<P>() }
+        };
+        return if const { M1 } { r - s } else { r };
+    }
+
+    // The base as one word, for the special cases, and the reduction `2^k 2^f`. The
+    // kind owns both (`OnePlus` forms `1 + x` as two words inside its reduction).
+    let x0 = K::base(x);
+    let (k, f, f_lo) = K::reduce::<P, V>(x, y);
+
+    power_reduced_d::<V, P, K, M1>(x0, y, k, f, f_lo, shift)
+}
+
+/// The second half of [`power_d_internal`], from a finished reduction: `2^(k - shift)`
+/// times the series of `f`, the special cases from `x0` (the base as one word) and `y`.
+/// Behind `SpecializedExperimentalMath::power_reduced`, which is how a composite element
+/// (`Dual`, `Complex`) reduces in its own arithmetic and finishes on the real kernel.
+/// `K` is only its kind here.
+#[inline(always)]
+fn power_reduced_d<V, P, K, const M1: bool>(x0: V, y: V, k: V, f: V, f_lo: V, shift: V) -> V
+where
+    V: FloatVectorWithBits<Element = f64>,
+    P: Policy,
+    K: PowerKind,
+{
+    if const { is_reference::<P>() } {
+        let f = f + f_lo;
+        let r = if const { K::NATURAL } {
+            map2(k, f, |k, f| libm::exp2(k) * libm::exp(f))
+        } else {
+            map2(k, f, |k, f| libm::exp2(k + f))
+        };
+        // `(base^y - 1) * 2^-shift`: the unit is scaled too.
+        let s = map1(-shift, libm::exp2);
+        let r = r * s;
+        return if const { M1 } { r - s } else { r };
+    }
+
+    let x1 = x0.abs();
+
+    // The shift rides the integer part: exact, and `x^y * 2^-shift` is then right
+    // where `x^y` alone would have left the format.
+    let ee = k - shift;
+
+    // x^0 == 1 for every x, NaN and infinity included, times the shift: `2^-shift`
+    // exactly (`exph(0)` is 1/2). Also the `M1` form's unit.
+    let one_shifted = pow2n_d::<V>(-shift);
+
+    let (z, zm1, h, lo) = pow2_frac_d::<V, P, K, M1>(f, f_lo);
+
+    // `M1` is `(x^y - 1) * 2^-shift`: `zm1 * 2^-shift` where the unshifted exponent is
+    // zero and the result is the plain positive one (the only lanes where the
+    // subtraction cancels), `r - 2^-shift` elsewhere: a larger exponent puts `x^y`
+    // outside [1/2, 2), an odd power of a negative base puts it near -1, and the
+    // special cases (NaN, 0, inf) subtract to themselves.
+    // A macro over a free `#[inline(always)]` fn, not a closure: LLVM outlines a closure
+    // past a few ops, and an outlined closure has no target features, so every intrinsic
+    // in it becomes a `call` (seen on `exp_m1` at `Precision`).
+    macro_rules! finish {
+        ($r:expr) => {
+            power_finish_d::<V, K, M1>($r, k, zm1, y, one_shifted)
+        };
+    }
+
+    // One scale while every lane's `2^ee` fits the exponent field, and `ee <= -1076` as an
+    // exact 0 (below half the smallest subnormal), as in `ps.rs`. Each arm is the two-scale
+    // arm's below with `a * b` formed up front, which is exact wherever it fits, so normal
+    // results are bit-identical to it.
+    if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) && !P::POLICY.avoid_branching } {
+        let zero_lane = ee.cmp_le(crate::const_splat!(f64: -1076.0));
+        let fits = ee.abs().cmp_le(crate::const_splat!(f64: 1022.0));
+
+        // A runtime base also needs no special case of its own: positive, finite, and
+        // not a flushed subnormal. A non-finite `y` already fails `fits` through `ee`.
+        let ok = if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
+            fits | zero_lane
+        } else {
+            let positive = if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+                x0.cmp_gt(V::ZERO)
+            } else {
+                x0.cmp_ge(crate::const_splat!(f64: 2.2250738585072014e-308)) // MIN_POSITIVE
+            };
+            positive & x0.is_finite() & (fits | zero_lane)
+        };
+
+        if crate::likely(ok.all()) {
+            let n2 = pow2n_d::<V>(ee);
+
+            let r = if const { K::NATURAL && P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+                lo.mul_adde(n2, h.two_prod(n2).0)
+            } else if const { K::NATURAL } {
+                zm1.mul_adde(n2, n2)
+            } else {
+                z * n2
+            };
+
+            return finish!(r.nz(zero_lane));
+        }
+    }
+
+    let (mut z, overflow, underflow) = if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) } {
+        // Two-scale reconstruction: two halves of `2^ee` each inside the exponent field,
+        // so the result reaches the subnormals and the top binade instead of flushing at
+        // one field's limits. The clamp keeps each half in range. Past it,
+        // `2^1023 * 2^1023` overflows and `2^-1023 * 2^-1023` underflows on their own,
+        // which gives the correct inf and 0.
+        let (a, b) = pow2n_d_safe::<V>(ee.clamp(crate::const_splat!(f64: -2046.0), crate::const_splat!(f64: 2046.0)));
+        // A natural fraction arrives as `z - 1` and takes its 1 from the scale, fused.
+        // Strict multiplies: the halves exist so that `a * b` is never formed, and
+        // `algebraic-scalar` may re-bracket `(z * a) * b` into `z * (a * b)`, which
+        // overflows at the top of the range.
+        let r = if const { K::NATURAL && P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+            // `z = h + lo` with `h * a` exact (`a` is a normal power of two wherever the
+            // result is normal), so the multiply-add is the one rounding before `b`.
+            lo.mul_adde(a, h.two_prod(a).0).two_prod(b).0
+        } else if const { K::NATURAL } {
+            zm1.mul_adde(a, a).two_prod(b).0
+        } else {
+            z.two_prod(a).0.two_prod(b).0
+        };
+        // Past the field the answer is inf or 0 whatever `z` holds: at `x ~ 1e37` the
+        // two-part `ln 2` reduction is meaningless and the polynomial of that garbage can
+        // come out negative (`(0.001)_1e35` would read `-inf`). The masks below force it.
+        (
+            r,
+            ee.cmp_gt(crate::const_splat!(f64: 2046.0)),
+            ee.cmp_lt(crate::const_splat!(f64: -2046.0)),
+        )
+    } else {
+        // One scale, saturated at the field's edge: the tier flushes anyway, and an
+        // unclamped field wraps into the sign bit when the range gate is compiled out
+        // (`langevin(1000)` at `UltraPerformance` would read 2e-3 relative). The masks
+        // give the gated policies exact 0 and inf.
+        //
+        // Known limitation: `k = round(t)` reaches 1024 just below overflow, which the
+        // clamp turns into 2^1023, so the top half-binade (results in [2^1023.5, 2^1024),
+        // `exp(x)` for x in [709.09, 709.78]) comes back HALVED. Accepted at this tier.
+        // The fix, if wanted: double those lanes, exact (`r + r` of a true overflow is inf).
+        //
+        //     let r = r.add_c(ee.cmp_ge(crate::const_splat!(f64: 1024.0)), r);
+        let n2 = pow2n_d::<V>(ee.clamp(crate::const_splat!(f64: -1023.0), crate::const_splat!(f64: 1023.0)));
+        let r = if const { K::NATURAL } {
+            zm1.mul_adde(n2, n2)
+        } else {
+            z * n2
+        };
+
+        (
+            r,
+            ee.cmp_ge(crate::const_splat!(f64: 1024.0)),
+            ee.cmp_le(crate::const_splat!(f64: -1023.0)),
+        )
+    };
+
+    if const { !P::POLICY.check_overflow } {
+        // Kept even on the fast path: a non-finite base leaves garbage in the log. A
+        // fixed base has no log, and `y == 0` reduces to `2^-shift` exactly on its own.
+        if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
+            return finish!(z);
+        }
+        return finish!(y.cmp_eq(V::ZERO).select(one_shifted, z));
+    }
+
+    // check for special cases
+    let xfinite = x0.is_finite();
+    let yfinite = y.is_finite();
+    let efinite = ee.is_finite();
+
+    // `is_zero_or_subnormal` is right only while denormals are FLUSHED, where a
+    // subnormal base really has become zero by this point. Under `Preserve` it would
+    // route every subnormal base into the `x == 0` rule below and discard the log that
+    // the subnormal lift above computed.
+    let xzero = if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+        x0.is_zero()
+    } else {
+        x0.is_zero_or_subnormal()
+    };
+    // The sign bit, so `pow(-0, odd y)` keeps the minus sign (`pow(-0, -3) = -inf`).
+    let xsign = x0.is_negative();
+
+    if crate::unlikely((overflow | underflow).any()) {
+        z = underflow.select(V::ZERO, z);
+        z = overflow.select(V::INFINITY, z);
+    }
+
+    let yzero = y.cmp_eq(V::ZERO);
+    let yneg = y.cmp_lt(V::ZERO);
+
+    let mut yodd = V::ZERO;
+
+    // A fixed base is the constant 2 here: finite, positive, nonzero, so its rules are
+    // compiled out rather than left to fold. They would not: on x86 a compare of two
+    // constants is still a `vcmppd` (an opaque intrinsic), and the dead masks, blends
+    // and sign block would bloat the `exp` family's hot path.
+    if const { !matches!(K::KIND, PowerBaseKind::Fixed) } {
+        // pow_case_x0
+        z = xzero.select(yneg.select(V::INFINITY, yzero.select(one_shifted, V::ZERO)), z);
+
+        if xsign.any() {
+            let yint = y.cmp_eq(y.round());
+            // An odd integer is one whose half is not an integer, and the result is the
+            // sign bit as a value. The float's low mantissa bit is not parity (`(-2)^3` would read
+            // `+8`). Every |y| >= 2^53 is even.
+            let yhalf = y * V::HALF;
+            yodd = yhalf
+                .cmp_ne(yhalf.round())
+                .select(<V as FloatVector>::NEG_ZERO, V::ZERO);
+
+            let z1 = yint.select(z | yodd, x0.cmp_eq(V::ZERO).select(z, V::NAN));
+
+            yodd = yint.select(yodd, V::ZERO);
+
+            z = xsign.select(z1, z);
+        }
+    }
+
+    // x^0 == 1 for every (finite) x, and the x == 0 rule above only covered x == 0, so
+    // without this the `not_special` fast return below leaks the log's garbage for a
+    // non-finite base at y == 0. Not for a fixed base: `y == 0` reduces to `k = f = 0`
+    // and the reconstruction is `2^-shift` exactly.
+    if const { !matches!(K::KIND, PowerBaseKind::Fixed) } {
+        z = yzero.select(one_shifted, z);
+    }
+
+    // A fixed base: `y` infinite or NaN makes `ee` the same, so `ee` alone gates.
+    let not_special = if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
+        efinite
+    } else {
+        xfinite & yfinite & (efinite | xzero)
+    };
+
+    if crate::likely(not_special.all()) {
+        return finish!(z); // fast return
+    }
+
+    if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
+        // Base 2: `2^+inf` is inf, `2^-inf` is 0, an `ee` that overflowed from a huge
+        // finite `y` the same, and a NaN `y` propagates. The general tail below is the same
+        // answer through constant compares that do not fold (and cost registers).
+        let z1 = efinite.select(z, yneg.select(V::ZERO, V::INFINITY));
+        return finish!(y.is_nan().select(x0 + y, z1));
+    }
+
+    // handle special error cases: y infinite
+    let z1 = (yfinite & efinite).select(
+        z,
+        x1.cmp_eq(V::ONE).select(
+            V::ONE,
+            (x1.cmp_gt(V::ONE) ^ y.is_negative()).select(V::INFINITY, V::ZERO),
+        ),
+    );
+
+    // handle x infinite
+    let z1 = xfinite.select(
+        z1,
+        yzero.select(
+            one_shifted,
+            yneg.select(
+                yodd & z,         // 0.0 with the sign of z from above
+                x1 | (x0 & yodd), // get sign of x0 only if y is odd integer
+            ),
+        ),
+    );
+
+    // Propagate NaN, except `pow(NaN, 0) = 1` (C99 / IEEE 754: `x^0 = 1` for
+    // every x, and `z1` already holds it). Deliberately NOT the standard's
+    // `pow(1, NaN) = 1`: a NaN exponent always propagates here.
+    finish!((x0.is_nan().bitandnot(yzero) | y.is_nan()).select(x0 + y, z1))
+}
+
+/// The `M1` finish of [`power_d_internal`]: `r` as computed, or `(x^y - 1) * 2^-shift`.
+///
+/// `zm1 * 2^-shift` where the unshifted exponent is zero and the result is the plain
+/// positive one (the only lanes where the subtraction cancels), `r - 2^-shift` elsewhere.
+/// `expm1(-0) = -0`: the fused `f + f^2 P` returns `+0 + -0 = +0`, and on the `k == 0`
+/// lanes this arm serves `f = y`, so `zm1` has `y`'s sign wherever it is nonzero and
+/// OR-ing in `y`'s sign bit changes only that zero. Fixed bases only: `x^-0 - 1` is `+0`.
+#[inline(always)]
+fn power_finish_d<V: FloatVectorWithBits<Element = f64>, K: PowerKind, const M1: bool>(
+    r: V,
+    k: V,
+    zm1: V,
+    y: V,
+    one_shifted: V,
+) -> V {
+    if const { !M1 } {
+        return r;
+    }
+
+    let zm1 = if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
+        zm1 | (y & <V as FloatVector>::NEG_ZERO)
+    } else {
+        zm1
+    };
+
+    (k.cmp_eq(V::ZERO) & r.cmp_gt(one_shifted * V::HALF)).select(zm1 * one_shifted, r - one_shifted)
+}
+
+/// `P(r)` of `e^r - 1 = r + r^2 P(r)`: Taylor, `1 / k!` for `k = 13..2`.
+#[inline(always)]
+fn exp_taylor_d<V: FloatVectorWithBits<Element = f64>, P: Policy>(r: V) -> V {
+    r.poly_rev_p::<P, _>(&[
+        1.6059043836821613e-10,
+        2.08767569878681e-09,
+        2.505210838544172e-08,
+        2.755731922398589e-07,
+        2.7557319223985893e-06,
+        2.48015873015873e-05,
+        0.0001984126984126984,
+        0.001388888888888889,
+        0.008333333333333333,
+        0.041666666666666664,
+        0.16666666666666666,
+        0.5,
+    ])
+}
+
+/// `2^(f + f_lo)` for `|f| <= 1/2`, or `e^(f + f_lo)` for `|f| <= ln2 / 2` when the kind's
+/// fraction is natural, as `(z, zm1, h, lo)`: `zm1 = z - 1` from the polynomial without its
+/// leading 1 (zero on the forms that never read it), and at `Best` for the natural kinds
+/// `h + lo = z` with `h * 2^n` exact, so the reconstruction `lo * 2^n + h * 2^n` rounds
+/// once. Both series are Taylor to degree 13 with `c0 = 1`. Base 2 uses `ln2^k / k!` from
+/// mpmath, where rounding `c1 = ln 2` costs 2^-55 relative times `|f| <= 1/2`, which is
+/// negligible. Base e uses `1 / k!` with `c1 = 1` exact. `f_lo` is ignored at `Medium` and
+/// below.
+#[inline(always)]
+fn pow2_frac_d<V: FloatVectorWithBits<Element = f64>, P: Policy, K: PowerKind, const M1: bool>(
+    f: V,
+    f_lo: V,
+) -> (V, V, V, V) {
+    if const { K::NATURAL } {
+        // `e^r - 1 = r + r^2 P(r)`: the leading term exact and the polynomial on the rest.
+        // The reconstruction fuses the 1 into the scale (`zm1 * n2 + n2`), which is one
+        // rounding fewer than adding it here.
+        if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) } {
+            // `e^(f + f_lo) - 1 = f + s`, `s = f_lo + r^2 P(r)` with `r = f + f_lo`
+            // rounded only inside the quadratic term, where its error is scaled by `r`.
+            let r = f + f_lo;
+            let s = exp_taylor_d::<V, P>(r).mul_adde(r * r, f_lo);
+            let zm1 = f + s;
+
+            if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+                // `1 + f = h + e1` exactly (Fast2Sum, `|f| < 1`), so `h + (s + e1)` is the
+                // whole value and only the final multiply-add rounds.
+                let (h, e1) = V::ONE.fast_two_sum(f);
+                return (zm1 + V::ONE, zm1, h, s + e1);
+            }
+
+            return (zm1 + V::ONE, zm1, V::ONE, zm1);
+        }
+
+        let zm1 = exp_taylor_d::<V, P>(f).mul_adde(f * f, f);
+        return (zm1 + V::ONE, zm1, V::ONE, zm1);
+    }
+
+    // `2^f - 1 = f P(f)`.
+    let p = f.poly_rev_p::<P, _>(&[
+        1.3691488853904128e-12,
+        2.5678435993488206e-11,
+        4.4455382718708116e-10,
+        7.054911620801123e-09,
+        1.01780860092397e-07,
+        1.321548679014431e-06,
+        1.5252733804059841e-05,
+        0.0001540353039338161,
+        0.0013333558146428443,
+        0.009618129107628477,
+        0.05550410866482158,
+        0.24022650695910072,
+        0.6931471805599453,
+    ]);
+
+    // Only the power kinds carry a low word. A fixed log2 base (base 2) has none and keeps
+    // the one-polynomial forms below at every tier.
+    if const {
+        P::POLICY.precision.gt(PrecisionPolicy::Medium)
+            && !matches!(K::KIND, PowerBaseKind::Fixed)
+            && (M1 || P::POLICY.precision.eq(PrecisionPolicy::Average))
+    } {
+        // `2^(f + f_lo) - 1 = f P(f) + c 2^f` to first order, `c = f_lo ln 2` (`f_lo` is a
+        // few ulp of the unreduced total, so not below `f`'s last bit). `c 2^f` from the
+        // rounded `f P(f)` is exact enough, and `zm1` rounds once at its own scale before
+        // the 1 goes on. Keeping the 1 out of the polynomial matters under Estrin, where
+        // it would not be the last addition.
+        let c = f_lo * V::LN_2;
+        let zm1 = p.mul_adde(f, c.mul_adde(p * f, c));
+        return (zm1 + V::ONE, zm1, V::ONE, zm1);
+    }
+
+    // `Best`'s Horner adds the 1 last, with the product exact inside the FMA, so rounding
+    // `f + f_lo` once costs less than a separate rounding of `zm1` would.
+    let f = if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) && !matches!(K::KIND, PowerBaseKind::Fixed) } {
+        f + f_lo
+    } else {
+        f
+    };
+
+    if const { M1 } {
+        let zm1 = p * f;
+        (zm1 + V::ONE, zm1, V::ONE, zm1)
+    } else {
+        // The 1 inside the polynomial, not a separate multiply-add: the evaluation
+        // policy's scheme is chosen over the whole coefficient list.
+        let z = f.poly_rev_p::<P, _>(&[
+            1.3691488853904128e-12,
+            2.5678435993488206e-11,
+            4.4455382718708116e-10,
+            7.054911620801123e-09,
+            1.01780860092397e-07,
+            1.321548679014431e-06,
+            1.5252733804059841e-05,
+            0.0001540353039338161,
+            0.0013333558146428443,
+            0.009618129107628477,
+            0.05550410866482158,
+            0.24022650695910072,
+            0.6931471805599453,
+            1.0,
+        ]);
+        (z, V::ZERO, V::ONE, V::ZERO)
+    }
+}
+
+/// `log2(x)` (`log2(1 + x)` with `ONE_PLUS`) as `(x0, l2, l2_lo, ef)`: the base as one
+/// word, the mantissa's log2 as two words (one below `Average`, or whenever `TWO_WORD`
+/// is off: a plain log has a one-word answer and does not pay for the second) and the
+/// exponent. The core shared by [`pow_reduce_d`] and [`log_reduce_d`].
+#[inline(always)]
+fn log_words_d<V, P, const ONE_PLUS: bool, const TWO_WORD: bool, const NATURAL: bool>(x: V) -> (V, V, V, V)
+where
+    V: FloatVectorWithBits<Element = f64>,
+    P: Policy,
+{
+    // The base as `x0 + x_lo`. `ONE_PLUS` keeps `x`'s low bits, which `powf(1 + x, y)`
+    // would round away.
+    let (x0, x_lo) = if const { ONE_PLUS } {
+        V::ONE.two_sum(x)
+    } else {
+        (x, V::ZERO)
+    };
+
+    // A subnormal base has no exponent field to split, so `fraction2`/`exponent`
+    // cannot reduce it and the kernel hands back garbage (`powf(1.375e-39, -1.33e-16)`
+    // would return `inf` where the answer is 1.0). This is harmless while denormals are
+    // flushed (the call below, and the default), but wrong once they are preserved.
+    // Same shape as `ln_d_internal`: lift into the normal range by 2^54, then take those
+    // 54 powers of two back out of the exponent with one masked subtract on `ef`.
+    let mut x1 = x0.abs().flush_denormals::<P>();
+
+    let mut lifted = GenericMask::FALSY;
+
+    if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+        lifted = x1.is_subnormal();
+        x1 = x1.mul_c(lifted, crate::const_splat!(f64: hexf::hexf64!("0x1.0p54")));
+    }
+
+    // `log2(x1) = ef + l2 + l2_lo`, with the mantissa's log2 as two words at `Average`
+    // and above, one word at `Medium` and below (`l2_lo` zero and folded away).
+    let (mut l2, mut l2_lo, mut ef) = if const { TWO_WORD && P::POLICY.precision.ge(PrecisionPolicy::Average) } {
+        // fdlibm's log (e_pow.c): the mantissa `m` in [1, 2) is reduced against a
+        // centre `bp` in {1, 3/2}: `bp = 1` below sqrt(3/2), `bp = 3/2` up to
+        // sqrt(3), and above sqrt(3) the mantissa is halved (exponent + 1) and
+        // `bp = 1` again, so that
+        //
+        //   s = (m - bp) / (m + bp),  |s| <= 0.101,
+        //   log2(m) = log2(bp) + 2 atanh(s) / ln 2 = log2(bp) + (2/(3 ln 2)) s (3 + s^2 + r),
+        //   r = s^4 (L1 + s^2 L2 + ... + s^10 L6).
+        //
+        // This form is chosen for how small its single-rounded remainder is. In the
+        // other core, the rational `x^3 P(x)/Q(x)` is `x^2/3` of the log (4% at
+        // x = 0.36), and a power multiplies the log's relative error by `|y ln x|`,
+        // up to 700: 10.8 ulp measured at x = 0.339, y = 534. Here `s` and `s^2` are
+        // carried exactly as two words, and the only single-rounded piece, `r`, is
+        // `s^4/3` of the total (under 4e-5). The six coefficients are fitted for this
+        // range: at |s| = 0.101 they are good to 2^-69. A two-centre reduction
+        // (|s| up to 0.143) allows only 2^-54, and a single centre (0.172) allows 40 ulp
+        // of the log (both measured in exact arithmetic).
+        //
+        // Coefficients and reduction checked against `libm` 0.2.15 `src/math/pow.rs`
+        // (fdlibm e_pow.c, SunPro): `L1..L6` verbatim. The split points there are the
+        // mantissa words `0x3988E` and `0xBB67A`, i.e. 1.22475 and 1.73238, and the
+        // exact roots used here sit just inside them. That source clears low words
+        // for its exact products. This uses the error-free primitives instead. Both
+        // work in log2, so the tail's integer extraction is one `round`.
+        let m = fraction2(x1);
+        let m = m + m; // [1, 2)
+        let mut ef = exponent_f(x1);
+        let upper = m.cmp_ge(crate::const_splat!(f64: 1.7320508075688772)); // sqrt(3)
+        let m = upper.select(m * V::HALF, m);
+        ef = ef.add_c(upper, V::ONE);
+        let big = m.cmp_ge(crate::const_splat!(f64: 1.224744871391589)); // sqrt(3/2)
+        let bp = big.select(crate::const_splat!(f64: 1.5), V::ONE);
+
+        let num = m - bp; // exact: bp is within a factor of two of m
+
+        // Fast2Sum is exact when the first operand's exponent is at least the
+        // second's: `bp` is 1 or 3/2, and `m` is in [0.866, 1.225) against 1 and
+        // [1.225, 1.732) against 3/2, never a binade above it. (`m` first costs 5 ulp:
+        // below sqrt(3/2) the halved `m` sits under 1.)
+        let (den, den_lo) = bp.fast_two_sum(m);
+
+        // One division, as fdlibm: `s = num * (1/den)` is within an ulp or two and
+        // its error goes into `s_lo` exactly, `num - p` being exact by Sterbenz.
+        // `two_quot` plus a second divide for `s_lo` cost twice the divides for the
+        // same `s + s_lo`.
+        let rden = V::ONE / den;
+        let s = num * rden;
+        let (p, p_lo) = s.two_prod(den);
+        // `num - p` first (exact by Sterbenz), then `p_lo`, then `s den_lo`. Every join is
+        // strict, the last included: under `algebraic-scalar`, InstCombine reads only the
+        // outer op's flags for `(X - Y) - Z -> X - (Y + Z)`, so a strict `s_r` consumed by an
+        // algebraic subtract can become `num - ((p + s den_lo) + p_lo)`, which rounds `p_lo`
+        // away.
+        let s_r = num.two_diff(p).0.two_diff(p_lo).0;
+        let s_lo = s_r.two_diff(s * den_lo).0 * rden; // s_true = s + s_lo, to first order
+        let (s2, s2_lo) = s.two_square();
+        let s2_lo = (s + s).mul_adde(s_lo, s2_lo);
+
+        let r = (s2 * s2)
+            * s2.poly_rev_p::<P, _>(&[
+                2.06975017800338417784e-01,
+                2.30660745775561754067e-01,
+                2.72728123808534006489e-01,
+                3.33333329818377432918e-01,
+                4.28571428578550184252e-01,
+                5.99999999999994648725e-01,
+            ]);
+
+        // t = 3 + s^2 + r as two words, by two Fast2Sums (`3 >= s^2 >= r`: `|s| <= 0.101`).
+        // fdlibm's single expression `r - ((t_h - 3) - s^2)` is the same pair of residuals,
+        // but spelled in bare operators it is algebraically zero, and `algebraic-scalar`
+        // may fold it away, costing powf hundreds of ulp.
+        let three: V = crate::const_splat!(f64: 3.0);
+        // The residuals join strictly too: an algebraic add of two Fast2Sum residuals may be
+        // folded back through them to the operands they came from, which cancel.
+        let (u3, u3_lo) = three.fast_two_sum(s2);
+        let (t_h, t_e) = u3.fast_two_sum(r);
+        let t_l = u3_lo.two_sum(t_e).0.two_sum(s2_lo).0;
+
+        // u + v = s * t.
+        let (u, u_lo) = s.two_prod(t_h);
+        let v = s_lo.mul_adde(t_h, s.mul_adde(t_l, u_lo));
+        let (p_h, p_l) = u.fast_two_sum(v);
+
+        // The exponent term cancels the mantissa's log where `ef = -1` and `m > 1`
+        // (`x` in [0.61, 0.87)): `-ln 2 + 0.55` leaves a quarter of either. A consumer
+        // that takes `f` as one word would then see its rounding error amplified four
+        // times (`ln(0.8276)` reads 2 ulp without this). So on those lanes `ln 2` (or `1`,
+        // in log2) is folded into the constant term as two words and `ef` is returned as
+        // zero. `f` is then the whole log, rounded once.
+        let fold = ef.cmp_eq(crate::const_splat!(f64: -1.0));
+        ef = ef.add_c(fold, V::ONE);
+
+        macro_rules! dp {
+            ($big:expr, $big_fold:expr, $fold:expr) => {
+                fold.select(big.select($big_fold, $fold), big.select($big, V::ZERO))
+            };
+        }
+
+        let (a_h, a_l, dp_h, dp_l) = if const { NATURAL } {
+            // Natural: `ln m = ln bp + (2/3) s (3 + s^2 + r) = ln bp + 2s + (2/3) s (s^2 + r)`.
+            // `2s` is exact as two words. The rest is `s^3`-sized, so its one-word `2/3`
+            // rounds below `2^-60` of the total. Plus `ln(3/2)` as two words (mpmath) on
+            // the lanes that took the 3/2 centre, and `ln(3/4)` / `-ln 2`
+            // on the folded lanes.
+            let q = (s * (s2 + r)) * crate::const_splat!(f64: 2.0 / 3.0);
+            let (a_h, a_l) = (s + s).fast_two_sum(q + (s_lo + s_lo));
+            let _ = (p_h, p_l);
+            (
+                a_h,
+                a_l,
+                dp!(
+                    crate::const_splat!(f64: 0.4054651081081644),
+                    crate::const_splat!(f64: -0.2876820724517809),
+                    crate::const_splat!(f64: -0.6931471805599453)
+                ),
+                dp!(
+                    crate::const_splat!(f64: -2.8811380259626426e-18),
+                    crate::const_splat!(f64: -2.607160616442564e-17),
+                    crate::const_splat!(f64: -2.3190468138462996e-17)
+                ),
+            )
+        } else {
+            // Times 2/(3 ln 2), as two words (mpmath), plus log2(3/2) as two
+            // words on the lanes that took the 3/2 centre, and `log2(3/4)` / `-1` folded.
+            let c_h: V = crate::const_splat!(f64: 0.9617966939259756);
+            let c_l: V = crate::const_splat!(f64: 5.0577616648125907e-17);
+            let (a_h, a_l) = p_h.two_prod(c_h);
+            let a_l = p_l.mul_adde(c_h, p_h.mul_adde(c_l, a_l));
+            (
+                a_h,
+                a_l,
+                dp!(
+                    crate::const_splat!(f64: 0.5849625007211562),
+                    crate::const_splat!(f64: -0.4150374992788438),
+                    crate::const_splat!(f64: -1.0)
+                ),
+                dp!(
+                    crate::const_splat!(f64: -5.224490061390109e-18),
+                    crate::const_splat!(f64: -5.224490061390109e-18),
+                    V::ZERO
+                ),
+            )
+        };
+
+        // Fast2Sum: `|dp_h|` is 0.585 / 0.415 / 1 (0.405 / 0.288 / 0.693) or zero,
+        // `|a_h|` at most 0.29 (0.2), so the first operand's exponent is never below.
+        // (A zero first operand is exact too.)
+        let (l2, e) = dp_h.fast_two_sum(a_h);
+        // Strict: `e` is a residual, and an algebraic add can fold it away (see `t_l`).
+        let l2_lo = e.two_sum(a_l).0.two_sum(dp_l).0;
+
+        (l2, l2_lo, ef)
+    } else {
+        let mut x = fraction2(x1);
+
+        let blend = x.cmp_gt(crate::const_splat!(f64: SQRT_2 / 2.0));
+
+        x.add_assign_c(!blend, x); // conditional assign, only if blend is false
+        x -= V::ONE;
+
+        let x2 = x * x;
+
+        #[rustfmt::skip]
+        let lg1 = (x2 * x) * x.poly_rational_n_p::<P, _, _>(
+            &[
+                2.0039553499201281259648E1,
+                5.7112963590585538103336E1,
+                6.0949667980987787057556E1,
+                2.9911919328553073277375E1,
+                6.5787325942061044846969E0,
+                4.9854102823193375972212E-1,
+                4.5270000862445199635215E-5,
+            ],
+            &[
+                6.0118660497603843919306E1,
+                2.1642788614495947685003E2,
+                3.0909872225312059774938E2,
+                2.2176239823732856465394E2,
+                8.3047565967967209469434E1,
+                1.5062909083469192043167E1,
+                1.0,
+            ],
+        );
+
+        // add initial terms to expansion
+        let lg = V::HALF.nmul_adde(x2, x) + lg1; // lg = (x - 0.5f * x2) + lg1;
+        let ef = exponent_f(x1).add_c(blend, V::ONE);
+
+        (
+            if const { NATURAL } {
+                lg
+            } else {
+                lg.scale(FloatConsts::LOG2_E)
+            },
+            V::ZERO,
+            ef,
+        )
+    };
+
+    if const { ONE_PLUS } {
+        // log2(hi + lo) = log2(hi) + lo / (hi ln 2) to first order. `lo / hi` is at most
+        // an ulp, so the second-order term is below working precision. The sign of `lo`
+        // follows `x0` because the core took `|x0|`. Not lifted: a subnormal `1 + x` has
+        // `x = -1` to within the format and `lo = 0`.
+        let corr = x_lo.mul_sign(x0) / x0.abs();
+        let corr = if const { NATURAL } {
+            corr
+        } else {
+            corr.scale(FloatConsts::LOG2_E)
+        };
+        if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) } {
+            l2_lo = l2_lo.two_sum(corr).0; // strict: `l2_lo` is a residual chain
+        } else {
+            l2 += corr;
+        }
+    }
+
+    if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+        ef = ef.sub_c(lifted, crate::const_splat!(f64: 54.0));
+    }
+
+    (x0, l2, l2_lo, ef)
+}
+
+/// `log2(x)` (`log2(1 + x)` with `ONE_PLUS`) as `(k, f)`, `k` the exact integer part and
+/// `f` the mantissa's log2 rounded once: the `SpecializedTranscendentalMath::log_reduce`
+/// override, the log direction's mirror of [`pow_reduce_d`]. The log's own special
+/// cases are on `k`: `0 -> -inf`, negative or NaN `-> NaN`, `inf -> inf`, `f` zero there.
+#[inline(always)]
+fn log_reduce_d<V, P, const ONE_PLUS: bool, const NATURAL: bool>(x: V) -> (V, V)
+where
+    V: FloatVectorWithBits<Element = f64>,
+    P: Policy,
+{
+    // The backend's native log as a zero-exponent fraction in the base's unit. The
+    // one-word `1 + x` is the price of `ONE_PLUS` here.
+    if const {
+        !is_reference::<P>()
+            && P::POLICY.use_native.ge(UseNative::Transcendentals)
+            && V::NATIVE_CAP.has(NativeCapability::LOG2)
+    } {
+        let x1 = if const { ONE_PLUS } { x + V::ONE } else { x };
+        let f = if const { !NATURAL } {
+            unsafe { x1.native_log2::<P>() }
+        } else if const { V::NATIVE_CAP.has(NativeCapability::LN) } {
+            unsafe { x1.native_ln::<P>() }
+        } else {
+            (unsafe { x1.native_log2::<P>() }) * V::LN_2
+        };
+        return (V::ZERO, f);
+    }
+
+    if const { is_reference::<P>() } {
+        let l = if const { ONE_PLUS } {
+            map1(x, libm::log1p)
+        } else {
+            map1(x, libm::log)
+        };
+        let l2 = l.scale(LOG2_E);
+        let k = l2.round();
+        let f = if const { NATURAL } {
+            k.nmul_adde(V::LN_2, l)
+        } else {
+            l2 - k
+        };
+        return (k, l.is_finite().select(f, V::ZERO));
+    }
+
+    // `Worst`: the log as a straight line through the bit pattern, `bits * 2^-52 - 1023`
+    // less fastapprox's `fasterlog2` offset 0.05730496 (`m - 1` under-reads `log2 m` on
+    // [1, 2) by up to 0.086, and the offset centres it): the f64 twin of `ps.rs`'s. No
+    // special cases, like the f32 `Worst` `ln`. `k` is zero and the whole value rides
+    // `f`, which every `from_log2` accepts.
+    if const { P::POLICY.precision.eq(PrecisionPolicy::Worst) } {
+        let x1 = if const { ONE_PLUS } { x + V::ONE } else { x };
+        let l = V::cast_from(V::SignedBits::from_bits(x1)).mul_sube(
+            crate::const_splat!(f64: hexf::hexf64!("0x1.0p-52")),
+            crate::const_splat!(f64: 1022.94269504),
+        );
+        return (V::ZERO, if const { NATURAL } { l * V::LN_2 } else { l });
+    }
+
+    // The two-word core above `Average` (1 ulp on `log2`, exact at powers of two), and the
+    // one-word rational at `Average` and `Medium`, the shipped `ln`'s class. `powf`
+    // takes two words from `Average` up because it multiplies the log by `y`. A plain
+    // log does not, and the two-word core has substantially more latency.
+    let (x0, l2, l2_lo, ef) = if const { P::POLICY.precision.gt(PrecisionPolicy::Average) } {
+        log_words_d::<V, P, ONE_PLUS, true, NATURAL>(x)
+    } else {
+        log_words_d::<V, P, ONE_PLUS, false, NATURAL>(x)
+    };
+
+    log_special_cases_d::<V, P>(x0, ef, l2 + l2_lo)
+}
+
+/// The log's special cases on `(k, f)`, behind a branch the common case skips (as the
+/// shipped `ln`'s fixup): `0 -> -inf`, negative or NaN `-> NaN`, `inf -> inf`, `f` zero
+/// there. Nothing under a policy without `check_overflow`.
+#[inline(always)]
+fn log_special_cases_d<V: FloatVectorWithBits<Element = f64>, P: Policy>(x0: V, k: V, f: V) -> (V, V) {
+    if const { !P::POLICY.check_overflow } {
+        return (k, f);
+    }
+
+    // The core flushed its operand under a flushing policy, and the zero rule follows it.
+    let x0 = x0.flush_denormals::<P>();
+    // Every special case is `!(0 < x0 < inf)`: one compare pair, one `any`.
+    let special = !(x0.cmp_gt(V::ZERO) & x0.cmp_lt(<V as FloatVector>::INFINITY));
+
+    if const { P::POLICY.avoid_branching } || crate::unlikely(special.any()) {
+        let zero = x0.cmp_eq(V::ZERO);
+        let inf = x0.cmp_eq(<V as FloatVector>::INFINITY);
+        let k = zero.select(<V as FloatVector>::NEG_INFINITY, k);
+        let k = inf.select(<V as FloatVector>::INFINITY, k);
+        let k = (special & !zero & !inf).select(V::NAN, k);
+        return (k, special.select(V::ZERO, f));
+    }
+
+    (k, f)
+}
+
+/// `x^y = 2^k 2^f` for float64 (`(1 + x)^y` with `ONE_PLUS`), the two-word reduction:
+/// `log2` of the base as two words from [`log_words_d`], its product with `y` from exact
+/// products, one `round`. Returns `(k, f, f_lo)` with `|f| <= 1/2` and `f_lo` the tail
+/// (`-0.0` at `Medium` and below): the `SpecializedTranscendentalMath::pow_reduce` override.
+///
+/// The two-word path uses strict error-free transformations for its residuals: an
+/// estimating `mul_sube` is two roundings on a backend without a hardware FMA, and a
+/// residual formed that way is noise. The `ef * y` remainder at `ef * y ~ 770` is then off
+/// by an ulp of 770, hundreds of ulp of the result (237 on the scalar backend without
+/// `+fma`, `thermite-special/tests/audit_ulps.rs`). With a hardware FMA the strict
+/// primitives are the same single instruction as the estimating ones.
+#[inline(always)]
+fn pow_reduce_d<V, P, const ONE_PLUS: bool>(x: V, y: V) -> (V, V, V)
+where
+    V: FloatVectorWithBits<Element = f64>,
+    P: Policy,
+{
+    let (_, l2, l2_lo, ef) = log_words_d::<V, P, ONE_PLUS, true, false>(x);
+
+    // `x^y = 2^(y log2 x)`: the integer part `k` and the fraction `f`.
+    if const { P::POLICY.precision.gt(PrecisionPolicy::Medium) } {
+        // One integer extraction and no two-word `ln 2` constants. The total is assembled
+        // from exact products and one Fast2Sum, so `t - e` is exact and the low words
+        // carry everything else.
+        // `|ly| <= 0.79 |y| <= 0.79 |efy|` whenever `ef != 0`, and Fast2Sum with a
+        // zero first operand is exact too, so the ordering holds on every lane.
+        let (efy, efy_lo) = ef.two_prod(y);
+        let (ly, ly_lo) = l2.two_prod(y);
+        let ly_lo = l2_lo.mul_adde(y, ly_lo);
+
+        let (t, t_lo) = efy.fast_two_sum(ly);
+        let e = t.round();
+
+        // `t - e` must come first (exact, `e` being `t` rounded): `(t + tails) - e` rounds
+        // the tails at `ulp(t)`, up to an ulp of ~1000. Every join strict, since an algebraic
+        // one can be folded back through a strict operand (see `log_words_d`), and `t_lo`
+        // folded against `t` is zero. The tail stays a separate low word (`|tail|` is at
+        // most a few ulp of `t`, far below `f`'s last bit), so the kernel folds it into
+        // `2^f` instead of rounding `f + tail`.
+        let tail = t_lo.two_sum(efy_lo).0.two_sum(ly_lo).0;
+        (e, t.two_diff(e).0, tail)
+    } else {
+        // Single-word: `exp2(y * log2(x))` with the exponent's contribution `ef * y`
+        // folded in by one FMA rather than rounded through `log2(x)` first. Error is
+        // `|y log2 x|` ulps plus the log polynomial's, this tier's contract.
+        let t = ef.mul_adde(y, l2 * y);
+        let e = t.round();
+
+        (e, t - e, <V as FloatVector>::NEG_ZERO)
+    }
+}
+
+#[cfg(test)]
+mod exp_scaled_tests {
+    use super::*;
+    use crate::Vector;
+    use crate::math::policy::policies::{HighPerformance, Performance, Precision, UltraPerformance};
+
+    type V = Vector<f64>;
+
+    /// See the float32 twin. The shift moves only the power of two the polynomial is scaled
+    /// by, so where `exp` is finite the two must agree **bit for bit** after scaling back:
+    /// `2^-SCALE` is exact and the reduced argument is untouched.
+    fn agrees_with_exp<P: Policy>() {
+        for &x in &[-700.0f64, -100.0, -1.0, 0.0, 0.5, 1.0, 10.0, 100.0, 500.0, 709.0] {
+            let plain = <V as SpecializedTranscendentalMath<f64>>::exp::<P>(V::splat(x)).extract::<0>();
+            if !plain.is_finite() || plain == 0.0 {
+                continue;
+            }
+
+            let scaled = <V as SpecializedTranscendentalMath<f64>>::exp_scaled::<P, 8>(V::splat(x)).extract::<0>();
+            assert_eq!(
+                scaled * 256.0,
+                plain,
+                "exp_scaled::<8>({x}) * 2^8 = {} should equal exp({x}) = {plain}",
+                scaled * 256.0
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_agrees_with_exp_at_every_tier() {
+        agrees_with_exp::<UltraPerformance>();
+        agrees_with_exp::<HighPerformance>();
+        agrees_with_exp::<Performance>();
+        agrees_with_exp::<Precision>();
+    }
+
+    /// The range the scaled mode is for: `e^x` overflows float64 at 709.78, but `e^x * 2^-32`
+    /// does not until 731.96. `sinhc`, `phi_n` and the unscaled Bessel `I` need that range.
+    /// Expected values are `2^(x log2 e - 32)`, derived, not observed.
+    #[test]
+    fn scaled_reaches_past_exps_overflow() {
+        for &x in &[710.0f64, 715.0, 720.0, 725.0, 730.0] {
+            let got =
+                <V as SpecializedTranscendentalMath<f64>>::exp_scaled::<Precision, 32>(V::splat(x)).extract::<0>();
+            let want = (x * core::f64::consts::LOG2_E - 32.0).exp2();
+
+            assert!(
+                got.is_finite(),
+                "exp_scaled::<32>({x}) = {got}, but e^{x} * 2^-32 = {want:e} is inside f64"
+            );
+            assert!(
+                ((got - want) / want).abs() < 1e-12,
+                "exp_scaled::<32>({x}) = {got:e}, want {want:e}"
+            );
+        }
+
+        // And it must still overflow where the SCALED result itself does: 709.78 + 32 ln 2.
+        let past =
+            <V as SpecializedTranscendentalMath<f64>>::exp_scaled::<Precision, 32>(V::splat(733.0)).extract::<0>();
+        assert!(past.is_infinite(), "exp_scaled::<32>(733) = {past}, should overflow");
+    }
 }

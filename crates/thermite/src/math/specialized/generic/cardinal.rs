@@ -2,6 +2,24 @@
 
 use super::super::*;
 
+pub trait SincPiConsts: FloatConsts {
+    const FRAC_PI_SQR_OVER_6: Self;
+    const FRAC_120_OVER_PI_SQR: Self;
+    const FRAC_PI_4_OVER_120: Self;
+}
+
+impl SincPiConsts for f32 {
+    const FRAC_PI_SQR_OVER_6: Self = 1.6449340668482264364724151666460251892189499012068; // pi^2/6
+    const FRAC_120_OVER_PI_SQR: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^2
+    const FRAC_PI_4_OVER_120: Self = 0.81174242528335364363700277240587592708106321393905; // pi^4/120
+}
+
+impl SincPiConsts for f64 {
+    const FRAC_PI_SQR_OVER_6: Self = 1.6449340668482264364724151666460251892189499012068; // pi^2/6
+    const FRAC_120_OVER_PI_SQR: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^2
+    const FRAC_PI_4_OVER_120: Self = 0.81174242528335364363700277240587592708106321393905; // pi^4/120
+}
+
 #[inline(always)]
 pub fn sinc_internal<V, E: FloatElement, P>(x: V) -> V
 where
@@ -66,7 +84,7 @@ where
 ///
 /// The window is the fourth root of epsilon, which is what Boost's `sinhc_pi` uses
 /// (`taylor_n_bound`) and what this crate's `sinc` already uses. Below it the series is
-/// accurate to well under an ulp and, more to the point, costs no `sinh` at all.
+/// accurate to well under an ulp and avoids the `sinh` call entirely.
 #[inline(always)]
 pub fn sinhc_internal<V, E: FloatElement, P>(x: V) -> V
 where
@@ -113,29 +131,33 @@ where
     y = is_tiny.select(x2.mul_adde(y + V::FRAC_1_6, V::ONE), y);
 
     if const { P::POLICY.check_overflow } {
+        // The quotient overflows later than its numerator. `sinh` overflows at |x| = 710.48
+        // (89.4 in float32) while `sinhc = sinh(x)/x` does not until 717.2 (93.0), so
+        // between the two the direct form gives `inf` for a representable value (2.6e305 at
+        // x = 710.5). `airy_bi` has the same problem and the same fix: for large |x| this is
+        // `e^{|x|}/(2|x|)`, so halving the exponential and applying it on either side of the
+        // division keeps every intermediate inside the format.
+        //
+        // The lanes are selected by the symptom rather than by a threshold constant, which
+        // would have to be `ln(2 * MAX)` per element type. An infinite result from a finite
+        // input identifies them directly, needs no new constant, and costs two predicates
+        // on a path that is already behind `check_overflow`. Lanes whose true value really
+        // is infinite recompute to infinity anyway.
+        let spent = y.is_infinite() & x.is_finite();
+
+        if crate::unlikely(spent.any()) {
+            let ax = x.abs();
+            let h = V::exp::<P>(ax * V::HALF);
+
+            // sinhc is even, so no sign to restore.
+            y = spent.select((h / (ax + ax)) * h, y);
+        }
+
         // sinh(inf)/inf is inf/inf = NaN; the limit is +inf from both sides.
         y = x.is_infinite().select(V::INFINITY, y);
     }
 
     y
-}
-
-pub trait SincPiConsts: FloatConsts {
-    const FRAC_PI_SQR_OVER_6: Self;
-    const FRAC_120_OVER_PI_SQR: Self;
-    const FRAC_PI_4_OVER_120: Self;
-}
-
-impl SincPiConsts for f32 {
-    const FRAC_PI_SQR_OVER_6: Self = 1.6449340668482264364724151666460251892189499012068; // pi^2/6
-    const FRAC_120_OVER_PI_SQR: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^2
-    const FRAC_PI_4_OVER_120: Self = 0.81174242528335364363700277240587592708106321393905; // pi^4/120
-}
-
-impl SincPiConsts for f64 {
-    const FRAC_PI_SQR_OVER_6: Self = 1.6449340668482264364724151666460251892189499012068; // pi^2/6
-    const FRAC_120_OVER_PI_SQR: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^2
-    const FRAC_PI_4_OVER_120: Self = 0.81174242528335364363700277240587592708106321393905; // pi^4/120
 }
 
 #[inline(always)]
@@ -187,10 +209,10 @@ where
 /// [`SpecializedTranscendentalMath::atanhc`].
 ///
 /// Same shape as [`sinc_internal`] and [`sinhc_internal`], with the even series
-/// `$1 + x^2/3 + x^4/5$` in place of theirs. As with those two, the window is not about
-/// cancellation (`atanh(x)` is already `x` to full relative precision near zero, so the
-/// quotient is accurate wherever it is defined), it is about the `0/0` at the origin, and
-/// about not paying for an `atanh` to learn that the answer is 1.
+/// `$1 + x^2/3 + x^4/5$` in place of theirs. As with those two, the window handles the `0/0`
+/// at the origin and skips the `atanh` call where the answer is 1. It is not needed for
+/// cancellation: `atanh(x)` is already `x` to full relative precision near zero, so the
+/// quotient is accurate wherever it is defined.
 ///
 /// The domain is `[-1, 1]`: `atanh(+-1)` is a signed infinity and the division by `x`
 /// restores the sign, so both ends come out `+inf` with no patch, and `|x| > 1` is NaN from

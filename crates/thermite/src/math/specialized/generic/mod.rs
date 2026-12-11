@@ -4,9 +4,10 @@
 //! and `pd.rs` both override the method and both delegate to the same function, so the
 //! algorithm lives once and the two backends differ only in their element type. Composites
 //! (`Complex`, `Dual`, `Interval`, `Compensated`) do not come through here at all. They
-//! take the trait defaults in `specialized/mod.rs`, or their own overrides. One deliberate
-//! exception: `hypot.rs` also holds the composite `*_recip_scaled` hypot pair (the bodies
-//! behind the trait defaults), so every `hypot` lowering lives in one file.
+//! take the trait defaults in `specialized/mod.rs`, or their own overrides. Two deliberate
+//! exceptions, so each family's lowerings live in one file: `hypot.rs` also holds the
+//! composite `*_recip_scaled` hypot pair, and `poly.rs` holds the plain `horner` behind
+//! the polynomial defaults.
 //!
 //! Split by topic from a single 1033-line `generic.rs`, mirroring
 //! `thermite-special/src/specialized/generic/`. The submodules are an organizational

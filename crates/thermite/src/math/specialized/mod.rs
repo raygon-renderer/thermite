@@ -22,9 +22,9 @@
 //! `Compensated` vector's "element" is itself a `Compensated` value, so
 //! implementing the specialized traits for that element gives every
 //! `Compensated` vector full transcendental support with no changes to generic
-//! callers. The same pattern is intended for `Complex` (in `thermite-complex`) and dual/hyperdual
-//! numbers as those land: implement the specialized math for the new element
-//! type and the entire public math API lights up for it automatically.
+//! callers. `Complex` (in `thermite-complex`) and `Dual` (in `thermite-dual`) work
+//! the same way: implementing the specialized math for a new element type gives
+//! it the entire public math API.
 //!
 //! Most code should never name these traits directly. Bound on the public
 //! `*Math` traits instead. They are documented here for implementors adding a
@@ -36,8 +36,8 @@ use crate::{
     element::{FloatElement, FloatElementWithBits},
     mask::*,
     math::{
-        CoreMathWithPolicy, FloatConsts, PrimalProjection, RealMathWithPolicy, TranscendentalMathWithPolicy,
-        algorithms,
+        CoreMathWithPolicy, FloatConsts, PolyCoeffs, PrimalProjection, RealMathWithPolicy,
+        TranscendentalMathWithPolicy, algorithms,
         policy::policies::{ExtraPrecision, LessPrecision},
     },
     register::NativeCapability,
@@ -45,7 +45,7 @@ use crate::{
 };
 
 // use super::MathWithPolicy;
-use super::policy::{DenormalBehavior, Policy, PrecisionPolicy};
+use super::policy::{DenormalBehavior, Policy, PrecisionPolicy, UseNative};
 
 use generic_array::{ArrayLength, GenericArray, typenum::Unsigned};
 
@@ -62,17 +62,63 @@ pub mod reference;
 
 use crate::math::policy::policies::MediumPrecision;
 
-impl<E, V> SpecializedFloatMath<E> for V
-where
-    E: FloatElement,
-    V: FloatVectorWithBits<Element = E>,
-{
-}
+//     #[inline(always)]
+//     fn erfc<P: Policy>(self) -> Self {
+//         Self::ONE - Self::erf::<P>(self) // erfc(x) = 1 - erf(x), fallback implementation
+//     }
+
+//     fn erfinv<P: Policy>(self) -> Self;
+// }
+
+pub(crate) mod pd;
+pub(crate) mod ps;
+
+/// `AsFloatVectorWithBitsKernel` that calls `flush_denormals` on each input with the given policy.
+pub struct FlushDenormals<P: Policy>(PhantomData<P>);
+
+// const fn const_powi(base: i64, exp: i32) -> i64 {
+//     let mut result: i64 = 1;
+//     let mut b = base;
+//     let mut e = exp;
+
+//     while e > 0 {
+//         if e & 1 != 0 {
+//             result = result * b;
+//         }
+
+//         e >>= 1;
+
+//         if e == 0 {
+//             break;
+//         }
+
+//         b *= b;
+//     }
+
+//     result
+// }
+
+// /// Returns (numerator, denominator) of the n-th generalized harmonic number of order m
+// const fn generalized_harmonic(n: i32, m: i32) -> (i64, i64) {
+//     let mut n = 0;
+//     let mut d = 0;
+
+//     let mut k = 1;
+
+//     while k <= n {
+//         d += const_powi(k, m);
+//         n += 1;
+//     }
+
+//     (n, d)
+// }
+
+pub struct Smoothstep<const N: usize>(PhantomData<[crate::LargeInt; N]>);
 
 pub trait SpecializedFloatMath<E: FloatElementWithBits>: FloatVectorWithBits<Element = E> {
     #[inline(always)]
     fn ldexp<P: Policy>(self, exp: Self::SignedBits) -> Self {
-        if const { Self::NATIVE_CAP.has(NativeCapability::LDEXP) } {
+        if const { P::POLICY.use_native.ge(UseNative::Basic) && Self::NATIVE_CAP.has(NativeCapability::LDEXP) } {
             return unsafe { Self::native_ldexp(self, exp) };
         }
 
@@ -167,8 +213,7 @@ pub trait SpecializedFloatMath<E: FloatElementWithBits>: FloatVectorWithBits<Ele
         // Which lowering is cheaper depends on the hardware: the bit assembly
         // is 4 ternlogs plus mask fixups (one instruction each with AVX-512),
         // while without native ternary logic each ternlog expands to a DNF
-        // chain and the blend form wins. Measured on znver3 with llvm-mca,
-        // 3.8 cyc/iter for blends against 5.8 for ternlogs.
+        // chain and the blend form wins.
         let clamped_exp = new_exp.max(Self::SignedBits::ZERO).min(max_biased_exp);
 
         let zero_sub = biased_exp.cmp_eq(Self::SignedBits::ZERO);
@@ -228,7 +273,7 @@ pub trait SpecializedFloatMath<E: FloatElementWithBits>: FloatVectorWithBits<Ele
 
     #[inline(always)]
     fn frexp<P: Policy>(self) -> (Self, Self::SignedBits) {
-        if const { Self::NATIVE_CAP.has(NativeCapability::FREXP) } {
+        if const { P::POLICY.use_native.ge(UseNative::Basic) && Self::NATIVE_CAP.has(NativeCapability::FREXP) } {
             return unsafe { Self::native_frexp(self) };
         }
 
@@ -244,8 +289,8 @@ pub trait SpecializedFloatMath<E: FloatElementWithBits>: FloatVectorWithBits<Ele
         let bits: Self::Bits = self.into_bits();
 
         // Exponent field as given: zero means the input is a zero or a
-        // subnormal. This mask is needed for the validity guard below anyway,
-        // so reusing it as the renormalization predicate is free.
+        // subnormal. The validity guard below needs this mask anyway, so it
+        // doubles as the renormalization predicate at no extra cost.
         let biased_exp = Self::SignedBits::from_bits((bits >> E::MANTISSA_BITS) & exp_lsb_mask);
         let zero_exp = biased_exp.cmp_eq(Self::SignedBits::ZERO);
 
@@ -265,25 +310,18 @@ pub trait SpecializedFloatMath<E: FloatElementWithBits>: FloatVectorWithBits<Ele
         //
         // Renormalizing costs a multiply, a second extraction and two selects.
         // Under a flushing policy subnormals are rare by assumption, so that
-        // work sits behind a branch and the common path stays exactly as cheap
-        // as it was (llvm-mca, znver3: 2.2 cyc/iter, against 4.0 if the fixup
-        // runs unconditionally). Under `Preserve` they are expected instead, so
-        // the branch would only mispredict, so run it straight-line there.
+        // work sits behind a branch and the common path stays cheap (nearly half
+        // the cost of running the fixup unconditionally).
+        // Under `Preserve` subnormals are expected, and the branch would only
+        // mispredict, so the fixup runs straight-line there.
         //
-        // The branch is the right call well past "rare". Measured with rdtsc
-        // over 512 KiB of random input (TSC cycles per f32x8, subnormals placed
-        // in a random lane at the stated per-VECTOR rate):
-        //
-        //     P(subnormal)     0%     1%     5%    10%    25%    50%   100%
-        //     branchy        3.14   3.84   6.33   8.13  12.98  20.59  13.46
-        //     branchless     5.20   5.52   6.86   7.99  10.31  12.35  12.47
-        //
-        // Crossover is ~8-9% of vectors, i.e. ~1 element in 90. Past that the
-        // mispredicts dominate, peaking at 50% where the branch is maximally
-        // unpredictable (+67%). At 100% it is predictable again and the cost
-        // falls back. Callers who genuinely expect dense subnormals under a
-        // flushing policy should ask for `AvoidBranching<P, true>`, or, more
-        // likely, they wanted `PreserveDenormals<P>` all along.
+        // The branch stays faster until roughly one element in 90 is subnormal.
+        // Past that the mispredicts dominate, worst at a 50% vector rate where
+        // the branch is least predictable. When every vector has a subnormal it
+        // is predictable again and the cost falls back. Callers who expect
+        // dense subnormals under a flushing policy can use
+        // `AvoidBranching<P, true>`, though `PreserveDenormals<P>` is usually
+        // the better fit.
         // `Ignore` promises the hardware is running with denormals disabled
         // (DAZ/FTZ), so one can never arrive here. Skip the fixup and even its
         // test entirely, exactly as `flush_denormals` does for that policy.
@@ -369,146 +407,123 @@ pub trait SpecializedFloatMath<E: FloatElementWithBits>: FloatVectorWithBits<Ele
         //
         // NOTE: Use a Signed comparison here, since that's faster than unsigned comparisons on most archs,
         // and we know that abs_bits is considered positive as an integer since the msb is zero.
-        let mut res = Self::from_bits(self.zz(abs_bits.cmp_gt(max_subnormal_signed).cast()));
-
-        // we should preserve -0.0 for greater precision policies
-        if const { P::POLICY.precision.gt(PrecisionPolicy::Average) && <Self::Element as FloatElement>::HAS_SIGNED_ZERO }
+        // Keep the sign of a flushed input from `Average` up, so `-0.0` survives.
+        if const { P::POLICY.precision.ge(PrecisionPolicy::Average) && <Self::Element as FloatElement>::HAS_SIGNED_ZERO }
         {
-            // get the sign by xor-ing the non-sign bits, leaving only the sign
-            let sign = Self::SignedBits::from_bits(self) ^ abs_bits;
+            let sign = <Self as FloatVector>::NEG_ZERO;
 
-            res |= Self::from_bits(sign); // add back sign
+            // A vector mask ORs straight into the bits: `self & (keep | sign)`. A k-mask
+            // (AVX-512) or bool instead masks one AND onto the flushed lanes.
+            if const { <Self::Mask as GenericMask>::IS_LANE_WIDE } {
+                let keep = Self::from_bits(!Self::Bits::ZERO).zz(abs_bits.cmp_gt(max_subnormal_signed).cast());
+                return Self::ternlog::<{ crate::ternlog_imm!(A & (B | C)) }>(self, keep, sign);
+            }
+
+            return self.bitand_c(abs_bits.cmp_le(max_subnormal_signed).cast(), sign);
         }
 
-        res
+        self.zz(abs_bits.cmp_gt(max_subnormal_signed).cast())
+    }
+
+    #[inline(always)]
+    fn fmod<P: Policy>(self, y: Self) -> Self {
+        float_rem::<E, Self, P, crate::rem::Trunc>(self, y)
+    }
+
+    #[inline(always)]
+    fn remainder<P: Policy>(self, y: Self) -> Self {
+        float_rem::<E, Self, P, crate::rem::Nearest>(self, y)
+    }
+
+    #[inline(always)]
+    fn modulo<P: Policy, M: crate::rem::RemMode>(self, y: Self) -> Self {
+        float_rem::<E, Self, P, M>(self, y)
+    }
+
+    #[inline(always)]
+    fn divmod<P: Policy, M: crate::rem::RemMode>(self, y: Self) -> (Self::SignedBits, Self) {
+        // 52 asks for every bit the mantissa can carry, and `rem_quot` clamps it for f32
+        let (r, n) = float_rem_quot::<E, Self, P, M, 52>(self, y);
+        (n, r)
     }
 }
 
-/// `AsFloatVectorWithBitsKernel` that calls `flush_denormals` on each input with the given policy.
-pub struct FlushDenormals<P: Policy>(PhantomData<P>);
-
-impl<P: Policy> FlushDenormals<P> {
-    #[inline(always)]
-    pub fn flush_denormals<V: FloatVector, const N: usize>(values: [V; N]) -> Option<[V; N]> {
-        V::with_bits(values, FlushDenormals::<P>(PhantomData))
-    }
+/// [`FloatMath::fmod`](crate::math::FloatMath::fmod),
+/// [`remainder`](crate::math::FloatMath::remainder) and
+/// [`modulo`](crate::math::FloatMath::modulo): `rem_quot` with the policy applied.
+#[inline(always)]
+fn float_rem<E, V, P, M>(x: V, y: V) -> V
+where
+    E: FloatElementWithBits,
+    V: SpecializedFloatMath<E>,
+    P: Policy,
+    M: crate::rem::RemMode,
+{
+    float_rem_quot::<E, V, P, M, 0>(x, y).0
 }
 
-impl<P: Policy, const N: usize, V: FloatVector> AsFloatVectorWithBitsKernel<V, N> for FlushDenormals<P> {
-    type Output = [V; N];
+/// [`float_rem`] with the low `QBITS` bits of the quotient, for
+/// [`divmod`](crate::math::FloatMath::divmod).
+#[inline(always)]
+fn float_rem_quot<E, V, P, M, const QBITS: u32>(x: V, y: V) -> (V, V::SignedBits)
+where
+    E: FloatElementWithBits,
+    V: SpecializedFloatMath<E>,
+    P: Policy,
+    M: crate::rem::RemMode,
+{
+    // `Reference` answers as libm does, subnormals included
+    let (x, y) = if const { reference::is_reference::<P>() } {
+        (x, y)
+    } else {
+        (
+            <V as SpecializedFloatMath<E>>::flush_denormals::<P>(x),
+            <V as SpecializedFloatMath<E>>::flush_denormals::<P>(y),
+        )
+    };
 
-    #[inline(always)]
-    fn with_bits<
-        W: FloatVectorWithBits<
-                Element = <V>::Element,
-                Lanes = <V>::Lanes,
-                Mask = <V>::Mask,
-                Signed = <V>::Signed,
-                Unsigned = <V>::Unsigned,
-                ExtendedPrecision = <V as FloatVector>::ExtendedPrecision,
-            > + CastVector<V>,
-    >(
-        self,
-        v: [W; N],
-    ) -> Self::Output {
-        let mut out: [core::mem::MaybeUninit<V>; N] = [const { core::mem::MaybeUninit::uninit() }; N];
-        for i in 0..N {
-            out[i].write(W::cast_into(v[i].flush_denormals::<P>()));
-        }
-        // SAFETY: every slot was written by the loop above.
-        unsafe { core::mem::transmute_copy(&out) }
+    // Best covers every quotient. Below it, `2^64` costs a second pass (a third for f32)
+    // that is skipped whenever no lane needs it.
+    let (r, n) = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+        x.rem_quot::<M, QBITS, { u32::MAX }>(y)
+    } else {
+        x.rem_quot::<M, QBITS, 64>(y)
+    };
+
+    if const { reference::is_reference::<P>() } {
+        // libm's NaN (`fmod` and `remainder` both build it this way), so `Reference` keeps
+        // the input payloads bit-for-bit
+        let xy = x * y;
+        #[allow(clippy::eq_op, reason = "xy / xy is the NaN, carrying the input payloads")]
+        return (r.is_nan().select(xy / xy, r), n);
     }
+
+    (r, n)
 }
 
 pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
-    /// Backing definition of [`CoreMath::poly_n_primal`](crate::math::CoreMath::poly_n_primal).
+    /// Backing definition of [`CoreMath::poly`](crate::math::CoreMath::poly).
     ///
-    /// Horner over primal coefficients. The multiply stays in `Self` (both operands
-    /// genuinely vary), but the addend is a constant with no augmentation, so the
-    /// step is `mul_add_primal` rather than a full `mul_adde` against a lifted zero.
-    /// A type that is its own primal inherits `mul_add_primal = mul_adde`, so this
-    /// compiles to exactly [`poly`](Self::poly) there.
+    /// Plain Horner, each step taken by the source's
+    /// [`mul_add_coeff_unchecked`](crate::math::PolyCoeffs::mul_add_coeff_unchecked), so primal
+    /// coefficients add through [`mul_add_primal`](Self::mul_add_primal). Real vectors
+    /// override this with the Estrin/compensated lowering.
     #[inline(always)]
-    fn poly_n_primal<P: Policy, N: ArrayLength>(self, coeffs: &GenericArray<Self::Primal, N>) -> Self {
-        let x = self;
-
-        let n = const { N::USIZE };
-
-        let mut res = Self::from_primal(coeffs[n - 1]);
-        let mut i = n - 1;
-        while i > 0 {
-            i -= 1;
-            unsafe { core::hint::assert_unchecked(i < n) };
-            res = res.mul_add_primal::<P>(x, coeffs[i]);
-        }
-        res
+    fn poly<P: Policy, C: PolyCoeffs<Self>>(self, coeffs: C) -> Self {
+        generic::horner::<Self, P, false, C>(self, coeffs)
     }
 
-    /// Backing definition of [`CoreMath::poly_rev_n_primal`](crate::math::CoreMath::poly_rev_n_primal).
-    ///
-    /// [`poly_n_primal`](Self::poly_n_primal) with the coefficients in descending order.
-    /// The same primal-Horner step, walked forwards.
+    /// Backing definition of [`CoreMath::poly_rev`](crate::math::CoreMath::poly_rev).
     #[inline(always)]
-    fn poly_rev_n_primal<P: Policy, N: ArrayLength>(self, coeffs: &GenericArray<Self::Primal, N>) -> Self {
-        let x = self;
-
-        let n = const { N::USIZE };
-
-        let mut res = Self::from_primal(coeffs[0]);
-        let mut i = 1usize;
-        while i < n {
-            unsafe { core::hint::assert_unchecked(i < n) };
-            res = res.mul_add_primal::<P>(x, coeffs[i]);
-            i += 1;
-        }
-        res
-    }
-
-    /// Backing definition of [`CoreMath::poly_primal`](crate::math::CoreMath::poly_primal).
-    ///
-    /// The same primal-Horner walk as [`poly_n_primal`](Self::poly_n_primal) over a
-    /// runtime length. Unlike the slice reductions, a polynomial is not folded over
-    /// chunks, since Horner carries `x^k` through every step, so this is its own loop.
-    #[inline(always)]
-    fn poly_primal<P: Policy>(self, coeffs: &[Self::Primal]) -> Self {
-        let x = self;
-
-        let Some((&last, rest)) = coeffs.split_last() else {
-            return Self::ZERO;
-        };
-
-        let mut res = Self::from_primal(last);
-        for &c in rest.iter().rev() {
-            res = res.mul_add_primal::<P>(x, c);
-        }
-
-        res
-    }
-
-    /// Backing definition of [`CoreMath::poly_rev_primal`](crate::math::CoreMath::poly_rev_primal).
-    ///
-    /// [`poly_primal`](Self::poly_primal) with the coefficients descending.
-    #[inline(always)]
-    fn poly_rev_primal<P: Policy>(self, coeffs: &[Self::Primal]) -> Self {
-        let x = self;
-
-        let Some((&first, rest)) = coeffs.split_first() else {
-            return Self::ZERO;
-        };
-
-        let mut res = Self::from_primal(first);
-        for &c in rest {
-            res = res.mul_add_primal::<P>(x, c);
-        }
-
-        res
+    fn poly_rev<P: Policy, C: PolyCoeffs<Self>>(self, coeffs: C) -> Self {
+        generic::horner::<Self, P, true, C>(self, coeffs)
     }
 
     /// One Horner step against a primal addend: `self * m + a`.
     ///
     /// The single point where a composite says how to add an unaugmented constant, so
-    /// [`poly_n_primal`](Self::poly_n_primal) and anything else built on it inherit the
-    /// saving from one override rather than reimplementing the evaluator. The default
+    /// [`Primal`](crate::math::Primal) coefficients and anything else built on it inherit
+    /// the saving from one override rather than reimplementing the evaluator. The default
     /// is correct for every type. It just lifts, which is free only when `Self` is its
     /// own primal.
     #[inline(always)]
@@ -536,7 +551,7 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
     /// Kahan's compensated lowering needs a single-rounding multiply-add, which `Complex`
     /// and `Dual` do not have. `HAS_NATIVE_FMA` cannot gate this, since a composite over a
     /// hardware-FMA vector answers `True`. Real vectors override with
-    /// [`generic::difference_of_products_internal`]; composites build their own out of the
+    /// `generic::difference_of_products_internal`, and composites build their own out of the
     /// inner type's version.
     #[inline(always)]
     fn difference_of_products<P: Policy>(self, b: Self, c: Self, d: Self) -> Self {
@@ -550,54 +565,6 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         self * b + c * d
     }
 
-    // default implementations of polynomial evaluation, which just use
-    // basic Horner's method. Native vectors and composite types can
-    // override these with more efficient implementations if they have them.
-
-    #[inline(always)]
-    fn poly<P: Policy>(self, coeffs: &[E]) -> Self {
-        if crate::unlikely(coeffs.is_empty()) {
-            return Self::ZERO;
-        }
-
-        let mut res = Self::splat(coeffs[coeffs.len() - 1]);
-        for &c in coeffs.iter().rev().skip(1) {
-            res = res.mul_adde(self, Self::splat(c));
-        }
-        res
-    }
-
-    #[inline(always)]
-    fn poly_rev<P: Policy>(self, coeffs: &[E]) -> Self {
-        if crate::unlikely(coeffs.is_empty()) {
-            return Self::ZERO;
-        }
-
-        let mut res = Self::splat(coeffs[0]);
-        for &c in coeffs.iter().skip(1) {
-            res = res.mul_adde(self, Self::splat(c));
-        }
-        res
-    }
-
-    #[inline(always)]
-    fn poly_n<P: Policy, const N: usize>(self, coeffs: &[E; N]) -> Self {
-        let mut res = Self::splat(coeffs[N - 1]);
-        for &c in coeffs.iter().rev().skip(1) {
-            res = res.mul_adde(self, Self::splat(c));
-        }
-        res
-    }
-
-    #[inline(always)]
-    fn poly_rev_n<P: Policy, const N: usize>(self, coeffs: &[E; N]) -> Self {
-        let mut res = Self::splat(coeffs[0]);
-        for &c in coeffs.iter().skip(1) {
-            res = res.mul_adde(self, Self::splat(c));
-        }
-        res
-    }
-
     #[inline(always)]
     fn poly_rational_n<P: Policy, const N: usize, const D: usize>(
         self,
@@ -607,8 +574,8 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         let x = self;
 
         if const { P::POLICY.precision.le(PrecisionPolicy::Average) } {
-            let n = Self::poly_n::<P, N>(x, numerator);
-            let d = Self::poly_n::<P, D>(x, denominator);
+            let n = Self::poly::<P, _>(x, numerator);
+            let d = Self::poly::<P, _>(x, denominator);
 
             return n.approx_div_p::<P>(d);
         }
@@ -621,16 +588,16 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         let mut d1 = Self::EMPTY;
 
         if const { P::POLICY.avoid_branching } || !invert.all() {
-            n0 = Self::poly_n::<P, N>(x, numerator);
-            d0 = Self::poly_n::<P, D>(x, denominator);
+            n0 = Self::poly::<P, _>(x, numerator);
+            d0 = Self::poly::<P, _>(x, denominator);
         }
 
         let mut z = Self::EMPTY;
 
         if const { P::POLICY.avoid_branching } || invert.any() {
             z = Self::approx_reciprocal::<P>(x);
-            n1 = Self::poly_rev_n::<P, N>(z, numerator);
-            d1 = Self::poly_rev_n::<P, D>(z, denominator);
+            n1 = Self::poly_rev::<P, _>(z, numerator);
+            d1 = Self::poly_rev::<P, _>(z, denominator);
         }
 
         let n = invert.select(n1, n0);
@@ -695,10 +662,10 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         if const { Self::HAS_APPROX_RCP && P::POLICY.precision.gt(PrecisionPolicy::Worst) } {
             // One iteration of Newton's method. It is invalid at `self = 0` and
             // `self = inf`, where the estimate was already exactly right and the step
-            // turns it into `inf * NaN`. That is DELIBERATELY left unguarded: this path
+            // turns it into `inf * NaN`. This is deliberately left unguarded. The path
             // only exists on the fast tiers (the registers set `HAS_APPROX_RCP` false
             // under `strict_ieee754`, so the strict build takes the exact `rcp()` above),
-            // and a fixup for edges that rare is cycles the tiers came here to save.
+            // and those tiers do not pay for a fixup on edges this rare.
             y = y * self.nmul_adde(y, Self::TWO);
         }
 
@@ -712,21 +679,21 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         // `Preserve` reaches the multiply, so the estimate is taken exactly where it was
         // asked for.
         //
-        // Unlike `approx_reciprocal` the capability is not a free pass here: with no
-        // hardware estimate `rhs.rcp()` is a division, so the fallthrough would be a
-        // divide AND a multiply for a doubly-rounded answer. The divide below is cheaper
-        // and better.
+        // Unlike `approx_reciprocal`, a missing capability still needs the escape here:
+        // with no hardware estimate `rhs.rcp()` is a division, so the fallthrough would
+        // be a divide AND a multiply for a doubly-rounded answer. The divide below is
+        // cheaper and more accurate.
         //
-        // `strict_ieee754` joins the escape outright rather than patching the estimate
+        // `strict_ieee754` takes the escape outright rather than patching the estimate
         // the way `approx_reciprocal` does, because a select cannot fix this path. The
         // estimate treats a DENORMAL `rhs` as zero (regardless of MXCSR), so `0 / 2e-39`
-        // manufactures `0 * inf = NaN` and `x / 2e-39` a wrong infinity, and the second
-        // one's correct answer is a huge *finite* quotient only a real divide can
-        // produce. Unlike `approx_reciprocal`, `HAS_APPROX_RCP = false` does NOT make
-        // this moot under strict: even the exact `1/rhs` OVERFLOWS to infinity for
-        // `rhs` below ~2^-126-ish, so `0 * inf = NaN` survives an exact reciprocal and
-        // only `self / rhs` avoids it. Compiled out, not policy-gated, so a hand-built
-        // flush policy cannot reintroduce it under the strict build.
+        // gives `0 * inf = NaN` and `x / 2e-39` a wrong infinity. The correct answer to
+        // the second is a huge _finite_ quotient that only a real divide can produce.
+        // Unlike `approx_reciprocal`, `HAS_APPROX_RCP = false` does not solve this under
+        // strict: even the exact `1/rhs` OVERFLOWS to infinity for `rhs` below
+        // ~2^-126-ish, so `0 * inf = NaN` survives an exact reciprocal and only
+        // `self / rhs` avoids it. Compiled out, not policy-gated, so a hand-built flush
+        // policy cannot reintroduce it under the strict build.
         if const {
             P::POLICY.precision.gt(PrecisionPolicy::Worst)
                 || matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve)
@@ -748,16 +715,16 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
     /// `rsqrtps` treats a denormal operand as zero in hardware regardless of MXCSR (see
     /// `generic::sqrt::inverse_sqrt_internal`).
     ///
-    /// Like `approx_div`, the capability is not a free pass: with no hardware estimate
+    /// Like `approx_div`, a backend without the estimate also takes the exact route: there
     /// `rsqrt()` *is* `ONE / sqrt()`, so multiplying by it would be a square root, a
     /// divide and a multiply for a doubly-rounded answer. The exact form below is both
-    /// cheaper and better there.
+    /// cheaper and more accurate there.
     ///
     /// # Why there is no Newton step with the numerator in it
     ///
-    /// The obvious wish is a refinement that corrects the whole quotient rather than just
-    /// the root. There is not one, and both halves of that are worth recording because
-    /// both look like they should work.
+    /// A refinement that corrects the whole quotient rather than just the root would be
+    /// useful, but neither of the two candidate approaches below works, for different
+    /// reasons.
     ///
     /// **Refining an estimate cannot see the numerator.** Newton for
     /// `$r \approx 1/\sqrt{b}$` is `$r' = r(3 - br^2)/2$`, whose correction factor is built
@@ -768,20 +735,20 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
     /// division by `$a^2$`, and squaring the numerator overflows on inputs where the
     /// function itself is perfectly finite.
     ///
-    /// **A Karp-Markstein correction on the exact path buys nothing here.** The tempting
-    /// form is `$r = 1/s$`, `$y = ar$`, `$e = a - sy$` (exact under a true FMA),
+    /// **A Karp-Markstein correction on the exact path gains nothing here.** That form is
+    /// `$r = 1/s$`, `$y = ar$`, `$e = a - sy$` (exact under a true FMA),
     /// `$y' = y + re$`, the standard trick for recovering a correctly rounded quotient. It
     /// measured **bit-identical to `self / s` on 4096 random inputs**, because a hardware
-    /// divide *already* returns the correctly rounded `$a/s$`. The trick exists for
-    /// machines that synthesize division from a reciprocal, and on every backend here
-    /// `divps`/`fdiv` is already the thing it reconstructs. A divide, three operations and
-    /// an overflow guard for zero gain.
+    /// divide already returns the correctly rounded `$a/s$`. The trick is for machines
+    /// that synthesize division from a reciprocal, and every backend here has a
+    /// `divps`/`fdiv` that returns the correctly rounded quotient directly. It would cost a
+    /// divide, three operations and an overflow guard with no accuracy gain.
     ///
-    /// What neither form can reach is the half ulp already inside `s` itself, which
-    /// `$a/s$` inherits. Removing *that* means compensating the root, which is
-    /// double-double work and belongs to `Reference` rather than to this function.
+    /// Neither form can remove the half ulp already inside `s` itself, which `$a/s$`
+    /// inherits. Removing that means compensating the root, which is double-double work
+    /// and belongs to `Reference` rather than to this function.
     ///
-    /// What knowing the numerator *does* buy is scheduling: it is folded into the
+    /// The numerator does help scheduling: it is folded into the
     /// estimate before the correction multiply (`$y = (ar)(3 - br^2)/2$` rather than
     /// `$a \cdot r(3 - br^2)/2$`), so `$ar$` issues in parallel with `$r^2$` and the
     /// post-`rsqrt` dependency chain is one multiply shorter, at the same instruction
@@ -851,7 +818,7 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
             // tier needs the patch. Keyed on the denominator, not the estimate: `ar` mixes
             // in the numerator's own zeros and infinities, which are interior points.
             // `a * (+inf | 0)` gives `a/sqrt(0)` (signed infinity, NaN for a = 0) and
-            // `a/sqrt(inf)` (signed zero, NaN for an infinite `a`) for free.
+            // `a/sqrt(inf)` (signed zero, NaN for an infinite `a`) with no extra cases.
             let zero = denom.is_zero();
             let fixed = self * zero.select(Self::INFINITY, Self::ZERO);
             y = (zero | denom.cmp_eq(Self::INFINITY)).select(fixed, y);
@@ -864,24 +831,23 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
     /// [`harmonic_mean`](Self::harmonic_mean) and [`inv_sum_inv`](Self::inv_sum_inv), which
     /// differ only in whether the numerator is `N` or `1`.
     ///
-    /// This is the form every type can run, and is the default precisely because it needs
-    /// no ordering. Real f32/f64 vectors override it with a version that scales by the
-    /// smallest element to keep the sum from overflowing. That rewrite is meaningless on
-    /// `Complex`, whose `min` is *lexicographic by (re, im)* and can therefore return an
-    /// element of large magnitude, giving no protection at all and possibly making matters
-    /// worse. See `generic::inv_sum_inv_internal`.
+    /// Every type can run this form, and it is the default because it needs no ordering.
+    /// Real f32/f64 vectors override it with a version that scales by the smallest element
+    /// to keep the sum from overflowing. That rewrite does not work for `Complex`, whose
+    /// `min` is _lexicographic by (re, im)_ and can return an element of large magnitude,
+    /// which gives no protection and can make the result worse. See
+    /// `generic::inv_sum_inv_internal`.
     ///
-    /// On a plain float vector both limits fall out here without a guard, which the scaled
-    /// form cannot claim: a zero input sends its reciprocal to infinity so the answer is `0`,
-    /// and an all-infinite input sums to `0` so the answer is infinite.
+    /// On a plain float vector this form handles both limits without a guard, which the
+    /// scaled form does not: a zero input sends its reciprocal to infinity so the answer is
+    /// `0`, and an all-infinite input sums to `0` so the answer is infinite.
     ///
-    /// That is a property of **IEEE division**, not of this function or of being real-valued,
-    /// and neither composite inherits it. `Complex` division forms `1/(c^2 + d^2)` first, so
-    /// a zero gives `0 * inf =` NaN with no infinity to sum toward. `Compensated` is real and
-    /// still loses it, because double-double division forms `two_prod(q1, rhs)`, which is
-    /// `inf * 0` at a zero divisor and poisons the error term. Both therefore return NaN at a
-    /// zero input, in each case exactly what that type's own `1/x` returns, so the behavior
-    /// is inherited rather than invented here. Their test suites pin it.
+    /// Those limits come from **IEEE division** itself, and neither composite has them.
+    /// `Complex` division forms `1/(c^2 + d^2)` first, so a zero gives `0 * inf =` NaN with
+    /// no infinity to sum toward. `Compensated` is real but still loses it, because
+    /// double-double division forms `two_prod(q1, rhs)`, which is `inf * 0` at a zero
+    /// divisor and makes the error term NaN. Both therefore return NaN at a zero input,
+    /// matching what that type's own `1/x` returns. Their test suites check this.
     #[inline(always)]
     fn inv_sum_inv_direct<P: Policy, const N: usize>(mut values: [Self; N], numer: Self) -> Self {
         let mut i = 0;
@@ -1010,9 +976,9 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         e = e.abs();
 
         loop {
-            let nx = res * x;
+            let odd = (e & Self::Signed::ONE).cmp_eq(Self::Signed::ONE);
 
-            res = (e & Self::Signed::ONE).is_zero().select(res, nx);
+            res = res.mul_c(odd.cast(), x);
 
             e >>= 1;
 
@@ -1022,6 +988,91 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
 
             x = x.square();
         }
+    }
+}
+
+/// **Experimental.** Specialized counterpart to
+/// [`ExperimentalMath`](crate::math::ExperimentalMath).
+///
+/// Nothing here is stable. See that module for what "experimental" buys and costs. Kept as
+/// its own trait rather than added to [`SpecializedTranscendentalMath`] so an experiment can
+/// be added or dropped without touching a trait every composite implements.
+pub trait SpecializedExperimentalMath<E>: SpecializedTranscendentalMath<E> {
+    /// `base^self * 2^-SCALE`, minus one if `M1`. See
+    /// [`ExperimentalMath::exponential`](crate::math::ExperimentalMath::exponential).
+    fn exponential<P: Policy, B: crate::math::base::Base<E>, const SCALE: i32, const M1: bool>(self) -> Self;
+
+    /// `base^y * 2^-shift`, minus one if `M1`, the base given by `K`. See
+    /// [`ExperimentalMath::power`](crate::math::ExperimentalMath::power).
+    ///
+    /// The default is the composite path, in terms of the kind's own reduction:
+    /// `b^f * 2^(k - shift)`, and for `M1` (`(base^y - 1) * 2^-shift`) the kind's
+    /// `- 1` series times `2^-shift` on the lanes where `k` is zero (the only ones where
+    /// the subtraction would cancel), `r - 2^-shift` elsewhere.
+    #[inline(always)]
+    fn power<P: Policy, K: crate::math::base::PowerBase<E>, const M1: bool>(self, y: Self, shift: Self) -> Self {
+        let x0 = K::base(self);
+        let (k, f, f_lo) = K::reduce::<P, Self>(self, y);
+        Self::power_reduced::<P, K, M1>(x0, y, k, f, f_lo, shift)
+    }
+
+    /// The second half of [`power`](Self::power): `2^(k - shift) * 2^(f + f_lo)`
+    /// (`e^(f + f_lo)` if the kind is natural) from a finished reduction, with the kind's
+    /// special cases (`x0` is the base as one word, `y` the exponent, and a fixed kind
+    /// ignores `x0`). `M1` is `(base^y - 1) * 2^-shift` without cancellation. `f_lo` is the
+    /// reduction's low word (`-0.0` if it has none), used above `Medium` only.
+    ///
+    /// Takes the kind as a [`PowerKind`](crate::math::base::PowerKind), the element-free
+    /// half of `PowerBase`, so a composite element (`Dual`, `Complex`) can
+    /// reduce in its own arithmetic and hand `(k, f, f_lo)` to the real kernel underneath.
+    /// `f32`/`f64` override this with the fused kernel. The default composes on `f`
+    /// alone: a composite's own reductions are one word.
+    #[inline(always)]
+    fn power_reduced<P: Policy, K: crate::math::base::PowerKind, const M1: bool>(
+        x0: Self,
+        y: Self,
+        k: Self,
+        f: Self,
+        f_lo: Self,
+        shift: Self,
+    ) -> Self {
+        let _ = (x0, y, f_lo);
+        let z = if const { K::NATURAL } {
+            Self::exp::<P>(f)
+        } else {
+            Self::exp2::<P>(f)
+        };
+        let r = z * Self::exp2::<P>(k - shift);
+
+        if const { M1 } {
+            let s = Self::exp2::<P>(-shift);
+            let zm1 = if const { K::NATURAL } {
+                Self::exp_m1::<P>(f)
+            } else {
+                Self::exp2_m1::<P>(f)
+            };
+            k.cmp_eq(Self::ZERO).select(zm1 * s, r - s)
+        } else {
+            r
+        }
+    }
+
+    /// `log_base(y)` (`log_base(1 + y)` with `M1`), the base given by `K`. See
+    /// [`ExperimentalMath::logarithm`](crate::math::ExperimentalMath::logarithm).
+    ///
+    /// Never overridden: the element specializes through
+    /// [`log_reduce`](SpecializedTranscendentalMath::log_reduce) and the kind through
+    /// [`PowerBase::from_log`](crate::math::base::PowerBase::from_log), and a composite
+    /// gets both in its own arithmetic.
+    #[inline(always)]
+    fn logarithm<P: Policy, K: crate::math::base::PowerBase<E>, const M1: bool>(self, y: Self) -> Self {
+        // The fraction in the kind's own unit (`NATURAL`), as `power` evaluates its series.
+        let (k, f) = if const { K::NATURAL } {
+            Self::log_reduce::<P, M1, true>(y)
+        } else {
+            Self::log_reduce::<P, M1, false>(y)
+        };
+        K::from_log::<P, Self>(self, k, f)
     }
 }
 
@@ -1134,6 +1185,24 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
 
     fn exp<P: Policy>(self) -> Self;
     fn exph<P: Policy>(self) -> Self;
+
+    /// `e^x * 2^-SCALE`. See the public [`exp_scaled`](crate::math::TranscendentalMath::exp_scaled).
+    ///
+    /// The default forms the exponential whole and scales afterwards, so its domain is the
+    /// same as `exp`'s. `ps.rs` and `pd.rs` override it by folding `SCALE` into the
+    /// exponent the kernel already builds, which extends the domain by `SCALE * ln 2` at no
+    /// extra cost.
+    #[inline(always)]
+    fn exp_scaled<P: Policy, const SCALE: i32>(self) -> Self {
+        let factor = if const { SCALE >= 0 } {
+            E::from_ratio(1, (1 as crate::LargeInt) << SCALE.unsigned_abs())
+        } else {
+            E::from_int((1 as crate::LargeInt) << SCALE.unsigned_abs())
+        };
+
+        Self::exp::<P>(self) * Self::splat(factor)
+    }
+
     fn exp2<P: Policy>(self) -> Self;
     fn exp10<P: Policy>(self) -> Self;
     fn exp_m1<P: Policy>(self) -> Self;
@@ -1141,6 +1210,46 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
     fn exp10_m1<P: Policy>(self) -> Self;
 
     fn powf<P: Policy>(self, e: Self) -> Self;
+
+    /// `x^y = 2^k 2^(f + f_lo)` (`(1 + x)^y` with `ONE_PLUS`) as `(k, f, f_lo)`, `k`
+    /// integer-valued, `|f| <= 1/2` and `f_lo` a low word far below `f`'s last bit (`-0.0`
+    /// where there is none): the reduction behind `power`, and where the element
+    /// specializes it. `f32`/`f64` carry the base and the exponent as two words
+    /// (`pd.rs`/`ps.rs`) and hand the low word on above `Medium`. This default is one
+    /// word, for the composites.
+    #[inline(always)]
+    fn pow_reduce<P: Policy, const ONE_PLUS: bool>(self, y: Self) -> (Self, Self, Self) {
+        let l2 = if const { ONE_PLUS } {
+            Self::ln_1p::<P>(self) * Self::LOG2_E
+        } else {
+            Self::log2::<P>(self)
+        };
+        crate::math::base::single_word_reduce(l2, y)
+    }
+
+    /// `log2(x)` (`log2(1 + x)` with `ONE_PLUS`) as `(k, f)`, `k` integer-valued: the
+    /// reduction behind `logarithm`, the log direction's mirror of
+    /// [`pow_reduce`](Self::pow_reduce), and where the element specializes it.
+    /// `f32`/`f64` take `k` exactly from the exponent and `f` from the two-word mantissa
+    /// log (`pd.rs`/`ps.rs`). This default is one word, for the composites. A
+    /// non-finite log (`0`, a negative, `inf`) is all in `k`, with `f` zero.
+    #[inline(always)]
+    fn log_reduce<P: Policy, const ONE_PLUS: bool, const NATURAL: bool>(self) -> (Self, Self) {
+        let l = if const { ONE_PLUS } {
+            Self::ln_1p::<P>(self)
+        } else {
+            Self::ln::<P>(self)
+        };
+        let l2 = l * Self::LOG2_E;
+        let k = l2.round();
+        let f = if const { NATURAL } {
+            k.nmul_adde(Self::LN_2, l)
+        } else {
+            l2 - k
+        };
+        (k, l.is_finite().select(f, Self::ZERO))
+    }
+
     fn cbrt<P: Policy>(self) -> Self;
 
     #[inline(always)]
@@ -1166,39 +1275,21 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
         Self::exp_m1::<P>(-self).neg().sqrt()
     }
 
+    /// The composite form. `f32`/`f64` override with the `power` kernel (`pd.rs`/`ps.rs`),
+    /// which forms `1 + x` as two words and carries the exponent as two words.
     #[inline(always)]
     fn compound<P: Policy>(self, n: Self) -> Self {
         // (1 + x)^n = exp(n * ln(1 + x)); routing through ln_1p keeps it accurate for small x.
-        let l = Self::ln_1p::<P>(self);
-        let p = n * l;
+        Self::exp::<P>(n * Self::ln_1p::<P>(self))
+    }
 
-        // The Dekker residual below is only a residual if the product is single rounded,
-        // which without FMA hardware would mean emulated FMA, never used in these
-        // kernels. Non-FMA backends keep the uncorrected form (mean ~3.5 vs ~1.8 ulp
-        // over a dense sweep) rather than pay the emulation.
-        if const { P::POLICY.precision.le(PrecisionPolicy::Average) || !matches!(Self::HAS_NATIVE_FMA, tribool::True) }
-        {
-            return Self::exp::<P>(p);
-        }
-
-        // Any absolute error in the exponent is relative error in the result, and at a
-        // large |n * l| the product's own rounding dominates everything: half an ulp of
-        // p = 488 (x = 0.05, n = 1e4) is 2.8e-14, i.e. ~250 ulp of the answer. The Dekker
-        // residual recovers that term exactly (a single fused instruction on this
-        // hardware), and first-order correction is all it needs, since
-        // e^(p + lo) = e^p * (1 + lo + O(lo^2)) with lo^2 < 1e-27 relative. What remains
-        // is n * (the single-width error of `ln_1p` itself). Shrinking that needs a
-        // double-double log core.
-        let p_lo = n.mul_sube(l, p);
-        let e = Self::exp::<P>(p);
-
-        // The correction is only meaningful (and only safe) where both the residual and the
-        // result are finite. `e = inf` is a legitimate overflow, where `p_lo * inf + inf` is
-        // NaN for a negative residual; `p_lo` itself is NaN at the domain edge x = -1, where
-        // `p = n * -inf` and the residual is `inf - inf`. In both cases the uncorrected value
-        // is already the exact limit, so the answer is to skip the correction, not to patch
-        // the result afterwards.
-        (p_lo.is_finite() & e.is_finite()).select(p_lo.mul_adde(e, e), e)
+    /// The composite form of [`compound`](Self::compound).
+    #[inline(always)]
+    fn compound_m1<P: Policy>(self, n: Self) -> Self {
+        // (1 + x)^n - 1 = expm1(n * ln(1 + x)). `ln_1p` keeps x's low bits, which
+        // `powf_m1(1 + x, n)` would round away, and `expm1` keeps the outer subtraction
+        // from cancelling, which `compound(x, n) - 1` would not.
+        Self::exp_m1::<P>(n * Self::ln_1p::<P>(self))
     }
 
     #[inline(always)]
@@ -1206,71 +1297,30 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
         // x^e - 1 = expm1(e * ln(x)); avoids the outer cancellation of pow(x, e) - 1.
         //
         // At `Worst`, take the log as `ln_1p(x - 1)` instead. It is the same value, but
-        // `ln_1p` has a small-argument shortcut this tier badly needs and `ln` does not:
-        // the `Worst` log is a linear function of the bit pattern with ~0.04 ABSOLUTE
-        // error, and near x = 1, which is where this whole function lives, that leaves
-        // roughly a constant 0.0397 instead of the true small value. `ln(1.000189)` at
-        // `UltraPerformance` gives **3.986e-02** against a true 1.889e-04, which made
-        // `powf_m1(1.000189, 4.857)` return 0.214 where 9.18e-04 was wanted.
+        // `ln_1p` has a small-argument shortcut that `ln` lacks, and this tier needs it.
+        // The `Worst` log is a linear function of the bit pattern with ~0.04 ABSOLUTE
+        // error. Near x = 1, where this function is normally used, that leaves roughly a
+        // constant 0.0397 instead of the true small value. `ln(1.000189)` at
+        // `UltraPerformance` gives **3.986e-02** against a true 1.889e-04, which would
+        // make `powf_m1(1.000189, 4.857)` return 0.214 instead of 9.18e-04.
         //
         // One subtract, at one tier, and the hot `ln` path is untouched, since `ln` is
         // called from far more places than this and the low tiers cannot afford extra
-        // cycles. `(x - 1) + 1` recovers `x` to one rounding, nothing against this tier's
-        // own 0.04.
+        // cycles. `(x - 1) + 1` recovers `x` to one rounding, negligible next to this
+        // tier's own 0.04.
         //
-        // The tier bump is not new policy, as `powf` already does exactly this ("the
-        // 'Worst' log2 precision is _terrible_, so just use medium to give anything
-        // reasonable back"), and it pays the same price for the same reason: any ABSOLUTE
-        // error `d` in the log becomes a RELATIVE error `e*d` in the result, so the
-        // `Worst` log's 0.04 leaves ~2 bits for an exponent of 5. Before the bump it was
-        // 1.6 bits at its best magnitude, against a 5-bit floor.
+        // The log also takes `Medium` here: any ABSOLUTE error `d` in the log becomes a
+        // RELATIVE error `e*d` in the result, so the `Worst` log's 0.04 leaves ~2 bits for
+        // an exponent of 5 (1.6 bits at its best magnitude), against a 5-bit floor.
         let l = if const { P::POLICY.precision.eq(PrecisionPolicy::Worst) } {
             Self::ln_1p::<MediumPrecision<P>>(self - Self::ONE)
         } else {
             Self::ln::<P>(self)
         };
 
-        let p = e * l;
-
-        // As in `compound`, the residual needs a real FMA. Non-FMA backends keep the
-        // uncorrected form rather than pay emulation.
-        if const { P::POLICY.precision.le(PrecisionPolicy::Average) || !matches!(Self::HAS_NATIVE_FMA, tribool::True) }
-        {
-            return Self::exp_m1::<P>(p);
-        }
-
-        // Same Dekker product-residual as `compound` (see there): expm1(p + lo) =
-        // expm1(p) + e^p * lo = r + (r + 1) * lo to first order.
-        let p_lo = e.mul_sube(l, p);
-        let r = Self::exp_m1::<P>(p);
-
-        // As in `compound`: no correction unless the residual and the result are both
-        // finite. `p_lo` is NaN at x = 0, where `p = e * -inf` makes the residual
-        // `inf - inf`, and `r = -1` there is already exact.
-        (p_lo.is_finite() & r.is_finite()).select(p_lo.mul_adde(r + Self::ONE, r), r)
-    }
-
-    #[inline(always)]
-    fn compound_m1<P: Policy>(self, n: Self) -> Self {
-        // (1 + x)^n - 1 = expm1(n * ln(1 + x)). `ln_1p` keeps x's low bits, which
-        // `powf_m1(1 + x, n)` would round away, and `expm1` keeps the outer subtraction
-        // from cancelling, which `compound(x, n) - 1` would not.
-        let l = Self::ln_1p::<P>(self);
-        let p = n * l;
-
-        // As in `compound`, the Dekker residual needs a real FMA; non-FMA backends keep the
-        // uncorrected form rather than pay emulation.
-        if const { P::POLICY.precision.le(PrecisionPolicy::Average) || !matches!(Self::HAS_NATIVE_FMA, tribool::True) }
-        {
-            return Self::exp_m1::<P>(p);
-        }
-
-        let p_lo = n.mul_sube(l, p);
-        let r = Self::exp_m1::<P>(p);
-
-        // Same guard as `powf_m1`: at the domain edge x = -1 the residual is `inf - inf`,
-        // and the uncorrected -1 (or +inf for n < 0) is already the limit.
-        (p_lo.is_finite() & r.is_finite()).select(p_lo.mul_adde(r + Self::ONE, r), r)
+        // The composite form. `f32`/`f64` override with the `power` kernel, whose `M1`
+        // takes the small answer straight from the two-word log's polynomial.
+        Self::exp_m1::<P>(e * l)
     }
 
     #[inline(always)]
@@ -1303,18 +1353,35 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
         -Self::versin::<P>(self)
     }
 
+    /// A cheap `n`th root, or `None` to take the general path.
+    ///
+    /// Called by [`nth_root_n`](Self::nth_root_n) and [`nth_root`](Self::nth_root) at the
+    /// `Worst` and `Medium` tiers, and at `Average` for `n <= 8` (the callers gate on the
+    /// policy), for `n >= 5`, on
+    /// `self` with an odd root's sign already stripped, so a negative `self` here means an
+    /// even root of a negative number. `N` is the degree when the caller knows it at compile
+    /// time and `0` otherwise, and a nonzero `N` always equals `n`. Both callers share the
+    /// arithmetic, which keeps them bit-identical. A good estimate needs the element's bit
+    /// pattern, which a generic body cannot reach at a concrete width, so the default
+    /// declines and `ps`/`pd` override it.
+    #[inline(always)]
+    fn nth_root_approx<P: Policy, const N: usize>(self, n: u32) -> Option<Self> {
+        let _ = n;
+        None
+    }
+
     #[inline(always)]
     fn nth_root_n<P: Policy, const N: usize>(self) -> Self {
         let mut x = self;
 
-        match N {
+        crate::const_match! { N;
             0 => Self::NAN, // undefined
             1 => x,
             2 => x.sqrt(),
             3 => x.cbrt_p::<P>(),
 
             // 4th root is just two square roots, and for regular precision policies this is usually faster than a dedicated 4th root method
-            4 if const { P::POLICY.precision.le(PrecisionPolicy::Average) } => x.sqrt().sqrt(),
+            4 if P::POLICY.precision.le(PrecisionPolicy::Average) => x.sqrt().sqrt(),
 
             _ => {
                 let mut is_neg = GenericMask::FALSY;
@@ -1323,6 +1390,16 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
                 if const { N & 1 == 1 } {
                     is_neg = x.is_negative();
                     x = x.abs(); // abs is faster than neg_c, just 1 AND
+                }
+
+                // Worst and Medium at any degree it accepts; Average only up to 8, where its
+                // bit seed + Halley steps are measured at 1 ulp and faster than below.
+                if const {
+                    P::POLICY.precision.le(PrecisionPolicy::Medium)
+                        || (P::POLICY.precision.le(PrecisionPolicy::Average) && N <= 8)
+                } && let Some(r) = Self::nth_root_approx::<P, N>(x, N as u32)
+                {
+                    return if const { N & 1 == 1 } { r.neg_c(is_neg) } else { r };
                 }
 
                 // initial guess using reduced precision
@@ -1337,8 +1414,8 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
                 // Dimensionless form of the correction: q = y^N / x is ~1 whatever the
                 // magnitude of x, so t ~ guess_error / 2N and nothing here can overflow
                 // or underflow. The textbook `y * (x - y^N) / ((N+1) y^N + (N-1) x)` has
-                // an O(x^{(N+1)/N}) numerator: for N = 5 it overflowed past x ~ 1e269
-                // (returning sign-garbage infinities) and underflowed to zero below
+                // an O(x^{(N+1)/N}) numerator: for N = 5 it overflows past x ~ 1e269
+                // (returning infinities with arbitrary sign) and underflows to zero below
                 // x ~ 1e-250, silently dropping the refinement there. The extra
                 // division's rounding only perturbs t by ~ulp, an O(ulp/2N) relative
                 // effect on y, far below the final rounding.
@@ -1386,6 +1463,13 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
                 if odd {
                     is_neg = x.is_negative();
                     x = x.abs();
+                }
+
+                if (const { P::POLICY.precision.le(PrecisionPolicy::Medium) }
+                    || (const { P::POLICY.precision.le(PrecisionPolicy::Average) } && n <= 8))
+                    && let Some(r) = Self::nth_root_approx::<P, 0>(x, n)
+                {
+                    return if odd { r.neg_c(is_neg) } else { r };
                 }
 
                 let y = x.powf_p::<LessPrecision<P>>(Self::splat(E::from_ratio(1, n as crate::LargeInt)));
@@ -1467,24 +1551,6 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
     fn ln1m_expnx_ext<P: Policy>(self, lnx: Self) -> Self;
 }
 
-/// Reduce a slice with `f`, seeded from its first element. The slice must be non-empty.
-///
-/// A serial fold rather than the log-depth `algorithms::reduce_*`: those take an array, and
-/// the whole point of the slice forms is that they do not have one. Dependency depth is the
-/// price of a runtime length, and these are the convenient spelling rather than the fast
-/// path. A caller who wants the tree writes `*_n`.
-#[inline(always)]
-fn fold_slice<V: Copy>(values: &[V], f: impl Fn(V, V) -> V) -> V {
-    let (&first, rest) = values.split_first().expect("fold_slice on an empty slice");
-
-    let mut acc = first;
-    for &v in rest {
-        acc = f(acc, v);
-    }
-
-    acc
-}
-
 pub trait SpecializedSpatialMath<E>: SpecializedCoreMath<E> {
     // type Scalar: SpecializedRealMath<E>;
 
@@ -1493,13 +1559,13 @@ pub trait SpecializedSpatialMath<E>: SpecializedCoreMath<E> {
         generic::hypot_n_recip_scaled::<Self, E, P, N, false>(values)
     }
 
-    /// The two-argument spelling, and nothing more than a spelling.
+    /// The two-argument form of `hypot_n`, with no kernel of its own.
     ///
     /// Both lowerings of `hypot_n` write `N = 2` out as their own arm (the real-vector
     /// `generic::hypot_n_pow2_scaled` and the composite `generic::hypot_n_recip_scaled`),
     /// so this delegates rather than carrying a third kernel that would have to be kept in
-    /// step with them. Overriding it in a backend is therefore almost always the wrong
-    /// move: override `hypot_n`'s `N = 2` arm instead, where the N-ary callers benefit too.
+    /// step with them. A backend should override `hypot_n`'s `N = 2` arm instead of this
+    /// method, so the N-ary callers benefit too.
     #[inline(always)]
     fn hypot<P: Policy>(self, y: Self) -> Self {
         Self::hypot_n::<P, 2>([self, y])
@@ -1510,13 +1576,20 @@ pub trait SpecializedSpatialMath<E>: SpecializedCoreMath<E> {
         generic::hypot_n_recip_scaled::<Self, E, P, N, true>(values)
     }
 
+    /// The two-argument spelling of `inv_hypot_n`, for the same reason as
+    /// [`hypot`](Self::hypot): override `inv_hypot_n`'s `N = 2` arm instead.
+    #[inline(always)]
+    fn inv_hypot<P: Policy>(self, y: Self) -> Self {
+        Self::inv_hypot_n::<P, 2>([self, y])
+    }
+
     #[inline(always)]
     fn hypot_s<P: Policy>(values: &[Self]) -> Self {
         generic::hypot_slice_recip_scaled::<Self, E, P, false>(values)
     }
 
     #[inline(always)]
-    fn inv_hypot<P: Policy>(values: &[Self]) -> Self {
+    fn inv_hypot_s<P: Policy>(values: &[Self]) -> Self {
         generic::hypot_slice_recip_scaled::<Self, E, P, true>(values)
     }
 
@@ -1565,37 +1638,49 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     /// `ln(x/y)` for positive `x` and `y`, accurate near `x = y` where the plain ratio is
     /// not. The shared core of [`rel_entr`](Self::rel_entr) and [`kl_div`](Self::kl_div).
     ///
-    /// `x/y` rounds to a relative `eps`, so `ln(x/y)` carries an *absolute* error of `eps`
-    /// while the answer itself is `O((x-y)/y)`, a relative error of `eps*y/(x-y)`, which is
-    /// unbounded as the arguments approach each other. That is the regime a converging
-    /// optimizer lives in, so it is the regime that matters. Near the diagonal this instead
-    /// uses `ln1p((x-y)/y)`, where `x - y` is exact by Sterbenz and no cancellation occurs.
+    /// `x/y` rounds to a relative `eps`, so `ln(x/y)` carries an _absolute_ error of `eps`
+    /// while the answer itself is `O((x-y)/y)`. That is a relative error of `eps*y/(x-y)`,
+    /// unbounded as the arguments approach each other, and a converging optimizer spends
+    /// most of its time in exactly that region. Near the diagonal this instead uses
+    /// `ln1p((x-y)/y)`, where `x - y` is exact by Sterbenz and no cancellation occurs.
     ///
-    /// Neither form is good everywhere, which is why this is a select and not a rewrite.
+    /// Neither form is accurate everywhere, so this selects between them per lane.
     /// `ln1p` degrades as `x/y -> 0`, its argument approaching `-1`, while the ratio degrades
     /// on the diagonal. Measured against a 50-digit oracle over 211 points, the split at
     /// `|x - y| < y/2` is never worse than the plain ratio and is up to ten orders better:
     /// worst case `2.0e-16` against `3.7e-6`.
     ///
-    /// A third form, `ln x - ln y`, is the only one that survives a ratio past the exponent
-    /// range (`x = 1, y = 1e-320` overflows both of the others). It costs a second `log`
-    /// everywhere and cancels on the diagonal exactly as the ratio does, so it is not used
-    /// here. SciPy has the same overflow behavior.
+    /// A third form, `ln x - ln y`, is the only one that works when the ratio leaves the
+    /// exponent range: `kl_div(1e-300, 1e300)` underflows the quotient to zero, and
+    /// `ln(0) = -inf` for an answer of `-1381.5`. It cancels on the diagonal just as the
+    /// ratio does and costs a second `log`, so it is not the general form. Those lanes are
+    /// easy to detect: the quotient is outside `[MIN_POSITIVE, MAX]`, meaning it has either
+    /// left the exponent range or gone subnormal and lost precision. The fallback sits
+    /// behind an `any()` guard, so a packet with no such lane pays one compare. SciPy
+    /// returns the infinity here.
     #[inline(always)]
     fn ln_ratio<P: Policy>(x: Self, y: Self) -> Self {
         let d = x - y;
         let near = d.abs().cmp_lt(y * Self::HALF);
 
-        if const { !P::POLICY.avoid_branching } {
-            if near.all() {
-                return Self::ln_1p::<P>(d / y);
-            }
-            if near.none() {
-                return Self::ln::<P>(x / y);
-            }
+        if const { !P::POLICY.avoid_branching } && near.all() {
+            return Self::ln_1p::<P>(d / y);
         }
 
-        near.select(Self::ln_1p::<P>(d / y), Self::ln::<P>(x / y))
+        let q = x / y;
+        let spent = q.cmp_lt(Self::MIN_POSITIVE) | q.cmp_gt(Self::MAX);
+
+        let mut far = Self::ln::<P>(q);
+
+        if const { P::POLICY.avoid_branching } || crate::unlikely(spent.any()) {
+            far = spent.select(Self::ln::<P>(x) - Self::ln::<P>(y), far);
+        }
+
+        if const { !P::POLICY.avoid_branching } && near.none() {
+            return far;
+        }
+
+        near.select(Self::ln_1p::<P>(d / y), far)
     }
 
     /// `x ln(x/y)`, the Kullback-Leibler summand, extended by `0` at `x = 0, y >= 0` and
@@ -1618,18 +1703,18 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     ///
     /// This one has a cancellation of its own, worse than `rel_entr`'s and in a different
     /// place. With `y = x(1 + u)`, the log term is `-xu + xu^2/2` and the tail is `+xu`, so
-    /// two first-order quantities cancel to a **second**-order answer: near the diagonal
-    /// the textbook spelling is not merely imprecise, it is 100% wrong (measured, against a
-    /// 50-digit oracle). Written instead as
+    /// two first-order quantities cancel to a **second**-order answer. Near the diagonal
+    /// the textbook form has 100% relative error (measured against a 50-digit oracle).
+    /// Written instead as
     ///
     /// ```text
     /// kl_div(x, y) = -x * log1pmx((y - x)/x)
     /// ```
     ///
     /// the cancellation moves inside [`log1pmx`](SpecializedTranscendentalMath::log1pmx),
-    /// which exists to absorb exactly it. That is an identity, not an approximation, and the
-    /// same one the Poisson deviance uses: `bd0(k, lambda)` in `thermite-special` is this
-    /// function under another name.
+    /// which is built to handle it. This is an exact identity, the same one the Poisson
+    /// deviance uses: `bd0(k, lambda)` in `thermite-special` is this function under another
+    /// name.
     ///
     /// The parametrization degrades as `u -> -1`, i.e. `y << x`, so past `|u| >= 1/2` the
     /// direct form runs instead. There the two terms no longer cancel, the answer being
@@ -1725,8 +1810,8 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         //     logmean(x, y) = (x + y) / (2 atanhc(f))
         //
         // Both halves of the defining form cancel as x approaches y. This one does not: for
-        // nearby arguments the subtraction is exact by Sterbenz's lemma, and atanhc is at its
-        // most accurate near zero, which is exactly where the ratio lands.
+        // nearby arguments the subtraction is exact by Sterbenz's lemma, and the ratio `f`
+        // is then near zero, where atanhc is most accurate.
         //
         // Going through `atanhc` rather than `atanh` also moves the x == y limit into a
         // function that already fills it in (`atanhc(0) = 1`, giving the arithmetic mean,
@@ -1750,8 +1835,8 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         // [`logsumexp_n`](Self::logsumexp_n) with the array passes rewritten as slice
         // passes. Every step below is that function's (the shared max, the `ln_1p` split
         // that drops exactly one dominant term, the `used` tie-breaker, the non-finite max
-        // select) and is documented there rather than repeated here. The tree
-        // reductions become serial folds, which is the whole cost of a runtime length.
+        // select) and is documented there rather than repeated here. The only cost of the
+        // runtime length is that the tree reductions become serial folds.
         let Some((&first, rest)) = values.split_first() else {
             // The empty sum is 0, and ln(0) = -inf.
             return Self::NEG_INFINITY;
@@ -1835,14 +1920,14 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             r = m + Self::ln::<P>(values[0]);
         } else {
             // Sum every term _except_ the dominant one, so the total can go into
-            // `ln_1p`. The one term at the max contributes exactly exp(0) = 1, which is
-            // the term `ln_1p` supplies exactly. Summing it in and taking `ln` instead
-            // would round `1 + s` before the log ever saw `s`, and in the usual
-            // log-domain case (one weight dominating the rest) that rounding is the whole
-            // answer.
+            // `ln_1p`. The one term at the max contributes exactly exp(0) = 1, which
+            // `ln_1p` adds exactly. Summing it in and taking `ln` instead would round
+            // `1 + s` before the log sees `s`. In the usual log-domain case (one weight
+            // dominating the rest) `s` is tiny, and rounding `1 + s` loses most or all of
+            // it, although `s` is the entire correction to `m`.
             //
-            // `used` is what keeps ties honest: duplicates of the max must still
-            // contribute, so exactly the first lane-wise occurrence is dropped. It is a
+            // `used` handles ties: duplicates of the max must still contribute, so only
+            // the first lane-wise occurrence is dropped. It is a
             // serial chain across the loop, but of single-cycle bitwise ops, so the exps
             // around it stay independent.
             let mut used = <Self::Mask as GenericMask>::FALSY;
@@ -1866,7 +1951,7 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         if const { P::POLICY.check_overflow } {
             // An infinite (or NaN) max is the answer: every difference against it is
             // NaN otherwise. All-(-inf) inputs are the log-domain zero and must stay
-            // -inf rather than becoming NaN, which is what makes this worth a select.
+            // -inf rather than becoming NaN, which is why this select is needed.
             r = m.is_finite().select(r, m);
         }
 
@@ -1922,26 +2007,54 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             t = t.clamp(Self::ZERO, Self::ONE);
         }
 
-        match N {
+        if const { N == 0 } {
             // t was already scaled to between the edges
-            0 => Self::step::<P>(t, Self::HALF),
-            1 => t, // linear
-            _ => {
-                let coeffs = const { Smoothstep::<N>::COEFFICIENTS };
-                let mut y = Self::splat(E::from_int(coeffs[0]));
+            Self::step::<P>(t, Self::HALF)
+        } else if const { N == 1 } {
+            t // linear
+        } else if const { N == 2 } {
+            // 3t^2 - 2t^3: two coefficients, no cancellation worth folding for.
+            let three: Self = Self::splat(E::from_int(3));
+            (Self::TWO.nmul_adde(t, three)) * (t * t)
+        } else {
+            // S(t) + S(1 - t) = 1, so evaluate on m = min(t, 1 - t) (exact) and reflect. On
+            // [0, 1/2] the expansion about m = 1/2 has integer-times-power-of-two
+            // coefficients that barely cancel, while the monomial form about 0 cancels badly
+            // toward t = 1 (thousands of ulp by N = 6). The identity holds for the
+            // polynomial, so inputs outside [0, 1] extrapolate exactly as before.
+            let lo = t.cmp_lt(Self::HALF);
+            let m = t.min(Self::ONE - t);
+            let h = smoothstep_shifted::<Self, P, N>(m) * m.powi_p::<P>(N as i32);
+            lo.select(h, Self::ONE - h)
+        }
+    }
 
-                let mut i = 1usize;
-                while i < N {
-                    #[cfg(all(feature = "spirv", target_arch = "spirv"))]
-                    let c = coeffs[i];
-                    #[cfg(not(all(feature = "spirv", target_arch = "spirv")))]
-                    let c = unsafe { *coeffs.get_unchecked(i) };
-                    y = y.mul_adde(t, Self::splat(E::from_int(c)));
-                    i += 1;
-                }
+    #[inline(always)]
+    fn smoothstep_centered<P: Policy, const N: usize>(self) -> Self {
+        let x = self;
 
-                y * t.powi_p::<P>(N as i32)
+        if const { N == 0 } {
+            Self::step::<P>(x + Self::HALF, Self::HALF) - Self::HALF
+        } else if const { N == 1 } {
+            x
+        } else {
+            // x P(z) with z = 1/4 - x^2: about z = 0 every coefficient is an odd integer
+            // times a power of two, and small (at most 32 bits through N = 20).
+            let quarter = Self::HALF * Self::HALF;
+            let z = x.nmul_adde(x, quarter);
+
+            let odd = const { SmoothstepCentered::<N>::ODD };
+            let exp = const { SmoothstepCentered::<N>::EXP };
+
+            let mut y = Self::splat(E::from_int(odd[N - 1])) * Self::TWO.powi_p::<P>(exp[N - 1]);
+            let mut k = N - 1;
+            while k > 0 {
+                k -= 1;
+                let c = Self::splat(E::from_int(odd[k])) * Self::TWO.powi_p::<P>(exp[k]);
+                y = y.mul_adde(z, c);
             }
+
+            x * y
         }
     }
 
@@ -1968,31 +2081,20 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             };
         }
 
-        match N {
+        if const { N == 0 } {
             // derivative of step function is infinite at 0.5, so-called Dirac delta function
-            0 => t.cmp_eq(Self::HALF).select(Self::INFINITY, Self::ZERO),
-            1 => dt_dx,
-            _ => {
-                if const { P::POLICY.check_overflow } {
-                    t = t.clamp(Self::ZERO, Self::ONE);
-                }
-
-                let coeffs = const { Smoothstep::<N>::COEFFICIENTS };
-                let mut y = Self::splat(E::from_int(coeffs[0] * (2 * N - 1) as crate::LargeInt));
-                let mut k = 1usize;
-
-                while k < N {
-                    #[cfg(all(feature = "spirv", target_arch = "spirv"))]
-                    let c = coeffs[k];
-                    #[cfg(not(all(feature = "spirv", target_arch = "spirv")))]
-                    let c = unsafe { *coeffs.get_unchecked(k) };
-                    // order - k for derivative coefficient
-                    y = y.mul_adde(t, Self::splat(E::from_int(c * (2 * N - k - 1) as crate::LargeInt)));
-                    k += 1;
-                }
-
-                y * dt_dx * t.powi_p::<P>((N - 1) as i32)
+            t.cmp_eq(Self::HALF).select(Self::INFINITY, Self::ZERO)
+        } else if const { N == 1 } {
+            dt_dx
+        } else {
+            if const { P::POLICY.check_overflow } {
+                t = t.clamp(Self::ZERO, Self::ONE);
             }
+
+            // S'(t) = c (t (1 - t))^(N - 1), c = (2N - 1) C(2N - 2, N - 1): one product
+            // and a power, accurate everywhere (1 - t is exact where it matters).
+            let c = const { (2 * N as crate::LargeInt - 1) * binomial(2 * N as i32 - 2, N as i32 - 1) };
+            Self::splat(E::from_int(c)) * (t * (Self::ONE - t)).powi_p::<P>(N as i32 - 1) * dt_dx
         }
     }
 
@@ -2005,19 +2107,13 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             y = new_y[0];
         }
 
-        //                             // Initial guess: y - 2y * (1 - y) * (y - 0.5)
-        // While we have a good initial guess for the inverse, S-curves are most stable at the
-        // midpoint, so start there. Converges much faster this way.
-        //
-        // The search always runs in unit t-space and rescales once at the end: mapping the
-        // bracket through an approximate reciprocal of (b - a) put the endpoints a rounding
-        // error inside [0, 1], so S(t_max) < 1 and y = 1 had no bracket.
-        let x0 = Self::HALF; //(y + y).nmul_adde((Self::ONE - y) * (y - Self::HALF), y);
-
+        // The search always runs in unit t-space and rescales once at the end. Mapping the
+        // bracket through an approximate reciprocal of (b - a) would put the endpoints a
+        // rounding error inside [0, 1], so S(t_max) < 1 and y = 1 would have no bracket.
         if let Some((a, b)) = edges {
             ba = b - a;
 
-            match N {
+            crate::const_match! { N;
                 0 => return y.step_p::<P>(Self::HALF).mul_adde(ba, a),
                 1 => return y.mul_adde(ba, a),
                 _ => {}
@@ -2029,13 +2125,42 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         // afterwards (S(0) = 0, S(1) = 1), which also covers out-of-range y.
         let ys = y.clamp(Self::MIN_POSITIVE, Self::ONE);
 
-        match N {
+        crate::const_match! { N;
             0 => return y.step_p::<P>(Self::HALF),
             1 => return y,
+            _ => {}
+        }
 
-            // N=2 has a closed-form solution
-            2 => {
-                let mut t = y.nmul_adde(Self::TWO, Self::ONE).asin_p::<P>();
+        if const { N == 2 } {
+            // N=2 has a closed-form solution.
+            // Out-of-range y would take asin past +-1 into NaN, and the endpoints come
+            // back an ulp off through asin/sin, so both get the same treatment as the
+            // Newton path below: clamp, then exact endpoints.
+            let yc = if const { P::POLICY.check_overflow } {
+                y.clamp(Self::ZERO, Self::ONE)
+            } else {
+                y
+            };
+
+            let mut t = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
+                // t = 1/2 - sin(asin(1 - 2y)/3) cancels as y -> 0 (inverse(1e-300) came
+                // out 5.6e-17). The same root with no subtraction: with
+                // a = asin(sqrt(y))/3 in [0, pi/6],
+                //   t = 2 sin(a) sin(a + pi/3) = s (s + sqrt(3) c),
+                // both terms non-negative. asin(sqrt(y)) is ill-conditioned as y -> 1,
+                // so the upper half solves the mirror S(1 - t) = 1 - S(t) on 1 - y,
+                // which is exact there. 3.8 ulp against a 400-digit reference down to
+                // y = 2^-999, where the form below reads 1.6e150.
+                let flip = yc.cmp_gt(Self::HALF);
+                let ym = flip.select(Self::ONE - yc, yc);
+
+                let a = ym.sqrt().asin_p::<P>() / Self::splat(E::from_int(3));
+                let (s, c) = a.sin_cos_p::<P>();
+                let tm = s * c.mul_adde(Self::SQRT_3, s);
+
+                flip.select(Self::ONE - tm, tm)
+            } else {
+                let mut t = yc.nmul_adde(Self::TWO, Self::ONE).asin_p::<P>();
 
                 if const { P::POLICY.precision.le(PrecisionPolicy::Medium) } {
                     t *= Self::splat(E::from_ratio(1, 3)); // multiply by 1/3 for medium precision
@@ -2044,49 +2169,111 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
                     t /= Self::splat(E::from_int(3));
                 }
 
-                t = Self::HALF - t.sin_p::<P>();
+                let mut t = Self::HALF - t.sin_p::<P>();
 
-                if let Some((a, _)) = edges {
-                    // rescale to original edges
-                    t = t.mul_adde(ba, a);
+                if const { P::POLICY.check_overflow } {
+                    t = yc.cmp_le(Self::ZERO).select(Self::ZERO, t);
+                    t = yc.cmp_ge(Self::ONE).select(Self::ONE, t);
                 }
 
-                return t;
+                t
+            };
+
+            if let Some((a, _)) = edges {
+                // rescale to original edges
+                t = t.mul_adde(ba, a);
             }
-            _ => {}
+
+            return t;
         }
 
-        let bounds = Some((Self::ZERO, Self::ONE));
+        use crate::math::algorithms::{RelativeNewton, RootFinder as _, StandardNewton};
 
-        #[rustfmt::skip]
-        let (v, _converged) = algorithms::newtons_method::<Self, P, _>(x0, Self::tolerance::<P>(), GenericMask::TRUTHY, bounds, #[inline(always)] move |t: Self| {
-            // This closure is only reached for N >= 3, but it is still monomorphized
-            // (and its const-generic arithmetic const-evaluated) for N = 0/1, where
-            // `N - 1` / `2*N - 1` would underflow `usize` at compile time.
-            let xn1 = t.powi_p::<P>(N as i32 - 1);
+        let coeffs = const { Smoothstep::<N>::COEFFICIENTS };
 
-            let coeffs = const { Smoothstep::<N>::COEFFICIENTS };
+        // (S(t) / t, S'(t)), sharing a = t^(N-2): S = t a t K(t - 1/2) with K the expansion
+        // `smoothstep` uses on [0, 1/2], and S' = c a (1 - t)^(N-2) t (1 - t). The first
+        // element is the factor the residual multiplies by t and subtracts the target from,
+        // fused. K is well conditioned where the accurate tier solves (u <= 1/2). The fast
+        // tier also reaches t > 1/2, where it stays a correct polynomial.
+        //
+        // Only reached for N >= 3, but still monomorphized (and its const-generic arithmetic
+        // const-evaluated) for N = 0/1, where `N - 2` would underflow at compile time.
+        #[inline(always)]
+        fn eval<V: FloatVector + CoreMathWithPolicy, P: Policy, const N: usize>(t: V) -> (V, V) {
+            let c = const { (2 * N as crate::LargeInt - 1) * binomial(2 * N as i32 - 2, N as i32 - 1) };
 
-            let mut fx = Self::splat(E::from_int(coeffs[0]));
-            let mut fpx = Self::splat(E::from_int(coeffs[0] * (2 * N).saturating_sub(1) as crate::LargeInt));
+            let n = V::ONE - t;
+            let a = t.powi_p::<P>(N as i32 - 2);
+            let ab = a * n.powi_p::<P>(N as i32 - 2);
 
-            let mut k = 1usize;
+            // The derivative needs no clamp: every solve below is bracketed.
+            let s_over_t = (a * t) * smoothstep_shifted::<V, P, N>(t);
+            let ds = V::splat(<V::Element as FloatElement>::from_int(c)) * ab * (t * n);
+            (s_over_t, ds)
+        }
 
-            while k < N {
-                #[cfg(all(feature = "spirv", target_arch = "spirv"))]
-                let c = coeffs[k];
-                #[cfg(not(all(feature = "spirv", target_arch = "spirv")))]
-                let c = unsafe { *coeffs.get_unchecked(k) };
+        if const { P::POLICY.precision.lt(PrecisionPolicy::Average) } {
+            // The fast tiers: midpoint seed, absolute |f| <= tol stop, no mirror. Converges
+            // in a few steps for mid-range y, but stops hundreds of ulp short in the interior
+            // and loses all relative accuracy for tiny y or y near 1 (see the path below).
+            let (v, _converged) = StandardNewton::new(Self::tolerance::<P>())
+                .bounded(Self::ZERO, Self::ONE)
+                .solve::<P, _>(
+                    Self::HALF,
+                    GenericMask::TRUTHY,
+                    #[inline(always)]
+                    move |t: Self| {
+                        let (s, ds) = eval::<Self, P, N>(t);
+                        (t.mul_sube(s, ys), ds)
+                    },
+                );
 
-                fx = fx.mul_adde(t, Self::splat(E::from_int(c)));
-                fpx = fpx.mul_adde(t, Self::splat(E::from_int(c * (2 * N - k - 1) as crate::LargeInt)));
+            let t = y.cmp_le(Self::ZERO).select(Self::ZERO, v);
+            let t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
 
-                k += 1;
-            }
+            return match edges {
+                Some((a, _)) => t.mul_adde(ba, a),
+                None => t,
+            };
+        }
 
-            // NOTE: derivative does not need to be clamped here, since Newton is bracketed.
-            (t.mul_sube(xn1 * fx, ys), fpx * xn1)
-        });
+        // Solve on the lower half only. S(1 - t) = 1 - S(t), so for y > 1/2 the root is 1 - u
+        // with S(u) = 1 - y, and 1 - y is exact there. Solving S(t) = y directly near t = 1
+        // forms S(t) - y from two values near 1, whose cancellation error is amplified by
+        // 1/S'(t) where S is flat: order 8 read 9400 ulp at y = 0.99. The floor keeps
+        // f(0) = -ym strictly negative for the bracket. y = 1 is snapped to 1 below anyway.
+        let flip = ys.cmp_gt(Self::HALF);
+        let ym = flip.select(Self::ONE - ys, ys).max(Self::MIN_POSITIVE);
+
+        // Seed from the leading term, S(u) ~ C u^N with C the constant coefficient of the
+        // Horner polynomial: u0 = (ym / C)^(1/N). From the midpoint, Newton on a power law
+        // gains only a factor (N-1)/N per step, so a root at 1e-38 would exhaust the
+        // iteration budget. From here a few quadratic steps finish it. Only the iteration
+        // count depends on the seed, so the lowest precision tier is enough.
+        let lead = coeffs.last().copied().unwrap_or(1);
+        let u0 = (ym * Self::splat(E::from_ratio(1, lead)))
+            .nth_root_n_p::<crate::math::policy::policies::WorstPrecision<P>, N>()
+            .min(Self::HALF);
+
+        // Relative stop: |step| <= tol * |u|, so a tiny root is resolved to a few ulp of
+        // itself. An absolute |f| <= tol test would stop at any u whose S(u) is below the
+        // tolerance, 36 orders of magnitude early for y = 1e-300 at order 8. The bracket is
+        // [0, 1] although u <= 1/2: at y = 1/2 the root IS 1/2, and a root on the bracket's
+        // edge rejects every Newton step that reaches it, degrading to bisection.
+        let (u, _converged) = RelativeNewton::new(Self::tolerance::<P>())
+            .bounded(Self::ZERO, Self::ONE)
+            .solve::<P, _>(
+                u0,
+                GenericMask::TRUTHY,
+                #[inline(always)]
+                move |t: Self| {
+                    let (s, ds) = eval::<Self, P, N>(t);
+                    (t.mul_sube(s, ym), ds)
+                },
+            );
+
+        let v = flip.select(Self::ONE - u, u);
 
         let t = y.cmp_le(Self::ZERO).select(Self::ZERO, v);
         let t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
@@ -2144,10 +2331,12 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         // k ln(1/y - 1)
         let l = k * (y.approx_reciprocal_p::<P>() - Self::ONE).ln_p::<P>();
 
-        // ((l + 2) - sqrt(l^2 + 4)) / 2l
+        // ((l + 2) - sqrt(l^2 + 4)) / 2l. For l >= 0 `a - b` cancels (and is 0/0 at l = 0), so
+        // take the conjugate there, 2 / (a + b). For l < 0 it is `a + b` that would cancel.
         let a = l + Self::TWO;
         let b = l.mul_adde(l, Self::splat(E::from_int(4))).sqrt();
-        let mut t = (a - b) / (Self::TWO * l);
+        let pos = l.cmp_ge(Self::ZERO);
+        let mut t = pos.select(Self::TWO, a - b) / pos.select(a + b, Self::TWO * l);
 
         // handle out-of-bounds inputs
         t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
@@ -2162,100 +2351,45 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     }
 }
 
-// /// Provides specialized math routines for the given element type.
-// ///
-// /// Vectors implementing this will automatically have the [`Math`] and [`MathWithPolicy`] traits
-// /// implemented for them.
-// pub trait SpecializedMath<E>: SpecializedCoreMath<E> {
-//     fn erf<P: Policy>(self) -> Self;
-
-//     #[inline(always)]
-//     fn erfc<P: Policy>(self) -> Self {
-//         Self::ONE - Self::erf::<P>(self) // erfc(x) = 1 - erf(x), fallback implementation
-//     }
-
-//     fn erfinv<P: Policy>(self) -> Self;
-// }
-
-pub(crate) mod pd;
-pub(crate) mod ps;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum ExpMode {
-    Exp = 0,
-    Expm1,
-    Exph,
-    Pow2,
-    Pow2m1,
-    Pow10,
-    Pow10m1,
+impl<E, V> SpecializedFloatMath<E> for V
+where
+    E: FloatElement,
+    V: FloatVectorWithBits<Element = E>,
+{
 }
 
-const EXP_MODE_EXP: u8 = ExpMode::Exp as u8;
-const EXP_MODE_EXPM1: u8 = ExpMode::Expm1 as u8;
-const EXP_MODE_EXPH: u8 = ExpMode::Exph as u8;
-const EXP_MODE_POW2: u8 = ExpMode::Pow2 as u8;
-const EXP_MODE_POW2M1: u8 = ExpMode::Pow2m1 as u8;
-const EXP_MODE_POW10: u8 = ExpMode::Pow10 as u8;
-const EXP_MODE_POW10M1: u8 = ExpMode::Pow10m1 as u8;
-
-const fn binomial(a: i32, b: i32) -> crate::LargeInt {
-    if b <= 0 {
-        return 1;
+impl<P: Policy> FlushDenormals<P> {
+    #[inline(always)]
+    pub fn flush_denormals<V: FloatVector, const N: usize>(values: [V; N]) -> Option<[V; N]> {
+        V::with_bits(values, FlushDenormals::<P>(PhantomData))
     }
-
-    let mut res: crate::LargeInt = 1;
-    let mut i = 0;
-
-    while i < b {
-        let n: crate::LargeInt = res * (a - i) as crate::LargeInt;
-        res = n / (i + 1) as crate::LargeInt;
-
-        i += 1;
-    }
-
-    res
 }
 
-// const fn const_powi(base: i64, exp: i32) -> i64 {
-//     let mut result: i64 = 1;
-//     let mut b = base;
-//     let mut e = exp;
+impl<P: Policy, const N: usize, V: FloatVector> AsFloatVectorWithBitsKernel<V, N> for FlushDenormals<P> {
+    type Output = [V; N];
 
-//     while e > 0 {
-//         if e & 1 != 0 {
-//             result = result * b;
-//         }
-
-//         e >>= 1;
-
-//         if e == 0 {
-//             break;
-//         }
-
-//         b *= b;
-//     }
-
-//     result
-// }
-
-// /// Returns (numerator, denominator) of the n-th generalized harmonic number of order m
-// const fn generalized_harmonic(n: i32, m: i32) -> (i64, i64) {
-//     let mut n = 0;
-//     let mut d = 0;
-
-//     let mut k = 1;
-
-//     while k <= n {
-//         d += const_powi(k, m);
-//         n += 1;
-//     }
-
-//     (n, d)
-// }
-
-pub struct Smoothstep<const N: usize>(PhantomData<[crate::LargeInt; N]>);
+    #[inline(always)]
+    fn with_bits<
+        W: FloatVectorWithBits<
+                Element = <V>::Element,
+                Lanes = <V>::Lanes,
+                Mask = <V>::Mask,
+                Signed = <V>::Signed,
+                Unsigned = <V>::Unsigned,
+                ExtendedPrecision = <V as FloatVector>::ExtendedPrecision,
+            > + CastVector<V>,
+    >(
+        self,
+        v: [W; N],
+    ) -> Self::Output {
+        let mut out: [core::mem::MaybeUninit<V>; N] = [const { core::mem::MaybeUninit::uninit() }; N];
+        for i in 0..N {
+            out[i].write(W::cast_into(v[i].flush_denormals::<P>()));
+        }
+        // SAFETY: every slot was written by the loop above.
+        unsafe { core::mem::transmute_copy(&out) }
+    }
+}
 
 impl<const N: usize> Smoothstep<N> {
     // ensure these coefficients are generated at compile time
@@ -2278,3 +2412,161 @@ impl<const N: usize> Smoothstep<N> {
         coeffs
     };
 }
+
+/// `S_N(t) / t^N` expanded about `t = 1/2`: `sum_j R_j 2^(j + 1 - N) (t - 1/2)^j`, the
+/// powers of two exact and folded into the constants. Well conditioned on `[0, 1/2]`, where
+/// [`smoothstep`](SpecializedRealMath::smoothstep) folds its input and
+/// [`inverse_smoothstep`](SpecializedRealMath::inverse_smoothstep) solves, and a polynomial
+/// identity everywhere. `N >= 2`.
+#[inline(always)]
+fn smoothstep_shifted<V: FloatVector + CoreMathWithPolicy, P: Policy, const N: usize>(t: V) -> V {
+    let w = t - V::HALF;
+    let r = const { SmoothstepFolded::<N>::R };
+    let mut y = V::splat(<V::Element as FloatElement>::from_int(r[N - 1]));
+    let mut j = N - 1;
+    while j > 0 {
+        j -= 1;
+        let c = V::splat(<V::Element as FloatElement>::from_int(r[j])) * V::TWO.powi_p::<P>(j as i32 + 1 - N as i32);
+        y = y.mul_adde(w, c);
+    }
+    y
+}
+
+/// `C(n, k)` in `i128`, for the coefficient builders below.
+const fn binomial_wide(n: i128, k: i128) -> i128 {
+    let mut res = 1;
+    let mut i = 0;
+    while i < k {
+        res = res * (n - i) / (i + 1);
+        i += 1;
+    }
+    res
+}
+
+/// `i128` to `LargeInt`, failing at compile time rather than truncating.
+const fn narrow(v: i128) -> crate::LargeInt {
+    assert!(
+        v >= crate::LargeInt::MIN as i128 && v <= crate::LargeInt::MAX as i128,
+        "smoothstep coefficient out of range for this N"
+    );
+    v as crate::LargeInt
+}
+
+/// The order-`N` smoothstep folded onto `[0, 1/2]`: `S(t) = u^N R(u - 1) / 2^(2N - 1)` with
+/// `u = 2t`, ascending. With `S(t) = t^N sum_k c_k t^k`,
+/// `R_j = sum_{k >= j} c_k 2^(N - 1 - k) C(k, j)`, integers. They fit `from_int` exactly
+/// through the supported orders (23.5 bits at `N = 10`, 52.5 at `N = 20`).
+pub struct SmoothstepFolded<const N: usize>;
+
+impl<const N: usize> SmoothstepFolded<N> {
+    pub const R: [crate::LargeInt; N] = const {
+        let n = N as i128;
+        let mut r = [0; N];
+        let mut j = 0;
+        while j < N {
+            let mut acc: i128 = 0;
+            let mut k = j;
+            while k < N {
+                let ki = k as i128;
+                let sign = if k % 2 == 0 { 1 } else { -1 };
+                let c = sign * binomial_wide(n + ki - 1, ki) * binomial_wide(2 * n - 1, n - 1 - ki);
+                acc += c * (1i128 << (N - 1 - k)) * binomial_wide(ki, j as i128);
+                k += 1;
+            }
+            r[j] = narrow(acc);
+            j += 1;
+        }
+        r
+    };
+}
+
+/// `smoothstep_centered`: `S(1/2 + x) - 1/2 = x sum_k p_k z^k` with `z = 1/4 - x^2`,
+/// `p_k = ODD[k] 2^EXP[k]`, `ODD[k]` odd (or 0).
+///
+/// From `D(x) = c int_0^x (1/4 - y^2)^M dy`, `M = N - 1`, `c = (2M + 1) C(2M, M)`:
+/// `p_k = (-1)^k 4^(k - M) sum_{j >= k} (-1)^j (c C(M, j) / (2j + 1)) C(j, k)`. Each
+/// `c C(M, j)` is a multiple of `2j + 1`, so the sum is an integer. Its odd part is at most
+/// 32 bits through `N = 20`.
+pub struct SmoothstepCentered<const N: usize>;
+
+impl<const N: usize> SmoothstepCentered<N> {
+    const PARTS: ([crate::LargeInt; N], [i32; N]) = const {
+        let m = N as i128 - 1;
+        let c = (2 * m + 1) * binomial_wide(2 * m, m);
+        let (mut odd, mut exp) = ([0; N], [0; N]);
+        let mut k = 0;
+        while k < N {
+            let ki = k as i128;
+            let mut t: i128 = 0;
+            let mut j = k;
+            while j < N {
+                let ji = j as i128;
+                let num = c * binomial_wide(m, ji);
+                assert!(
+                    num % (2 * ji + 1) == 0,
+                    "smoothstep_centered coefficient is not an integer"
+                );
+                let sign = if j % 2 == 0 { 1 } else { -1 };
+                t += sign * (num / (2 * ji + 1)) * binomial_wide(ji, ki);
+                j += 1;
+            }
+            if k % 2 == 1 {
+                t = -t;
+            }
+            let mut e = 2 * k as i32 - 2 * (N as i32 - 1);
+            while t != 0 && t % 2 == 0 {
+                t /= 2;
+                e += 1;
+            }
+            odd[k] = narrow(t);
+            exp[k] = e;
+            k += 1;
+        }
+        (odd, exp)
+    };
+
+    pub const ODD: [crate::LargeInt; N] = Self::PARTS.0;
+    pub const EXP: [i32; N] = Self::PARTS.1;
+}
+
+/// Reduce a slice with `f`, seeded from its first element. The slice must be non-empty.
+///
+/// A serial fold rather than the log-depth `algorithms::reduce_*`, which take an array that
+/// the slice forms do not have. The runtime length costs dependency depth, so the slice
+/// forms are for convenience rather than speed. A caller who wants the tree uses `*_n`.
+#[inline(always)]
+fn fold_slice<V: Copy>(values: &[V], f: impl Fn(V, V) -> V) -> V {
+    let (&first, rest) = values.split_first().expect("fold_slice on an empty slice");
+
+    let mut acc = first;
+    for &v in rest {
+        acc = f(acc, v);
+    }
+
+    acc
+}
+
+const fn binomial(a: i32, b: i32) -> crate::LargeInt {
+    if b <= 0 {
+        return 1;
+    }
+
+    let mut res: crate::LargeInt = 1;
+    let mut i = 0;
+
+    while i < b {
+        let n: crate::LargeInt = res * (a - i) as crate::LargeInt;
+        res = n / (i + 1) as crate::LargeInt;
+
+        i += 1;
+    }
+
+    res
+}
+
+// /// Provides specialized math routines for the given element type.
+// ///
+// /// Vectors implementing this will automatically have the [`Math`] and [`MathWithPolicy`] traits
+// /// implemented for them.
+// pub trait SpecializedMath<E>: SpecializedCoreMath<E> {
+//     fn erf<P: Policy>(self) -> Self;

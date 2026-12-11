@@ -6,25 +6,25 @@ use super::super::*;
 /// override behind [`SpecializedCoreMath::harmonic_mean`] and
 /// [`SpecializedCoreMath::inv_sum_inv`].
 ///
-/// Written directly, `sum(1/x_i)` overflows the moment any input is denormal: the reciprocal
-/// saturates to infinity, the sum with it, and the answer collapses to zero when the true
-/// value is merely small. Scaling by `m = min(x_i)` makes every term `m/x_i <= 1` by
-/// construction, so the sum lands in `[1, N]` and cannot overflow whatever the spread of the
-/// inputs. Recovering the answer is exact, since `sum(1/x_i) = s/m`.
+/// Written directly, `sum(1/x_i)` overflows as soon as any input is denormal: the
+/// reciprocal saturates to infinity, the sum with it, and the answer becomes zero when the
+/// true value is merely small. Scaling by `m = min(x_i)` makes every term `m/x_i <= 1`, so
+/// the sum lands in `[1, N]` and cannot overflow whatever the spread of the inputs.
+/// Recovering the answer is exact, since `sum(1/x_i) = s/m`.
 ///
-/// It has to be the *smallest* element. The largest reciprocal is the one that overflows, so
-/// it is the one that must normalize to 1; scaling by the largest input, which is what
-/// `hypot_n` does for the opposite reason, would leave the failure exactly where it was.
-/// Measured against a 60-digit oracle, this is exact across the full representable spread
+/// It has to be the _smallest_ element. The largest reciprocal is the one that overflows,
+/// so that is the term that must normalize to 1. Scaling by the largest input (which is
+/// what `hypot_n` does, for the opposite reason) would not prevent the overflow. Measured
+/// against a 60-digit oracle, this is exact across the full representable spread
 /// (`5e-324` against `1e300`) where the direct form returns zero.
 ///
-/// The scaling is what costs the two guards the direct form does not need: at `m = 0` every
-/// term is `0/x_i` and the sum is `0`, giving `0/0` where the limit is `0`, and at an
-/// all-infinite input every term is `inf/inf = NaN` where the limit is infinite.
+/// The scaling needs two guards the direct form does not: at `m = 0` every term is `0/x_i`
+/// and the sum is `0`, giving `0/0` where the limit is `0`, and at an all-infinite input
+/// every term is `inf/inf = NaN` where the limit is infinite.
 ///
 /// This is confined to real vectors on purpose. `Complex::min` is lexicographic by
-/// `(re, im)`, so it can return a large-magnitude element and the scaling would protect
-/// nothing, so composites take the direct form instead.
+/// `(re, im)`, so it can return a large-magnitude element and the scaling would not
+/// protect anything. Composites take the direct form instead.
 #[inline(always)]
 pub fn inv_sum_inv_internal<V, E: FloatElement, P, const N: usize>(mut values: [V; N], numer: V) -> V
 where

@@ -56,14 +56,13 @@
 //! # `active` says which lanes the loop is actually for
 //!
 //! **A packet spans regions.** A kernel that splits its domain runs _every_ region whose
-//! predicate any lane satisfies, so a lane heading for a different arm is present in this
-//! one's loop whether it wants to be or not, and if it is allowed to vote on convergence it
-//! sets the trip count for the whole packet.
+//! predicate any lane satisfies, so a lane that belongs to a different arm still runs through
+//! this one's loop. If its convergence test counts, it sets the trip count for the whole
+//! packet.
 //!
-//! That is not a small effect. A continued fraction whose trip count scales with the argument
-//! can want twenty iterations in its own band and **thousands** outside it, so one stray lane
-//! can cost two orders of magnitude for a value that is discarded the moment the region select
-//! runs.
+//! The cost can be large. A continued fraction whose trip count scales with the argument can
+//! need twenty iterations in its own band and **thousands** outside it, so one stray lane can
+//! cost two orders of magnitude for a value that the region select then discards.
 //!
 //! So every driver here takes `active`, and lanes outside it are treated as **already
 //! converged**: they cannot extend the loop and cannot keep it from finishing. Pass
@@ -88,8 +87,8 @@ use super::super::*;
 /// How often the all-lanes-converged reduction runs, in iterations.
 ///
 /// A horizontal reduction is not free, and checking it every pass costs more than the handful
-/// of extra iterations that amortizing it can add. Four is the stride already shipped in
-/// `thermite-special`'s `expint_fraction`, which is the most tuned loop of this shape in the
+/// of extra iterations that amortizing it can add. Four is the stride
+/// `thermite-special`'s `expint_fraction` uses, which is the most tuned loop of this shape in the
 /// workspace.
 ///
 /// Overshooting is harmless in all three drivers that use it: [`lentz`] has already frozen
@@ -113,18 +112,17 @@ const CHECK_STRIDE: usize = 4;
 ///
 /// # The convergence test is relative to the largest term, not to the sum
 ///
-/// This is the one design decision here that is not obvious, and getting it wrong produces a
-/// driver that works on every test case anyone thinks to write and fails on the interesting
-/// ones.
+/// The natural-looking alternative passes simple tests and fails on the series this driver
+/// is meant for.
 ///
-/// The obvious test is `$\lvert t_k\rvert \le \tau\,\lvert S\rvert$`, relative to the running
-/// sum. It breaks for any series whose sum passes near zero, which for the oscillatory
-/// functions this exists to serve is not an edge case but the normal situation, since they
-/// have infinitely many zeros. Near one, `$\lvert S \rvert$` collapses and the test can never
-/// be satisfied, or is satisfied immediately by accident.
+/// That alternative is `$\lvert t_k\rvert \le \tau\,\lvert S\rvert$`, relative to the running
+/// sum. It breaks for any series whose sum passes near zero. The oscillatory functions this
+/// driver serves have infinitely many zeros, so for them that is the normal case. Near a zero,
+/// `$\lvert S \rvert$` becomes tiny and the test can never be satisfied, or is satisfied
+/// immediately by accident.
 ///
-/// So the scale is the largest `$\lvert t_k \rvert$` seen so far. That quantity is also
-/// exactly the one that governs how much accuracy the summation can possibly deliver: a
+/// So the scale is the largest `$\lvert t_k \rvert$` seen so far. That quantity also governs
+/// how much accuracy the summation can deliver: a
 /// cancelling series loses about `$\log_2(\max_k \lvert t_k\rvert / \lvert S\rvert)$` bits, so
 /// testing against it says "we have extracted everything this arithmetic can give" rather than
 /// "the answer looks small".
@@ -156,14 +154,13 @@ where
 ///
 /// If `P::POLICY.use_compensation` is set, modified Kahan summation is used.
 ///
-/// # `tolerance` is RELATIVE, and was not always
+/// # `tolerance` is RELATIVE
 ///
 /// A lane is converged once `$\lvert t_k \rvert \le \tau \cdot \max_j \lvert t_j \rvert$`.
-/// The earlier version of this function compared `$\lvert t_k \rvert$` against `$\tau$`
-/// **absolutely**, which did not match how anybody could supply `$\tau$`: the natural source
-/// is [`PrecisionPolicy::tolerance`](crate::math::policy::PrecisionPolicy::tolerance), which
-/// is a _multiple of `EPSILON`_ and therefore already a relative quantity. Used absolutely it
-/// meant "stop below 2e-14" regardless of whether the sum was `$10^{10}$` or `$10^{-20}$`:
+/// The natural source of `$\tau$` is
+/// [`PrecisionPolicy::tolerance`](crate::math::policy::PrecisionPolicy::tolerance), which is
+/// a _multiple of `EPSILON`_ and therefore already a relative quantity. Compared absolutely it
+/// would mean "stop below 2e-14" regardless of whether the sum is `$10^{10}$` or `$10^{-20}$`:
 /// unreachable in one case and instantly true in the other.
 ///
 /// Scaling by the largest term rather than by the running sum is deliberate. The reasoning is
@@ -208,15 +205,15 @@ where
 /// quantity that `$\lvert \Delta \rvert \le \tau \lvert \Pi \rvert$` would test, reached
 /// without forming `$\Delta$` at all, since `$\Pi_{new} - \Pi = \Pi\,(f - 1)$`.
 ///
-/// The earlier version compared `new_prod - prod` against `tolerance` **absolutely**, which
-/// made convergence depend on how large the product happened to be rather than on whether it
-/// had stopped moving. It also returned the product from _before_ the converging factor,
-/// discarding a factor it had already paid to compute.
+/// Comparing `new_prod - prod` against `tolerance` **absolutely** would make convergence
+/// depend on how large the product happens to be rather than on whether it has stopped
+/// moving. The returned product includes the converging factor, since it was already paid
+/// for.
 ///
 /// # Converged lanes are deliberately NOT frozen
 ///
-/// [`lentz`] freezes its converged lanes and this does not, which looks inconsistent and is
-/// not. The question is whether the per-step quantity past convergence is **noise or signal**.
+/// [`lentz`] freezes its converged lanes and this does not. The difference depends on whether
+/// the per-step quantity past convergence is **noise or signal**.
 ///
 /// [`lentz`] runs at a tolerance on the order of `EPSILON`, so once
 /// `$\lvert \Delta - 1 \rvert$` is below it the computed `$\Delta$` is rounding noise with no
@@ -324,14 +321,14 @@ where
             c += (sum - t) + delta;
         }
 
-        // Accumulated BEFORE the test, so the term that trips convergence is kept. The
-        // previous version of `sum_f` computed that term and then discarded it, which threw
-        // away work already paid for and biased every result low by up to one tolerance.
+        // Accumulated BEFORE the test, so the term that trips convergence is kept.
+        // Discarding it would waste work already done and bias every result low by up to
+        // one tolerance.
         sum = t;
 
         // The reduction is amortized over `CHECK_STRIDE`, since a horizontal `all()` costs
-        // more than the few extra terms overshooting can add, and those terms are
-        // additively negligible by construction, so they cannot move the answer. The final
+        // more than the few extra terms overshooting can add. Those terms are already below
+        // the tolerance, so they cannot move the answer. The final
         // iteration is always tested, or a series shorter than one stride could converge and
         // still be reported as a failure.
         // An inactive lane is treated as already converged, so it can neither extend the loop
@@ -426,11 +423,11 @@ where
 /// recurrence alive. They are written as `select` rather than as branches, so a single
 /// unlucky lane does not cost the packet a detour.
 ///
-/// # Freezing converged lanes is not an optimization
+/// # Freezing converged lanes is required for correctness
 ///
 /// The running value is built by **multiplication**, so a lane that has converged and keeps
-/// iterating gets multiplied by a `$\Delta$` that is only approximately one, and drifts back
-/// off the answer it had already reached. The `select` that holds it is load-bearing.
+/// iterating gets multiplied by a `$\Delta$` that is only approximately one, and drifts away
+/// from the answer it had already reached. The `select` that holds it prevents that drift.
 ///
 /// See the [module documentation](self) for when a multiplicative accumulator should NOT
 /// freeze: [`prod_f`] is the counter-example.
