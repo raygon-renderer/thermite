@@ -1,0 +1,31 @@
+[package]
+name = "thermite-splines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "SIMD spline evaluation (B-spline, Catmull-Rom) over points, splines, or both, built on Thermite"
+publish = false                                                                                              # not ready for release yet
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
+
+[features]
+default = ["alloc"]
+# Fitting that sizes its own work space (least squares, smoothing).
+alloc = []
+std = ["alloc", "thermite/std", "thermite-curves/std"]
+wasm = ["thermite/wasm", "thermite-curves/wasm"]
+
+[dependencies]
+thermite = { workspace = true }
+thermite-curves = { path = "../thermite-curves" }
+
+[dev-dependencies]
+thermite = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true
