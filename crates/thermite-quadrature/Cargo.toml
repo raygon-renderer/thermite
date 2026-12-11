@@ -1,0 +1,72 @@
+[package]
+name = "thermite-quadrature"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "SIMD numerical integration (tanh-sinh, Gauss-Kronrod, Patterson, adaptive) for the Thermite SIMD library"
+keywords = ["simd", "quadrature", "integration", "numerical", "math"]
+categories = ["mathematics", "science", "no-std", "hardware-support"]
+include = ["/src", "/katex-header.html", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+features = ["std"]
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
+
+[lints]
+workspace = true
+
+[features]
+std = ["alloc", "thermite/std"]
+alloc = []                                       # Heap-allocating conveniences (adaptive quadrature scratch)
+wasm = ["thermite/wasm"]                         # wasm32/wasm64 SIMD128 backend (needed to name it in tests)
+disable_dispatch = ["thermite/disable_dispatch"] # Disable dispatch in thermite for maximum performance, but massive code bloat
+
+[dependencies]
+thermite = { workspace = true }
+hexf = "0.2.1"
+
+[dev-dependencies]
+thermite-dual = { workspace = true }
+thermite-compensated = { workspace = true }
+thermite-complex = { workspace = true }
+
+# Quadrature problem suites, one binary per class (tests/quadrature/common.rs is the harness).
+[[test]]
+name = "quadrature_smooth"
+path = "tests/quadrature/smooth.rs"
+
+[[test]]
+name = "quadrature_endpoint"
+path = "tests/quadrature/endpoint.rs"
+
+[[test]]
+name = "quadrature_interior"
+path = "tests/quadrature/interior.rs"
+
+[[test]]
+name = "quadrature_peaks"
+path = "tests/quadrature/peaks.rs"
+
+[[test]]
+name = "quadrature_oscillatory"
+path = "tests/quadrature/oscillatory.rs"
+
+[[test]]
+name = "quadrature_infinite"
+path = "tests/quadrature/infinite.rs"
+
+[[test]]
+name = "quadrature_gonnet"
+path = "tests/quadrature/gonnet.rs"
+
+[[test]]
+name = "quadrature_lyness"
+path = "tests/quadrature/lyness.rs"
+
+[[test]]
+name = "quadrature_genz"
+path = "tests/quadrature/genz.rs"
