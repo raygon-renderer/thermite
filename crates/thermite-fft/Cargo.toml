@@ -1,0 +1,63 @@
+[package]
+name = "thermite-fft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "ISA-portable SIMD FFT built on Thermite"
+publish = false                                         # not ready for release yet
+
+[features]
+default = []
+# Forwards `thermite/std`. The crate itself is `no_std + alloc`. Plan caching is
+# per-`Planner` and needs only `alloc`.
+std = ["thermite/std", "thermite-cpu?/std"]
+# Instantiate the generic kernels at `Complex<Compensated<V>>` for the accuracy oracle.
+compensated = ["dep:thermite-compensated", "thermite-complex/compensated"]
+# Instantiate the generic kernels at `Complex<Dual<V, K>>` (differentiable FFT).
+dual = ["dep:thermite-dual", "thermite-complex/dual"]
+# `fixed::FixedFft` twiddle tables as compile-time constants: `new` becomes a `const fn`,
+# and the plan-free `fixed::fft`/`fixed::ifft` exist. Costs compile time per length.
+const-twiddles = []
+# Scale the cache-size thresholds in `tuning` to the detected per-core L3 share
+# (`thermite-cpu`). Off: the fixed defaults.
+cpu-tuning = ["dep:thermite-cpu"]
+# UNSTABLE, for this crate's own tests and benches: makes the implementation modules public
+# as `thermite_fft::internals`. No compatibility promise of any kind. Never enable it in a
+# dependent crate. The dev-dependency on this crate below turns it on for tests and benches.
+internals = []
+
+[dependencies]
+thermite = { workspace = true }
+thermite-complex = { workspace = true }
+thermite-compensated = { workspace = true, optional = true }
+thermite-dual = { workspace = true, optional = true }
+thermite-cpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Itself, with the `internals` feature, so tests and benches reach the implementation modules.
+thermite-fft = { path = ".", features = ["internals"] }
+rand = "0.10"
+criterion = { version = "0.8", features = ["html_reports"] }
+rustfft = "6.4"
+realfft = "3.5"
+transpose = "0.2"
+microfft = "0.6"
+
+[[bench]]
+name = "fft"
+harness = false
+
+[[bench]]
+name = "fixed"
+harness = false
+
+[[bench]]
+name = "cache"
+harness = false
+
+[lints]
+workspace = true
