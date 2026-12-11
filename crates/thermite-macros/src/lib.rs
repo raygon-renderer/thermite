@@ -10,6 +10,7 @@ mod internal;
 mod late_bound;
 mod math_traits;
 mod region;
+mod simd_grid;
 
 /// Compile-time ISA dispatch for functions, `impl` blocks, traits, and modules.
 ///
@@ -372,6 +373,25 @@ pub fn derive_has_isa(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn math_traits(input: TokenStream) -> TokenStream {
     math_traits::math_traits_inner(input)
+}
+
+/// `simd_grid!`: fills in the fixed-width `{element}x{lanes}` slots of thermite's `Simd` trait
+/// family from the one grid table in `simd_grid.rs`. Accepts the trait or impl to fill, or one
+/// of `aliases;`, `aliases for <backend>;`, `fixed_width;`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn simd_grid(input: TokenStream) -> TokenStream {
+    simd_grid::simd_grid_inner(input)
+}
+
+/// Attribute form of [`simd_grid!`] for a backend's `impl Simd for X`: the impl writes out the
+/// registers the backend implements, and every other slot is derived. Wider slots become an
+/// `ArrayRegister` of the widest register written out below them, and the pointer-sized slots
+/// alias the 32- or 64-bit integer slot.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn simd_grid_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    simd_grid::simd_grid_inner(item)
 }
 
 /// `coarse_ops!`: generates thermite-trace's `Op` enum and coarse recording
