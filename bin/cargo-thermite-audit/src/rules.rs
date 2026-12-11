@@ -72,7 +72,6 @@ pub const BUILTIN_ALLOW: &[&str] = &[
     "isa::x86",                   // cpuid / xgetbv readers
     "thermite::cold",             // likely/unlikely hint, empty body
     "const_splat",                // const-eval entry point, a runtime survivor is a constant ret
-    "splat_const",                // same
     "_fmadd_emulated",            // wasm: deliberately outlined, simd128 is baseline there
     "element::float::arch::soft", // outlined scalar math under outline_scalar_math
 ];
