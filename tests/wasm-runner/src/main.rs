@@ -23,6 +23,12 @@ fn main() -> Result<()> {
     // `*_relaxed_swizzle` / `*_relaxed_laneselect`).
     let mut config = Config::new();
     config.wasm_relaxed_simd(true);
+    // `THERMITE_WASM_NO_FMA=1` compiles without the host's FMA, so relaxed madd is unfused:
+    // exercises the unfused side of thermite's relaxed-FMA canary on an FMA host.
+    if std::env::var_os("THERMITE_WASM_NO_FMA").is_some() {
+        // SAFETY: a valid Cranelift x86 ISA flag; disabling a feature only narrows codegen.
+        unsafe { config.cranelift_flag_set("has_fma", "false") };
+    }
     let engine = Engine::new(&config)?;
 
     let module = Module::from_file(&engine, &module_path)?;

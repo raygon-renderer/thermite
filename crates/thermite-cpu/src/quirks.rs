@@ -132,7 +132,7 @@ pub struct Quirks {
     /// Zen 2** -- all one family, `0x17`. Nineteen cycles versus one.
     ///
     /// Gates the BMI2 path of the Morton interleave, whose alternative is the
-    /// carry-less-multiply path behind the `avx2-pclmul` crate feature.
+    /// carry-less-multiply path behind the `x86v3_full` crate feature.
     pub fast_pdep_pext: bool,
 }
 
