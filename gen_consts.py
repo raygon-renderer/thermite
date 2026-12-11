@@ -12,6 +12,14 @@ Generates, in full:
     crates/thermite-interval/src/consts_table.rs    exact enclosure pairs
     crates/thermite-special/src/tables/bernoulli.rs        BernoulliNumbers, f32/f64 tables
     crates/thermite-compensated/src/consts/bernoulli.rs    the same tables, double-double
+    crates/thermite-curves/src/window/coeffs.rs            cosine-sum window tables
+    crates/thermite-quadrature/src/tables/
+        gauss_legendre.rs   Gauss-Legendre half-rules
+        tanh_sinh.rs        tanh-sinh nodes, levels 0-6
+        exp_sinh.rs         exp-sinh nodes, levels 0-6
+        sinh_sinh.rs        sinh-sinh nodes, levels 0-6
+        gauss_kronrod.rs    Gauss-Kronrod half-rules
+        patterson.rs        Gauss-Kronrod-Patterson nested rules
 
 The reusable machinery each of those needs lives in a hand-written `macros.rs`
 beside it and is never touched here. Adding a constant is therefore one edit:
@@ -1157,8 +1165,941 @@ def gen_special_polylog():
     return "\n".join(w)
 
 
+# --- 9. thermite: crates/thermite/src/math/base_consts.rs ----------------------
+#
+# Per-base constants for `Const<N>` (`math/base.rs`), `n = 2..=32`, row `n - 2`:
+#
+#   [log2(n), log_n(2) hi, log_n(2) lo, ln(n), 1 / ln(n)]
+#
+# `log_n(2) = 1 / log2(n)` split Cody-Waite style (the high word with its low 11 (f64) /
+# 8 (f32) mantissa bits clear, so `k * hi` is exact for the integer `k` the reduction
+# forms, FMA or not) serves both directions: the exponential's reduction
+# (`n^x = 2^k e^r`, `r = x ln n - k ln 2` formed with the split negated) and the
+# logarithm's `log_n(x) = (k + f) * log_n(2)`.
+
+LOG_N_MAX = 32
+
+
+def cody_waite_split(true, fmt, guard_bits):
+    """(hi, lo) with `hi` the nearest float whose low `guard_bits` mantissa bits are
+    clear, so `k * hi` is exact for any integer `|k| < 2^guard_bits` without an FMA
+    (the reduction's `k * hi` on a backend without one), and `lo = RN(c - hi)`."""
+    _, nearest, _, bits, _ = FMT[fmt]
+    hi = nearest(true)
+    mask = ~((1 << guard_bits) - 1)
+    if fmt == "f64":
+        hi = struct.unpack("<d", struct.pack("<Q", bits(hi) & mask))[0]
+    else:
+        hi = f32_from_bits(bits(hi) & mask)
+    lo = nearest(true - Fraction(hi))
+    return hi, lo
+
+
+def gen_base_consts():
+    w = []
+    p = w.append
+    p(GENERATED)
+    p("//")
+    p("// The per-base constant rows behind `Const<N>` in `base.rs`; see `gen_base_consts`")
+    p("// in that script for the columns. `n = 2..=32`, row `n - 2`.")
+    p("#![allow(clippy::approx_constant, clippy::excessive_precision, clippy::unreadable_literal)]")
+    p("")
+    p("/// The bases `Const<N>` has rows for.")
+    p(f"pub const LOG_N_MAX: usize = {LOG_N_MAX};")
+    for fmt in ("f32", "f64"):
+        _, nearest, _, _, _ = FMT[fmt]
+        p("")
+        p("/// `[log2(n), log_n(2) hi, log_n(2) lo, ln(n), 1 / ln(n)]` for `n = 2..=32`; the")
+        p("/// high word has its low mantissa bits clear (Cody-Waite), see the generator.")
+        p("#[rustfmt::skip]")
+        p(f"pub const LOG_N_{fmt.upper()}: [[{fmt}; 5]; {LOG_N_MAX - 1}] = [")
+        guard = 11 if fmt == "f64" else 8
+        for n in range(2, LOG_N_MAX + 1):
+            ln_n = exact(mp.log(n))
+            log2_n = exact(mp.log(n) / mp.log(2))
+            logn_2 = exact(mp.log(2) / mp.log(n))
+            inv_ln = exact(1 / mp.log(n))
+            hi, lo = cody_waite_split(logn_2, fmt, guard)
+            row = [nearest(log2_n), hi, lo, nearest(ln_n), nearest(inv_ln)]
+            p(f"    [{', '.join(bits_lit(v, fmt) for v in row)}], // {n}")
+        p("];")
+    p("")
+    return "\n".join(w)
+
+
+# --- 10. thermite-curves: crates/thermite-curves/src/window/coeffs.rs ----------
+#
+# Cosine-sum window tables. Each is given as its source prints it (decimal strings, or an
+# exact ratio), and everything below is exact rational arithmetic: unit-peak normalization,
+# and the edge Taylor coefficients `CosineSum` evaluates,
+#
+#   w = sum_j c_j e^j,   e = cos(pi d / R) - 1,   c_j = sum_k (-1)^k a_k t(k, j),
+#
+# with t(k, j) the coefficient of e^j in T_k(1 + e). A coefficient the design makes zero is
+# therefore exactly zero. `coeffs` is each a_k correctly rounded; `edge`/`edge_lo` the
+# double-word split of each c_j.
+
+NUTTALL = "Nuttall"
+HEINZEL = "Heinzel"
+
+# (name, doc, values, unit_peak). `values` are decimal strings, or Fractions. `unit_peak` divides
+# by the exact sum (Heinzel prints the flat-tops with a_0 = 1).
+WINDOW_TABLES = [
+    ("HAMMING", "Hamming, `(0.54, 0.46)`, -42.7 dB. Heinzel.", ["0.54", "0.46"], False),
+    ("HAMMING_EQUIRIPPLE", "Equiripple Hamming, -43.2 dB. Nuttall.", ["0.53836", "0.46164"], False),
+    ("BLACKMAN", "Blackman, `(0.42, 0.5, 0.08)`, -58.1 dB. Nuttall.", ["0.42", "0.5", "0.08"], False),
+    (
+        "EXACT_BLACKMAN",
+        "Exact Blackman, `(7938, 9240, 1430)/18608`, -68.2 dB. Nuttall.",
+        [Fraction(7938, 18608), Fraction(9240, 18608), Fraction(1430, 18608)],
+        False,
+    ),
+    (
+        "NUTTALL3",
+        r"`$\cos^4$`, -46.7 dB, fastest 3-term decay. Nuttall, Heinzel `Nuttall3`.",
+        ["0.375", "0.5", "0.125"],
+        False,
+    ),
+    (
+        "NUTTALL3A",
+        "Nuttall's 3-term with continuous first derivative, -64.2 dB. Nuttall.",
+        ["0.40897", "0.5", "0.09103"],
+        False,
+    ),
+    (
+        "NUTTALL3B",
+        "Nuttall's minimum 3-term, -71.5 dB (Wikipedia's 3-term \"Blackman-Harris\"). Nuttall.",
+        ["0.4243801", "0.4973406", "0.0782793"],
+        False,
+    ),
+    (
+        "HARRIS3",
+        "Harris's 3-term minimum, -70.8 dB as measured by Nuttall. Nuttall.",
+        ["0.42323", "0.49755", "0.07922"],
+        False,
+    ),
+    (
+        "HARRIS3_61",
+        "Harris's 3-term \"-61 dB\", -62.1 dB as measured by Nuttall. Nuttall.",
+        ["0.44959", "0.49364", "0.05677"],
+        False,
+    ),
+    (
+        "NUTTALL4",
+        r"`$\cos^6$`, -60.9 dB, fastest 4-term decay. Heinzel `Nuttall4`.",
+        ["0.3125", "0.46875", "0.1875", "0.03125"],
+        False,
+    ),
+    (
+        "NUTTALL4A",
+        "Nuttall's 4-term with continuous third derivative, -82.6 dB. Nuttall.",
+        ["0.338946", "0.481973", "0.161054", "0.018027"],
+        False,
+    ),
+    (
+        "NUTTALL4B",
+        "Nuttall's 4-term with continuous first derivative (\"Nuttall\" in most references),\n-93.3 dB. Nuttall.",
+        ["0.355768", "0.487396", "0.144232", "0.012604"],
+        False,
+    ),
+    (
+        "NUTTALL4C",
+        "Nuttall's minimum 4-term, Blackman-Nuttall (scipy `nuttall`), -98.2 dB. Nuttall.",
+        ["0.3635819", "0.4891775", "0.1365995", "0.0106411"],
+        False,
+    ),
+    (
+        "BLACKMAN_HARRIS",
+        "The 4-term Blackman-Harris (scipy and MATLAB `blackmanharris`), -92 dB. Nuttall.",
+        ["0.35875", "0.48829", "0.14128", "0.01168"],
+        False,
+    ),
+    ("HARRIS4_74", "Harris's 4-term \"-74 dB\". Nuttall.", ["0.40217", "0.49703", "0.09892", "0.00188"], False),
+    ("SFT3F", "Heinzel `SFT3F`, fast-decaying flat-top, -31.7 dB.", ["0.26526", "0.5", "0.23474"], False),
+    ("SFT4F", "Heinzel `SFT4F`, -44.7 dB.", ["0.21706", "0.42103", "0.28294", "0.07897"], False),
+    ("SFT5F", "Heinzel `SFT5F`, -57.3 dB.", ["0.1881", "0.36923", "0.28702", "0.13077", "0.02488"], False),
+    ("SFT3M", "Heinzel `SFT3M`, minimum-sidelobe flat-top, -44.2 dB.", ["0.28235", "0.52105", "0.19659"], False),
+    ("SFT4M", "Heinzel `SFT4M`, -66.5 dB.", ["0.241906", "0.460841", "0.255381", "0.041872"], False),
+    (
+        "SFT5M",
+        "Heinzel `SFT5M`, -89.9 dB.",
+        ["0.209671", "0.407331", "0.281225", "0.092669", "0.0091036"],
+        False,
+    ),
+    (
+        "FTNI",
+        "National Instruments flat-top, as given by Heinzel `FTNI`, -44.4 dB.",
+        ["0.2810639", "0.5208972", "0.1980399"],
+        False,
+    ),
+    (
+        "FTHP",
+        "The older HP flat-top, Heinzel `FTHP`, -70.4 dB.",
+        ["1.0", "1.912510941", "1.079173272", "0.1832630879"],
+        True,
+    ),
+    (
+        "FTSRS",
+        "Stanford Research SR785 flat-top, Heinzel `FTSRS`, -76.6 dB.",
+        ["1.0", "1.93", "1.29", "0.388", "0.028"],
+        True,
+    ),
+    (
+        "FLATTOP",
+        "MATLAB and scipy `flattop`. From scipy's `flattop`.",
+        ["0.21557895", "0.41663158", "0.277263158", "0.083578947", "0.006947368"],
+        False,
+    ),
+    ("HFT70", "Heinzel `HFT70`, -70.4 dB.", ["1.0", "1.90796", "1.07349", "0.18199"], True),
+    ("HFT95", "Heinzel `HFT95`, -95.0 dB.", ["1.0", "1.9383379", "1.3045202", "0.4028270", "0.0350665"], True),
+    ("HFT90D", "Heinzel `HFT90D`, -90.2 dB.", ["1.0", "1.942604", "1.340318", "0.440811", "0.043097"], True),
+    (
+        "HFT116D",
+        "Heinzel `HFT116D`, -116.8 dB.",
+        ["1.0", "1.9575375", "1.4780705", "0.6367431", "0.1228389", "0.0066288"],
+        True,
+    ),
+    (
+        "HFT144D",
+        "Heinzel `HFT144D`, -144.1 dB.",
+        ["1.0", "1.96760033", "1.57983607", "0.81123644", "0.22583558", "0.02773848", "0.00090360"],
+        True,
+    ),
+    (
+        "HFT169D",
+        "Heinzel `HFT169D`, -169.5 dB.",
+        ["1.0", "1.97441842", "1.65409888", "0.95788186", "0.33673420", "0.06364621", "0.00521942", "0.00010599"],
+        True,
+    ),
+    (
+        "HFT196D",
+        "Heinzel `HFT196D`, -196.2 dB.",
+        [
+            "1.0", "1.979280420", "1.710288951", "1.081629853", "0.448734314", "0.112376628", "0.015122992",
+            "0.000871252", "0.000011896",
+        ],
+        True,
+    ),
+    (
+        "HFT223D",
+        "Heinzel `HFT223D`, -223.0 dB.",
+        [
+            "1.0", "1.98298997309", "1.75556083063", "1.19037717712", "0.56155440797", "0.17296769663",
+            "0.03233247087", "0.00324954578", "0.00013801040", "0.00000132725",
+        ],
+        True,
+    ),
+    (
+        "HFT248D",
+        "Heinzel `HFT248D`, -248.4 dB.",
+        [
+            "1.0", "1.985844164102", "1.791176438506", "1.282075284005", "0.667777530266", "0.240160796576",
+            "0.056656381764", "0.008134974479", "0.000624544650", "0.000019808998", "0.000000132974",
+        ],
+        True,
+    ),
+]
+
+WINDOW_COEFFS_DOC = r"""//! Coefficient tables for [`CosineSum::from_table`](super::CosineSum::from_table).
+//!
+//! Each [`CosineTable`] holds the cosine coefficients `$a_k$` correctly rounded, and the edge
+//! Taylor coefficients `$c_j$` that [`CosineSum`](super::CosineSum) evaluates, split into two
+//! words. The `$c_j$` are formed from the published values in exact rational arithmetic, so a
+//! coefficient the design makes zero is exactly zero."""
+
+WINDOW_TRAIT_DOC = r"""Coefficient tables for [`CosineSum::from_table`](super::CosineSum::from_table), in the
+centred form `$\sum_k a_k \cos(2\pi k x)$`, `$x \in [-1/2, 1/2]$`, all `$a_k$` positive.
+
+Tables published with `$a_0 = 1$` (Heinzel's `FTHP`, `FTSRS` and `HFT*`) are divided by their
+exact peak `$\sum_k a_k$`, so every table here peaks near 1. The others are as published, and
+some peak a few units of the last printed digit off 1. Each entry's edge value
+`$\sum_k (-1)^k a_k$` is exact to the published digits.
+
+Sources: A. H. Nuttall, "Some windows with very good sidelobe behavior", IEEE Trans. ASSP
+29(1), 1981 (cited "Nuttall"); G. Heinzel, A. Rudiger, R. Schilling, "Spectrum and spectral
+density estimation by the Discrete Fourier transform (DFT), including a comprehensive list of
+window functions and some new flat-top windows", MPI Hannover, 2002 (cited "Heinzel"). Peak
+sidelobe levels are the sources' own."""
+
+
+def shifted_chebyshev(k, j):
+    """The coefficient of e^j in T_k(1 + e): k/(k + j) C(k + j, 2j) 2^j, and 1 for k = j = 0."""
+    import math
+
+    if j > k:
+        return 0
+    if k == 0:
+        return 1
+    return math.comb(k + j, 2 * j) * 2**j * k // (k + j)
+
+
+def window_table(values, unit_peak):
+    a = [v if isinstance(v, Fraction) else Fraction(v) for v in values]
+    if unit_peak:
+        peak = sum(a)
+        a = [x / peak for x in a]
+    edge = [sum((-1) ** k * x * shifted_chebyshev(k, j) for k, x in enumerate(a)) for j in range(len(a))]
+    return a, edge
+
+
+def hex_lit(v, fmt):
+    return "0.0" if v == 0 else f'hexf::hex{fmt}!("{v.hex()}")'
+
+
+def gen_special_window_coeffs():
+    w = []
+    p = w.append
+    p(GENERATED)
+    p(WINDOW_COEFFS_DOC)
+    p("")
+    p("use super::CosineTable;")
+    p("")
+    p(doc_lines(WINDOW_TRAIT_DOC, ""))
+    p("pub trait CosineSumCoeffs: Sized {")
+    for name, doc, values, unit in WINDOW_TABLES:
+        a, edge = window_table(values, unit)
+        e0 = edge[0]
+        note = "Zero edge." if e0 == 0 else f"Edge {float(e0):.2g}."
+        p(doc_lines(f"{doc} {note}", "    "))
+        p(f"    const {name}: CosineTable<Self, {len(a)}>;")
+    p("}")
+    for fmt in ("f32", "f64"):
+        nearest = FMT[fmt][1]
+        p("")
+        p(f"impl CosineSumCoeffs for {fmt} {{")
+        for name, _, values, unit in WINDOW_TABLES:
+            a, edge = window_table(values, unit)
+            splits = [split(c, nearest) for c in edge]
+            p("    #[rustfmt::skip]")
+            p(f"    const {name}: CosineTable<{fmt}, {len(a)}> = CosineTable {{")
+            p("        coeffs: [")
+            for x in a:
+                p(f"            {hex_lit(nearest(x), fmt)},")
+            p("        ],")
+            p("        edge: [")
+            for hi, _ in splits:
+                p(f"            {hex_lit(hi, fmt)},")
+            p("        ],")
+            p("        edge_lo: [")
+            for _, lo in splits:
+                p(f"            {hex_lit(lo, fmt)},")
+            p("        ],")
+            p("    };")
+        p("}")
+    p("")
+    return "\n".join(w)
+
+
+# --- 11. thermite-quadrature: crates/thermite-quadrature/src/tables/gauss_legendre.rs -------
+#
+# Gauss-Legendre rules on [-1, 1] as half-tables: the positive nodes and their weights, the
+# rule being symmetric. Roots of P_n by Newton from Tricomi's seed at 60 digits.
+
+GAUSS_LEGENDRE_SIZES = (2, 8, 16, 32)
+
+
+def gauss_legendre_half(n):
+    with mp.workdps(60):
+        out = []
+        for i in range(n // 2):
+            x = mp.cos(mp.pi * (i + mp.mpf(3) / 4) / (n + mp.mpf(1) / 2))
+            for _ in range(100):
+                p, dp = mp.legendre(n, x), mp.diff(lambda t: mp.legendre(n, t), x)
+                step = p / dp
+                x -= step
+                if abs(step) < mp.mpf(10) ** -55:
+                    break
+            dp = mp.diff(lambda t: mp.legendre(n, t), x)
+            out.append((exact(x), exact(2 / ((1 - x * x) * dp * dp))))
+        return out
+
+
+GAUSS_LEGENDRE_DOC = r"""//! Gauss-Legendre rules on `$[-1, 1]$`, as half-tables.
+//!
+//! Each rule is symmetric, so only its positive nodes are stored, with their weights:
+//! `$\int_{-1}^1 f \approx \sum_i w_i (f(x_i) + f(-x_i))$`. An `n`-point rule integrates
+//! polynomials through degree `2n - 1` exactly, and converges exponentially on an integrand
+//! analytic around the interval."""
+
+
+def gen_special_gauss_legendre():
+    w = []
+    p = w.append
+    p(GENERATED)
+    p(GAUSS_LEGENDRE_DOC)
+    p("")
+    p("/// Gauss-Legendre half-tables for a float format: `[node, weight]` pairs, nodes descending.")
+    p("pub trait GaussLegendreTables: Sized + Copy + 'static {")
+    for n in GAUSS_LEGENDRE_SIZES:
+        p(f"    /// The {n}-point rule.")
+        p(f"    const GL{n}: [[Self; 2]; {n // 2}];")
+    p("}")
+    rules = {n: gauss_legendre_half(n) for n in GAUSS_LEGENDRE_SIZES}
+    for fmt in ("f32", "f64"):
+        nearest = FMT[fmt][1]
+        p("")
+        p(f"impl GaussLegendreTables for {fmt} {{")
+        for n in GAUSS_LEGENDRE_SIZES:
+            p("    #[rustfmt::skip]")
+            p(f"    const GL{n}: [[{fmt}; 2]; {n // 2}] = [")
+            for x, wt in rules[n]:
+                p(f"        [{hex_lit(nearest(x), fmt)}, {hex_lit(nearest(wt), fmt)}],")
+            p("    ];")
+        p("}")
+    p("")
+    return "\n".join(w)
+
+
+# --- 12. thermite-quadrature: crates/thermite-quadrature/src/tables/tanh_sinh.rs ------------
+#
+# Tanh-sinh (double exponential) nodes, levels 0 through TANH_SINH_LEVELS - 1. Level 0 is
+# t = 1, 2, ... below T, level L >= 1 the odd multiples of 2^-L below T, with T the row-0
+# length Boost uses (4 for binary32, 6 for binary64: the complement 1 - x underflows the
+# smallest normal a little past it). With u = pi/2 sinh t and q = e^{-2u}:
+#
+#   x = (1 - q)/(1 + q),   1 - x = 2q/(1 + q),   w = 2 pi cosh t q/(1 + q)^2,
+#
+# which never overflow (Boost's e^u cosh u does, at depth). Deeper levels are formed at
+# runtime from the same formulas.
+
+TANH_SINH_LEVELS = 7
+TANH_SINH_T = {"f32": 4, "f64": 6}
+
+
+def tanh_sinh_rows(T):
+    rows = []
+    with mp.workdps(60):
+        for level in range(TANH_SINH_LEVELS):
+            ts = (
+                [mp.mpf(i) for i in range(1, T)]
+                if level == 0
+                else [mp.mpf(2 * i + 1) / 2**level for i in range(T * 2 ** (level - 1)) if (2 * i + 1) < T * 2**level]
+            )
+            row = []
+            for t in ts:
+                q = mp.exp(-mp.pi * mp.sinh(t))
+                row.append(
+                    (exact((1 - q) / (1 + q)), exact(2 * q / (1 + q)), exact(2 * mp.pi * mp.cosh(t) * q / (1 + q) ** 2))
+                )
+            rows.append(row)
+    return rows
+
+
+TANH_SINH_DOC = r"""//! Tanh-sinh (double exponential) quadrature nodes on `$[-1, 1]$`, for
+//! the integrators in [`thermite_quadrature`](crate).
+//!
+//! `$x = \tanh(\tfrac{\pi}{2}\sinh t)$` with weight `$w = \tfrac{\pi}{2}\cosh t / \cosh^2(\tfrac{\pi}{2}\sinh t)$`,
+//! stored for `t > 0` (the rule is symmetric; `t = 0` is `x = 0`, `w = \pi/2`). Level 0 is
+//! `t = 1, 2, \ldots` below [`TS_T_MAX`](TanhSinhTables::TS_T_MAX); level `L >= 1` adds the
+//! odd multiples of `$2^{-L}$`. Each node carries both `x` and its complement `1 - x`, so a
+//! point near an endpoint is placed by its distance from it."""
+
+
+def gen_special_tanh_sinh():
+    w = []
+    p = w.append
+    p(GENERATED)
+    p(TANH_SINH_DOC)
+    p("")
+    p("/// Tanh-sinh nodes for a float format, levels `0..TS_LEVELS`, flattened; level `L` is")
+    p("/// `TS_ROW[L]..TS_ROW[L + 1]`.")
+    p("pub trait TanhSinhTables: Sized + Copy + 'static {")
+    p("    /// Row 0 covers `t = 1, 2, ...` below this; every level stops below it.")
+    p("    const TS_T_MAX: u32;")
+    p("    /// Levels tabulated.")
+    p(f"    const TS_LEVELS: usize = {TANH_SINH_LEVELS};")
+    p("    /// Start of each level in the flattened arrays, and their length last.")
+    p(f"    const TS_ROW: [usize; {TANH_SINH_LEVELS + 1}];")
+    p("    /// The abscissas `x`.")
+    p("    const TS_X: &'static [Self];")
+    p("    /// Their complements `1 - x`.")
+    p("    const TS_XC: &'static [Self];")
+    p("    /// The weights.")
+    p("    const TS_W: &'static [Self];")
+    p("}")
+    for fmt in ("f32", "f64"):
+        nearest = FMT[fmt][1]
+        rows = tanh_sinh_rows(TANH_SINH_T[fmt])
+        starts = [0]
+        for r in rows:
+            starts.append(starts[-1] + len(r))
+        p("")
+        p(f"impl TanhSinhTables for {fmt} {{")
+        p(f"    const TS_T_MAX: u32 = {TANH_SINH_T[fmt]};")
+        p(f"    const TS_ROW: [usize; {TANH_SINH_LEVELS + 1}] = {starts};")
+        for name, idx in (("TS_X", 0), ("TS_XC", 1), ("TS_W", 2)):
+            p("    #[rustfmt::skip]")
+            p(f"    const {name}: &'static [{fmt}] = &[")
+            for level, r in enumerate(rows):
+                p(f"        // level {level}")
+                for node in r:
+                    p(f"        {hex_lit(nearest(node[idx]), fmt)},")
+            p("    ];")
+        p("}")
+    p("")
+    return "\n".join(w)
+
+
+# --- 13. Kronrod extensions (shared by sections 14 and 15) ------------------------
+#
+# A Kronrod extension of a symmetric rule with p nodes S adds the p + 1 roots of the
+# polynomial E of degree p + 1 for which Pi_S(x) E(x) is orthogonal to every polynomial of
+# degree <= p; the combined interpolatory rule is then exact through degree 3p + 1 (3p + 2
+# for odd p, by symmetry). E is solved for in the Legendre basis (well conditioned, unlike
+# monomials), the moments by a Gauss-Legendre rule exact for them, and its roots interlace
+# the nodes of S, one per gap. The weights integrate the Lagrange basis by another
+# Gauss-Legendre rule. Every rule is checked here for its full degree of exactness against
+# Legendre moments, which also verifies the extension nodes: interpolatory weights alone
+# reach only degree N - 1.
+
+KRONROD_DPS = 100
+
+
+def legendre_all(n, x):
+    """P_0(x) .. P_n(x) by the three-term recurrence."""
+    P = [mp.mpf(1), x]
+    for k in range(1, n):
+        P.append(((2 * k + 1) * x * P[k] - k * P[k - 1]) / (k + 1))
+    return P[: n + 1]
+
+
+def gauss_legendre_full(n):
+    """All n nodes (ascending) and weights of the Gauss-Legendre rule, at the working precision."""
+    xs, ws = [], []
+    tol = mp.mpf(10) ** (-mp.mp.dps + 5)
+    for i in range(n):
+        x = mp.cos(mp.pi * (i + mp.mpf(3) / 4) / (n + mp.mpf(1) / 2))
+        for _ in range(200):
+            P = legendre_all(n, x)
+            step = P[n] / (n * (x * P[n] - P[n - 1]) / (x * x - 1))
+            x -= step
+            if abs(step) < tol:
+                break
+        if 2 * i + 1 == n:
+            x = mp.mpf(0)
+        P = legendre_all(n, x)
+        dp = n * (x * P[n] - P[n - 1]) / (x * x - 1)
+        xs.append(x)
+        ws.append(2 / ((1 - x * x) * dp * dp))
+    return xs[::-1], ws[::-1]
+
+
+def kronrod_extend(S):
+    """The p + 1 Kronrod extension nodes of the symmetric node set S (ascending)."""
+    p = len(S)
+    gx, gw = gauss_legendre_full((3 * p + 2) // 2 + 2)
+    rows = []
+    for t, g in zip(gx, gw):
+        pi_s = mp.mpf(1)
+        for s in S:
+            pi_s *= t - s
+        rows.append((g * pi_s, legendre_all(p + 1, t)))
+    # E has the parity of p + 1, so only those coefficients; the odd moments constrain them.
+    js = [j for j in range(p + 1) if (j - p - 1) % 2 == 0]
+    ks = [k for k in range(p + 1) if k % 2 == 1]
+    A = mp.matrix(len(ks), len(js))
+    b = mp.matrix(len(ks), 1)
+    for r, k in enumerate(ks):
+        for c, j in enumerate(js):
+            A[r, c] = mp.fsum(g * P[j] * P[k] for g, P in rows)
+        b[r] = -mp.fsum(g * P[p + 1] * P[k] for g, P in rows)
+    coef = mp.lu_solve(A, b)
+
+    def E(x):
+        P = legendre_all(p + 1, x)
+        return P[p + 1] + mp.fsum(coef[c] * P[j] for c, j in enumerate(js))
+
+    pos = [s for s in S if s > 0]
+    edges = ([mp.mpf(0)] if p % 2 == 1 else []) + pos + [mp.mpf(1)]
+    new = [mp.mpf(0)] if p % 2 == 0 else []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        assert E(lo) * E(hi) < 0, "Kronrod nodes must interlace"
+        r = mp.findroot(E, (lo, hi), solver="anderson")
+        assert lo < r < hi
+        new.append(r)
+    out = sorted(new + [-r for r in new if r != 0])
+    assert len(out) == p + 1
+    return out
+
+
+def interpolatory_weights(X):
+    """Weights of the interpolatory rule on the nodes X: the integrals of the Lagrange basis."""
+    nq = len(X) // 2 + 2
+    nq += nq % 2  # even: no node at 0, which X may hold
+    gx, gw = gauss_legendre_full(nq)
+    om = []
+    for t in gx:
+        v = mp.mpf(1)
+        for x in X:
+            v *= t - x
+        om.append(v)
+    W = []
+    for i, xi in enumerate(X):
+        d = mp.mpf(1)
+        for k, xk in enumerate(X):
+            if k != i:
+                d *= xi - xk
+        W.append(mp.fsum(g * o / (t - xi) for t, g, o in zip(gx, gw, om)) / d)
+    return W
+
+
+def check_exactness(X, W, degree):
+    """The rule integrates P_0 .. P_degree exactly, and no further."""
+    Ps = [legendre_all(degree + 2, x) for x in X]
+    tol = mp.mpf(10) ** (-KRONROD_DPS + 40)
+    for d in range(degree + 2):
+        m = mp.fsum(w * P[d] for P, w in zip(Ps, W)) - (2 if d == 0 else 0)
+        assert (abs(m) < tol) == (d <= degree or d % 2 == 1), (len(X), d)
+
+
+def half_rule(X, *weight_sets):
+    """The x >= 0 half of a symmetric rule as exact (x, 1 - x, w...) rows, ascending."""
+    return [
+        (exact(x), exact(1 - x), *(exact(ws[i]) for ws in weight_sets)) for i, x in enumerate(X) if x >= 0
+    ]
+
+
+# --- 14. thermite-quadrature: crates/thermite-quadrature/src/tables/gauss_kronrod.rs --------
+#
+# Gauss-Kronrod pairs: the n-point Gauss rule and its (2n + 1)-point Kronrod extension,
+# sharing the Gauss nodes; |K - G| is the error estimate. Checked against Boost.Math's
+# `gauss_kronrod` tables: every size's abscissas and Kronrod weights agree with its
+# 115-digit values to 1e-81.
+
+GAUSS_KRONROD_SIZES = (15, 21, 31, 41, 51, 61)
+
+
+def gauss_kronrod_half(N):
+    with mp.workdps(KRONROD_DPS):
+        n = (N - 1) // 2
+        gx, gw = gauss_legendre_full(n)
+        K = sorted(gx + kronrod_extend(gx))
+        wk = interpolatory_weights(K)
+        check_exactness(K, wk, 3 * n + 1 + n % 2)
+        wg = [gw[gx.index(x)] if x in gx else mp.mpf(0) for x in K]
+        return half_rule(K, wk, wg)
+
+
+GAUSS_KRONROD_DOC = r"""//! Gauss-Kronrod rules on `$[-1, 1]$`, as half-tables, for
+//! the integrators in [`thermite_quadrature`](crate).
+//!
+//! The `$(2n + 1)$`-point Kronrod rule extends the `n`-point Gauss rule with `n + 1` nodes
+//! that interlace its own, so one set of evaluations gives both estimates, and
+//! `$|K - G|$` estimates the error of `G`. The Kronrod rule is exact through degree
+//! `$3n + 1$` (`$3n + 2$` for odd `n`); the Gauss rule through `$2n - 1$`."""
+
+
+def gen_special_gauss_kronrod():
+    w = []
+    p = w.append
+    p(GENERATED)
+    p(GAUSS_KRONROD_DOC)
+    p("")
+    p("/// Gauss-Kronrod half-tables for a float format: `[x, 1 - x, Kronrod weight, Gauss weight]`")
+    p("/// rows for the nodes `x >= 0`, ascending from the centre `x = 0`. The centre's weights apply")
+    p("/// once, every other row's to `f(x) + f(-x)`; the Gauss weight is 0 at a Kronrod-only node.")
+    p("pub trait GaussKronrodTables: Sized + Copy + 'static {")
+    for N in GAUSS_KRONROD_SIZES:
+        p(f"    /// G{(N - 1) // 2}K{N}.")
+        p(f"    const GK{N}: &'static [[Self; 4]];")
+    p("}")
+    rules = {N: gauss_kronrod_half(N) for N in GAUSS_KRONROD_SIZES}
+    for fmt in ("f32", "f64"):
+        nearest = FMT[fmt][1]
+        p("")
+        p(f"impl GaussKronrodTables for {fmt} {{")
+        for N in GAUSS_KRONROD_SIZES:
+            p("    #[rustfmt::skip]")
+            p(f"    const GK{N}: &'static [[{fmt}; 4]] = &[")
+            for row in rules[N]:
+                p("        [" + ", ".join(hex_lit(nearest(v), fmt) for v in row) + "],")
+            p("    ];")
+        p("}")
+    p("")
+    return "\n".join(w)
+
+
+# --- 15. thermite-quadrature: crates/thermite-quadrature/src/tables/patterson.rs ------------
+#
+# Gauss-Kronrod-Patterson: the 3-point Gauss rule, its Kronrod extension to 7 points, and
+# repeated Kronrod extensions of each rule to 15, 31, 63, 127 and 255 points (Patterson
+# 1968). Every rule reuses all the nodes before it, so an integrator can step through them
+# like tanh-sinh levels; the weights change at every level.
+
+# A second family starts from the 7-point Gauss rule: 7, 15 (G7K15, the usual Gauss-Kronrod
+# pair), 31, 63. The adaptive integrator starts every panel on G7K15 and raises it in place.
+
+NESTED_FAMILIES = (
+    # (trait, prefix, Gauss start, levels, description)
+    ("PattersonTables", "PT", 3, 7, "Patterson's family from the 3-point Gauss rule: 3, 7, 15, 31, 63, 127, 255 points"),
+    ("KronrodPattersonTables", "KP", 7, 4, "the family from the 7-point Gauss rule: 7, 15 (G7K15), 31, 63 points"),
+)
+
+
+def nested_rules(gauss_n, count):
+    """Nodes (x, 1 - x) by index in order of appearance (x >= 0, centre first), the node
+    index where each level starts (and the total), and each level's half weights."""
+    with mp.workdps(KRONROD_DPS):
+        S, _ = gauss_legendre_full(gauss_n)
+        check_exactness(S, interpolatory_weights(S), 2 * gauss_n - 1)
+        order = [x for x in S if x >= 0]  # index 0 is the centre
+        starts = [0]
+        weights = []
+        for level in range(count):
+            if level > 0:
+                new = kronrod_extend(S)
+                ext = sorted(S + new)
+                check_exactness(ext, interpolatory_weights(ext), 3 * len(S) + 1 + len(S) % 2)
+                S = ext
+                starts.append(len(order))
+                order += [x for x in new if x > 0]
+            W = interpolatory_weights(S)
+            assert min(W) > 0
+            weights.append([exact(W[S.index(x)]) for x in order])
+        starts.append(len(order))
+        return [(exact(x), exact(1 - x)) for x in order], starts, weights
+
+
+def end_extrapolation(order, n):
+    """For the rule on the first `n` node indices (index 0 the centre, the others +-x), the
+    weights giving `p(1)` of the interpolant through its nodes: `[w(f(x_i)), w(f(-x_i))]` by
+    index (the centre's second 0), and 0 past `n`. Checked exact on every monomial the
+    interpolant reproduces."""
+    with mp.workdps(KRONROD_DPS):
+        xs = [mp.mpf(0)] + [s * x for x in order[1:n] for s in (1, -1)]
+        def lag(i):
+            v = mp.mpf(1)
+            for j, t in enumerate(xs):
+                if j != i:
+                    v *= (1 - t) / (xs[i] - t)
+            return v
+        ls = [lag(i) for i in range(len(xs))]
+        for k in range(len(xs)):
+            s = mp.fsum(l * t**k for l, t in zip(ls, xs))
+            assert abs(s - 1) < mp.mpf(10) ** (-KRONROD_DPS // 2), (k, s)
+        rows = [[ls[0], mp.mpf(0)]]
+        for i in range(1, n):
+            rows.append([ls[2 * i - 1], ls[2 * i]])
+        return [[exact(v) for v in r] for r in rows]
+
+
+def kp_end_rows(order, starts):
+    """`KP_EXT` rows: the 15-point (level 1) and 7-point (level 0) interpolants' weights at 1."""
+    p15 = end_extrapolation(order, starts[2])
+    p7 = end_extrapolation(order, starts[1])
+    zero = exact(mp.mpf(0))
+    return [p15[i] + (p7[i] if i < starts[1] else [zero, zero]) for i in range(starts[2])]
+
+
+PATTERSON_DOC = r"""//! Nested Gauss-Kronrod-Patterson rules on `$[-1, 1]$`, for
+//! the integrators in [`thermite_quadrature`](crate).
+//!
+//! Level 0 is a Gauss rule; level `k` extends level `k - 1` by Kronrod's construction,
+//! keeping every earlier node and doubling the count (Patterson 1968). A rule extending one of
+//! `p` points is exact through degree `$3p + 1$` (`$3p + 2$` for odd `p`). Each family is
+//! checked to its full degree when generated, and every weight is positive."""
+
+
+def gen_special_patterson():
+    w = []
+    p = w.append
+    p(GENERATED)
+    p(PATTERSON_DOC)
+    rules = {prefix: nested_rules(n, count) for _, prefix, n, count, _ in NESTED_FAMILIES}
+    for trait, prefix, _, count, desc in NESTED_FAMILIES:
+        _, starts, weights = rules[prefix]
+        rows = [0]
+        for ws in weights:
+            rows.append(rows[-1] + len(ws))
+        p("")
+        p(f"/// Nested rules, {desc}, for a float format. Nodes are the `x >= 0` half, by index")
+        p(f"/// in order of appearance (index 0 the centre); level `k` adds indices")
+        p(f"/// `{prefix}_START[k]..{prefix}_START[k + 1]`. Level `k`'s weights cover indices")
+        p(f"/// `0..{prefix}_START[k + 1]`, at `{prefix}_W[{prefix}_ROW[k]..{prefix}_ROW[k + 1]]`; the")
+        p("/// centre's applies once, the others' to `f(x) + f(-x)`.")
+        p(f"pub trait {trait}: Sized + Copy + 'static {{")
+        p("    /// Levels tabulated.")
+        p(f"    const {prefix}_LEVELS: usize = {count};")
+        p("    /// The first node index of each level, and the node count last.")
+        p(f"    const {prefix}_START: [usize; {count + 1}] = {starts};")
+        p("    /// The nodes `x`.")
+        p(f"    const {prefix}_X: &'static [Self];")
+        p("    /// Their complements `1 - x`.")
+        p(f"    const {prefix}_XC: &'static [Self];")
+        p(f"    /// Start of each level's weights in `{prefix}_W`, and their length last.")
+        p(f"    const {prefix}_ROW: [usize; {count + 1}] = {rows};")
+        p("    /// The weights of every level, flattened.")
+        p(f"    const {prefix}_W: &'static [Self];")
+        if prefix == "KP":
+            p("    /// The interpolants through the G7K15 nodes (degree 14, level 1) and through the G7")
+            p("    /// nodes (degree 6, level 0) at the end `x = 1`, by node index `0..KP_START[2]`:")
+            p("    /// `p15(1) = sum KP_EXT[0][i] f(x_i) + KP_EXT[1][i] f(-x_i)`, `p7(1)` the same with")
+            p("    /// `[2]`, `[3]` (0 past the Gauss nodes; the centre's `[1]`, `[3]` are 0); at `x = -1`")
+            p("    /// crosswise. A jump or kink between an end and the outermost node, which no node")
+            p("    /// sees, shows as an `f(1) - p(1)` the two degrees agree on.")
+            p("    const KP_EXT: [&'static [Self]; 4];")
+        p("}")
+    for trait, prefix, _, count, _ in NESTED_FAMILIES:
+        nodes, starts, weights = rules[prefix]
+        for fmt in ("f32", "f64"):
+            nearest = FMT[fmt][1]
+            p("")
+            p(f"impl {trait} for {fmt} {{")
+            for name, idx in ((f"{prefix}_X", 0), (f"{prefix}_XC", 1)):
+                p("    #[rustfmt::skip]")
+                p(f"    const {name}: &'static [{fmt}] = &[")
+                for level in range(count):
+                    p(f"        // level {level}")
+                    for i in range(starts[level], starts[level + 1]):
+                        p(f"        {hex_lit(nearest(nodes[i][idx]), fmt)},")
+                p("    ];")
+            p("    #[rustfmt::skip]")
+            p(f"    const {prefix}_W: &'static [{fmt}] = &[")
+            for level, ws in enumerate(weights):
+                p(f"        // level {level}")
+                for v in ws:
+                    p(f"        {hex_lit(nearest(v), fmt)},")
+            p("    ];")
+            if prefix == "KP":
+                p("    #[rustfmt::skip]")
+                p(f"    const KP_EXT: [&'static [{fmt}]; 4] = [")
+                rows = kp_end_rows([x for x, _ in nodes], starts)
+                for j in range(4):
+                    p("        &[" + ", ".join(hex_lit(nearest(r[j]), fmt) for r in rows) + "],")
+                p("    ];")
+            p("}")
+    p("")
+    return "\n".join(w)
+
+
+# --- 16. thermite-quadrature: src/tables/{exp_sinh, sinh_sinh}.rs -----------------------
+#
+# Exp-sinh ([0, inf)) and sinh-sinh ((-inf, inf)) nodes, on the tanh-sinh t-grid: level 0 is
+# t = 1, 2, ... below T, level L >= 1 the odd multiples of 2^-L below T, stored for t > 0
+# (t = 0 is the centre). With u = pi/2 sinh t:
+#
+#   exp-sinh:   x = e^{+-u},  w = pi/2 cosh t e^{+-u}   (the pair t, -t: x_- = 1/x_+)
+#   sinh-sinh:  x = +-sinh u, w = pi/2 cosh t cosh u
+#
+# T is the integer below Boost's t_max = log(4/pi log(4/pi sqrt(max))), which keeps the
+# weights near sqrt(max) (4 for binary32, 6 for binary64; the same T as tanh-sinh), so
+# neither x nor w overflows, and x^2 still fits. Below t = T the small exp-sinh node e^{-u}
+# stays normal (e^{-317} in binary64, e^{-43} in binary32). Deeper levels are formed at
+# runtime from the same formulas.
+
+DOUBLE_EXP_LEVELS = 7
+DOUBLE_EXP_T = {"f32": 4, "f64": 6}
+
+
+def double_exp_ts(T, level):
+    if level == 0:
+        return [mp.mpf(i) for i in range(1, T)]
+    return [mp.mpf(2 * i + 1) / 2**level for i in range(T * 2 ** (level - 1))]
+
+
+def exp_sinh_rows(T):
+    rows = []
+    with mp.workdps(60):
+        for level in range(DOUBLE_EXP_LEVELS):
+            row = []
+            for t in double_exp_ts(T, level):
+                u = mp.pi / 2 * mp.sinh(t)
+                c = mp.pi / 2 * mp.cosh(t)
+                xp, xm = mp.exp(u), mp.exp(-u)
+                row.append((exact(xp), exact(xm), exact(c * xp), exact(c * xm)))
+            rows.append(row)
+    return rows
+
+
+def sinh_sinh_rows(T):
+    rows = []
+    with mp.workdps(60):
+        for level in range(DOUBLE_EXP_LEVELS):
+            row = []
+            for t in double_exp_ts(T, level):
+                u = mp.pi / 2 * mp.sinh(t)
+                row.append((exact(mp.sinh(u)), exact(mp.pi / 2 * mp.cosh(t) * mp.cosh(u))))
+            rows.append(row)
+    return rows
+
+
+EXP_SINH_DOC = r"""//! Exp-sinh quadrature nodes on `$[0, \infty)$`, for
+//! the integrators in [`thermite_quadrature`](crate).
+//!
+//! `$x = e^{\pm u}$`, `$u = \tfrac{\pi}{2}\sinh t$`, with weight `$w = \tfrac{\pi}{2}\cosh t\, x$`,
+//! stored for `t > 0` as the pair `t`, `-t` (the large node `$e^u$` and the small one
+//! `$e^{-u}$`); `t = 0` is `x = 1`, `$w = \pi/2$`. Level 0 is `t = 1, 2, \ldots` below
+//! [`ES_T_MAX`](ExpSinhTables::ES_T_MAX); level `L >= 1` adds the odd multiples of `$2^{-L}$`."""
+
+SINH_SINH_DOC = r"""//! Sinh-sinh quadrature nodes on `$(-\infty, \infty)$`, for
+//! the integrators in [`thermite_quadrature`](crate).
+//!
+//! `$x = \sinh u$`, `$u = \tfrac{\pi}{2}\sinh t$`, with weight
+//! `$w = \tfrac{\pi}{2}\cosh t \cosh u$`, stored for `t > 0` (the rule is symmetric; `t = 0` is
+//! `x = 0`, `$w = \pi/2$`). Level 0 is `t = 1, 2, \ldots` below
+//! [`SS_T_MAX`](SinhSinhTables::SS_T_MAX); level `L >= 1` adds the odd multiples of `$2^{-L}$`."""
+
+
+def gen_double_exp(doc, title, trait, prefix, rows_fn, arrays):
+    w = []
+    p = w.append
+    p(GENERATED)
+    p(doc)
+    p("")
+    p(f"/// {title} nodes for a float format, levels `0..{prefix}_LEVELS`, flattened; level `L`")
+    p(f"/// is `{prefix}_ROW[L]..{prefix}_ROW[L + 1]`.")
+    p(f"pub trait {trait}: Sized + Copy + 'static {{")
+    p("    /// Row 0 covers `t = 1, 2, ...` below this; every level stops below it.")
+    p(f"    const {prefix}_T_MAX: u32;")
+    p("    /// Levels tabulated.")
+    p(f"    const {prefix}_LEVELS: usize = {DOUBLE_EXP_LEVELS};")
+    p("    /// Start of each level in the flattened arrays, and their length last.")
+    p(f"    const {prefix}_ROW: [usize; {DOUBLE_EXP_LEVELS + 1}];")
+    for name, desc in arrays:
+        p(f"    /// {desc}")
+        p(f"    const {prefix}_{name}: &'static [Self];")
+    p("}")
+    for fmt in ("f32", "f64"):
+        nearest = FMT[fmt][1]
+        rows = rows_fn(DOUBLE_EXP_T[fmt])
+        starts = [0]
+        for r in rows:
+            starts.append(starts[-1] + len(r))
+        p("")
+        p(f"impl {trait} for {fmt} {{")
+        p(f"    const {prefix}_T_MAX: u32 = {DOUBLE_EXP_T[fmt]};")
+        p(f"    const {prefix}_ROW: [usize; {DOUBLE_EXP_LEVELS + 1}] = {starts};")
+        for idx, (name, _) in enumerate(arrays):
+            p("    #[rustfmt::skip]")
+            p(f"    const {prefix}_{name}: &'static [{fmt}] = &[")
+            for level, r in enumerate(rows):
+                p(f"        // level {level}")
+                for node in r:
+                    p(f"        {hex_lit(nearest(node[idx]), fmt)},")
+            p("    ];")
+        p("}")
+    p("")
+    return "\n".join(w)
+
+
+def gen_special_exp_sinh():
+    arrays = [
+        ("XP", "The large nodes `$e^u$`."),
+        ("XM", "The small nodes `$e^{-u}$`."),
+        ("WP", "The large nodes' weights."),
+        ("WM", "The small nodes' weights."),
+    ]
+    return gen_double_exp(EXP_SINH_DOC, "Exp-sinh", "ExpSinhTables", "ES", exp_sinh_rows, arrays)
+
+
+def gen_special_sinh_sinh():
+    arrays = [("X", "The nodes `$\\sinh u$`."), ("W", "The weights.")]
+    return gen_double_exp(SINH_SINH_DOC, "Sinh-sinh", "SinhSinhTables", "SS", sinh_sinh_rows, arrays)
+
+
 OUTPUTS = [
     ("crates/thermite/src/math/consts/mod.rs", gen_thermite),
+    ("crates/thermite/src/math/base_consts.rs", gen_base_consts),
     ("crates/thermite-compensated/src/consts/mod.rs", gen_compensated),
     ("crates/thermite-interval/src/consts/mod.rs", gen_interval_consts),
     ("crates/thermite-interval/src/consts_table.rs", gen_interval_table),
@@ -1166,6 +2107,13 @@ OUTPUTS = [
     ("crates/thermite-special/src/tables/factorial.rs", gen_special_factorial),
     ("crates/thermite-special/src/tables/polylog.rs", gen_special_polylog),
     ("crates/thermite-compensated/src/consts/bernoulli.rs", gen_compensated_bernoulli),
+    ("crates/thermite-curves/src/window/coeffs.rs", gen_special_window_coeffs),
+    ("crates/thermite-quadrature/src/tables/gauss_legendre.rs", gen_special_gauss_legendre),
+    ("crates/thermite-quadrature/src/tables/tanh_sinh.rs", gen_special_tanh_sinh),
+    ("crates/thermite-quadrature/src/tables/gauss_kronrod.rs", gen_special_gauss_kronrod),
+    ("crates/thermite-quadrature/src/tables/patterson.rs", gen_special_patterson),
+    ("crates/thermite-quadrature/src/tables/exp_sinh.rs", gen_special_exp_sinh),
+    ("crates/thermite-quadrature/src/tables/sinh_sinh.rs", gen_special_sinh_sinh),
 ]
 
 

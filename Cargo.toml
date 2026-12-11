@@ -7,9 +7,12 @@ default-members = [
     "crates/thermite-cpu",
     "crates/thermite-complex",
     "crates/thermite-dual",
+    "crates/thermite-fft",
     "crates/thermite-geometry",
     "crates/thermite-interval",
+    "crates/thermite-jet",
     "crates/thermite-macros",
+    "crates/thermite-quadrature",
     "crates/thermite-sdf",
     "crates/thermite-sort",
     "crates/thermite-special",
@@ -38,6 +41,10 @@ unexpected_cfgs = { level = "allow", check-cfg = ['cfg(target_arch, values("spir
 [profile.dev]
 opt-level = 1
 
+# Line tables keep backtraces, and full debuginfo slows the test builds noticeably.
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 codegen-units = 1
@@ -65,8 +72,8 @@ thermite-macros = { path = "crates/thermite-macros", version = "=0.3.0" }
 
 thermite = { path = "crates/thermite", version = "0.3.0", default-features = false }
 thermite-special = { path = "crates/thermite-special", version = "0.3.0", default-features = false }
+thermite-quadrature = { path = "crates/thermite-quadrature", version = "0.3.0", default-features = false }
 thermite-geometry = { path = "crates/thermite-geometry", version = "0.3.0", default-features = false }
-# thermite-gaussian = { path = "crates/thermite-gaussian", version = "0.3.0", default-features = false }
 thermite-dual = { path = "crates/thermite-dual", version = "0.3.0", default-features = false }
 thermite-compensated = { path = "crates/thermite-compensated", version = "0.3.0", default-features = false }
 thermite-cpu = { path = "crates/thermite-cpu", version = "0.3.0", default-features = false }

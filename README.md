@@ -297,12 +297,13 @@ without, where it falls back to Dekker splitting. On hardware with no `f64` at
 all, `Compensated<f32>` recovers most of double precision out of
 single-precision units.
 
-It's incompatible with `thermite/algebraic-scalar`, and refuses to compile
-alongside it via a `const` assertion rather than leaving that to the reader.
-Reassociable float arithmetic is exactly what destroys error terms: LLVM may
-fold `(a - (s - v)) + (b - v)` to zero, and then every error term silently
-vanishes. Results stay plausible and lose all of the extra precision the crate
-exists to provide, so the combination is refused.
+It works alongside `thermite/algebraic-scalar`, which makes scalar-backend
+arithmetic reassociable. Reassociation is exactly what destroys an error term:
+LLVM may fold `(a - (s - v)) + (b - v)` to zero, leaving a result that stays
+plausible and has lost all of the extra precision. So none of the error-free
+transformations here are spelled in bare operators. They live in core, on
+`FloatVectorWithBits`, and the scalar backend overrides them strict, which is
+the one place that can stop the folding.
 
 ### `thermite-complex`
 
