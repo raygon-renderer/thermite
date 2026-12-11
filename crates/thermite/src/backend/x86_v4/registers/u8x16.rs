@@ -111,6 +111,13 @@ impl WideRegister for U8x16V4 {
 
 #[thermite_macros::inline_always]
 impl Register for U8x16V4 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8V4: identity, identity;
+        4 => super::U32x4V4: identity, identity;
+        8 => super::U64x2V4: identity, identity;
+    );
+
     type Element = u8;
 
     type Signed = I8x16V4;
@@ -121,11 +128,11 @@ impl Register for U8x16V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm_movepi8_mask(value) }
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_movepi8_mask(value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(unsafe { arch::_mm_movepi8_mask(sel) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -140,7 +147,7 @@ impl Register for U8x16V4 {
         unsafe { arch::_mm_set1_epi8(value as i8) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -156,7 +163,7 @@ impl Register for U8x16V4 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -177,24 +184,7 @@ impl Register for U8x16V4 {
     }
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
-        if values.len() <= 16 {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
-
-            unsafe { arch::_mm_shuffle_epi8(Self::new(padded), indices) }
-        } else if values.len() <= 32 {
-            let mut padded = [0u8; 32];
-            padded[..values.len()].copy_from_slice(values);
-
-            unsafe {
-                let lo = arch::_mm_loadu_si128(padded.as_ptr() as *const _);
-                let hi = arch::_mm_loadu_si128(padded.as_ptr().add(16) as *const _);
-                arch::_mm_permutex2var_epi8x_v4(lo, indices, hi)
-            }
-        } else {
-            let idx = Self::as_slice(&indices);
-            Self::new(GenericArray::generate(|i| values[idx[i] as usize]))
-        }
+        unsafe { <Self::Signed as Register>::lookup(core::mem::transmute::<&[u8], &[i8]>(values), indices) }
     }
 
     fn reverse(value: Storage<Self>) -> Storage<Self> {
@@ -360,6 +350,9 @@ impl InterleaveRegister for U8x16V4 {
 impl IndexableRegister<U8x16V4> for U8x16V4 {}
 impl IndexableRegister<super::U32x16V4> for U8x16V4 {}
 impl IndexableRegister<ArrayRegister<super::U64x8V4, 2>> for U8x16V4 {}
+impl IndexableRegister<super::I8x16V4> for U8x16V4 {}
+impl IndexableRegister<super::I32x16V4> for U8x16V4 {}
+impl IndexableRegister<ArrayRegister<super::I64x8V4, 2>> for U8x16V4 {}
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for U8x16V4 {
@@ -504,6 +497,10 @@ impl NumericRegister for U8x16V4 {
         Self::new(GenericArray::generate(|i| i as u8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_pairwise_add_epi8x_v1(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi8(lhs, rhs) }
     }
@@ -517,11 +514,11 @@ impl NumericRegister for U8x16V4 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epu8x_v4(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {

@@ -256,36 +256,55 @@ impl CastRegister<super::U64x2V4> for F32x2V4 {
 // in the low half of the reduced xmm. AVX2 gather form is `(ptr, idx)`.
 // ===========================================================================================
 
+// Each row stamps the `u32` impl (rebased, see `arch::rebase_u32_indices_128`)
+// and its `i32` twin (direct) from the same body.
 macro_rules! x2_gather_i32 {
-    ($($ty:ty => $gather:ident, $mgather:ident, $scatter:ident, $mscatter:ident;)*) => {$(
+    (@impl $ty:ty, $idx:ty, $prep:path => $gather:ident, $mgather:ident, $scatter:ident, $mscatter:ident) => {
         #[thermite_macros::inline_always]
-        impl IndexableRegister<U32x2V4> for $ty {
-            unsafe fn gather(ptr: *const <$ty as Register>::Element, indices: Storage<U32x2V4>) -> Storage<$ty> {
-                unsafe { arch::$gather::<8>(ptr as *const _, indices.0) }
+        impl IndexableRegister<$idx> for $ty {
+            unsafe fn gather(ptr: *const <$ty as Register>::Element, indices: Storage<$idx>) -> Storage<$ty> {
+                unsafe {
+                    let (ptr, idx) = $prep(ptr, indices.0);
+                    arch::$gather::<8>(ptr as *const _, idx)
+                }
             }
 
             unsafe fn gather_m(
                 src: Storage<$ty>,
                 mask: Storage<<$ty as crate::register::CoreRegister>::Mask>,
                 ptr: *const <$ty as Register>::Element,
-                indices: Storage<U32x2V4>,
+                indices: Storage<$idx>,
             ) -> Storage<$ty> {
-                unsafe { arch::$mgather::<8>(src, mask, indices.0, ptr as *const _) }
+                unsafe {
+                    let (ptr, idx) = $prep(ptr, indices.0);
+                    arch::$mgather::<8>(src, mask, idx, ptr as *const _)
+                }
             }
 
-            unsafe fn scatter(value: Storage<$ty>, ptr: *mut <$ty as Register>::Element, indices: Storage<U32x2V4>) {
-                unsafe { arch::$scatter::<8>(ptr as *mut _, indices.0, value) }
+            unsafe fn scatter(value: Storage<$ty>, ptr: *mut <$ty as Register>::Element, indices: Storage<$idx>) {
+                unsafe {
+                    let (ptr, idx) = $prep(ptr as *const <$ty as Register>::Element, indices.0);
+                    arch::$scatter::<8>(ptr as *mut _, idx, value)
+                }
             }
 
             unsafe fn scatter_m(
                 value: Storage<$ty>,
                 mask: Storage<<$ty as crate::register::CoreRegister>::Mask>,
                 ptr: *mut <$ty as Register>::Element,
-                indices: Storage<U32x2V4>,
+                indices: Storage<$idx>,
             ) {
-                unsafe { arch::$mscatter::<8>(ptr as *mut _, mask, indices.0, value) }
+                unsafe {
+                    let (ptr, idx) = $prep(ptr as *const <$ty as Register>::Element, indices.0);
+                    arch::$mscatter::<8>(ptr as *mut _, mask, idx, value)
+                }
             }
         }
+    };
+
+    ($($ty:ty => $gather:ident, $mgather:ident, $scatter:ident, $mscatter:ident;)*) => {$(
+        x2_gather_i32!(@impl $ty, U32x2V4, arch::rebase_u32_indices_128 => $gather, $mgather, $scatter, $mscatter);
+        x2_gather_i32!(@impl $ty, I32x2V4, arch::direct_indices => $gather, $mgather, $scatter, $mscatter);
     )*};
 }
 
@@ -302,11 +321,12 @@ x2_gather_i32! {
 // mask's dirty upper bits are harmless here.
 // ===========================================================================================
 
+// 64-bit indices need no rebase, so the `u64` and `i64` impls share one body.
 macro_rules! half_gather_i64 {
-    ($($ty:ty => $gather:ident, $mgather:ident, $mscatter:ident;)*) => {$(
+    (@impl $ty:ty, $idx:ty => $gather:ident, $mgather:ident, $mscatter:ident) => {
         #[thermite_macros::inline_always]
-        impl IndexableRegister<super::U64x2V4> for $ty {
-            unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U64x2V4>) -> Storage<Self> {
+        impl IndexableRegister<$idx> for $ty {
+            unsafe fn gather(ptr: *const Self::Element, indices: Storage<$idx>) -> Storage<Self> {
                 ReducedRegister::new(unsafe { arch::$gather::<4>(ptr as *const _, indices) })
             }
 
@@ -314,12 +334,12 @@ macro_rules! half_gather_i64 {
                 src: Storage<Self>,
                 mask: Storage<Self::Mask>,
                 ptr: *const Self::Element,
-                indices: Storage<super::U64x2V4>,
+                indices: Storage<$idx>,
             ) -> Storage<Self> {
                 ReducedRegister::new(unsafe { arch::$mgather::<4>(src.0, mask.0, indices, ptr as *const _) })
             }
 
-            unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<super::U64x2V4>) {
+            unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<$idx>) {
                 unsafe { arch::$mscatter::<4>(ptr as *mut _, 0b11, indices, value.0) }
             }
 
@@ -327,11 +347,16 @@ macro_rules! half_gather_i64 {
                 value: Storage<Self>,
                 mask: Storage<Self::Mask>,
                 ptr: *mut Self::Element,
-                indices: Storage<super::U64x2V4>,
+                indices: Storage<$idx>,
             ) {
                 unsafe { arch::$mscatter::<4>(ptr as *mut _, mask.0 & 0b11, indices, value.0) }
             }
         }
+    };
+
+    ($($ty:ty => $gather:ident, $mgather:ident, $mscatter:ident;)*) => {$(
+        half_gather_i64!(@impl $ty, super::U64x2V4 => $gather, $mgather, $mscatter);
+        half_gather_i64!(@impl $ty, super::I64x2V4 => $gather, $mgather, $mscatter);
     )*};
 }
 

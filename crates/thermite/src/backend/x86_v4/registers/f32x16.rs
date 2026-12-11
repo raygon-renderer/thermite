@@ -19,7 +19,7 @@
 //!   (`use super::super::DefaultAvx512 as F` where needed). This file needs
 //!   none: everything here is floor (F/CD/BW/DQ/VL).
 //! - Defaults are acceptable where v3 needed bespoke code (`extract`,
-//!   `align`, the radix/transpose ladders): the M4 sweep upgrades them with
+//!   `align`, the radix/transpose ladders). A planned override pass upgrades them with
 //!   native encodings (`valignd`, `vpermt2ps` ladders) behind diff coverage.
 //!   Do not set capability flags (`HAS_NATIVE_ALIGN`, ...) until the
 //!   override lands.
@@ -233,12 +233,16 @@ impl Register for F32x16V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
-    }
-
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
         // vpmovd2m (DQ): sign bit of each dword lane straight into k.
         unsafe { arch::_mm512_movepi32_mask(arch::_mm512_castps_si512(value)) }
+    }
+
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(
+            unsafe { arch::_mm512_movepi32_mask(arch::_mm512_castps_si512(sel)) },
+            on_clear,
+            on_set,
+        )
     }
 
     fn new(value: GenericArray<f32, Self::Lanes>) -> Storage<Self> {
@@ -253,7 +257,7 @@ impl Register for F32x16V4 {
         unsafe { arch::_mm512_set1_ps(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm512_load_ps(ptr) }
     }
 
@@ -269,7 +273,7 @@ impl Register for F32x16V4 {
         unsafe { arch::_mm512_loadu_ps(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm512_store_ps(ptr, value) }
     }
 
@@ -291,12 +295,13 @@ impl Register for F32x16V4 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= <Self::Lanes as Unsigned>::USIZE {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            unsafe { arch::_mm512_permutexvar_ps(indices, Self::new(padded)) }
+            unsafe { arch::_mm512_permutexvar_ps(indices, padded) }
         } else {
-            unsafe { <Self as IndexableRegister<Self::Unsigned>>::gather(values.as_ptr(), indices) }
+            // Lookup tables hold at most `i32::MAX` entries, so the indices read
+            // the same as signed offsets and skip the u32 rebase.
+            unsafe { <Self as IndexableRegister<Self::Signed>>::gather(values.as_ptr(), indices) }
         }
     }
 
@@ -358,7 +363,7 @@ impl Register for F32x16V4 {
     }
 
     // Lane broadcast: one vpermps with a constant index, instead of the
-    // default's extract-to-scalar round trip. The masked forms ride the
+    // default's extract-to-scalar round trip. The masked forms use the
     // same instruction.
     fn broadcast<const I: usize>(value: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm512_permutexvar_ps(arch::_mm512_set1_epi32(I as i32), value) }
@@ -463,7 +468,7 @@ impl Register for F32x16V4 {
 #[thermite_macros::inline_always]
 impl InterleaveRegister for F32x16V4 {
     fn interleave(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
-        // One vpermt2ps per output: no unpack + cross-lane fixup dance.
+        // One vpermt2ps per output, with no unpack + cross-lane fixup sequence.
         unsafe {
             let lo = arch::_mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
             let hi = arch::_mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
@@ -486,66 +491,35 @@ impl InterleaveRegister for F32x16V4 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x16V4> for F32x16V4 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x16V4>) -> Storage<Self> {
-        unsafe { arch::_mm512_i32gather_ps::<4>(indices, ptr as _) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x16V4>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm512_mask_i32gather_ps::<4>(src, mask, indices, ptr as _) }
-    }
-
-    unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<super::U32x16V4>) {
-        unsafe { arch::_mm512_i32scatter_ps::<4>(ptr as _, indices, value) }
-    }
-
-    unsafe fn scatter_m(
-        value: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *mut Self::Element,
-        indices: Storage<super::U32x16V4>,
-    ) {
-        unsafe { arch::_mm512_mask_i32scatter_ps::<4>(ptr as _, mask, indices, value) }
-    }
+indexable_pair_v4! {
+    F32x16V4: super::U32x16V4 => arch::rebase_u32_indices_512, super::I32x16V4;
+    gather(ptr, idx) { arch::_mm512_i32gather_ps::<4>(idx, ptr as _) }
+    gather_m(src, mask, ptr, idx) { arch::_mm512_mask_i32gather_ps::<4>(src, mask, idx, ptr as _) }
+    scatter(value, ptr, idx) { arch::_mm512_i32scatter_ps::<4>(ptr as _, idx, value) }
+    scatter_m(value, mask, ptr, idx) { arch::_mm512_mask_i32scatter_ps::<4>(ptr as _, mask, idx, value) }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<ArrayRegister<super::U64x8V4, 2>> for F32x16V4 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<ArrayRegister<super::U64x8V4, 2>>) -> Storage<Self> {
-        let ArrayRegister([lo_idx, hi_idx]) = indices;
+// Scatter keeps the lane-loop defaults.
+indexable_pair_v4! {
+    F32x16V4: ArrayRegister<super::U64x8V4, 2> => arch::direct_indices, ArrayRegister<super::I64x8V4, 2>;
+    gather(ptr, idx) {
+        let ArrayRegister([lo_idx, hi_idx]) = idx;
 
-        unsafe {
-            let lo = arch::_mm512_i64gather_ps::<4>(lo_idx, ptr as _);
-            let hi = arch::_mm512_i64gather_ps::<4>(hi_idx, ptr as _);
-            arch::_mm512_insertf32x8::<1>(arch::_mm512_zextps256_ps512(lo), hi)
-        }
+        let lo = arch::_mm512_i64gather_ps::<4>(lo_idx, ptr as _);
+        let hi = arch::_mm512_i64gather_ps::<4>(hi_idx, ptr as _);
+        arch::_mm512_insertf32x8::<1>(arch::_mm512_zextps256_ps512(lo), hi)
     }
+    gather_m(src, mask, ptr, idx) {
+        let ArrayRegister([lo_idx, hi_idx]) = idx;
 
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<ArrayRegister<super::U64x8V4, 2>>,
-    ) -> Storage<Self> {
-        let ArrayRegister([lo_idx, hi_idx]) = indices;
-
-        unsafe {
-            let lo =
-                arch::_mm512_mask_i64gather_ps::<4>(arch::_mm512_castps512_ps256(src), mask as u8, lo_idx, ptr as _);
-            let hi = arch::_mm512_mask_i64gather_ps::<4>(
-                arch::_mm512_extractf32x8_ps::<1>(src),
-                (mask >> 8) as u8,
-                hi_idx,
-                ptr as _,
-            );
-            arch::_mm512_insertf32x8::<1>(arch::_mm512_zextps256_ps512(lo), hi)
-        }
+        let lo = arch::_mm512_mask_i64gather_ps::<4>(arch::_mm512_castps512_ps256(src), mask as u8, lo_idx, ptr as _);
+        let hi = arch::_mm512_mask_i64gather_ps::<4>(
+            arch::_mm512_extractf32x8_ps::<1>(src),
+            (mask >> 8) as u8,
+            hi_idx,
+            ptr as _,
+        );
+        arch::_mm512_insertf32x8::<1>(arch::_mm512_zextps256_ps512(lo), hi)
     }
 }
 
@@ -721,6 +695,11 @@ impl NumericRegister for F32x16V4 {
 impl SignedRegister for F32x16V4 {
     const NEG_ONE: Storage<Self> = reg::<Self, 16>([-1.0; 16]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 16>([f32::MIN_POSITIVE; 16]);
+
+    // The sign bit straight into k (`vpmovd2m`).
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe { arch::_mm512_movepi32_mask(arch::_mm512_castps_si512(value)) }
+    }
 
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)
@@ -913,6 +892,13 @@ impl FloatRegister for F32x16V4 {
     }
 
     const NATIVE_CAP: NativeCapability = NativeCapability::NONE;
+
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        arch::rem_quot_v4::<Self, M, QBITS, QRANGE>(x, y)
+    }
 
     // --- masked variants -----------------------------------------------------
 

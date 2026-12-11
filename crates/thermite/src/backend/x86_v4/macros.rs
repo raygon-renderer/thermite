@@ -39,6 +39,9 @@
 //!   out so the file states its choice for every method rather than
 //!   silently inheriting.
 //!
+//! - [`indexable_pair_v4!`]: an `IndexableRegister` impl for an unsigned
+//!   index type plus its signed twin, from one set of bodies.
+//!
 //! All emit `#[inline(always)]` themselves: the `inline_always` proc macro
 //! only sees fn items, not macro invocations.
 
@@ -291,5 +294,110 @@ macro_rules! masked_poly_v4 {
     };
     (@c $this:ident, $mask_v:ident, $mask:ident, $maskc:ident [$($g:ident),*] ($($arg:ident),*)) => {
         arch::$maskc::<$($g),*>($mask_v, $this $(, $arg)*)
+    };
+}
+
+/// `IndexableRegister<$uidx>` and its signed twin `IndexableRegister<$sidx>`
+/// for `$ty`, from one set of bodies so the two cannot drift.
+///
+/// Each body names its own bindings (`gather(ptr, idx) { .. }`). Before the
+/// body runs, `(ptr, idx)` pass through `$rebase` in the unsigned impl
+/// (`arch::rebase_u32_indices_*` for `u32` indices, `arch::direct_indices`
+/// for `u64`) and through `arch::direct_indices` in the signed one: VSIB
+/// sign-extends, which is exactly the signed-offset semantics. Scatter
+/// pointers round-trip through `*const` for the rebase (a plain cast keeps
+/// provenance). Leaving out the scatter bodies keeps the lane-loop defaults.
+macro_rules! indexable_pair_v4 {
+    (@impl $ty:ty, $idx:ty, $prep:path;
+        gather($gp:ident, $gi:ident) $gather:block
+        gather_m($ms:ident, $mm:ident, $mp:ident, $mi:ident) $gather_m:block
+        $(
+            scatter($sv:ident, $sp:ident, $si:ident) $scatter:block
+            scatter_m($smv:ident, $smm:ident, $smp:ident, $smi:ident) $scatter_m:block
+        )?
+    ) => {
+        impl crate::register::IndexableRegister<$idx> for $ty {
+            #[inline(always)]
+            unsafe fn gather(
+                ptr: *const Self::Element,
+                indices: crate::register::Storage<$idx>,
+            ) -> crate::register::Storage<Self> {
+                unsafe {
+                    let ($gp, $gi) = $prep(ptr, indices);
+                    $gather
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn gather_m(
+                src: crate::register::Storage<Self>,
+                mask: crate::register::Storage<Self::Mask>,
+                ptr: *const Self::Element,
+                indices: crate::register::Storage<$idx>,
+            ) -> crate::register::Storage<Self> {
+                unsafe {
+                    let ($ms, $mm) = (src, mask);
+                    let ($mp, $mi) = $prep(ptr, indices);
+                    $gather_m
+                }
+            }
+
+            $(
+                #[inline(always)]
+                unsafe fn scatter(
+                    value: crate::register::Storage<Self>,
+                    ptr: *mut Self::Element,
+                    indices: crate::register::Storage<$idx>,
+                ) {
+                    unsafe {
+                        let $sv = value;
+                        let ($sp, $si) = $prep(ptr as *const Self::Element, indices);
+                        let $sp = $sp as *mut Self::Element;
+                        $scatter
+                    }
+                }
+
+                #[inline(always)]
+                unsafe fn scatter_m(
+                    value: crate::register::Storage<Self>,
+                    mask: crate::register::Storage<Self::Mask>,
+                    ptr: *mut Self::Element,
+                    indices: crate::register::Storage<$idx>,
+                ) {
+                    unsafe {
+                        let ($smv, $smm) = (value, mask);
+                        let ($smp, $smi) = $prep(ptr as *const Self::Element, indices);
+                        let $smp = $smp as *mut Self::Element;
+                        $scatter_m
+                    }
+                }
+            )?
+        }
+    };
+
+    ($ty:ty: $uidx:ty => $rebase:path, $sidx:ty;
+        gather($gp:ident, $gi:ident) $gather:block
+        gather_m($ms:ident, $mm:ident, $mp:ident, $mi:ident) $gather_m:block
+        $(
+            scatter($sv:ident, $sp:ident, $si:ident) $scatter:block
+            scatter_m($smv:ident, $smm:ident, $smp:ident, $smi:ident) $scatter_m:block
+        )?
+    ) => {
+        indexable_pair_v4!(@impl $ty, $uidx, $rebase;
+            gather($gp, $gi) $gather
+            gather_m($ms, $mm, $mp, $mi) $gather_m
+            $(
+                scatter($sv, $sp, $si) $scatter
+                scatter_m($smv, $smm, $smp, $smi) $scatter_m
+            )?
+        );
+        indexable_pair_v4!(@impl $ty, $sidx, arch::direct_indices;
+            gather($gp, $gi) $gather
+            gather_m($ms, $mm, $mp, $mi) $gather_m
+            $(
+                scatter($sv, $sp, $si) $scatter
+                scatter_m($smv, $smm, $smp, $smi) $scatter_m
+            )?
+        );
     };
 }

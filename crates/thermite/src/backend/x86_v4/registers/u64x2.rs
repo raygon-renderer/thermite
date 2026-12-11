@@ -185,11 +185,11 @@ impl Register for U64x2V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm_movepi64_mask(value) }
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_movepi64_mask(value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(unsafe { arch::_mm_movepi64_mask(sel) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -204,7 +204,7 @@ impl Register for U64x2V4 {
         unsafe { arch::_mm_set1_epi64x(value as i64) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -220,7 +220,7 @@ impl Register for U64x2V4 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -242,10 +242,9 @@ impl Register for U64x2V4 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= <Self::Lanes as Unsigned>::USIZE {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            Self::permutev(Self::new(padded), indices)
+            Self::permutev(padded, indices)
         } else {
             unsafe { <Self as IndexableRegister<Self>>::gather(values.as_ptr(), indices) }
         }
@@ -398,33 +397,12 @@ impl InterleaveRegister for U64x2V4 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<U64x2V4> for U64x2V4 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<U64x2V4>) -> Storage<Self> {
-        unsafe { arch::_mm_i64gather_epi64::<8>(ptr as _, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<U64x2V4>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm_mmask_i64gather_epi64::<8>(src, mask, indices, ptr as _) }
-    }
-
-    unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<U64x2V4>) {
-        unsafe { arch::_mm_i64scatter_epi64::<8>(ptr as _, indices, value) }
-    }
-
-    unsafe fn scatter_m(
-        value: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *mut Self::Element,
-        indices: Storage<U64x2V4>,
-    ) {
-        unsafe { arch::_mm_mask_i64scatter_epi64::<8>(ptr as _, mask, indices, value) }
-    }
+indexable_pair_v4! {
+    U64x2V4: U64x2V4 => arch::direct_indices, super::I64x2V4;
+    gather(ptr, idx) { arch::_mm_i64gather_epi64::<8>(ptr as _, idx) }
+    gather_m(src, mask, ptr, idx) { arch::_mm_mmask_i64gather_epi64::<8>(src, mask, idx, ptr as _) }
+    scatter(value, ptr, idx) { arch::_mm_i64scatter_epi64::<8>(ptr as _, idx, value) }
+    scatter_m(value, mask, ptr, idx) { arch::_mm_mask_i64scatter_epi64::<8>(ptr as _, mask, idx, value) }
 }
 
 #[thermite_macros::inline_always]
@@ -640,7 +618,7 @@ impl NumericRegister for U64x2V4 {
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -699,6 +677,10 @@ impl NumericRegister for U64x2V4 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U64x2V4 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_epu32(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe {
             let lomask = arch::_mm_set1_epi64x(0xFFFF_FFFF);
@@ -776,7 +758,7 @@ impl IntegerRegister for U64x2V4 {
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE))
+        unsafe { arch::_mm_tzcnt_epi64x_v4(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
@@ -853,18 +835,15 @@ impl IntegerRegister for U64x2V4 {
     }
 
     fn trailing_zeros_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let low = Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE);
-        unsafe { arch::_mm_mask_popcnt_epi64x_v4(value, mask, low) }
+        unsafe { arch::_mm_mask_tzcnt_epi64x_v4(value, mask, value) }
     }
 
     fn trailing_zeros_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let low = Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE);
-        unsafe { arch::_mm_mask_popcnt_epi64x_v4(src, mask, low) }
+        unsafe { arch::_mm_mask_tzcnt_epi64x_v4(src, mask, value) }
     }
 
     fn trailing_zeros_z(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let low = Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE);
-        unsafe { arch::_mm_maskz_popcnt_epi64x_v4(mask, low) }
+        unsafe { arch::_mm_maskz_tzcnt_epi64x_v4(mask, value) }
     }
 
     fn leading_ones_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
@@ -880,21 +859,15 @@ impl IntegerRegister for U64x2V4 {
     }
 
     fn trailing_ones_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let inv = Self::not(value);
-        let low = Self::sub(Self::bitand(inv, Self::sub(Self::ZERO, inv)), Self::ONE);
-        unsafe { arch::_mm_mask_popcnt_epi64x_v4(value, mask, low) }
+        unsafe { arch::_mm_mask_tzcnt_epi64x_v4(value, mask, Self::not(value)) }
     }
 
     fn trailing_ones_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let inv = Self::not(value);
-        let low = Self::sub(Self::bitand(inv, Self::sub(Self::ZERO, inv)), Self::ONE);
-        unsafe { arch::_mm_mask_popcnt_epi64x_v4(src, mask, low) }
+        unsafe { arch::_mm_mask_tzcnt_epi64x_v4(src, mask, Self::not(value)) }
     }
 
     fn trailing_ones_z(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let inv = Self::not(value);
-        let low = Self::sub(Self::bitand(inv, Self::sub(Self::ZERO, inv)), Self::ONE);
-        unsafe { arch::_mm_maskz_popcnt_epi64x_v4(mask, low) }
+        unsafe { arch::_mm_maskz_tzcnt_epi64x_v4(mask, Self::not(value)) }
     }
 }
 

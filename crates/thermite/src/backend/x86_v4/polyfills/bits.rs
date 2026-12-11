@@ -255,6 +255,70 @@ masked_popcnt_vl! {
         => _mm_mask_popcnt_epi64, _mm_maskz_popcnt_epi64, _mm_popcnt_epi64x_v2, _mm_mask_mov_epi64, _mm_maskz_mov_epi64;
 }
 
+// --- 64-bit trailing zeros --------------------------------------------------
+//
+// `tz = popcount(m)` with `m = (x - 1) & !x`, a run of ones from bit 0 (all
+// ones for a zero lane). With VPOPCNTDQ that is one `vpopcntq`. On tier 1,
+// `64 - vplzcntq(m)` (CD, floor) replaces the nibble-LUT popcount, and the
+// masked forms put the mask on the subtract.
+
+macro_rules! tzcnt_epi64 {
+    ($($tz:ident, $mask:ident, $maskz:ident: $v:ty, $k:ty => $add:ident, $set1:ident, $andnot:ident,
+        $sub:ident, $mask_sub:ident, $maskz_sub:ident, $lzcnt:ident,
+        $popcnt:ident, $mask_popcnt:ident, $maskz_popcnt:ident;)*) => {$(
+        #[inline(always)]
+        pub unsafe fn $tz(a: $v) -> $v {
+            unsafe {
+                let m = $andnot(a, $add(a, $set1(-1)));
+                if const { <F as Avx512Features>::AVX512VPOPCNTDQ } {
+                    $popcnt(m)
+                } else {
+                    $sub($set1(64), $lzcnt(m))
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub unsafe fn $mask(src: $v, k: $k, a: $v) -> $v {
+            unsafe {
+                let m = $andnot(a, $add(a, $set1(-1)));
+                if const { <F as Avx512Features>::AVX512VPOPCNTDQ } {
+                    $mask_popcnt(src, k, m)
+                } else {
+                    $mask_sub(src, k, $set1(64), $lzcnt(m))
+                }
+            }
+        }
+
+        #[inline(always)]
+        pub unsafe fn $maskz(k: $k, a: $v) -> $v {
+            unsafe {
+                let m = $andnot(a, $add(a, $set1(-1)));
+                if const { <F as Avx512Features>::AVX512VPOPCNTDQ } {
+                    $maskz_popcnt(k, m)
+                } else {
+                    $maskz_sub(k, $set1(64), $lzcnt(m))
+                }
+            }
+        }
+    )*};
+}
+
+tzcnt_epi64! {
+    _mm512_tzcnt_epi64x_v4, _mm512_mask_tzcnt_epi64x_v4, _mm512_maskz_tzcnt_epi64x_v4: __m512i, __mmask8
+        => _mm512_add_epi64, _mm512_set1_epi64, _mm512_andnot_si512,
+            _mm512_sub_epi64, _mm512_mask_sub_epi64, _mm512_maskz_sub_epi64, _mm512_lzcnt_epi64,
+            _mm512_popcnt_epi64, _mm512_mask_popcnt_epi64, _mm512_maskz_popcnt_epi64;
+    _mm256_tzcnt_epi64x_v4, _mm256_mask_tzcnt_epi64x_v4, _mm256_maskz_tzcnt_epi64x_v4: __m256i, __mmask8
+        => _mm256_add_epi64, _mm256_set1_epi64x, _mm256_andnot_si256,
+            _mm256_sub_epi64, _mm256_mask_sub_epi64, _mm256_maskz_sub_epi64, _mm256_lzcnt_epi64,
+            _mm256_popcnt_epi64, _mm256_mask_popcnt_epi64, _mm256_maskz_popcnt_epi64;
+    _mm_tzcnt_epi64x_v4, _mm_mask_tzcnt_epi64x_v4, _mm_maskz_tzcnt_epi64x_v4: __m128i, __mmask8
+        => _mm_add_epi64, _mm_set1_epi64x, _mm_andnot_si128,
+            _mm_sub_epi64, _mm_mask_sub_epi64, _mm_maskz_sub_epi64, _mm_lzcnt_epi64,
+            _mm_popcnt_epi64, _mm_mask_popcnt_epi64, _mm_maskz_popcnt_epi64;
+}
+
 // --- 8/16-bit masked popcounts (BITALG fork) --------------------------------
 //
 // `vpopcnt{b,w}` are BITALG (tier 2). The floor arm is the nibble-LUT port at
@@ -866,4 +930,161 @@ masked_byte_permutes! {
     _mm512: __m512i, __mmask64;
     _mm256: __m256i, __mmask32;
     _mm: __m128i, __mmask16;
+}
+
+// --- whole-register byte shifts ---------------------------------------------
+//
+// `valignq` moves whole qwords across the full register (unlike the per-128-bit
+// `alignr_epi8`), then a per-qword funnel then carries the remaining 1..7 bytes.
+
+/// `v` shifted right by `k` qwords across the whole register, zero-filling.
+#[rustfmt::skip]
+#[inline(always)]
+unsafe fn _mm512_shr_qwords_x_v4(v: __m512i, k: usize) -> __m512i { unsafe {
+    let z = _mm512_setzero_si512();
+    match k {
+        0 => v,
+        1 => _mm512_alignr_epi64::<1>(z, v),
+        2 => _mm512_alignr_epi64::<2>(z, v),
+        3 => _mm512_alignr_epi64::<3>(z, v),
+        4 => _mm512_alignr_epi64::<4>(z, v),
+        5 => _mm512_alignr_epi64::<5>(z, v),
+        6 => _mm512_alignr_epi64::<6>(z, v),
+        7 => _mm512_alignr_epi64::<7>(z, v),
+        _ => z,
+    }
+}}
+
+/// `v` shifted left by `k` qwords across the whole register, zero-filling.
+#[rustfmt::skip]
+#[inline(always)]
+unsafe fn _mm512_shl_qwords_x_v4(v: __m512i, k: usize) -> __m512i { unsafe {
+    let z = _mm512_setzero_si512();
+    match k {
+        0 => v,
+        1 => _mm512_alignr_epi64::<7>(v, z),
+        2 => _mm512_alignr_epi64::<6>(v, z),
+        3 => _mm512_alignr_epi64::<5>(v, z),
+        4 => _mm512_alignr_epi64::<4>(v, z),
+        5 => _mm512_alignr_epi64::<3>(v, z),
+        6 => _mm512_alignr_epi64::<2>(v, z),
+        7 => _mm512_alignr_epi64::<1>(v, z),
+        _ => z,
+    }
+}}
+
+/// Whole-register byte shift left by `IMM8` bytes, zero-filling. Counts outside
+/// `0..64` (including negative) give zero.
+#[inline(always)]
+pub unsafe fn _mm512_bslli_si512x_v4<const IMM8: i32>(a: __m512i) -> __m512i {
+    unsafe {
+        if const { IMM8 < 0 || IMM8 >= 64 } {
+            return _mm512_setzero_si512();
+        }
+        let k = IMM8 as usize / 8;
+        let main = _mm512_shl_qwords_x_v4(a, k);
+        if const { IMM8 % 8 == 0 } {
+            return main;
+        }
+        // The top bytes of the qword below carry up into each qword.
+        let below = _mm512_shl_qwords_x_v4(a, k + 1);
+        let s = (IMM8 % 8) as i64 * 8;
+        _mm512_or_si512(
+            _mm512_sllv_epi64(main, _mm512_set1_epi64(s)),
+            _mm512_srlv_epi64(below, _mm512_set1_epi64(64 - s)),
+        )
+    }
+}
+
+/// Whole-register byte shift right by `IMM8` bytes, zero-filling. Counts outside
+/// `0..64` (including negative) give zero.
+#[inline(always)]
+pub unsafe fn _mm512_bsrli_si512x_v4<const IMM8: i32>(a: __m512i) -> __m512i {
+    unsafe {
+        if const { IMM8 < 0 || IMM8 >= 64 } {
+            return _mm512_setzero_si512();
+        }
+        let k = IMM8 as usize / 8;
+        let main = _mm512_shr_qwords_x_v4(a, k);
+        if const { IMM8 % 8 == 0 } {
+            return main;
+        }
+        // The low bytes of the qword above carry down into each qword.
+        let above = _mm512_shr_qwords_x_v4(a, k + 1);
+        let s = (IMM8 % 8) as i64 * 8;
+        _mm512_or_si512(
+            _mm512_srlv_epi64(main, _mm512_set1_epi64(s)),
+            _mm512_sllv_epi64(above, _mm512_set1_epi64(64 - s)),
+        )
+    }
+}
+
+// --- pairwise sums ------------------------------------------------------------
+//
+// The in-lane packs leave the 64-bit groups as `[a0 b0 a1 b1 a2 b2 a3 b3]`
+// (one per 128-bit lane), which the relaxed forms keep and the strict forms
+// put back in order with one `vpermq`.
+
+/// Qword order that undoes the per-128-bit-lane interleave of a 512-bit pack.
+#[inline(always)]
+unsafe fn unpack_lanes_512(v: __m512i) -> __m512i {
+    unsafe { _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7), v) }
+}
+
+/// `relaxed_pairwise_sum` of bytes: shift-add leaves `even + odd` (mod 256) in
+/// the low byte of each word. Masked to `0..=255`, `vpackuswb` narrows exactly.
+#[inline(always)]
+pub unsafe fn _mm512_pairwise_add_epi8_relaxedx_v4(a: __m512i, b: __m512i) -> __m512i {
+    unsafe {
+        let m = _mm512_set1_epi16(0xFF);
+        let sa = _mm512_and_si512(_mm512_add_epi8(a, _mm512_srli_epi16(a, 8)), m);
+        let sb = _mm512_and_si512(_mm512_add_epi8(b, _mm512_srli_epi16(b, 8)), m);
+        _mm512_packus_epi16(sa, sb)
+    }
+}
+
+/// `pairwise_sum` of bytes.
+#[inline(always)]
+pub unsafe fn _mm512_pairwise_add_epi8x_v4(a: __m512i, b: __m512i) -> __m512i {
+    unsafe { unpack_lanes_512(_mm512_pairwise_add_epi8_relaxedx_v4(a, b)) }
+}
+
+/// `relaxed_pairwise_sum` of words: `vpmaddwd` by 1 gives the exact dword
+/// pair sums. Masked to the low (wrapped) word, `vpackusdw` narrows exactly.
+#[inline(always)]
+pub unsafe fn _mm512_pairwise_add_epi16_relaxedx_v4(a: __m512i, b: __m512i) -> __m512i {
+    unsafe {
+        let one = _mm512_set1_epi16(1);
+        let m = _mm512_set1_epi32(0xFFFF);
+        let sa = _mm512_and_si512(_mm512_madd_epi16(a, one), m);
+        let sb = _mm512_and_si512(_mm512_madd_epi16(b, one), m);
+        _mm512_packus_epi32(sa, sb)
+    }
+}
+
+/// `pairwise_sum` of words.
+#[inline(always)]
+pub unsafe fn _mm512_pairwise_add_epi16x_v4(a: __m512i, b: __m512i) -> __m512i {
+    unsafe { unpack_lanes_512(_mm512_pairwise_add_epi16_relaxedx_v4(a, b)) }
+}
+
+/// `pairwise_sum` of bytes at 256 bits: shift-add, then `vpmovwb` truncates
+/// each half to 128 bits in order, so no lane fix-up is needed.
+#[inline(always)]
+pub unsafe fn _mm256_pairwise_add_epi8x_v4(a: __m256i, b: __m256i) -> __m256i {
+    unsafe {
+        let sa = _mm256_cvtepi16_epi8(_mm256_add_epi8(a, _mm256_srli_epi16(a, 8)));
+        let sb = _mm256_cvtepi16_epi8(_mm256_add_epi8(b, _mm256_srli_epi16(b, 8)));
+        _mm256_inserti128_si256(_mm256_castsi128_si256(sa), sb, 1)
+    }
+}
+
+/// `pairwise_sum` of words at 256 bits, via `vpmovdw`.
+#[inline(always)]
+pub unsafe fn _mm256_pairwise_add_epi16x_v4(a: __m256i, b: __m256i) -> __m256i {
+    unsafe {
+        let sa = _mm256_cvtepi32_epi16(_mm256_add_epi16(a, _mm256_srli_epi32(a, 16)));
+        let sb = _mm256_cvtepi32_epi16(_mm256_add_epi16(b, _mm256_srli_epi32(b, 16)));
+        _mm256_inserti128_si256(_mm256_castsi128_si256(sa), sb, 1)
+    }
 }

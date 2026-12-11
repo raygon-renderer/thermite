@@ -123,6 +123,13 @@ impl WideRegister for I8x16V4 {
 
 #[thermite_macros::inline_always]
 impl Register for I8x16V4 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8V4: identity, identity;
+        4 => super::U32x4V4: identity, identity;
+        8 => super::U64x2V4: identity, identity;
+    );
+
     type Element = i8;
 
     type Signed = I8x16V4;
@@ -133,11 +140,11 @@ impl Register for I8x16V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm_movepi8_mask(value) }
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_movepi8_mask(value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(unsafe { arch::_mm_movepi8_mask(sel) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -152,7 +159,7 @@ impl Register for I8x16V4 {
         unsafe { arch::_mm_set1_epi8(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -168,7 +175,7 @@ impl Register for I8x16V4 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -192,22 +199,17 @@ impl Register for I8x16V4 {
     // the two-source polyfill up to 32, then the bounds-checked loop.
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= 16 {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            unsafe { arch::_mm_shuffle_epi8(Self::new(padded), indices) }
+            unsafe { arch::_mm_shuffle_epi8(padded, indices) }
         } else if values.len() <= 32 {
-            let mut padded = [0i8; 32];
-            padded[..values.len()].copy_from_slice(values);
+            let lo = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
+            let hi = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 16);
 
-            unsafe {
-                let lo = arch::_mm_loadu_si128(padded.as_ptr() as *const _);
-                let hi = arch::_mm_loadu_si128(padded.as_ptr().add(16) as *const _);
-                arch::_mm_permutex2var_epi8x_v4(lo, indices, hi)
-            }
+            unsafe { arch::_mm_permutex2var_epi8x_v4(lo, indices, hi) }
         } else {
-            let idx = <Self::Unsigned as Register>::as_slice(&indices);
-            Self::new(GenericArray::generate(|i| values[idx[i] as usize]))
+            // pshufb blocks up to 64 entries, four dword gathers past that
+            unsafe { arch::_mm_lookup_epi8x_v3(values.as_ptr().cast(), values.len(), indices) }
         }
     }
 
@@ -383,6 +385,9 @@ impl InterleaveRegister for I8x16V4 {
 impl IndexableRegister<super::U8x16V4> for I8x16V4 {}
 impl IndexableRegister<super::U32x16V4> for I8x16V4 {}
 impl IndexableRegister<ArrayRegister<super::U64x8V4, 2>> for I8x16V4 {}
+impl IndexableRegister<super::I8x16V4> for I8x16V4 {}
+impl IndexableRegister<super::I32x16V4> for I8x16V4 {}
+impl IndexableRegister<ArrayRegister<super::I64x8V4, 2>> for I8x16V4 {}
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for I8x16V4 {
@@ -527,6 +532,10 @@ impl NumericRegister for I8x16V4 {
         Self::new(GenericArray::generate(|i| i as i8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_pairwise_add_epi8x_v1(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi8(lhs, rhs) }
     }
@@ -540,11 +549,11 @@ impl NumericRegister for I8x16V4 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+        unsafe { arch::_mm_div_epi8x_v4(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -584,7 +593,7 @@ impl SignedRegister for I8x16V4 {
     }
 
     fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm_movepi8_mask(value) }
     }
 
     fn abs(value: Storage<Self>) -> Storage<Self> {
@@ -592,7 +601,7 @@ impl SignedRegister for I8x16V4 {
     }
 
     fn copysign(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::neg_c(Self::msb_to_mask(Self::bitxor(lhs, rhs)), lhs)
+        Self::neg_c(Self::is_negative(Self::bitxor(lhs, rhs)), lhs)
     }
 
     fn signum(value: Storage<Self>) -> Storage<Self> {
@@ -618,7 +627,7 @@ impl SignedRegister for I8x16V4 {
     }
 
     fn copysign_c(mask: Storage<Self::Mask>, lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::neg_c(mask & Self::msb_to_mask(Self::bitxor(lhs, rhs)), lhs)
+        Self::neg_c(mask & Self::is_negative(Self::bitxor(lhs, rhs)), lhs)
     }
 
     fn copysign_m(

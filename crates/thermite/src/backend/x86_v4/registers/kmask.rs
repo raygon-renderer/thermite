@@ -9,16 +9,16 @@
 //!
 //! - **Every operation is a plain Rust integer op, not a `_kand_mask16`-style
 //!   intrinsic.** The mask intrinsics are thin wrappers, and LLVM allocates
-//!   masks to `k`-registers or GPRs as it sees fit. Plain ops give it the
-//!   freedom and cost nothing. Nothing in this file emits an AVX-512
-//!   instruction, which also means these types are fully testable on any
-//!   host. Revisit only if inspected codegen disappoints (`sde-mix`).
+//!   masks to `k`-registers or GPRs as it sees fit. Plain ops leave LLVM that
+//!   choice at no cost. Nothing in this file emits an AVX-512 instruction,
+//!   which also means these types are fully testable on any host. Revisit
+//!   only if inspected codegen turns out worse (`sde-mix`).
 //!
 //! - **Invariant: storage bits at or above the lane count are ZERO.** The
 //!   sub-8-lane masks share `u8` storage (`__mmask8`), so complement-shaped
-//!   ops (`not`, and anything built on it) re-mask with [`VALID`] -- the same
-//!   discipline `ReducedRegister` uses for its dead upper lanes. Compares and
-//!   the masked-off `k` results of hardware instructions uphold it for free.
+//!   ops (`not`, and anything built on it) re-mask with [`VALID`], as
+//!   `ReducedRegister` does for its dead upper lanes. Compares and the
+//!   masked-off `k` results of hardware instructions already satisfy it.
 //!   Every constructor here (`from_native_bitmask`, `set`, `new_mask`)
 //!   enforces it. Breaking it corrupts `all`/`count_set`/`native_bitmask` and
 //!   every consumer that trusts a packed bitmask.
@@ -107,7 +107,7 @@ macro_rules! decl_kmask {
             pub const VALID: $storage = low_bits(<$lanes as Unsigned>::USIZE) as $storage;
         }
 
-        impl crate::simd::HasIsa for $name {
+        unsafe impl crate::simd::HasIsa for $name {
             type Native = X86V4Default;
         }
 

@@ -8,9 +8,9 @@
 //! `if const { F::AVX512VBMI }`-style forks selecting the best encoding the
 //! instantiated tier allows, each with an explicit else fallback. Everything
 //! folds at monomorphization, like the `HAS_NATIVE_FMA` / `HAS_APPROX_RCP`
-//! capability gates -- and unlike `cfg` gating, BOTH arms of every fork
-//! compile and type-check on every build, so untaken arms cannot rot and can
-//! even be differentially tested from builds that never select them.
+//! capability gates. Unlike `cfg` gating, BOTH arms of every fork compile and
+//! type-check on every build, so untaken arms cannot silently break, and they
+//! can be differentially tested from builds that never select them.
 //!
 //! **Exactly one tier is compiled per build.** The `avx512-tier1..3` crate
 //! features (which chain, so cargo feature unification resolves to the highest
@@ -19,7 +19,7 @@
 //! to the x86-v3 (AVX2) backend; with no tier feature enabled the backend is
 //! not compiled at all and AVX-512 hardware runs x86-v3.
 //!
-//! The three rungs below are this crate's, not Intel's -- there is no official
+//! The three rungs below are this crate's, not Intel's, which has no official
 //! "tier" concept. They match, exactly:
 //!
 //! - the `avx512-tier1..3` crate features,
@@ -35,11 +35,11 @@
 //!
 //! The floor is deliberately BW + DQ + VL, not bare F. The only silicon that
 //! ever shipped F without them was Knights Landing/Mill (discontinued
-//! 2018-2019); without VL there are no EVEX encodings at 128/256-bit -- and VL
-//! is what turns the `_c`/`_m`/`_z` variants into single masked instructions
-//! at the register widths thermite already uses -- and without BW there are no
-//! 8/16-bit lanes or 32/64-bit opmasks. F+CD-only hardware detects below the
-//! ladder (`Features::avx512_tier()` returns `None`) and runs x86-v3.
+//! 2018-2019). Without VL there are no EVEX encodings at 128/256-bit, and VL is
+//! what turns the `_c`/`_m`/`_z` variants into single masked instructions at
+//! the register widths thermite already uses. Without BW there are no 8/16-bit
+//! lanes or 32/64-bit opmasks. F+CD-only hardware detects below the ladder
+//! (`Features::avx512_tier()` returns `None`) and runs x86-v3.
 //!
 //! A const being `true` here does not make the intrinsic callable: the
 //! `#[target_feature(enable = ...)]` set the dispatch macro emits for this
@@ -47,10 +47,10 @@
 //! behavior if reached. The two lists are maintained by hand, in
 //! `thermite-macros/src/dispatch.rs` and here. The corollary contract for
 //! register code: every use of a tier-2+ intrinsic sits behind the `if const`
-//! fork naming its feature -- a missed guard is NOT a compile error (the
+//! fork naming its feature. A missed guard is NOT a compile error, because the
 //! `arch` namespace exposes the full top-tier surface so fallback arms always
-//! compile), it is a latent illegal instruction that only the per-tier SDE
-//! runs catch.
+//! compile. It is a latent illegal instruction that only the per-tier SDE runs
+//! catch.
 
 #![allow(non_camel_case_types)]
 
@@ -61,7 +61,7 @@ use crate::isa::x86::Avx512Tier;
 ///
 /// Every const is a compile-time answer to "may I emit this instruction here?".
 /// Register code reads them through `if const { ... }`, so a disabled feature
-/// costs nothing at runtime -- the branch is gone before codegen.
+/// costs nothing at runtime, since the branch is removed before codegen.
 ///
 /// Implementors are the ZSTs [`Tier1`]..[`Tier3`]. The supertraits mirror what
 /// [`NativeIsa`](crate::simd::NativeIsa) demands of a backend marker, since
@@ -70,7 +70,7 @@ pub trait Avx512Features:
     Copy + Clone + core::fmt::Debug + PartialEq + Eq + core::hash::Hash + Send + Sync + 'static
 {
     /// Which rung of the ladder this is. Only for diagnostics, ordering, and
-    /// the dispatch gate -- register code should ask about a *feature*, never a
+    /// the dispatch gate. Register code should ask about a _feature_, never a
     /// tier number, so that adding a tier never silently changes what an
     /// existing fork means.
     const TIER: Avx512Tier;
@@ -87,10 +87,11 @@ pub trait Avx512Features:
     /// part.
     const AVX512CD: bool = true;
 
-    /// Vector Length Extensions. Not new operations: the EVEX encodings applied
-    /// to XMM/YMM, i.e. masking/broadcast/regs-16-31 on the 128- and 256-bit
-    /// registers this crate already has. The single most important feature in
-    /// the whole set for thermite, which is why it is floor, not a rung.
+    /// Vector Length Extensions. Adds no new operations. It applies the EVEX
+    /// encodings to XMM/YMM, i.e. masking/broadcast/regs-16-31 on the 128- and
+    /// 256-bit registers this crate already has. This is the most important
+    /// feature in the set for thermite, which is why it is in the floor rather
+    /// than a higher tier.
     const AVX512VL: bool = true;
 
     /// Byte and Word: 8- and 16-bit lane operations, and the 32/64-bit opmask
@@ -109,16 +110,16 @@ pub trait Avx512Features:
     const PCLMULQDQ: bool = true;
 
     /// BMI2 (`pdep`/`pext`, `shlx`, ...). Scalar GPR instructions, not
-    /// AVX-512, but asserted at the floor because every AVX-512 part has it -
-    /// and every AVX-512-capable AMD part is Zen 4+, where `pdep`/`pext` are
-    /// fast (the microcoded-PDEP trap is Zen 1/2, which never had AVX-512).
+    /// AVX-512, but asserted at the floor because every AVX-512 part has it.
+    /// Every AVX-512-capable AMD part is Zen 4+, where `pdep`/`pext` are fast
+    /// (microcoded PDEP is a Zen 1/2 problem, and those never had AVX-512).
     /// The KMask interleave/deinterleave lowerings rely on it.
     const BMI2: bool = true;
 
     // --- Tier 2: Ice Lake and later -----------------------------------------
 
     /// Vector Byte Manipulation: full cross-lane byte permutes (`vpermb`,
-    /// `vpermt2b`) -- a `pshufb` without the 128-bit lane barrier.
+    /// `vpermt2b`), which work like `pshufb` without the 128-bit lane barrier.
     const AVX512VBMI: bool = false;
 
     /// VBMI2: funnel shifts (`vpshld`/`vpshrd`) and byte/word compress/expand.
@@ -140,8 +141,8 @@ pub trait Avx512Features:
     const AVX512IFMA: bool = false;
 
     /// Galois Field New Instructions (`gf2p8affineqb`, `gf2p8mulb`). Not an
-    /// AVX-512 feature -- it has a legacy SSE encoding, and Zen 4 shipped it
-    /// alongside AVX-512 -- but tier 2 wants the EVEX 512-bit form, and the
+    /// AVX-512 feature (it has a legacy SSE encoding, and Zen 4 shipped it
+    /// alongside AVX-512), but tier 2 wants the EVEX 512-bit form, and the
     /// affine transform doubles as a general per-bit permute primitive.
     const GFNI: bool = false;
 
@@ -157,8 +158,8 @@ pub trait Avx512Features:
     // --- Tier 3: current parts -----------------------------------------------
 
     /// BF16 dot product (`vdpbf16ps`) and the f32 <-> bf16 converts. Note this
-    /// is *not* full BF16 arithmetic -- that is AVX10.2 -- so it accelerates
-    /// the packed-bf16 storage path, not a bf16 compute type.
+    /// is _not_ full BF16 arithmetic (that is AVX10.2), so it accelerates the
+    /// packed-bf16 storage path, not a bf16 compute type.
     const AVX512BF16: bool = false;
 
     // --- Deliberately outside the ladder ----------------------------------
@@ -173,11 +174,11 @@ pub trait Avx512Features:
     const AVX512FP16: bool = false;
 }
 
-/// Tier 1: F + CD + BW + DQ + VL. The Skylake-SP set, i.e. what "has AVX-512"
-/// means on every part that ever mattered, and this ladder's floor.
+/// Tier 1: F + CD + BW + DQ + VL. The Skylake-SP set, which every AVX-512 part
+/// except Knights Landing/Mill has, and this ladder's floor.
 ///
 /// VL makes the `_c`/`_m`/`_z` masked variants single instructions on the
-/// 128/256-bit registers, and BW covers the 8/16-bit lane families -- so this
+/// 128/256-bit registers, and BW covers the 8/16-bit lane families, so this
 /// rung already accelerates everything thermite does, at every width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Tier1;
@@ -194,7 +195,7 @@ pub struct Tier2;
 /// Tier 3: + BF16. Sapphire Rapids, Granite Rapids, Zen 4/5.
 ///
 /// Deliberately does **not** require AVX512-FP16 (see
-/// [`Avx512Features::AVX512FP16`]) -- that would exclude every AMD part.
+/// [`Avx512Features::AVX512FP16`]), because that would exclude every AMD part.
 ///
 /// Watch out for Cooper Lake: it has BF16 *without* the tier-2 set, so it
 /// reports [`Avx512Tier::Tier1`] and never selects this tier. That is the one
@@ -241,8 +242,8 @@ pub struct X86V4<F: Avx512Features>(core::marker::PhantomData<F>);
 
 // The compiled backend proper. Exactly one tier per build: the chained
 // `avx512-tier*` features resolve here, and everything below (arch namespace,
-// polyfills, registers) exists only when some tier is requested -- a default
-// build pays zero compile time for AVX-512.
+// polyfills, registers) exists only when some tier is requested. A default
+// build spends no compile time on AVX-512.
 
 #[cfg(feature = "avx512-tier1")]
 cfg_select! {
@@ -269,7 +270,7 @@ pub const COMPILED_TIER: Avx512Tier = <DefaultAvx512 as Avx512Features>::TIER;
 /// Deliberately the FULL top-tier intrinsic surface regardless of
 /// [`DefaultAvx512`]: `if const { F::FEATURE }` fallback arms only work if
 /// the guarded intrinsics are in scope on builds that never take them.
-/// Codegen stays clean by construction -- LLVM refuses to inline a callee
+/// Codegen stays clean regardless. LLVM refuses to inline a callee
 /// whose `target_feature` set is incompatible with the caller, so an
 /// un-enabled intrinsic in a dead arm compiles to a plain call and the
 /// `if const` fold dead-code-eliminates it. The `if const` guard, not the
@@ -279,7 +280,7 @@ pub mod arch {
     pub use super::polyfills::*;
     // Both globs are needed: `avx512f::*` carries the F-level intrinsics plus
     // the whole avx2-and-below ladder (prefetch, denormal toggles, ...), while
-    // the tier modules re-export only their own extensions -- the
+    // the tier modules re-export only their own extensions. The
     // `pub(super)` glob inside `tiers` does not propagate the base set.
     pub use crate::backend::x86::avx512f::tiers::tier3::*;
     pub use crate::backend::x86::avx512f::*;

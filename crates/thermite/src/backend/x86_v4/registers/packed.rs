@@ -11,7 +11,7 @@
 //!
 //! bfloat16 ([`Bf16`]) keeps the generic branchless default: the AVX512BF16 `vcvtneps2bf16`
 //! is tier 3 only and the default is already a shift-and-round. A `F::AVX512BF16` fork is
-//! an M4 item.
+//! not written yet.
 
 use crate::element::float::spec::{Bf16, Fp16, Fp16Fast};
 use crate::register::array::ArrayRegister;
@@ -23,6 +23,7 @@ use super::half16::U16x4V4;
 use super::{F32x4V4, F32x8V4, F32x16V4, U16x8V4, U16x16V4};
 
 // ---- bf16: generic default at every width -------------------------------------------------
+impl PackedFloatRegister<Bf16, super::F32x2V4> for super::U16x2V4 {}
 impl PackedFloatRegister<Bf16, F32x4V4> for U16x4V4 {}
 impl PackedFloatRegister<Bf16, F32x8V4> for U16x8V4 {}
 impl PackedFloatRegister<Bf16, F32x16V4> for U16x16V4 {}
@@ -50,6 +51,30 @@ const RNE: i32 = 0;
 const RNE_ZMM: i32 = 0x08;
 
 // ---- binary16, checked ([`Fp16`]) -------------------------------------------------------
+
+// 2-lane pair: the same xmm instructions as the 4-lane one. The dead upper lanes are zero on
+// input and zero converts to zero, so they stay zero on output.
+#[thermite_macros::inline_always]
+impl PackedFloatRegister<Fp16, super::F32x2V4> for super::U16x2V4 {
+    fn unpack(values: Storage<Self>) -> Storage<super::F32x2V4> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtph_ps(values.0) })
+    }
+
+    fn pack(values: Storage<super::F32x2V4>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtps_ph::<RNE>(values.0) })
+    }
+}
+
+#[thermite_macros::inline_always]
+impl PackedFloatRegister<Fp16Fast, super::F32x2V4> for super::U16x2V4 {
+    fn unpack(values: Storage<Self>) -> Storage<super::F32x2V4> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtph_ps(values.0) })
+    }
+
+    fn pack(values: Storage<super::F32x2V4>) -> Storage<Self> {
+        ReducedRegister::new(flush_nonfinite::<U16x8V4>(unsafe { arch::_mm_cvtps_ph::<RNE>(values.0) }))
+    }
+}
 
 #[thermite_macros::inline_always]
 impl PackedFloatRegister<Fp16, F32x4V4> for U16x4V4 {

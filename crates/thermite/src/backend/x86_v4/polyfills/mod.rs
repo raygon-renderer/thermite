@@ -5,12 +5,22 @@ pub use crate::backend::x86_v3::polyfills::*;
 
 pub mod bits;
 pub mod casts;
+pub mod dot;
 mod funnel;
+pub mod gather;
 mod gfni;
+pub mod lane_split;
 pub mod math;
+pub mod rem;
+pub mod widening;
 
 pub use bits::*;
 pub use casts::*;
+pub use dot::*;
 pub use funnel::*;
+pub use gather::*;
 pub use gfni::*;
+pub use lane_split::*;
 pub use math::*;
+pub use rem::{RemOpsV4, rem_quot_v4};
+pub use widening::*;

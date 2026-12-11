@@ -5,15 +5,15 @@
 //!
 //! - DQ is floor, so the whole 64-bit set that AVX2 lacked is native here:
 //!   `vpcmpuq` (all six compares), `vpminuq`/`vpmaxuq`, `vpmullq`. None of the
-//!   v3 `*_epu64x_v3` polyfill ladder survives.
+//!   v3 `*_epu64x_v3` polyfills are used.
 //! - `mulhi` is still hand-built: there is no 64x64 -> high-64 multiply at any
 //!   AVX-512 tier, so the 32-bit limb decomposition from the v3 divider
 //!   polyfill is ported verbatim onto `vpmuludq`.
 //! - Tier forks: `count_ones` reads `F::AVX512VPOPCNTDQ` (`vpopcntq`) with an
 //!   explicit half-split fallback onto the inherited 256-bit polyfill.
 //!   `morton::<2>` reads `F::VPCLMULQDQ` (`vpclmulqdq`, 512-bit carry-less
-//!   multiply) and otherwise takes the generic cascade -- the v3 128-bit CLMUL
-//!   path is behind the `avx2-pclmul` crate feature and its intrinsic import
+//!   multiply) and otherwise takes the generic cascade. The v3 128-bit CLMUL
+//!   path is behind the `x86v3_full` crate feature, and its intrinsic import
 //!   is not in scope on builds without it.
 
 use generic_array::{
@@ -199,11 +199,11 @@ impl Register for U64x8V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm512_movepi64_mask(value) }
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm512_movepi64_mask(value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(unsafe { arch::_mm512_movepi64_mask(sel) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -218,7 +218,7 @@ impl Register for U64x8V4 {
         unsafe { arch::_mm512_set1_epi64(value as i64) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm512_load_si512(ptr as *const _) }
     }
 
@@ -234,7 +234,7 @@ impl Register for U64x8V4 {
         unsafe { arch::_mm512_loadu_si512(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm512_store_si512(ptr as *mut _, value) }
     }
 
@@ -256,10 +256,9 @@ impl Register for U64x8V4 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= <Self::Lanes as Unsigned>::USIZE {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            unsafe { arch::_mm512_permutexvar_epi64(indices, Self::new(padded)) }
+            unsafe { arch::_mm512_permutexvar_epi64(indices, padded) }
         } else {
             unsafe { <Self as IndexableRegister<Self>>::gather(values.as_ptr(), indices) }
         }
@@ -323,7 +322,7 @@ impl Register for U64x8V4 {
     }
 
     // Lane broadcast: one vpermq with a constant index, instead of the
-    // default's extract-to-scalar round trip. The masked forms ride the
+    // default's extract-to-scalar round trip. The masked forms use the
     // same instruction.
     fn broadcast<const I: usize>(value: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm512_permutexvar_epi64(arch::_mm512_set1_epi64(I as i64), value) }
@@ -450,136 +449,66 @@ impl InterleaveRegister for U64x8V4 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<U64x8V4> for U64x8V4 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<U64x8V4>) -> Storage<Self> {
-        unsafe { arch::_mm512_i64gather_epi64::<8>(indices, ptr as _) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<U64x8V4>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm512_mask_i64gather_epi64::<8>(src, mask, indices, ptr as _) }
-    }
-
-    unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<U64x8V4>) {
-        unsafe { arch::_mm512_i64scatter_epi64::<8>(ptr as _, indices, value) }
-    }
-
-    unsafe fn scatter_m(
-        value: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *mut Self::Element,
-        indices: Storage<U64x8V4>,
-    ) {
-        unsafe { arch::_mm512_mask_i64scatter_epi64::<8>(ptr as _, mask, indices, value) }
-    }
+indexable_pair_v4! {
+    U64x8V4: U64x8V4 => arch::direct_indices, super::I64x8V4;
+    gather(ptr, idx) { arch::_mm512_i64gather_epi64::<8>(idx, ptr as _) }
+    gather_m(src, mask, ptr, idx) { arch::_mm512_mask_i64gather_epi64::<8>(src, mask, idx, ptr as _) }
+    scatter(value, ptr, idx) { arch::_mm512_i64scatter_epi64::<8>(ptr as _, idx, value) }
+    scatter_m(value, mask, ptr, idx) { arch::_mm512_mask_i64scatter_epi64::<8>(ptr as _, mask, idx, value) }
 }
 
 // 16 dword indices feeding the 16-lane `[u64x8; 2]` grid slot: two
-// `vpgatherqq`-class gathers off the two halves of the index register.
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x16V4> for ArrayRegister<U64x8V4, 2> {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x16V4>) -> Storage<Self> {
-        unsafe {
-            let lo = arch::_mm512_i32gather_epi64::<8>(arch::_mm512_castsi512_si256(indices), ptr as _);
-            let hi = arch::_mm512_i32gather_epi64::<8>(arch::_mm512_extracti32x8_epi32::<1>(indices), ptr as _);
+// `vpgatherqq`-class gathers off the two halves of the index register. The
+// rebase applies to the whole zmm before the split.
+indexable_pair_v4! {
+    ArrayRegister<U64x8V4, 2>: super::U32x16V4 => arch::rebase_u32_indices_512, super::I32x16V4;
+    gather(ptr, idx) {
+        let lo = arch::_mm512_i32gather_epi64::<8>(arch::_mm512_castsi512_si256(idx), ptr as _);
+        let hi = arch::_mm512_i32gather_epi64::<8>(arch::_mm512_extracti32x8_epi32::<1>(idx), ptr as _);
 
-            ArrayRegister([lo, hi])
-        }
+        ArrayRegister([lo, hi])
     }
+    gather_m(src, mask, ptr, idx) {
+        let lo = arch::_mm512_mask_i32gather_epi64::<8>(src.0[0], mask.0[0], arch::_mm512_castsi512_si256(idx), ptr as _);
+        let hi = arch::_mm512_mask_i32gather_epi64::<8>(
+            src.0[1],
+            mask.0[1],
+            arch::_mm512_extracti32x8_epi32::<1>(idx),
+            ptr as _,
+        );
 
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x16V4>,
-    ) -> Storage<Self> {
-        unsafe {
-            let lo = arch::_mm512_mask_i32gather_epi64::<8>(
-                src.0[0],
-                mask.0[0],
-                arch::_mm512_castsi512_si256(indices),
-                ptr as _,
-            );
-            let hi = arch::_mm512_mask_i32gather_epi64::<8>(
-                src.0[1],
-                mask.0[1],
-                arch::_mm512_extracti32x8_epi32::<1>(indices),
-                ptr as _,
-            );
-
-            ArrayRegister([lo, hi])
-        }
+        ArrayRegister([lo, hi])
     }
-
-    unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<super::U32x16V4>) {
-        unsafe {
-            arch::_mm512_i32scatter_epi64::<8>(ptr as _, arch::_mm512_castsi512_si256(indices), value.0[0]);
-            arch::_mm512_i32scatter_epi64::<8>(ptr as _, arch::_mm512_extracti32x8_epi32::<1>(indices), value.0[1]);
-        }
+    scatter(value, ptr, idx) {
+        arch::_mm512_i32scatter_epi64::<8>(ptr as _, arch::_mm512_castsi512_si256(idx), value.0[0]);
+        arch::_mm512_i32scatter_epi64::<8>(ptr as _, arch::_mm512_extracti32x8_epi32::<1>(idx), value.0[1]);
     }
-
-    unsafe fn scatter_m(
-        value: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *mut Self::Element,
-        indices: Storage<super::U32x16V4>,
-    ) {
-        unsafe {
-            arch::_mm512_mask_i32scatter_epi64::<8>(
-                ptr as _,
-                mask.0[0],
-                arch::_mm512_castsi512_si256(indices),
-                value.0[0],
-            );
-            arch::_mm512_mask_i32scatter_epi64::<8>(
-                ptr as _,
-                mask.0[1],
-                arch::_mm512_extracti32x8_epi32::<1>(indices),
-                value.0[1],
-            );
-        }
+    scatter_m(value, mask, ptr, idx) {
+        arch::_mm512_mask_i32scatter_epi64::<8>(ptr as _, mask.0[0], arch::_mm512_castsi512_si256(idx), value.0[0]);
+        arch::_mm512_mask_i32scatter_epi64::<8>(ptr as _, mask.0[1], arch::_mm512_extracti32x8_epi32::<1>(idx), value.0[1]);
     }
 }
 
 // Eight 32-bit indices are one ymm (`u32x8`): vpgatherdq / vpscatterdq.
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x8V4> for U64x8V4 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x8V4>) -> Storage<Self> {
-        unsafe { arch::_mm512_i32gather_epi64::<8>(indices, ptr as _) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x8V4>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm512_mask_i32gather_epi64::<8>(src, mask, indices, ptr as _) }
-    }
-
-    unsafe fn scatter(value: Storage<Self>, ptr: *mut Self::Element, indices: Storage<super::U32x8V4>) {
-        unsafe { arch::_mm512_i32scatter_epi64::<8>(ptr as _, indices, value) }
-    }
-
-    unsafe fn scatter_m(
-        value: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *mut Self::Element,
-        indices: Storage<super::U32x8V4>,
-    ) {
-        unsafe { arch::_mm512_mask_i32scatter_epi64::<8>(ptr as _, mask, indices, value) }
-    }
+indexable_pair_v4! {
+    U64x8V4: super::U32x8V4 => arch::rebase_u32_indices_256, super::I32x8V4;
+    gather(ptr, idx) { arch::_mm512_i32gather_epi64::<8>(idx, ptr as _) }
+    gather_m(src, mask, ptr, idx) { arch::_mm512_mask_i32gather_epi64::<8>(src, mask, idx, ptr as _) }
+    scatter(value, ptr, idx) { arch::_mm512_i32scatter_epi64::<8>(ptr as _, idx, value) }
+    scatter_m(value, mask, ptr, idx) { arch::_mm512_mask_i32scatter_epi64::<8>(ptr as _, mask, idx, value) }
 }
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for U64x8V4 {
     const HAS_TRUE_SHIFTV: bool = true;
-    const HAS_WIDE_BYTE_SHIFTS: bool = false;
+    const HAS_WIDE_BYTE_SHIFTS: bool = true;
+
+    fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_bslli_si512x_v4::<IMM8>(value) }
+    }
+    fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_bsrli_si512x_v4::<IMM8>(value) }
+    }
 
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm512_sll_epi64(value, arch::_mm_cvtsi32_si128(shift as i32)) }
@@ -787,7 +716,7 @@ impl NumericRegister for U64x8V4 {
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -849,6 +778,10 @@ impl NumericRegister for U64x8V4 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U64x8V4 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_mul_epu32(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         // No 64x64 -> high-64 multiply exists at any AVX-512 tier. Same 32-bit
         // limb decomposition as the v3 divider polyfill
@@ -881,7 +814,7 @@ impl IntegerRegister for U64x8V4 {
 
     fn saturating_add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         // a +| b = a + min(b, MAX - a) = a + min(b, !a): vpternlog + vpminuq +
-        // vpaddq, no mask, and the final add is what the masked variants hook.
+        // vpaddq, no mask. The masked variants apply their mask to the final add.
         Self::add(lhs, Self::min(rhs, Self::not(lhs)))
     }
 
@@ -937,8 +870,7 @@ impl IntegerRegister for U64x8V4 {
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        // popcount of the isolated-low-bit mask: (v & -v) - 1.
-        Self::count_ones(Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE))
+        unsafe { arch::_mm512_tzcnt_epi64x_v4(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
@@ -1021,18 +953,15 @@ impl IntegerRegister for U64x8V4 {
     }
 
     fn trailing_zeros_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let low = Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE);
-        unsafe { arch::_mm512_mask_popcnt_epi64x_v4(value, mask, low) }
+        unsafe { arch::_mm512_mask_tzcnt_epi64x_v4(value, mask, value) }
     }
 
     fn trailing_zeros_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let low = Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE);
-        unsafe { arch::_mm512_mask_popcnt_epi64x_v4(src, mask, low) }
+        unsafe { arch::_mm512_mask_tzcnt_epi64x_v4(src, mask, value) }
     }
 
     fn trailing_zeros_z(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let low = Self::sub(Self::bitand(value, Self::sub(Self::ZERO, value)), Self::ONE);
-        unsafe { arch::_mm512_maskz_popcnt_epi64x_v4(mask, low) }
+        unsafe { arch::_mm512_maskz_tzcnt_epi64x_v4(mask, value) }
     }
 
     fn leading_ones_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
@@ -1048,21 +977,15 @@ impl IntegerRegister for U64x8V4 {
     }
 
     fn trailing_ones_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let inv = Self::not(value);
-        let low = Self::sub(Self::bitand(inv, Self::sub(Self::ZERO, inv)), Self::ONE);
-        unsafe { arch::_mm512_mask_popcnt_epi64x_v4(value, mask, low) }
+        unsafe { arch::_mm512_mask_tzcnt_epi64x_v4(value, mask, Self::not(value)) }
     }
 
     fn trailing_ones_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let inv = Self::not(value);
-        let low = Self::sub(Self::bitand(inv, Self::sub(Self::ZERO, inv)), Self::ONE);
-        unsafe { arch::_mm512_mask_popcnt_epi64x_v4(src, mask, low) }
+        unsafe { arch::_mm512_mask_tzcnt_epi64x_v4(src, mask, Self::not(value)) }
     }
 
     fn trailing_ones_z(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        let inv = Self::not(value);
-        let low = Self::sub(Self::bitand(inv, Self::sub(Self::ZERO, inv)), Self::ONE);
-        unsafe { arch::_mm512_maskz_popcnt_epi64x_v4(mask, low) }
+        unsafe { arch::_mm512_maskz_tzcnt_epi64x_v4(mask, Self::not(value)) }
     }
 }
 
@@ -1133,7 +1056,7 @@ impl UnsignedIntegerRegister for U64x8V4 {
     ///
     /// The CLMUL path needs `vpclmulqdq` (tier 2) for a 512-bit `vpclmulqdq`.
     /// The v3 128-bit fallback is not reachable from here: its intrinsic import
-    /// (`_mm_clmulepi64_si128`) sits behind the `avx2-pclmul` crate feature, so
+    /// (`_mm_clmulepi64_si128`) sits behind the `x86v3_full` crate feature, so
     /// the else arm takes the generic cascade rather than a half-split.
     fn morton<const N: usize>(values: [Storage<Self>; N]) -> Storage<Self> {
         if const { N == 2 && <F as Avx512Features>::VPCLMULQDQ } {
@@ -1178,8 +1101,8 @@ impl CastRegister<ArrayRegister<U64x8V4, 2>> for super::U32x16V4 {
         }
     }
 
-    // Unlike AVX2, there is a real unsigned saturating narrow here: no
-    // clamp-then-truncate dance, just `vpmovusqd`.
+    // Unlike AVX2, there is a real unsigned saturating narrow here, so
+    // `vpmovusqd` replaces the clamp-then-truncate sequence.
     fn saturating_cast_from(value: Storage<ArrayRegister<U64x8V4, 2>>) -> Storage<Self> {
         let ArrayRegister([lo, hi]) = value;
 

@@ -149,6 +149,12 @@ impl crate::register::ExtendRegister<super::U16x16V4> for U16x32V4 {
 
 #[thermite_macros::inline_always]
 impl Register for U16x32V4 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        4 => super::U32x16V4: identity, identity;
+        8 => super::U64x8V4: identity, identity;
+    );
+
     type Element = u16;
 
     type Signed = I16x32V4;
@@ -159,11 +165,11 @@ impl Register for U16x32V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm512_movepi16_mask(value) }
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm512_movepi16_mask(value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(unsafe { arch::_mm512_movepi16_mask(sel) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -178,7 +184,7 @@ impl Register for U16x32V4 {
         unsafe { arch::_mm512_set1_epi16(value as i16) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm512_load_si512(ptr as *const _) }
     }
 
@@ -194,7 +200,7 @@ impl Register for U16x32V4 {
         unsafe { arch::_mm512_loadu_si512(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm512_store_si512(ptr as *mut _, value) }
     }
 
@@ -215,24 +221,7 @@ impl Register for U16x32V4 {
     }
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
-        if values.len() <= 32 {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
-
-            unsafe { arch::_mm512_permutexvar_epi16(indices, Self::new(padded)) }
-        } else if values.len() <= 64 {
-            let mut padded = [0u16; 64];
-            padded[..values.len()].copy_from_slice(values);
-
-            unsafe {
-                let lo = arch::_mm512_loadu_si512(padded.as_ptr() as *const _);
-                let hi = arch::_mm512_loadu_si512(padded.as_ptr().add(32) as *const _);
-                arch::_mm512_permutex2var_epi16(lo, indices, hi)
-            }
-        } else {
-            let idx = Self::as_slice(&indices);
-            Self::new(GenericArray::generate(|i| values[idx[i] as usize]))
-        }
+        unsafe { <Self::Signed as Register>::lookup(core::mem::transmute::<&[u16], &[i16]>(values), indices) }
     }
 
     fn reverse(value: Storage<Self>) -> Storage<Self> {
@@ -397,11 +386,19 @@ impl InterleaveRegister for U16x32V4 {
 
 // No word gather/scatter in any AVX-512 extension: lane-wise defaults.
 impl IndexableRegister<U16x32V4> for U16x32V4 {}
+impl IndexableRegister<super::I16x32V4> for U16x32V4 {}
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for U16x32V4 {
     const HAS_TRUE_SHIFTV: bool = true;
-    const HAS_WIDE_BYTE_SHIFTS: bool = false;
+    const HAS_WIDE_BYTE_SHIFTS: bool = true;
+
+    fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_bslli_si512x_v4::<IMM8>(value) }
+    }
+    fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_bsrli_si512x_v4::<IMM8>(value) }
+    }
 
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm512_sll_epi16(value, arch::_mm_cvtsi32_si128(shift as i32)) }
@@ -548,6 +545,14 @@ impl NumericRegister for U16x32V4 {
         Self::new(GenericArray::generate(|i| i as u16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_pairwise_add_epi16x_v4(lo, hi) }
+    }
+
+    fn relaxed_pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_pairwise_add_epi16_relaxedx_v4(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm512_add_epi16(lhs, rhs) }
     }
@@ -561,11 +566,11 @@ impl NumericRegister for U16x32V4 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm512_div_epu16x_v4(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -624,6 +629,10 @@ impl NumericRegister for U16x32V4 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U16x32V4 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm512_mul_low_halves_epu16x_v4(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm512_mulhi_epu16(lhs, rhs) }
     }

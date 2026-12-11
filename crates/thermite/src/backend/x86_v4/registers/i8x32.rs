@@ -154,6 +154,14 @@ impl WideRegister for I8x32V4 {
 
 #[thermite_macros::inline_always]
 impl Register for I8x32V4 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        @lane_split 1 => lane_split_viable_v4, lane_split_radix_si;
+        2 => super::U16x16V4: identity, identity;
+        4 => super::U32x8V4: identity, identity;
+        8 => super::U64x4V4: identity, identity;
+    );
+
     type Element = i8;
 
     type Signed = I8x32V4;
@@ -164,11 +172,11 @@ impl Register for I8x32V4 {
     }
 
     fn into_mask_unchecked(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm256_movepi8_mask(value) }
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm256_movepi8_mask(value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        Self::blendv(unsafe { arch::_mm256_movepi8_mask(sel) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -183,7 +191,7 @@ impl Register for I8x32V4 {
         unsafe { arch::_mm256_set1_epi8(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_si256(ptr as *const _) }
     }
 
@@ -199,7 +207,7 @@ impl Register for I8x32V4 {
         unsafe { arch::_mm256_loadu_si256(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_si256(ptr as *mut _, value) }
     }
 
@@ -221,22 +229,16 @@ impl Register for I8x32V4 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= 32 {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            unsafe { arch::_mm256_permutexvar_epi8x_v4(indices, Self::new(padded)) }
+            unsafe { arch::_mm256_permutexvar_epi8x_v4(indices, padded) }
         } else if values.len() <= 64 {
-            let mut padded = [0i8; 64];
-            padded[..values.len()].copy_from_slice(values);
+            let lo = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
+            let hi = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 32);
 
-            unsafe {
-                let lo = arch::_mm256_loadu_si256(padded.as_ptr() as *const _);
-                let hi = arch::_mm256_loadu_si256(padded.as_ptr().add(32) as *const _);
-                arch::_mm256_permutex2var_epi8x_v4(lo, indices, hi)
-            }
+            unsafe { arch::_mm256_permutex2var_epi8x_v4(lo, indices, hi) }
         } else {
-            let idx = <Self::Unsigned as Register>::as_slice(&indices);
-            Self::new(GenericArray::generate(|i| values[idx[i] as usize]))
+            unsafe { arch::_mm256_lookup_gather_epi8x_v3(values.as_ptr().cast(), values.len(), indices) }
         }
     }
 
@@ -388,11 +390,19 @@ impl InterleaveRegister for I8x32V4 {
 
 // No byte gather/scatter: lane-wise default.
 impl IndexableRegister<super::U8x32V4> for I8x32V4 {}
+impl IndexableRegister<super::I8x32V4> for I8x32V4 {}
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for I8x32V4 {
     const HAS_TRUE_SHIFTV: bool = false;
-    const HAS_WIDE_BYTE_SHIFTS: bool = false;
+    const HAS_WIDE_BYTE_SHIFTS: bool = true;
+
+    fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_bslli_si256x_v3::<IMM8>(value) }
+    }
+    fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_bsrli_si256x_v3::<IMM8>(value) }
+    }
 
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm256_sll_epi8x_v4(value, shift) }
@@ -524,6 +534,10 @@ impl NumericRegister for I8x32V4 {
         Self::new(GenericArray::generate(|i| i as i8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_pairwise_add_epi8x_v4(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_add_epi8(lhs, rhs) }
     }
@@ -537,11 +551,11 @@ impl NumericRegister for I8x32V4 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+        unsafe { arch::_mm256_div_epi8x_v4(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -581,7 +595,7 @@ impl SignedRegister for I8x32V4 {
     }
 
     fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm256_movepi8_mask(value) }
     }
 
     fn abs(value: Storage<Self>) -> Storage<Self> {
@@ -589,7 +603,7 @@ impl SignedRegister for I8x32V4 {
     }
 
     fn copysign(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::neg_c(Self::msb_to_mask(Self::bitxor(lhs, rhs)), lhs)
+        Self::neg_c(Self::is_negative(Self::bitxor(lhs, rhs)), lhs)
     }
 
     fn signum(value: Storage<Self>) -> Storage<Self> {
@@ -615,7 +629,7 @@ impl SignedRegister for I8x32V4 {
     }
 
     fn copysign_c(mask: Storage<Self::Mask>, lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::neg_c(mask & Self::msb_to_mask(Self::bitxor(lhs, rhs)), lhs)
+        Self::neg_c(mask & Self::is_negative(Self::bitxor(lhs, rhs)), lhs)
     }
 
     fn copysign_m(
