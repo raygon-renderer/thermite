@@ -188,8 +188,9 @@ impl Register for F64x2V2 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        value // floats support msb masks directly
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `blendvpd` reads only the lane MSB
+        unsafe { arch::_mm_blendv_pd(on_clear, on_set, sel) }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -208,7 +209,7 @@ impl Register for F64x2V2 {
         unsafe { arch::_mm_set1_pd(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_pd(ptr) }
     }
 
@@ -216,7 +217,7 @@ impl Register for F64x2V2 {
         unsafe { arch::_mm_loadu_pd(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_pd(ptr, value) }
     }
 
@@ -256,6 +257,15 @@ impl Register for F64x2V2 {
     fn permutev(value: Storage<Self>, idxs: Storage<Self::Unsigned>) -> Storage<Self> {
         // As `I64x2V2::permutev`, through the pd wrapper.
         unsafe { arch::_mm_permutevar_pd_v2(value, idxs) }
+    }
+
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        unsafe {
+            arch::_mm_castsi128_pd(<super::I64x2V2 as Register>::lookup(
+                core::mem::transmute::<&[f64], &[i64]>(values),
+                indices,
+            ))
+        }
     }
 
     compress_via_table!();
@@ -387,6 +397,16 @@ impl NumericRegister for F64x2V2 {
 impl SignedRegister for F64x2V2 {
     const NEG_ONE: Storage<Self> = reg::<Self, 2>([-1.0; 2]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 2>([f64::MIN_POSITIVE; 2]);
+
+    // The sign bit as a full-lane mask (`0 > bits`, `pcmpgtq`).
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe {
+            arch::_mm_castsi128_pd(arch::_mm_cmpgt_epi64(
+                arch::_mm_setzero_si128(),
+                arch::_mm_castpd_si128(value),
+            ))
+        }
+    }
 
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)

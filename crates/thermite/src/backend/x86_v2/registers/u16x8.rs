@@ -148,6 +148,12 @@ impl ExtendRegister<u16> for U16x8V2 {
 impl Register for U16x8V2 {
     type Element = u16;
 
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        4 => super::U32x4V2: identity, identity;
+        8 => super::U64x2V2: identity, identity;
+    );
+
     type Signed = super::I16x8V2;
     type Unsigned = super::U16x8V2;
 
@@ -162,8 +168,9 @@ impl Register for U16x8V2 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi16(value, 15) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no 16-bit lane-MSB blend: smear the sign across the lane first
+        Self::blendv(unsafe { arch::_mm_srai_epi16(sel, 15) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -180,7 +187,7 @@ impl Register for U16x8V2 {
         unsafe { arch::_mm_set1_epi16(value as i16) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -188,7 +195,7 @@ impl Register for U16x8V2 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -224,6 +231,10 @@ impl Register for U16x8V2 {
     fn permutev(value: Storage<Self>, idxs: Storage<Self::Unsigned>) -> Storage<Self> {
         // Lane permutation is bit-pattern identical for signed/unsigned (same storage).
         super::I16x8V2::permutev(value, idxs)
+    }
+
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        unsafe { arch::_mm_lookup_epi16x_v2(values.as_ptr().cast(), values.len(), indices) }
     }
 
     compress_via_table!();
@@ -315,6 +326,10 @@ impl NumericRegister for U16x8V2 {
         Self::new(GenericArray::generate(|i| i as u16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_hadd_epi16(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi16(lhs, rhs) }
     }
@@ -336,11 +351,11 @@ impl NumericRegister for U16x8V2 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epu16x_v1(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -354,6 +369,10 @@ impl NumericRegister for U16x8V2 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U16x8V2 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epu16x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mulhi_epu16(lhs, rhs) }
     }
@@ -389,7 +408,7 @@ impl IntegerRegister for U16x8V2 {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::sub(Self::splat(16), Self::ilog2p1(value))
+        unsafe { arch::_mm_lzcnt_epi16x_v2(value) }
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
@@ -465,7 +484,7 @@ impl CastRegister<ArrayRegister<super::U64x2V2, 4>> for U16x8V2 {
     fn saturating_cast_from(value: Storage<ArrayRegister<super::U64x2V2, 4>>) -> Storage<Self> {
         type Src = ArrayRegister<super::U64x2V2, 4>;
         let hi = <Src as Register>::splat(u16::MAX as u64);
-        let clamped = <Src as NumericRegister>::min(value, hi);
+        let clamped = crate::backend::generic::polyfills::saturate_low_bits::<Src>(value, hi);
         <Self as CastRegister<Src>>::cast_from(clamped)
     }
 

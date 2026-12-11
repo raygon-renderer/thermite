@@ -175,13 +175,13 @@ pub unsafe fn _mm_min_epu64x_v1(a: __m128i, b: __m128i) -> __m128i {
 // AVX-512 spells this `vpmovm2{b,w,d,q}` (`_mm_movm_epi32` and friends), hence
 // the names. Everything below is the pre-AVX512 lowering: broadcast the packed
 // bits, AND with a per-lane bit-select constant, then compare against that same
-// constant - three instructions plus a broadcast, all SSE2.
+// constant. That is three instructions plus a broadcast, all SSE2.
 //
 // Bits at or above the lane count fall outside every lane's bit-select constant
 // and so are ignored, as `MaskRegister::from_native_bitmask` requires.
 // ---------------------------------------------------------------------------
 
-/// POLYFILL: `_mm_movm_epi32` (AVX-512 VL+DQ `vpmovm2d`) - expand bits 0..=3 of
+/// POLYFILL: `_mm_movm_epi32` (AVX-512 VL+DQ `vpmovm2d`). Expands bits 0..=3 of
 /// `bitmask` into four full-width `i32` lane masks.
 #[inline(always)]
 pub unsafe fn _mm_movm_epi32x_v1(bitmask: u64) -> __m128i {
@@ -191,7 +191,7 @@ pub unsafe fn _mm_movm_epi32x_v1(bitmask: u64) -> __m128i {
     _mm_cmpeq_epi32(_mm_and_si128(broadcast, bits), bits)
 }
 
-/// POLYFILL: `_mm_movm_epi64` (AVX-512 VL+DQ `vpmovm2q`) - expand bits 0..=1 of
+/// POLYFILL: `_mm_movm_epi64` (AVX-512 VL+DQ `vpmovm2q`). Expands bits 0..=1 of
 /// `bitmask` into two full-width `i64` lane masks.
 ///
 /// `pcmpeqq` is SSE4.1, so the compare is done on the low dword of each lane and
@@ -207,7 +207,7 @@ pub unsafe fn _mm_movm_epi64x_v1(bitmask: u64) -> __m128i {
     _mm_shuffle_epi32::<0b10_10_00_00>(eq)
 }
 
-/// POLYFILL: `_mm_movm_epi16` (AVX-512 VL+BW `vpmovm2w`) - expand bits 0..=7 of
+/// POLYFILL: `_mm_movm_epi16` (AVX-512 VL+BW `vpmovm2w`). Expands bits 0..=7 of
 /// `bitmask` into eight full-width `i16` lane masks.
 #[inline(always)]
 pub unsafe fn _mm_movm_epi16x_v1(bitmask: u64) -> __m128i {
@@ -217,7 +217,7 @@ pub unsafe fn _mm_movm_epi16x_v1(bitmask: u64) -> __m128i {
     _mm_cmpeq_epi16(_mm_and_si128(broadcast, bits), bits)
 }
 
-/// POLYFILL: `_mm_movm_epi8` (AVX-512 VL+BW `vpmovm2b`) - expand bits 0..=15 of
+/// POLYFILL: `_mm_movm_epi8` (AVX-512 VL+BW `vpmovm2b`). Expands bits 0..=15 of
 /// `bitmask` into sixteen full-width `i8` lane masks.
 ///
 /// A byte lane is narrower than the bit index it tests, so the two relevant

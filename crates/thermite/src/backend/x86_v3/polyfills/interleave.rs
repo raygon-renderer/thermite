@@ -2,10 +2,10 @@
 //!
 //! AVX2 has no cross-lane 32-bit two-source shuffle, so the 128-bit sequences in
 //! [`x86_v1::polyfills::interleave`](crate::backend::x86_v1::polyfills) cannot
-//! simply be widened - `vshufps` picks its immediate once and applies it to both
+//! simply be widened. `vshufps` picks its immediate once and applies it to both
 //! 128-bit lanes independently.
 //!
-//! That restriction turns out to be exactly what makes this cheap. Number the
+//! That per-lane behavior is also what makes this cheap. Number the
 //! six 128-bit lanes of `a`, `b`, `c` as `L0..L5`. With `E` elements per lane, a
 //! 3-element group repeats every `lcm(3, E) / E == 3` lanes, so `L0 L1 L2` hold a
 //! whole number of complete `xyz` triples and so do `L3 L4 L5`. Three
@@ -15,9 +15,9 @@
 //!   P0 = [L0, L3]     P1 = [L1, L4]     P2 = [L2, L5]
 //! ```
 //!
-//! and now *every* 128-bit lane is an independent, identical, self-contained
-//! 3-by-`E` de-interleave - precisely the problem the SSE sequence solves, and
-//! `vshufps`/`vshufpd` solve both lanes at once. Total: 3 permutes + the lane
+//! after which each 128-bit lane is an independent 3-by-`E` de-interleave. That
+//! is the problem the SSE sequence solves, and `vshufps`/`vshufpd` apply it to
+//! both lanes at once. Total: 3 permutes + the lane
 //! sequence (5 for 32-bit, 3 for 64-bit), against 21 for the generic gather.
 //!
 //! Interleaving is the same idea played backwards: run the lane-local interleave
@@ -27,7 +27,7 @@
 use super::*;
 
 /// Regroup `a`, `b`, `c` so each 128-bit lane holds a self-contained radix-3
-/// problem: `[L0,L3]`, `[L1,L4]`, `[L2,L5]`. Its own inverse is [`restitch_ps`].
+/// problem: `[L0,L3]`, `[L1,L4]`, `[L2,L5]`. Its inverse is [`restitch_ps`].
 #[inline(always)]
 unsafe fn regroup_ps(a: __m256, b: __m256, c: __m256) -> (__m256, __m256, __m256) {
     (
@@ -65,7 +65,7 @@ pub unsafe fn _mm256_deinterleave3_ps(a: __m256, b: __m256, c: __m256) -> (__m25
     (x, y, z)
 }
 
-/// Radix-3 interleave of eight-lane 32-bit registers - the exact inverse of
+/// Radix-3 interleave of eight-lane 32-bit registers, the exact inverse of
 /// [`_mm256_deinterleave3_ps`]. Six `vshufps` + three `vperm2f128`.
 #[inline(always)]
 pub unsafe fn _mm256_interleave3_ps(x: __m256, y: __m256, z: __m256) -> (__m256, __m256, __m256) {
@@ -81,8 +81,8 @@ pub unsafe fn _mm256_interleave3_ps(x: __m256, y: __m256, z: __m256) -> (__m256,
 }
 
 /// Radix-3 de-interleave of four-lane 64-bit registers. Same regrouping, but a
-/// 128-bit lane now holds only two elements, so each output element comes from a
-/// different register and three `vshufpd`s finish the job.
+/// 128-bit lane now holds only two elements, taken from two different registers,
+/// so three `vshufpd`s complete it.
 ///
 /// After the regroup, per pair of lanes:
 /// `p0 = x0 y0 | x2 y2`, `p1 = z0 x1 | z2 x3`, `p2 = y1 z1 | y3 z3`.
@@ -102,8 +102,8 @@ pub unsafe fn _mm256_deinterleave3_pd(a: __m256d, b: __m256d, c: __m256d) -> (__
     (x, y, z)
 }
 
-/// Radix-3 interleave of four-lane 64-bit registers - the exact inverse of
-/// [`_mm256_deinterleave3_pd`].
+/// Radix-3 interleave of four-lane 64-bit registers. This is the exact inverse
+/// of [`_mm256_deinterleave3_pd`].
 #[inline(always)]
 pub unsafe fn _mm256_interleave3_pd(x: __m256d, y: __m256d, z: __m256d) -> (__m256d, __m256d, __m256d) {
     let p0 = _mm256_shuffle_pd::<0b0000>(x, y); // x0 y0 | x2 y2
@@ -143,4 +143,29 @@ pub unsafe fn _mm256_interleave3_epi64(x: __m256i, y: __m256i, z: __m256i) -> (_
     let (a, b, c) = _mm256_interleave3_pd(_mm256_castsi256_pd(x), _mm256_castsi256_pd(y), _mm256_castsi256_pd(z));
 
     (_mm256_castpd_si256(a), _mm256_castpd_si256(b), _mm256_castpd_si256(c))
+}
+
+/// `relaxed_pairwise_sum` of bytes: the 128-bit
+/// [`_mm_pairwise_add_epi8x_v1`] per lane, so the 64-bit groups come out as
+/// `[a.lo, b.lo, a.hi, b.hi]`.
+#[inline(always)]
+pub unsafe fn _mm256_pairwise_add_epi8_relaxedx_v3(a: __m256i, b: __m256i) -> __m256i {
+    let m = _mm256_set1_epi16(0xFF);
+    let sa = _mm256_and_si256(_mm256_add_epi8(a, _mm256_srli_epi16(a, 8)), m);
+    let sb = _mm256_and_si256(_mm256_add_epi8(b, _mm256_srli_epi16(b, 8)), m);
+    _mm256_packus_epi16(sa, sb)
+}
+
+/// `pairwise_sum` of bytes: the relaxed form with its 64-bit groups put back
+/// in order.
+#[inline(always)]
+pub unsafe fn _mm256_pairwise_add_epi8x_v3(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_permute4x64_epi64(_mm256_pairwise_add_epi8_relaxedx_v3(a, b), 0b11_01_10_00)
+}
+
+/// `pairwise_sum` of words: in-lane `vphaddw`, then the 64-bit groups put
+/// back in order.
+#[inline(always)]
+pub unsafe fn _mm256_pairwise_add_epi16x_v3(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_permute4x64_epi64(_mm256_hadd_epi16(a, b), 0b11_01_10_00)
 }

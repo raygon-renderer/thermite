@@ -139,3 +139,58 @@ macro_rules! _mm256_reduce_epi64_v3 {
         _mm_reduce_epi64_v1!(xmm0; $last)
     }}};
 }
+
+/// Stamps a hardware gather for an unsigned index register and its signed twin
+/// from one body, so the two cannot drift.
+///
+/// With `rebase f`, the unsigned indices first go through `arch::f` (VSIB
+/// sign-extends 32-bit indices, see `polyfills/gather.rs`), while the signed
+/// indices reach the instruction unchanged. Without it (64-bit indices), both
+/// impls run the body as-is. `|ptr, idx.0|` unwraps a reduced index register
+/// to its raw vector before the body runs. The bodies see `ptr`/`idx` (and
+/// `src`/`mask`) under the names given.
+macro_rules! impl_gather_v3 {
+    (
+        $uidx:ty, $sidx:ty => $ty:ty $(, rebase $rebase:ident)?;
+        |$ptr:ident, $idx:ident $(. $field:tt)?| $gather:expr;
+        |$src:ident, $mask:ident| $gather_m:expr $(;)?
+    ) => {
+        #[thermite_macros::inline_always]
+        impl IndexableRegister<$uidx> for $ty {
+            unsafe fn gather($ptr: *const Self::Element, $idx: Storage<$uidx>) -> Storage<Self> {
+                $( let $idx = $idx.$field; )?
+                $( let ($ptr, $idx) = unsafe { arch::$rebase($ptr, $idx) }; )?
+                unsafe { $gather }
+            }
+
+            unsafe fn gather_m(
+                $src: Storage<Self>,
+                $mask: Storage<Self::Mask>,
+                $ptr: *const Self::Element,
+                $idx: Storage<$uidx>,
+            ) -> Storage<Self> {
+                $( let $idx = $idx.$field; )?
+                $( let ($ptr, $idx) = unsafe { arch::$rebase($ptr, $idx) }; )?
+                unsafe { $gather_m }
+            }
+        }
+
+        #[thermite_macros::inline_always]
+        impl IndexableRegister<$sidx> for $ty {
+            unsafe fn gather($ptr: *const Self::Element, $idx: Storage<$sidx>) -> Storage<Self> {
+                $( let $idx = $idx.$field; )?
+                unsafe { $gather }
+            }
+
+            unsafe fn gather_m(
+                $src: Storage<Self>,
+                $mask: Storage<Self::Mask>,
+                $ptr: *const Self::Element,
+                $idx: Storage<$sidx>,
+            ) -> Storage<Self> {
+                $( let $idx = $idx.$field; )?
+                unsafe { $gather_m }
+            }
+        }
+    };
+}

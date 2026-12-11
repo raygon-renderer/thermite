@@ -176,8 +176,9 @@ impl Register for I32x4V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi32(value, 31) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no SSE2 blendv: smear the MSB, then the bitwise select
+        Self::blendv(unsafe { arch::_mm_srai_epi32(sel, 31) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -196,7 +197,7 @@ impl Register for I32x4V1 {
         unsafe { arch::_mm_set1_epi32(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -204,7 +205,7 @@ impl Register for I32x4V1 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -364,11 +365,11 @@ impl NumericRegister for I32x4V1 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epi32x_v1(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -417,6 +418,10 @@ impl SignedRegister for I32x4V1 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I32x4V1 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epi32x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mullhi_epi32x_v1(lhs, rhs) }
     }
@@ -469,7 +474,7 @@ impl IntegerRegister for I32x4V1 {
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm_tzcnt_epi32x_v1(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {

@@ -49,14 +49,7 @@ impl CoreRegister for I16x8V3 {
         if const { Z::N >= 8 } {
             value
         } else {
-            let mut arr = [0i16; 8];
-            unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 8 - Z::N };
-            while i < 8 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::_mm_loadu_si128(arr.as_ptr() as *const _) }
+            unsafe { arch::_mm_and_si128(value, arch::_mm_zeroupper_mask_bytes::<Z, 2>()) }
         }
     }
 
@@ -162,6 +155,12 @@ impl ExtendRegister<i16> for I16x8V3 {
 
 #[thermite_macros::inline_always]
 impl Register for I16x8V3 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        4 => super::U32x4V3: identity, identity;
+        8 => super::U64x2V3: identity, identity;
+    );
+
     type Element = i16;
 
     type Signed = super::I16x8V3;
@@ -178,8 +177,9 @@ impl Register for I16x8V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi16(value, 15) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no 16-bit lane-MSB blend: smear the sign across the lane first
+        Self::blendv(unsafe { arch::_mm_srai_epi16(sel, 15) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -196,7 +196,7 @@ impl Register for I16x8V3 {
         unsafe { arch::_mm_set1_epi16(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -204,7 +204,7 @@ impl Register for I16x8V3 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -241,6 +241,11 @@ impl Register for I16x8V3 {
         unsafe { arch::_mm_permutev_epi16x_v2(value, idxs) }
     }
 
+    // Byte shuffles up to 32 entries, a pair of dword gathers past that.
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        unsafe { arch::_mm_lookup_epi16x_v3(values.as_ptr(), values.len(), indices) }
+    }
+
     compress_via_table!();
 }
 
@@ -268,10 +273,10 @@ impl BitshiftRegister for I16x8V3 {
         unsafe { arch::_mm_srli_epi16(value, IMM8) }
     }
     fn shlv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm_sllv_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm_sllv_epi16_splitx_v3(value, shifts) }
     }
     fn shrv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm_srlv_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm_srlv_epi16_splitx_v3(value, shifts) }
     }
 }
 
@@ -318,6 +323,10 @@ impl NumericRegister for I16x8V3 {
         Self::new(GenericArray::generate(|i| i as i16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_hadd_epi16(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi16(lhs, rhs) }
     }
@@ -334,10 +343,10 @@ impl NumericRegister for I16x8V3 {
         unsafe { arch::_mm_mullo_epi16(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epi16x_v1(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_min_epi16(lhs, rhs) }
@@ -374,6 +383,10 @@ impl SignedRegister for I16x8V3 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I16x8V3 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epi16x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mulhi_epi16(lhs, rhs) }
     }
@@ -409,7 +422,7 @@ impl IntegerRegister for I16x8V3 {
         super::U16x8V3::leading_zeros(value)
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm_tzcnt_epi16x_v2(value) }
     }
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
         Self::leading_zeros(Self::not(value))
@@ -428,7 +441,7 @@ impl SignedIntegerRegister for I16x8V3 {
         unsafe { arch::_mm_sra_epi16(value, arch::_mm_cvtsi32_si128(shift as i32)) }
     }
     fn srav(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm_srav_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm_srav_epi16_splitx_v3(value, shifts) }
     }
     fn mulhrs(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mulhrs_epi16(a, b) }
@@ -448,9 +461,8 @@ impl CastRegister<super::I32x8V3> for I16x8V3 {
     // Narrow i32x8 -> i16x8: truncate the low 16 bits of each lane (wrapping, like `as`).
     fn cast_from(value: Storage<super::I32x8V3>) -> Storage<Self> {
         unsafe {
-            // pack the two 128-bit halves' low-16 bits; vpackssdw saturates, so mask first
-            // is not needed because we then re-narrow via shuffle. Use a byte shuffle per
-            // 128-bit lane to pick the low 2 bytes, then combine the two lanes.
+            // `vpackssdw` would saturate rather than truncate, so instead byte-shuffle each
+            // 128-bit half to pick the low 2 bytes of every dword, then combine the halves.
             let lo = arch::_mm256_castsi256_si128(value);
             let hi = arch::_mm256_extracti128_si256(value, 1);
             let pick = arch::_mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1);

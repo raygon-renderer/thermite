@@ -2,12 +2,12 @@
 //!
 //! The binary16 formats ([`Fp16`](crate::element::float::spec::Fp16) /
 //! [`Fp16Fast`](crate::element::float::spec::Fp16Fast)) get an **F16C hardware override** when the
-//! `avx2-f16c` crate feature is on - `vcvtph2ps` / `vcvtps2ph`, one instruction per 128-bit half
-//! - and the **generic branchless defaults** otherwise. bfloat16 ([`Bf16`]) always uses the
+//! `x86v3_full` crate feature is on (`vcvtph2ps` / `vcvtps2ph`, one instruction per 128-bit
+//! half), and the **generic branchless defaults** otherwise. bfloat16 ([`Bf16`]) always uses the
 //! generic default (F16C is a binary16<->binary32 converter only). The two are `#[cfg]`-exclusive
 //! per `(format, register)` so they never collide.
 //!
-//! `avx2-f16c` also adds `f16c` to the `#[target_feature]` set the dispatch macros emit for this
+//! `x86v3_full` also adds `f16c` to the `#[target_feature]` set the dispatch macros emit for this
 //! backend (see `X86V3_TARGET_FEATURE` in `thermite-macros`); every AVX2 CPU also has F16C (it
 //! shipped one generation earlier, on Ivy Bridge), so assuming it is safe. The F16C `vcvtph2ps`
 //! decodes exactly and `vcvtps2ph` (round-to-nearest-ties-to-even) matches the
@@ -25,12 +25,13 @@ use super::{F32x4V3, F32x8V3, U16x8V3, U16x16V3};
 type F32x16 = ArrayRegister<F32x8V3, 2>;
 
 // ---- bf16: always the generic default (no F16C path) ------------------------------------
+impl PackedFloatRegister<Bf16, super::F32x2V3> for super::half16::U16x2V3 {}
 impl PackedFloatRegister<Bf16, F32x4V3> for super::half16::U16x4V3 {}
 impl PackedFloatRegister<Bf16, F32x8V3> for U16x8V3 {}
 impl PackedFloatRegister<Bf16, F32x16> for U16x16V3 {}
 
 // ---- binary16: generic default when F16C is unavailable ---------------------------------
-#[cfg(not(feature = "avx2-f16c"))]
+#[cfg(not(feature = "x86v3_full"))]
 mod fallback {
     use super::*;
     use crate::element::float::spec::{Fp16, Fp16Fast};
@@ -41,13 +42,14 @@ mod fallback {
             impl PackedFloatRegister<Fp16Fast, $f32> for $u16 {}
         };
     }
+    impl_fp16!(super::super::half16::U16x2V3, super::super::F32x2V3);
     impl_fp16!(super::super::half16::U16x4V3, F32x4V3);
     impl_fp16!(U16x8V3, F32x8V3);
     impl_fp16!(U16x16V3, F32x16);
 }
 
 // ---- binary16: F16C hardware override ---------------------------------------------------
-#[cfg(feature = "avx2-f16c")]
+#[cfg(feature = "x86v3_full")]
 mod f16c {
     use crate::element::float::spec::{Fp16, Fp16Fast};
     use crate::register::array::ArrayRegister;
@@ -55,8 +57,8 @@ mod f16c {
     use crate::register::{BitwiseRegister, PackedFloatRegister, PartialOrdRegister, Register, Storage};
 
     use super::super::arch;
-    use super::super::half16::U16x4V3;
-    use super::super::{F32x4V3, F32x8V3, U16x8V3, U16x16V3};
+    use super::super::half16::{U16x2V3, U16x4V3};
+    use super::super::{F32x2V3, F32x4V3, F32x8V3, U16x8V3, U16x16V3};
     use super::F32x16;
 
     /// binary16 exponent field (all ones = inf/NaN code point).
@@ -82,9 +84,8 @@ mod f16c {
     ///
     /// Intel's docs recommend `_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC` (= `0x08`), but Rust's
     /// stdarch guards this immediate with `static_assert_uimm_bits!(_, 3)`, so any value with bit 3
-    /// set fails const-eval when `_mm256_cvtps_ph::<8>` is actually monomorphized (verified on the
-    /// pinned `nightly-2026-04-11`: a dead, never-instantiated call elides the check, but the real
-    /// build does not). `_MM_FROUND_NO_EXC` only suppresses x87/SSE exception flags, which we never
+    /// set fails const-eval when `_mm256_cvtps_ph::<8>` is actually monomorphized (a dead,
+    /// never-instantiated call elides the check, but a real monomorphization does not). `_MM_FROUND_NO_EXC` only suppresses x87/SSE exception flags, which we never
     /// read, so it is a no-op for us; the rounding field we need is just `_MM_FROUND_TO_NEAREST_INT`
     /// (0). See the upstream doc/assert inconsistency in `core_arch/src/x86/f16c.rs`.
     const RNE: i32 = arch::_MM_FROUND_TO_NEAREST_INT;
@@ -92,8 +93,35 @@ mod f16c {
     // ---- 4-lane: u16x4 (4x binary16, low 64 bits) <-> f32x4 (4x f32, 128-bit) ---------------
     //
     // `u16x4` is a `ReducedRegister` over the 128-bit `U16x8V3`, so its data lives in the low 4
-    // lanes of a `__m128i` - exactly the layout `_mm_cvtph_ps` reads and `_mm_cvtps_ph` writes (the
+    // lanes of a `__m128i`, which is the layout `_mm_cvtph_ps` reads and `_mm_cvtps_ph` writes (the
     // upper 64 bits are don't-care on input, zeroed on output).
+
+    // ---- 2-lane: u16x2 <-> f32x2, both in the low lanes of a 128-bit register -----------------
+    //
+    // The same xmm instructions as the 4-lane pair. The dead upper lanes are zero on input and
+    // zero converts to zero, so they stay zero on output.
+
+    #[thermite_macros::inline_always]
+    impl PackedFloatRegister<Fp16, F32x2V3> for U16x2V3 {
+        fn unpack(values: Storage<Self>) -> Storage<F32x2V3> {
+            ReducedRegister::new(unsafe { arch::_mm_cvtph_ps(values.0) })
+        }
+
+        fn pack(values: Storage<F32x2V3>) -> Storage<Self> {
+            ReducedRegister::new(unsafe { arch::_mm_cvtps_ph::<RNE>(values.0) })
+        }
+    }
+
+    #[thermite_macros::inline_always]
+    impl PackedFloatRegister<Fp16Fast, F32x2V3> for U16x2V3 {
+        fn unpack(values: Storage<Self>) -> Storage<F32x2V3> {
+            ReducedRegister::new(unsafe { arch::_mm_cvtph_ps(values.0) })
+        }
+
+        fn pack(values: Storage<F32x2V3>) -> Storage<Self> {
+            ReducedRegister::new(flush_nonfinite::<U16x8V3>(unsafe { arch::_mm_cvtps_ph::<RNE>(values.0) }))
+        }
+    }
 
     #[thermite_macros::inline_always]
     impl PackedFloatRegister<Fp16, F32x4V3> for U16x4V3 {
@@ -149,9 +177,9 @@ mod f16c {
     // =========================================================================================
     // Fast / unchecked binary16 ([`Fp16Fast`], `SpecialEncoding::Unchecked`).
     //
-    // `unpack` is the plain `vcvtph2ps` (the fast contract promises finite inputs, so we don't care
-    // that the hardware would decode a stray inf/NaN code point as inf/NaN rather than the generic
-    // fallback's "large normal" - both are unspecified for the inputs this mode rules out).
+    // `unpack` is the plain `vcvtph2ps`. The fast contract promises finite inputs, so it does not
+    // matter that the hardware decodes a stray inf/NaN code point as inf/NaN rather than the
+    // generic fallback's "large normal". Both are unspecified for the inputs this mode rules out.
     //
     // `pack` must match the `Unchecked` oracle, which flushes any non-finite or overflowing input to
     // *signed* zero. `vcvtps2ph` already produces a finite half for in-range finite inputs and the

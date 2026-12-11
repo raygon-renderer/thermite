@@ -161,8 +161,9 @@ impl Register for F32x4V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        value // floats support msb masks directly
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vblendvps` reads only the lane MSB
+        unsafe { arch::_mm_blendv_ps(on_clear, on_set, sel) }
     }
 
     fn new(value: GenericArray<f32, Self::Lanes>) -> Storage<Self> {
@@ -181,7 +182,7 @@ impl Register for F32x4V3 {
         unsafe { arch::_mm_set1_ps(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_ps(ptr) }
     }
 
@@ -198,7 +199,7 @@ impl Register for F32x4V3 {
         unsafe { arch::_mm_loadu_ps(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_ps(ptr, value) }
     }
 
@@ -220,17 +221,16 @@ impl Register for F32x4V3 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= 8 {
-            let mut padded = [0f32; 8];
-            padded[..values.len()].copy_from_slice(values);
-
             unsafe {
-                let table = arch::_mm256_loadu_ps(padded.as_ptr());
+                let table = crate::backend::generic::polyfills::load_table_prefix::<super::F32x8V3>(values, 0);
                 let idx = arch::_mm256_castsi128_si256(indices);
                 let result = arch::_mm256_permutevar8x32_ps(table, idx);
                 arch::_mm256_castps256_ps128(result)
             }
         } else {
-            unsafe { <Self as IndexableRegister<Self::Unsigned>>::gather(values.as_ptr(), indices) }
+            // Lookup tables hold at most `i32::MAX` entries, so the indices read
+            // the same as signed offsets and skip the u32 rebase.
+            unsafe { <Self as IndexableRegister<Self::Signed>>::gather(values.as_ptr(), indices) }
         }
     }
 
@@ -286,36 +286,16 @@ impl InterleaveRegister for F32x4V3 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x4V3> for F32x4V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x4V3>) -> Storage<Self> {
-        unsafe { arch::_mm_i32gather_ps::<4>(ptr, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x4V3>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm_mask_i32gather_ps::<4>(src, ptr, indices, mask) }
-    }
+impl_gather_v3! {
+    super::U32x4V3, super::I32x4V3 => F32x4V3, rebase rebase_u32_indices_128;
+    |ptr, indices| arch::_mm_i32gather_ps::<4>(ptr, indices);
+    |src, mask| arch::_mm_mask_i32gather_ps::<4>(src, ptr, indices, mask);
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U64x4V3> for F32x4V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U64x4V3>) -> Storage<Self> {
-        unsafe { arch::_mm256_i64gather_ps::<4>(ptr, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U64x4V3>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm256_mask_i64gather_ps::<4>(src, ptr, indices, mask) }
-    }
+impl_gather_v3! {
+    super::U64x4V3, super::I64x4V3 => F32x4V3;
+    |ptr, indices| arch::_mm256_i64gather_ps::<4>(ptr, indices);
+    |src, mask| arch::_mm256_mask_i64gather_ps::<4>(src, ptr, indices, mask);
 }
 
 #[thermite_macros::inline_always]
@@ -435,6 +415,11 @@ impl NumericRegister for F32x4V3 {
 impl SignedRegister for F32x4V3 {
     const NEG_ONE: Storage<Self> = reg::<Self, 4>([-1.0; 4]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 4>([f32::MIN_POSITIVE; 4]);
+
+    // The sign bit as a full-lane mask.
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe { arch::_mm_castsi128_ps(arch::_mm_srai_epi32(arch::_mm_castps_si128(value), 31)) }
+    }
 
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)

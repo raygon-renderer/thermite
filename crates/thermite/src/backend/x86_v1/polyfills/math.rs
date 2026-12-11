@@ -79,7 +79,7 @@ pub unsafe fn _mm_subs_epi64x_v1(lhs: __m128i, rhs: __m128i) -> __m128i {
 // which also handles NaN and infinity (the `cmplt` is false for NaN).
 // ---------------------------------------------------------------------------
 
-/// POLYFILL: `_mm_round_ps(v, _MM_FROUND_TO_NEAREST_INT)` - round half to even.
+/// POLYFILL: `_mm_round_ps(v, _MM_FROUND_TO_NEAREST_INT)`, rounding half to even.
 #[inline(always)]
 pub unsafe fn _mm_round_psx_v1(value: __m128) -> __m128 {
     let neg_zero = _mm_set1_ps(-0.0);
@@ -115,7 +115,7 @@ pub unsafe fn _mm_ceil_psx_v1(value: __m128) -> __m128 {
     _mm_xor_ps(_mm_floor_psx_v1(_mm_xor_ps(value, neg_zero)), neg_zero)
 }
 
-/// POLYFILL: `_mm_round_ps(v, _MM_FROUND_TO_ZERO)` - truncate via `floor(|v|)` with the sign restored.
+/// POLYFILL: `_mm_round_ps(v, _MM_FROUND_TO_ZERO)`. Truncates via `floor(|v|)` with the sign restored.
 #[inline(always)]
 pub unsafe fn _mm_trunc_psx_v1(value: __m128) -> __m128 {
     let neg_zero = _mm_set1_ps(-0.0);
@@ -133,7 +133,7 @@ pub unsafe fn _mm_trunc_psx_v1(value: __m128) -> __m128 {
     _mm_or_ps(trunced, sign)
 }
 
-/// POLYFILL: `_mm_round_pd(v, _MM_FROUND_TO_NEAREST_INT)` - round half to even.
+/// POLYFILL: `_mm_round_pd(v, _MM_FROUND_TO_NEAREST_INT)`, rounding half to even.
 #[inline(always)]
 pub unsafe fn _mm_round_pdx_v1(value: __m128d) -> __m128d {
     let neg_zero = _mm_set1_pd(-0.0);
@@ -155,14 +155,14 @@ pub unsafe fn _mm_floor_pdx_v1(value: __m128d) -> __m128d {
     _mm_sub_pd(rounded, _mm_and_pd(_mm_cmpgt_pd(rounded, value), _mm_set1_pd(1.0)))
 }
 
-/// POLYFILL: `_mm_ceil_pd` - see [`_mm_ceil_psx_v1`] for why this is `-floor(-v)`.
+/// POLYFILL: `_mm_ceil_pd`. See [`_mm_ceil_psx_v1`] for why this is `-floor(-v)`.
 #[inline(always)]
 pub unsafe fn _mm_ceil_pdx_v1(value: __m128d) -> __m128d {
     let neg_zero = _mm_set1_pd(-0.0);
     _mm_xor_pd(_mm_floor_pdx_v1(_mm_xor_pd(value, neg_zero)), neg_zero)
 }
 
-/// POLYFILL: `_mm_round_pd(v, _MM_FROUND_TO_ZERO)` - truncate via `floor(|v|)` with the sign restored.
+/// POLYFILL: `_mm_round_pd(v, _MM_FROUND_TO_ZERO)`. Truncates via `floor(|v|)` with the sign restored.
 #[inline(always)]
 pub unsafe fn _mm_trunc_pdx_v1(value: __m128d) -> __m128d {
     let neg_zero = _mm_set1_pd(-0.0);
@@ -177,6 +177,149 @@ pub unsafe fn _mm_trunc_pdx_v1(value: __m128d) -> __m128d {
     let trunced = _mm_sub_pd(rounded, _mm_and_pd(_mm_cmpgt_pd(rounded, abs), _mm_set1_pd(1.0)));
 
     _mm_or_pd(trunced, sign)
+}
+
+// ---------------------------------------------------------------------------
+// 32-bit integer division through f64, two lanes per `divpd`
+// ---------------------------------------------------------------------------
+
+/// Truncating `i32` division through f64, exact for every pair: a non-integer
+/// quotient is at least `1 / |b|` from an integer, and one f64 rounding moves it at
+/// most `2^-21 / |b|`. `MIN / -1` (`2^31`) converts to `0x80000000`, the wrapped
+/// `MIN`. A zero divisor's infinity or NaN is masked to `x / 0 == 0`.
+#[inline(always)]
+pub unsafe fn _mm_div_epi32x_v1(a: __m128i, b: __m128i) -> __m128i {
+    let lo = _mm_cvttpd_epi32(_mm_div_pd(_mm_cvtepi32_pd(a), _mm_cvtepi32_pd(b)));
+    let hi = _mm_cvttpd_epi32(_mm_div_pd(
+        _mm_cvtepi32_pd(_mm_shuffle_epi32::<0b11_10_11_10>(a)),
+        _mm_cvtepi32_pd(_mm_shuffle_epi32::<0b11_10_11_10>(b)),
+    ));
+    _mm_andnot_si128(_mm_cmpeq_epi32(b, _mm_setzero_si128()), _mm_unpacklo_epi64(lo, hi))
+}
+
+/// Truncating `u32` division through f64 on SSE2, exact by the same bound
+/// (`2^-20 / b`). Inputs are biased in (`x ^ 2^31` converted signed, `+ 2^31`).
+///
+/// SSE2 has no `roundpd`, but none is needed: a quotient reaches `2^31` only when
+/// `b == 1`, where it is an integer, so subtracting `2^32` there makes a plain
+/// truncating convert exact on every lane. A zero divisor is masked to 0.
+#[inline(always)]
+pub unsafe fn _mm_div_epu32x_v1(a: __m128i, b: __m128i) -> __m128i {
+    let sign = _mm_set1_epi32(i32::MIN);
+    let two31 = _mm_set1_pd(2147483648.0);
+    let two32 = _mm_set1_pd(4294967296.0);
+    let ab = _mm_xor_si128(a, sign);
+    let bb = _mm_xor_si128(b, sign);
+
+    let lo = _mm_div_pd(
+        _mm_add_pd(_mm_cvtepi32_pd(ab), two31),
+        _mm_add_pd(_mm_cvtepi32_pd(bb), two31),
+    );
+    let lo = _mm_cvttpd_epi32(_mm_sub_pd(lo, _mm_and_pd(_mm_cmpge_pd(lo, two31), two32)));
+
+    let hi = _mm_div_pd(
+        _mm_add_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32::<0b11_10_11_10>(ab)), two31),
+        _mm_add_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32::<0b11_10_11_10>(bb)), two31),
+    );
+    let hi = _mm_cvttpd_epi32(_mm_sub_pd(hi, _mm_and_pd(_mm_cmpge_pd(hi, two31), two32)));
+
+    _mm_andnot_si128(_mm_cmpeq_epi32(b, _mm_setzero_si128()), _mm_unpacklo_epi64(lo, hi))
+}
+
+// ---------------------------------------------------------------------------
+// 8-bit division by reciprocal, bytes split by position in the dword
+// ---------------------------------------------------------------------------
+
+/// Truncating `u8` division as `trunc((a + 0.5) * rcpps(b))`, exact for every pair.
+/// Write `a = n * b + r`. Then `(a + 0.5) / b` lies in `[n + 0.5 / b, n + 1 - 0.5 / b]`,
+/// and `rcpps` (relative error `<= 1.5 * 2^-12`) moves the product at most `0.094 / b`.
+///
+/// The four bytes of each dword are split by position instead of widened. Byte `k`
+/// enters as `x & (0xFF << 8k)` (byte 3 as `x >> 24`): the value times `2^8k`, exact
+/// in f32, with the half offset scaled to match, so the scale cancels in the quotient
+/// and the relative `rcpps` bound is unchanged. The low byte of each quotient is
+/// shifted back into place with no packs. A zero divisor's `0x80000000` keeps 0 in
+/// that byte (`x / 0 == 0`).
+#[inline(always)]
+pub unsafe fn _mm_div_epu8x_v1(a: __m128i, b: __m128i) -> __m128i {
+    let m0 = _mm_set1_epi32(0xFF);
+    let m1 = _mm_set1_epi32(0xFF00);
+    let m2 = _mm_set1_epi32(0xFF_0000);
+    let half = _mm_set1_ps(0.5);
+    macro_rules! chunk {
+        ($a:expr, $b:expr, $half:expr) => {
+            _mm_cvttps_epi32(_mm_mul_ps(
+                _mm_add_ps(_mm_cvtepi32_ps($a), $half),
+                _mm_rcp_ps(_mm_cvtepi32_ps($b)),
+            ))
+        };
+    }
+
+    let q0 = chunk!(_mm_and_si128(a, m0), _mm_and_si128(b, m0), half);
+    let q1 = chunk!(_mm_and_si128(a, m1), _mm_and_si128(b, m1), _mm_set1_ps(128.0));
+    let q2 = chunk!(_mm_and_si128(a, m2), _mm_and_si128(b, m2), _mm_set1_ps(32768.0));
+    let q3 = chunk!(_mm_srli_epi32::<24>(a), _mm_srli_epi32::<24>(b), half);
+    _mm_or_si128(
+        _mm_or_si128(_mm_and_si128(q0, m0), _mm_slli_epi32::<8>(q1)),
+        _mm_or_si128(_mm_slli_epi32::<16>(q2), _mm_slli_epi32::<24>(q3)),
+    )
+}
+
+/// Truncating `i8` division on magnitudes through [`_mm_div_epu8x_v1`]:
+/// `|x| = min_epu8(x, -x)` maps `-128` to `0x80`, the right magnitude as unsigned,
+/// and `(q ^ s) - s` with `s = (a ^ b) < 0` restores the sign. `128.5 * 1.5 * 2^-12`
+/// is well under the `0.5` margin, so every pair is exact.
+///
+/// `MIN / -1` gives the magnitude `0x80` with no negation: the wrapped `MIN`. A
+/// zero divisor's quotient is 0 and stays 0 through the negation (`x / 0 == 0`).
+#[inline(always)]
+pub unsafe fn _mm_div_epi8x_v1(a: __m128i, b: __m128i) -> __m128i {
+    let z = _mm_setzero_si128();
+    let q = _mm_div_epu8x_v1(_mm_min_epu8(a, _mm_sub_epi8(z, a)), _mm_min_epu8(b, _mm_sub_epi8(z, b)));
+    let s = _mm_cmpgt_epi8(z, _mm_xor_si128(a, b));
+    _mm_sub_epi8(_mm_xor_si128(q, s), s)
+}
+
+// ---------------------------------------------------------------------------
+// 16-bit integer division through f32, even and odd lanes apart
+// ---------------------------------------------------------------------------
+
+/// Truncating `i16` division through f32, exact for every pair: a non-integer
+/// quotient is at least `1 / |b|` from an integer, and one f32 rounding moves it at
+/// most `2^-8 / |b|`. Even lanes enter as `x << 16`, odd lanes as `x & 0xFFFF0000`:
+/// both are the value times `2^16`, exact in f32, and the scale cancels.
+///
+/// The low half of each dword quotient is the result. `MIN / -1` (`32768`) keeps
+/// `0x8000`, the wrapped `MIN`; a zero divisor's `0x80000000` keeps 0 (`x / 0 == 0`).
+#[inline(always)]
+pub unsafe fn _mm_div_epi16x_v1(a: __m128i, b: __m128i) -> __m128i {
+    let hi = _mm_set1_epi32(0xFFFF_0000u32 as i32);
+    let even = _mm_cvttps_epi32(_mm_div_ps(
+        _mm_cvtepi32_ps(_mm_slli_epi32::<16>(a)),
+        _mm_cvtepi32_ps(_mm_slli_epi32::<16>(b)),
+    ));
+    let odd = _mm_cvttps_epi32(_mm_div_ps(
+        _mm_cvtepi32_ps(_mm_and_si128(a, hi)),
+        _mm_cvtepi32_ps(_mm_and_si128(b, hi)),
+    ));
+    _mm_or_si128(_mm_andnot_si128(hi, even), _mm_slli_epi32::<16>(odd))
+}
+
+/// Truncating `u16` division through f32, exact as [`_mm_div_epi16x_v1`]
+/// (`2^-7 / b`). Even lanes enter as `x & 0xFFFF`, odd lanes as `x >> 16`. A zero
+/// divisor's `0x80000000` keeps 0 in the low half (`x / 0 == 0`).
+#[inline(always)]
+pub unsafe fn _mm_div_epu16x_v1(a: __m128i, b: __m128i) -> __m128i {
+    let lo = _mm_set1_epi32(0xFFFF);
+    let even = _mm_cvttps_epi32(_mm_div_ps(
+        _mm_cvtepi32_ps(_mm_and_si128(a, lo)),
+        _mm_cvtepi32_ps(_mm_and_si128(b, lo)),
+    ));
+    let odd = _mm_cvttps_epi32(_mm_div_ps(
+        _mm_cvtepi32_ps(_mm_srli_epi32::<16>(a)),
+        _mm_cvtepi32_ps(_mm_srli_epi32::<16>(b)),
+    ));
+    _mm_or_si128(_mm_and_si128(even, lo), _mm_slli_epi32::<16>(odd))
 }
 
 // ---------------------------------------------------------------------------

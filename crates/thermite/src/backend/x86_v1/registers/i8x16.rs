@@ -1,8 +1,8 @@
 //! Native 128-bit signed 8-bit register for x86-v1 (SSE2). Byte add/sub/sat/compare/bitwise
 //! are native SSE2; the missing ops (8-bit shift/multiply, unsigned compare, signed min/max)
-//! use SSE2 polyfills, and the genuinely awkward ones (reductions, signum, narrow cast,
-//! reverse, deinterleave, variable permute) fall back to scalar - x86-v1 is for completeness,
-//! not speed.
+//! use SSE2 polyfills. The rest (reductions, signum, narrow cast, reverse, deinterleave,
+//! variable permute) fall back to scalar, because x86-v1 exists for completeness rather than
+//! speed.
 
 use generic_array::{
     GenericArray,
@@ -51,14 +51,7 @@ impl CoreRegister for I8x16V1 {
         if const { Z::N >= 16 } {
             value
         } else {
-            let mut arr = [0i8; 16];
-            unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 16 - Z::N };
-            while i < 16 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::_mm_loadu_si128(arr.as_ptr() as *const _) }
+            unsafe { arch::_mm_and_si128(value, arch::_mm_zeroupper_mask_bytes::<Z, 1>()) }
         }
     }
 
@@ -74,22 +67,7 @@ impl InterleaveRegister for I8x16V1 {
     }
 
     fn deinterleave(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
-        // SSE2 has no `pshufb`; gather even/odd byte lanes scalar-wise.
-        let mut ax = [0i8; 16];
-        let mut bx = [0i8; 16];
-        unsafe {
-            arch::_mm_storeu_si128(ax.as_mut_ptr() as *mut _, a);
-            arch::_mm_storeu_si128(bx.as_mut_ptr() as *mut _, b);
-        }
-        let cat: [i8; 32] = core::array::from_fn(|i| if i < 16 { ax[i] } else { bx[i - 16] });
-        let evens: [i8; 16] = core::array::from_fn(|i| cat[2 * i]);
-        let odds: [i8; 16] = core::array::from_fn(|i| cat[2 * i + 1]);
-        unsafe {
-            (
-                arch::_mm_loadu_si128(evens.as_ptr() as *const _),
-                arch::_mm_loadu_si128(odds.as_ptr() as *const _),
-            )
-        }
+        unsafe { arch::_mm_deinterleave_epi8x_v1(a, b) }
     }
 }
 
@@ -170,6 +148,13 @@ impl ExtendRegister<i8> for I8x16V1 {
 impl Register for I8x16V1 {
     type Element = i8;
 
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8V1: identity, identity;
+        4 => super::U32x4V1: identity, identity;
+        8 => super::U64x2V1: identity, identity;
+    );
+
     type Signed = super::I8x16V1;
     type Unsigned = super::U8x16V1;
 
@@ -181,9 +166,9 @@ impl Register for I8x16V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        // Smear bit 7 of each byte: 0 > value (signed) iff the byte's MSB is set.
-        unsafe { arch::_mm_cmpgt_epi8(arch::_mm_setzero_si128(), value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no SSE2 blendv: smear the MSB, then the bitwise select
+        Self::blendv(Self::is_negative(sel), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -200,7 +185,7 @@ impl Register for I8x16V1 {
         unsafe { arch::_mm_set1_epi8(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -208,7 +193,7 @@ impl Register for I8x16V1 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -315,6 +300,10 @@ impl NumericRegister for I8x16V1 {
         Self::new(GenericArray::generate(|i| i as i8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_pairwise_add_epi8x_v1(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi8(lhs, rhs) }
     }
@@ -331,10 +320,10 @@ impl NumericRegister for I8x16V1 {
         unsafe { arch::_mm_mullo_epi8x_v1(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+        unsafe { arch::_mm_div_epi8x_v1(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_min_epi8x_v1(lhs, rhs) }
@@ -353,7 +342,8 @@ impl SignedRegister for I8x16V1 {
         unsafe { arch::_mm_sub_epi8(arch::_mm_setzero_si128(), value) }
     }
     fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        // Smear bit 7 of each byte: 0 > value (signed) iff the byte's MSB is set.
+        unsafe { arch::_mm_cmpgt_epi8(arch::_mm_setzero_si128(), value) }
     }
     fn is_positive(value: Storage<Self>) -> Storage<Self::Mask> {
         Self::not(Self::is_negative(value))

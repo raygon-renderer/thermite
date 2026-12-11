@@ -142,6 +142,12 @@ impl ExtendRegister<u16> for U16x8V3 {
 
 #[thermite_macros::inline_always]
 impl Register for U16x8V3 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        4 => super::U32x4V3: identity, identity;
+        8 => super::U64x2V3: identity, identity;
+    );
+
     type Element = u16;
 
     type Signed = super::I16x8V3;
@@ -158,8 +164,9 @@ impl Register for U16x8V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi16(value, 15) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no 16-bit lane-MSB blend: smear the sign across the lane first
+        Self::blendv(unsafe { arch::_mm_srai_epi16(sel, 15) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -176,7 +183,7 @@ impl Register for U16x8V3 {
         unsafe { arch::_mm_set1_epi16(value as i16) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -184,7 +191,7 @@ impl Register for U16x8V3 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -221,6 +228,10 @@ impl Register for U16x8V3 {
         super::I16x8V3::permutev(value, idxs)
     }
 
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        unsafe { arch::_mm_lookup_epi16x_v3(values.as_ptr().cast(), values.len(), indices) }
+    }
+
     compress_via_table!();
 }
 
@@ -248,10 +259,10 @@ impl BitshiftRegister for U16x8V3 {
         unsafe { arch::_mm_srli_epi16(value, IMM8) }
     }
     fn shlv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm_sllv_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm_sllv_epi16_splitx_v3(value, shifts) }
     }
     fn shrv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm_srlv_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm_srlv_epi16_splitx_v3(value, shifts) }
     }
 }
 
@@ -302,6 +313,10 @@ impl NumericRegister for U16x8V3 {
         Self::new(GenericArray::generate(|i| i as u16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_hadd_epi16(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi16(lhs, rhs) }
     }
@@ -318,10 +333,10 @@ impl NumericRegister for U16x8V3 {
         unsafe { arch::_mm_mullo_epi16(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epu16x_v1(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_min_epu16(lhs, rhs) }
@@ -333,6 +348,10 @@ impl NumericRegister for U16x8V3 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U16x8V3 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epu16x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mulhi_epu16(lhs, rhs) }
     }
@@ -362,7 +381,7 @@ impl IntegerRegister for U16x8V3 {
         unsafe { arch::_mm_popcnt_epi16x_v2(value) }
     }
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::sub(Self::splat(16), Self::ilog2p1(value))
+        unsafe { arch::_mm_lzcnt_epi16x_v2(value) }
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
         super::I16x8V3::trailing_zeros(value)

@@ -8,13 +8,17 @@ pub mod bits;
 pub mod casts;
 pub mod cmp;
 pub mod divider;
+pub mod dot;
 pub mod math;
+pub mod widening;
 
 pub use bits::*;
 pub use casts::*;
 pub use cmp::*;
 pub use divider::*;
+pub use dot::*;
 pub use math::*;
+pub use widening::*;
 
 /// This uses _mm_shuffle_epi8 to permute the register as that's the only
 /// instruction for arbitrary register-controlled shuffles available to SSE4.1

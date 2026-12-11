@@ -22,9 +22,9 @@ pub struct F64x4V3;
 
 /// Plain 4x4 `f64` transpose (`(de)interleave_radix_by::<4, 1>` on [`F64x4V3`]): the
 /// `W = 8` bytes square transpose. `f64x4`'s storage is already the pd domain the shared
-/// [`transpose256_w64`](arch::transpose256_w64) is spelled in, so this is a direct call -
-/// no cast. Same 8-op body every 64-bit-element 256-bit register (i64x4/u64x4, f32x8
-/// `(4,2)`) reuses. Its own inverse, so interleave reuses it.
+/// [`transpose256_w64`](arch::transpose256_w64) is written in, so this is a direct call
+/// with no cast. Every 64-bit-element 256-bit register (i64x4/u64x4, f32x8 `(4,2)`) reuses
+/// the same 8-op body. It is its own inverse, so interleave reuses it.
 #[inline(always)]
 fn transpose_4x4_f64(i: [arch::__m256d; 4]) -> [arch::__m256d; 4] {
     unsafe { arch::transpose256_w64(i) }
@@ -191,8 +191,9 @@ impl Register for F64x4V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        value // floats support msb masks directly
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vblendvpd` reads only the lane MSB
+        unsafe { arch::_mm256_blendv_pd(on_clear, on_set, sel) }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -208,7 +209,7 @@ impl Register for F64x4V3 {
     fn interleave_by<const GROUP: usize>(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
         if const { GROUP == 2 } {
             // Pair granularity on `f64x4` is a 128-bit-lane (whole-pair) interleave: `lo` is
-            // `[a.P0, b.P0]`, `hi` is `[a.P1, b.P1]` - two `permute2f128`s, no `unpck` needed.
+            // `[a.P0, b.P0]`, `hi` is `[a.P1, b.P1]`. Two `permute2f128`s, no `unpck` needed.
             unsafe {
                 (
                     arch::_mm256_permute2f128_pd(a, b, 0x20),
@@ -297,7 +298,7 @@ impl Register for F64x4V3 {
         unsafe { arch::_mm256_set1_pd(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_pd(ptr) }
     }
 
@@ -314,7 +315,7 @@ impl Register for F64x4V3 {
         unsafe { arch::_mm256_loadu_pd(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_pd(ptr, value) }
     }
 
@@ -351,6 +352,16 @@ impl Register for F64x4V3 {
         unsafe { arch::_mm256_permutevar4x64_pdx_v3(value, idxs) }
     }
 
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        if values.len() <= <Self::Lanes as Unsigned>::USIZE {
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
+
+            Self::permutev(padded, indices)
+        } else {
+            unsafe { <Self as IndexableRegister<Self::Signed>>::gather(values.as_ptr(), indices) }
+        }
+    }
+
     compress_via_table!();
 }
 
@@ -381,66 +392,32 @@ impl InterleaveRegister for F64x4V3 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x4V3> for F64x4V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x4V3>) -> Storage<Self> {
-        unsafe { arch::_mm256_i32gather_pd::<8>(ptr as *const _, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x4V3>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm256_mask_i32gather_pd::<8>(src, ptr as *const _, indices, mask) }
-    }
+impl_gather_v3! {
+    super::U32x4V3, super::I32x4V3 => F64x4V3, rebase rebase_u32_indices_128;
+    |ptr, indices| arch::_mm256_i32gather_pd::<8>(ptr, indices);
+    |src, mask| arch::_mm256_mask_i32gather_pd::<8>(src, ptr, indices, mask);
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U64x4V3> for F64x4V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U64x4V3>) -> Storage<Self> {
-        unsafe { arch::_mm256_i64gather_pd::<8>(ptr, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U64x4V3>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm256_mask_i64gather_pd::<8>(src, ptr, indices, mask) }
-    }
+impl_gather_v3! {
+    super::U64x4V3, super::I64x4V3 => F64x4V3;
+    |ptr, indices| arch::_mm256_i64gather_pd::<8>(ptr, indices);
+    |src, mask| arch::_mm256_mask_i64gather_pd::<8>(src, ptr, indices, mask);
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x8V3> for ArrayRegister<F64x4V3, 2> {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x8V3>) -> Storage<Self> {
+// The 8 indices are split after the rebase, and both halves share the moved base.
+impl_gather_v3! {
+    super::U32x8V3, super::I32x8V3 => ArrayRegister<F64x4V3, 2>, rebase rebase_u32_indices_256;
+    |ptr, indices| {
         let (lo, hi) = <super::U32x8V3>::split(indices);
-
-        unsafe {
-            let lo = arch::_mm256_i32gather_pd::<8>(ptr as *const _, lo);
-            let hi = arch::_mm256_i32gather_pd::<8>(ptr as *const _, hi);
-
-            ArrayRegister([lo, hi])
-        }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x8V3>,
-    ) -> Storage<Self> {
+        ArrayRegister([arch::_mm256_i32gather_pd::<8>(ptr, lo), arch::_mm256_i32gather_pd::<8>(ptr, hi)])
+    };
+    |src, mask| {
         let (lo, hi) = <super::U32x8V3>::split(indices);
-
-        unsafe {
-            let lo = arch::_mm256_mask_i32gather_pd::<8>(src.0[0], ptr as *const _, lo, mask.0[0]);
-            let hi = arch::_mm256_mask_i32gather_pd::<8>(src.0[1], ptr as *const _, hi, mask.0[1]);
-
-            ArrayRegister([lo, hi])
-        }
-    }
+        ArrayRegister([
+            arch::_mm256_mask_i32gather_pd::<8>(src.0[0], ptr, lo, mask.0[0]),
+            arch::_mm256_mask_i32gather_pd::<8>(src.0[1], ptr, hi, mask.0[1]),
+        ])
+    };
 }
 
 #[thermite_macros::inline_always]
@@ -576,6 +553,16 @@ impl SignedRegister for F64x4V3 {
     const NEG_ONE: Storage<Self> = reg::<Self, 4>([-1.0; 4]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 4>([f64::MIN_POSITIVE; 4]);
 
+    // The sign bit as a full-lane mask (`0 > bits`, `vpcmpgtq`).
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe {
+            arch::_mm256_castsi256_pd(arch::_mm256_cmpgt_epi64(
+                arch::_mm256_setzero_si256(),
+                arch::_mm256_castpd_si256(value),
+            ))
+        }
+    }
+
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)
     }
@@ -694,11 +681,11 @@ impl LinAlg4Register for F64x4V3 {
     // that are significantly slower than just using two xmm registers.
     //
     // Only the ADJUGATE is computed paired. The pairing makes every step issue
-    // twice, which is the right trade against a lane-crossing shuffle and a pure
-    // loss on the scale, because `vmulpd` and `vdivpd` cost the same at 128 and
-    // 256 bits on znver3. Scaling the pair would issue 8 operations where 4 will
-    // do. Recombining first and inheriting the default `mat4_inverse` scales once
-    // at native width.
+    // twice. That is worth it to avoid a lane-crossing shuffle, but not for the
+    // final scale, because `vmulpd` and `vdivpd` cost the same at 128 and 256
+    // bits on znver3. Scaling the pair would issue 8 operations where 4 will do.
+    // Recombining first and inheriting the default `mat4_inverse` scales once at
+    // native width.
     fn mat4_adjugate<const FAST: bool>(m: &[Storage<Self>; 4]) -> ([Storage<Self>; 4], f64) {
         type Paired = ArrayRegister<super::F64x2V3, 2>;
 

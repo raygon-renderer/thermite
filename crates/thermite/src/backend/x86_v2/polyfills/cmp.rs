@@ -67,7 +67,7 @@ pub unsafe fn _mm_min_epu64x_v2(a: __m128i, b: __m128i) -> __m128i {
 // already optimal at v1 and are inherited as-is.
 // ---------------------------------------------------------------------------
 
-/// POLYFILL: `_mm_movm_epi64` (AVX-512 VL+DQ `vpmovm2q`) - expand bits 0..=1 of
+/// POLYFILL: `_mm_movm_epi64` (AVX-512 VL+DQ `vpmovm2q`). Expands bits 0..=1 of
 /// `bitmask` into two full-width `i64` lane masks. `pcmpeqq` compares whole
 /// qwords, so this drops v1's broadcast shuffle.
 #[inline(always)]
@@ -78,7 +78,7 @@ pub unsafe fn _mm_movm_epi64x_v2(bitmask: u64) -> __m128i {
     _mm_cmpeq_epi64(_mm_and_si128(broadcast, bits), bits)
 }
 
-/// POLYFILL: `_mm_movm_epi8` (AVX-512 VL+BW `vpmovm2b`) - expand bits 0..=15 of
+/// POLYFILL: `_mm_movm_epi8` (AVX-512 VL+BW `vpmovm2b`). Expands bits 0..=15 of
 /// `bitmask` into sixteen full-width `i8` lane masks. One `pshufb` spreads the
 /// low byte of `bitmask` over lanes 0..=7 and the second byte over lanes 8..=15,
 /// replacing v1's scalar `0x0101..` multiplies.

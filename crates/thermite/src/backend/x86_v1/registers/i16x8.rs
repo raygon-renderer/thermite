@@ -1,7 +1,7 @@
 //! Native 128-bit signed 16-bit register for x86-v1 (SSE2). Most 16-bit ops are native SSE2;
-//! the few that aren't (unsigned min/max, popcount, byteswap) use SSE2 polyfills, and the
-//! genuinely awkward ones (reductions, signum, leading-zeros, narrow cast, reverse,
-//! deinterleave) fall back to scalar - x86-v1 is provided for completeness, not speed.
+//! the few that aren't (unsigned min/max, popcount, byteswap) use SSE2 polyfills. Ops with no
+//! cheap SSE2 form (reductions, signum, leading-zeros, narrow cast, reverse, deinterleave) fall
+//! back to scalar, since x86-v1 is provided for completeness rather than speed.
 
 use generic_array::{
     GenericArray,
@@ -50,14 +50,7 @@ impl CoreRegister for I16x8V1 {
         if const { Z::N >= 8 } {
             value
         } else {
-            let mut arr = [0i16; 8];
-            unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 8 - Z::N };
-            while i < 8 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::_mm_loadu_si128(arr.as_ptr() as *const _) }
+            unsafe { arch::_mm_and_si128(value, arch::_mm_zeroupper_mask_bytes::<Z, 2>()) }
         }
     }
 
@@ -73,22 +66,7 @@ impl InterleaveRegister for I16x8V1 {
     }
 
     fn deinterleave(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
-        // SSE2 has no `pshufb`; gather even/odd 16-bit lanes scalar-wise.
-        let mut ax = [0i16; 8];
-        let mut bx = [0i16; 8];
-        unsafe {
-            arch::_mm_storeu_si128(ax.as_mut_ptr() as *mut _, a);
-            arch::_mm_storeu_si128(bx.as_mut_ptr() as *mut _, b);
-        }
-        let cat: [i16; 16] = core::array::from_fn(|i| if i < 8 { ax[i] } else { bx[i - 8] });
-        let evens: [i16; 8] = core::array::from_fn(|i| cat[2 * i]);
-        let odds: [i16; 8] = core::array::from_fn(|i| cat[2 * i + 1]);
-        unsafe {
-            (
-                arch::_mm_loadu_si128(evens.as_ptr() as *const _),
-                arch::_mm_loadu_si128(odds.as_ptr() as *const _),
-            )
-        }
+        unsafe { arch::_mm_deinterleave_epi16x_v1(a, b) }
     }
 }
 
@@ -173,6 +151,12 @@ impl ExtendRegister<i16> for I16x8V1 {
 impl Register for I16x8V1 {
     type Element = i16;
 
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        4 => super::U32x4V1: identity, identity;
+        8 => super::U64x2V1: identity, identity;
+    );
+
     type Signed = super::I16x8V1;
     type Unsigned = super::U16x8V1;
 
@@ -184,8 +168,9 @@ impl Register for I16x8V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi16(value, 15) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no SSE2 blendv: smear the MSB, then the bitwise select
+        Self::blendv(unsafe { arch::_mm_srai_epi16(sel, 15) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -202,7 +187,7 @@ impl Register for I16x8V1 {
         unsafe { arch::_mm_set1_epi16(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -210,7 +195,7 @@ impl Register for I16x8V1 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -319,6 +304,10 @@ impl NumericRegister for I16x8V1 {
         Self::new(GenericArray::generate(|i| i as i16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_pairwise_add_epi16x_v1(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi16(lhs, rhs) }
     }
@@ -335,10 +324,10 @@ impl NumericRegister for I16x8V1 {
         unsafe { arch::_mm_mullo_epi16(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epi16x_v1(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_min_epi16(lhs, rhs) }
@@ -376,6 +365,10 @@ impl SignedRegister for I16x8V1 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I16x8V1 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epi16x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mulhi_epi16(lhs, rhs) }
     }
@@ -449,7 +442,7 @@ impl CastRegister<I16x8V1> for ArrayRegister<super::I32x4V1, 2> {
 
 #[thermite_macros::inline_always]
 impl CastRegister<ArrayRegister<super::I32x4V1, 2>> for I16x8V1 {
-    // Narrow i32x8 -> i16x8: truncate each lane (wrapping, like `as`). Scalar - SSE2 packs saturate.
+    // Narrow i32x8 -> i16x8: truncate each lane (wrapping, like `as`). Scalar, as SSE2 packs saturate.
     fn cast_from(value: Storage<ArrayRegister<super::I32x4V1, 2>>) -> Storage<Self> {
         let mut lanes = [0i32; 8];
         unsafe {

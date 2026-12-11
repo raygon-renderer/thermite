@@ -142,7 +142,7 @@ impl CastRegister<super::U64x2V3> for U32x2V3 {
     fn saturating_cast_from(value: Storage<super::U64x2V3>) -> Storage<Self> {
         // Unsigned: only the high end can overflow (lanes are already >= 0).
         let hi = <super::U64x2V3 as Register>::splat(u32::MAX as u64);
-        let clamped = super::U64x2V3::min(value, hi);
+        let clamped = crate::backend::generic::polyfills::saturate_low_bits::<super::U64x2V3>(value, hi);
         <Self as CastRegister<super::U64x2V3>>::cast_from(clamped)
     }
 }
@@ -162,7 +162,7 @@ impl CastRegister<super::I64x2V3> for I32x2V3 {
 
     // Saturating narrow i64 -> i32 / u64 -> u32. AVX2 has no 64-bit saturating pack (that
     // arrives with AVX-512 `vpmovsqd`/`vpmovusqd`), so clamp into the destination range with
-    // the (polyfilled) 64-bit min/max, then reuse the truncating narrow above - the clamped
+    // the (polyfilled) 64-bit min/max, then reuse the truncating narrow above. The clamped
     // value's low 32 bits are exactly the saturated result.
     fn saturating_cast_from(value: Storage<super::I64x2V3>) -> Storage<Self> {
         let lo = <super::I64x2V3 as Register>::splat(i32::MIN as i64);
@@ -184,7 +184,12 @@ macro_rules! sat_gap {
         fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
             let lo = <$from as Register>::splat(<$ie>::MIN as $fe);
             let hi = <$from as Register>::splat(<$ie>::MAX as $fe);
-            let clamped = <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi);
+            // No native unsigned 64-bit `min` before AVX-512, so the OR clamp is cheaper.
+            let clamped = if const { <$fe>::MIN == 0 } {
+                crate::backend::generic::polyfills::saturate_low_bits::<$from>(value, hi)
+            } else {
+                <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi)
+            };
             <Self as CastRegister<$from>>::cast_from(clamped)
         }
     };
@@ -210,50 +215,20 @@ impl CastRegister<super::U64x4V3> for super::U32x4V3 {
     sat_gap!(super::U64x4V3, u64, u32);
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U64x2V3> for F32x2V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U64x2V3>) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_i64gather_ps::<4>(ptr as *const _, indices) })
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U64x2V3>,
-    ) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_mask_i64gather_ps::<4>(src.0, ptr as *const _, indices, mask.0) })
-    }
+impl_gather_v3! {
+    super::U64x2V3, super::I64x2V3 => F32x2V3;
+    |ptr, indices| ReducedRegister::new(arch::_mm_i64gather_ps::<4>(ptr, indices));
+    |src, mask| ReducedRegister::new(arch::_mm_mask_i64gather_ps::<4>(src.0, ptr, indices, mask.0));
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U64x2V3> for U32x2V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U64x2V3>) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_i64gather_epi32::<4>(ptr as *const _, indices) })
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U64x2V3>,
-    ) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_mask_i64gather_epi32::<4>(src.0, ptr as *const _, indices, mask.0) })
-    }
+impl_gather_v3! {
+    super::U64x2V3, super::I64x2V3 => U32x2V3;
+    |ptr, indices| ReducedRegister::new(arch::_mm_i64gather_epi32::<4>(ptr as *const i32, indices));
+    |src, mask| ReducedRegister::new(arch::_mm_mask_i64gather_epi32::<4>(src.0, ptr as *const i32, indices, mask.0));
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U64x2V3> for I32x2V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U64x2V3>) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_i64gather_epi32::<4>(ptr as *const _, indices) })
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U64x2V3>,
-    ) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_mask_i64gather_epi32::<4>(src.0, ptr as *const _, indices, mask.0) })
-    }
+impl_gather_v3! {
+    super::U64x2V3, super::I64x2V3 => I32x2V3;
+    |ptr, indices| ReducedRegister::new(arch::_mm_i64gather_epi32::<4>(ptr, indices));
+    |src, mask| ReducedRegister::new(arch::_mm_mask_i64gather_epi32::<4>(src.0, ptr, indices, mask.0));
 }

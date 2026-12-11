@@ -169,8 +169,15 @@ impl Register for U64x2V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        super::I64x2V3::is_negative(value) // reuse signed implementation
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vblendvpd` reads only the lane MSB
+        unsafe {
+            arch::_mm_castpd_si128(arch::_mm_blendv_pd(
+                arch::_mm_castsi128_pd(on_clear),
+                arch::_mm_castsi128_pd(on_set),
+                arch::_mm_castsi128_pd(sel),
+            ))
+        }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -189,7 +196,7 @@ impl Register for U64x2V3 {
         unsafe { arch::_mm_set1_epi64x(value as i64) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -206,7 +213,7 @@ impl Register for U64x2V3 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -272,7 +279,7 @@ impl InterleaveRegister for U64x2V3 {
 #[thermite_macros::inline_always]
 impl<I> IndexableRegister<I> for U64x2V3
 where
-    I: UnsignedIntegerRegister<Lanes = Self::Lanes>,
+    I: IntegerRegister<Lanes = Self::Lanes>,
     super::I64x2V3: IndexableRegister<I>,
 {
     unsafe fn gather(ptr: *const Self::Element, indices: Storage<I>) -> Storage<Self> {
@@ -415,7 +422,7 @@ impl NumericRegister for U64x2V3 {
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -429,6 +436,10 @@ impl NumericRegister for U64x2V3 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U64x2V3 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_epu32(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mullhi_epu64x_v1(lhs, rhs) }
     }
@@ -478,13 +489,11 @@ impl IntegerRegister for U64x2V3 {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        // 64-bit lane: lz = 64 - ilog2p1(x)  (was erroneously 32).
-        Self::sub(Self::splat(64), Self::ilog2p1(value))
+        unsafe { arch::_mm_lzcnt_epi64x_v2(value) }
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        // Delegate to the signed sibling (mirrors U32x4V3 -> I32x4V3); the
-        // previous `count_ones(value)` was a copy-paste error.
+        // Delegate to the signed sibling (mirrors U32x4V3 -> I32x4V3).
         super::I64x2V3::trailing_zeros(value)
     }
 
@@ -499,9 +508,13 @@ impl IntegerRegister for U64x2V3 {
 
 #[thermite_macros::inline_always]
 impl UnsignedIntegerRegister for U64x2V3 {
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_ilog2p1_epi64x_v2(value) }
+    }
+
     /// 2D Morton via carry-less multiply (each 64-bit lane interleaves two 32-bit
     /// coords); every other `N` delegates to the generic shift/mask cascade.
-    #[cfg(feature = "avx2-pclmul")]
+    #[cfg(feature = "x86v3_full")]
     fn morton<const N: usize>(values: [Storage<Self>; N]) -> Storage<Self> {
         if const { N == 2 } {
             unsafe { arch::_mm_morton2_epu64x_v3(values[0], values[1]) }

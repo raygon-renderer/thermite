@@ -50,14 +50,7 @@ impl CoreRegister for I16x16V3 {
         } else if const { Z::N == 8 } {
             unsafe { arch::_mm256_zextsi128_si256(arch::_mm256_castsi256_si128(value)) }
         } else {
-            let mut arr = [0i16; 16];
-            unsafe { arch::_mm256_storeu_si256(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 16 - Z::N };
-            while i < 16 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::_mm256_loadu_si256(arr.as_ptr() as *const _) }
+            unsafe { arch::_mm256_and_si256(value, arch::_mm256_zeroupper_mask_bytes::<Z, 2>()) }
         }
     }
 
@@ -167,6 +160,13 @@ impl BitwiseRegister for I16x16V3 {
 
 #[thermite_macros::inline_always]
 impl Register for I16x16V3 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        @lane_split 2 => lane_split_viable, lane_split_radix_si;
+        4 => super::U32x8V3: identity, identity;
+        8 => super::U64x4V3: identity, identity;
+    );
+
     type Element = i16;
 
     type Signed = super::I16x16V3;
@@ -180,8 +180,9 @@ impl Register for I16x16V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm256_srai_epi16(value, 15) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no 16-bit lane-MSB blend: smear the sign across the lane first
+        Self::blendv(unsafe { arch::_mm256_srai_epi16(sel, 15) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -200,7 +201,7 @@ impl Register for I16x16V3 {
         unsafe { arch::_mm256_set1_epi16(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_si256(ptr as *const _) }
     }
 
@@ -208,7 +209,7 @@ impl Register for I16x16V3 {
         unsafe { arch::_mm256_loadu_si256(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_si256(ptr as *mut _, value) }
     }
 
@@ -239,10 +240,15 @@ impl Register for I16x16V3 {
         unsafe { arch::_mm256_permutev_epi16x_v3(value, idxs) }
     }
 
+    // Byte shuffles up to 32 entries, a pair of dword gathers past that.
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        unsafe { arch::_mm256_lookup_epi16x_v3(values.as_ptr(), values.len(), indices) }
+    }
+
     compress_via_wide!();
 
     // One hardware widening load instead of the default's per-lane
-    // movzx/pinsrw chain, which bounds the grouped compress_z's index assembly.
+    // movzx/pinsrw chain, which limits the speed of the grouped compress_z's index assembly.
     fn widen_index_bytes(bytes: &GenericArray<u8, Self::Lanes>) -> Storage<Self::Unsigned> {
         unsafe { arch::_mm256_cvtepu8_epi16(arch::_mm_loadu_si128(bytes.as_slice().as_ptr() as *const _)) }
     }
@@ -293,10 +299,10 @@ impl BitshiftRegister for I16x16V3 {
     const HAS_WIDE_BYTE_SHIFTS: bool = true;
 
     fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm256_bslli_epi128(value, IMM8) }
+        unsafe { arch::_mm256_bslli_si256x_v3::<IMM8>(value) }
     }
     fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm256_bsrli_epi128(value, IMM8) }
+        unsafe { arch::_mm256_bsrli_si256x_v3::<IMM8>(value) }
     }
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm256_sll_epi16(value, arch::_mm_cvtsi32_si128(shift as i32)) }
@@ -311,10 +317,10 @@ impl BitshiftRegister for I16x16V3 {
         unsafe { arch::_mm256_srli_epi16(value, IMM8) }
     }
     fn shlv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm256_sllv_epi16x_v3(value, shifts) }
+        unsafe { arch::_mm256_sllv_epi16_splitx_v3(value, shifts) }
     }
     fn shrv(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm256_srlv_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm256_srlv_epi16_splitx_v3(value, shifts) }
     }
 }
 
@@ -359,6 +365,14 @@ impl NumericRegister for I16x16V3 {
         Self::new(GenericArray::generate(|i| i as i16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_pairwise_add_epi16x_v3(lo, hi) }
+    }
+
+    fn relaxed_pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_hadd_epi16(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_add_epi16(lhs, rhs) }
     }
@@ -375,10 +389,10 @@ impl NumericRegister for I16x16V3 {
         unsafe { arch::_mm256_mullo_epi16(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm256_div_epi16x_v3(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_min_epi16(lhs, rhs) }
@@ -415,6 +429,10 @@ impl SignedRegister for I16x16V3 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I16x16V3 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_mul_low_halves_epi16x_v3(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_mulhi_epi16(lhs, rhs) }
     }
@@ -450,7 +468,7 @@ impl IntegerRegister for I16x16V3 {
         super::U16x16V3::leading_zeros(value)
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm256_tzcnt_epi16x_v3(value) }
     }
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
         Self::leading_zeros(Self::not(value))
@@ -469,7 +487,7 @@ impl SignedIntegerRegister for I16x16V3 {
         unsafe { arch::_mm256_sra_epi16(value, arch::_mm_cvtsi32_si128(shift as i32)) }
     }
     fn srav(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm256_srav_epi16_widex_v3(value, shifts) }
+        unsafe { arch::_mm256_srav_epi16_splitx_v3(value, shifts) }
     }
     fn mulhrs(a: Storage<Self>, b: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_mulhrs_epi16(a, b) }

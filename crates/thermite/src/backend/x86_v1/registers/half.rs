@@ -11,7 +11,12 @@ macro_rules! sat_clamp_narrow {
         fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
             let lo = <$from as Register>::splat(<$ie>::MIN as $fe);
             let hi = <$from as Register>::splat(<$ie>::MAX as $fe);
-            let clamped = <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi);
+            // SSE2 emulates unsigned `min`, so the OR clamp is cheaper.
+            let clamped = if const { <$fe>::MIN == 0 } {
+                crate::backend::generic::polyfills::saturate_low_bits::<$from>(value, hi)
+            } else {
+                <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi)
+            };
             <Self as CastRegister<$from>>::cast_from(clamped)
         }
     };
@@ -175,3 +180,6 @@ impl CastRegister<super::I64x2V1> for I32x2V1 {
 impl IndexableRegister<super::U64x2V1> for F32x2V1 {}
 impl IndexableRegister<super::U64x2V1> for U32x2V1 {}
 impl IndexableRegister<super::U64x2V1> for I32x2V1 {}
+impl IndexableRegister<super::I64x2V1> for F32x2V1 {}
+impl IndexableRegister<super::I64x2V1> for U32x2V1 {}
+impl IndexableRegister<super::I64x2V1> for I32x2V1 {}

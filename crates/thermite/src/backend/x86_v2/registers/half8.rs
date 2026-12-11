@@ -1,26 +1,30 @@
 //! Reduced (sub-native-width) 8-bit registers for x86-v2 and the cast/concat glue bridging the
-//! scalar/array 8-bit halves, the reduced 4-/8-lane registers, the native 128-bit
-//! `I8x16V2`/`U8x16V2`, and the 32-bit registers they widen into. Mirrors `half16.rs`, one
-//! element size down (`_epi8` intrinsics, byte-width shuffles).
+//! reduced 2-/4-/8-lane registers, the native 128-bit `I8x16V2`/`U8x16V2`, and the 32-bit
+//! registers they widen into. Mirrors `half16.rs`, one element size down (`_epi8`
+//! intrinsics, byte-width shuffles).
 
-use generic_array::typenum::{U8, U12};
+use generic_array::typenum::{U8, U12, U14};
 
 use super::arch;
 
 use crate::register::{
-    CastRegister, ConcatRegister, ExtendRegister, IndexableRegister, NumericRegister, Register, Storage,
-    array::ArrayRegister, reduced::ReducedRegister,
+    CastRegister, ConcatRegister, CoreRegister, ExtendRegister, IndexableRegister, NumericRegister, Register,
+    Storage, array::ArrayRegister, reduced::ReducedRegister,
 };
 
-// Clamp + truncating narrow for the pack-less `* -> i8` pairs: `i64 -> i8` and the 2-lane
-// `i32 -> i8` combos with a scalar `ArrayRegister` destination.
+// Clamp + truncating narrow for the pack-less `i64 -> i8` pairs.
 macro_rules! sat_clamp_narrow8 {
     ($from:ty, $fe:ty, $ie:ty) => {
         #[inline(always)]
         fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
             let lo = <$from as Register>::splat(<$ie>::MIN as $fe);
             let hi = <$from as Register>::splat(<$ie>::MAX as $fe);
-            let clamped = <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi);
+            // No native unsigned 64-bit `min` before AVX-512, so the OR clamp is cheaper.
+            let clamped = if const { <$fe>::MIN == 0 && size_of::<$fe>() == 8 } {
+                crate::backend::generic::polyfills::saturate_low_bits::<$from>(value, hi)
+            } else {
+                <$from as NumericRegister>::min(<$from as NumericRegister>::max(value, lo), hi)
+            };
             <Self as CastRegister<$from>>::cast_from(clamped)
         }
     };
@@ -28,6 +32,10 @@ macro_rules! sat_clamp_narrow8 {
 
 // `ReducedRegister<R, N>` removes `N` lanes (lane count = R::Lanes - N), so over the native
 // 16-lane register the 4-lane form removes 12 and the 8-lane form removes 8.
+/// 2-lane signed 8-bit register, backed by the low 2 lanes of a 128-bit `I8x16V2`.
+pub type I8x2V2 = ReducedRegister<super::I8x16V2, U14>;
+/// 2-lane unsigned 8-bit register.
+pub type U8x2V2 = ReducedRegister<super::U8x16V2, U14>;
 /// 4-lane signed 8-bit register, backed by the low 4 lanes of a 128-bit `I8x16V2`.
 pub type I8x4V2 = ReducedRegister<super::I8x16V2, U12>;
 /// 4-lane unsigned 8-bit register.
@@ -37,89 +45,66 @@ pub type I8x8V2 = ReducedRegister<super::I8x16V2, U8>;
 /// 8-lane unsigned 8-bit register.
 pub type U8x8V2 = ReducedRegister<super::U8x16V2, U8>;
 
-// Helper: read the low `n` bytes of a __m128i into a stack array.
-#[inline(always)]
-fn store_bytes(v: arch::__m128i) -> [i8; 16] {
-    let mut arr = [0i8; 16];
-    unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, v) };
-    arr
-}
-
 // ===========================================================================================
-// x4 <- x2 : build a 4-lane reduced register from two 2-lane (scalar-array) halves.
+// x2 <- two bare scalars (one `movd` each way). `ExtendRegister<i8>` comes from the
+// extend-from-scalar blanket in `register/reduced.rs`.
 // ===========================================================================================
 
-macro_rules! impl_concat_x4_from_x2 {
+macro_rules! impl_concat_x2_from_scalar {
     ($red:ty, $elem:ty) => {
         #[thermite_macros::inline_always]
-        impl ConcatRegister<ArrayRegister<$elem, 2>> for $red {
-            fn concat(lo: Storage<ArrayRegister<$elem, 2>>, hi: Storage<ArrayRegister<$elem, 2>>) -> Storage<Self> {
-                ReducedRegister::new(unsafe {
-                    arch::_mm_setr_epi8(
-                        lo.0[0] as i8,
-                        lo.0[1] as i8,
-                        hi.0[0] as i8,
-                        hi.0[1] as i8,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                })
+        impl ConcatRegister<$elem> for $red {
+            fn concat(lo: Storage<$elem>, hi: Storage<$elem>) -> Storage<Self> {
+                let packed = (lo as u8 as u32) | ((hi as u8 as u32) << 8);
+                ReducedRegister::new(unsafe { arch::_mm_cvtsi32_si128(packed as i32) })
             }
-
-            fn split(value: Storage<Self>) -> (Storage<ArrayRegister<$elem, 2>>, Storage<ArrayRegister<$elem, 2>>) {
-                let a = store_bytes(value.0);
-                (
-                    ArrayRegister([a[0] as $elem, a[1] as $elem]),
-                    ArrayRegister([a[2] as $elem, a[3] as $elem]),
-                )
-            }
-        }
-
-        #[thermite_macros::inline_always]
-        impl ExtendRegister<ArrayRegister<$elem, 2>> for $red {
-            fn extend(value: Storage<ArrayRegister<$elem, 2>>) -> Storage<Self> {
-                ReducedRegister::new(unsafe {
-                    arch::_mm_setr_epi8(
-                        value.0[0] as i8,
-                        value.0[1] as i8,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                })
-            }
-
-            fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<$elem, 2>> {
-                let a = store_bytes(value.0);
-                ArrayRegister([a[0] as $elem, a[1] as $elem])
+            fn split(value: Storage<Self>) -> (Storage<$elem>, Storage<$elem>) {
+                let packed = unsafe { arch::_mm_cvtsi128_si32(value.0) } as u32;
+                (packed as u8 as $elem, (packed >> 8) as u8 as $elem)
             }
         }
     };
 }
 
-impl_concat_x4_from_x2!(I8x4V2, i8);
-impl_concat_x4_from_x2!(U8x4V2, u8);
+impl_concat_x2_from_scalar!(I8x2V2, i8);
+impl_concat_x2_from_scalar!(U8x2V2, u8);
+
+// ===========================================================================================
+// x4 <- x2 (both reduced over the same native register, masks included).
+// ===========================================================================================
+
+macro_rules! impl_concat_x4_from_x2 {
+    ($x4:ty, $x2:ty) => {
+        #[thermite_macros::inline_always]
+        impl ExtendRegister<$x2> for $x4 {
+            fn extend(value: Storage<$x2>) -> Storage<Self> {
+                ReducedRegister::new(<$x2 as CoreRegister>::zeroupper(value).0)
+            }
+            fn extend_unspecified(value: Storage<$x2>) -> Storage<Self> {
+                ReducedRegister::new(value.0)
+            }
+            fn narrow(value: Storage<Self>) -> Storage<$x2> {
+                ReducedRegister::new(value.0)
+            }
+        }
+
+        #[thermite_macros::inline_always]
+        impl ConcatRegister<$x2> for $x4 {
+            fn concat(lo: Storage<$x2>, hi: Storage<$x2>) -> Storage<Self> {
+                ReducedRegister::new(unsafe { arch::_mm_unpacklo_epi16(lo.0, hi.0) })
+            }
+            fn split(value: Storage<Self>) -> (Storage<$x2>, Storage<$x2>) {
+                (
+                    ReducedRegister::new(value.0),
+                    ReducedRegister::new(unsafe { arch::_mm_srli_si128(value.0, 2) }),
+                )
+            }
+        }
+    };
+}
+
+impl_concat_x4_from_x2!(I8x4V2, I8x2V2);
+impl_concat_x4_from_x2!(U8x4V2, U8x2V2);
 
 // ===========================================================================================
 // x8 <- x4 : build an 8-lane reduced register from two 4-lane reduced halves.
@@ -128,12 +113,14 @@ impl_concat_x4_from_x2!(U8x4V2, u8);
 macro_rules! impl_concat_x8_from_x4 {
     ($x8:ty, $x4:ty, $elem:ty) => {
         // Both x4 and x8 are ReducedRegister over the same native 16-lane register but with
-        // different reduced widths, so the ReducedRegister blanket does not relate them - the
+        // different reduced widths, so the ReducedRegister blanket does not relate them. The
         // Extend (zero-extend low 4 lanes into 8) and Concat are written explicitly.
         #[thermite_macros::inline_always]
         impl ExtendRegister<$x4> for $x8 {
             fn extend(value: Storage<$x4>) -> Storage<Self> {
-                // x4 keeps its 4 lanes in the low 4 bytes; the rest are ignored by the 8-lane view.
+                ReducedRegister::new(<$x4 as CoreRegister>::zeroupper(value).0)
+            }
+            fn extend_unspecified(value: Storage<$x4>) -> Storage<Self> {
                 ReducedRegister::new(value.0)
             }
 
@@ -364,7 +351,7 @@ impl CastRegister<super::U8x16V2> for ArrayRegister<super::U16x8V2, 2> {
 //
 // x4: I8x4V2 <-> I32x4V2 (native 4-lane).
 // x8: I8x8V2 <-> ArrayRegister<I32x4V2, 2> (the v2 i32x8).
-// x2: ArrayRegister<i8,2> <-> I32x2V2 (reduced 2-lane).
+// x2: I8x2V2 <-> I32x2V2 (both reduced).
 // ===========================================================================================
 
 // --- x4 widen i8 -> i32 (low 4 bytes -> 4x i32) ---
@@ -431,40 +418,76 @@ impl CastRegister<super::U8x16V2> for ArrayRegister<super::U32x4V2, 4> {
     }
 }
 
-// --- x2 widen i8 -> i32 (ArrayRegister<i8,2> -> I32x2V2 reduced) ---
+// --- x2 8 <-> 16 (both reduced, same bodies as x4, only the low lanes are live) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::half::I32x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_setr_epi32(value.0[0] as i32, value.0[1] as i32, 0, 0) })
+impl CastRegister<I8x2V2> for super::half16::I16x2V2 {
+    fn cast_from(value: Storage<I8x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtepi8_epi16(value.0) })
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::half::U32x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        ReducedRegister::new(unsafe { arch::_mm_setr_epi32(value.0[0] as i32, value.0[1] as i32, 0, 0) })
+impl CastRegister<U8x2V2> for super::half16::U16x2V2 {
+    fn cast_from(value: Storage<U8x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtepu8_epi16(value.0) })
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<super::half16::I16x2V2> for I8x2V2 {
+    fn cast_from(value: Storage<super::half16::I16x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_shuffle_epi8(value.0, arch::_mm_narrow_word_to_byte_maskx_v2()) })
+    }
+
+    fn saturating_cast_from(value: Storage<super::half16::I16x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_packs_epi16(value.0, value.0) })
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<super::half16::U16x2V2> for U8x2V2 {
+    fn cast_from(value: Storage<super::half16::U16x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_shuffle_epi8(value.0, arch::_mm_narrow_word_to_byte_maskx_v2()) })
+    }
+
+    fn saturating_cast_from(value: Storage<super::half16::U16x2V2>) -> Storage<Self> {
+        let clamped = unsafe { arch::_mm_min_epu16(value.0, arch::_mm_set1_epi16(0xFF)) };
+        ReducedRegister::new(unsafe { arch::_mm_packus_epi16(clamped, clamped) })
     }
 }
 
-// --- x2 narrow i32 -> i8 (I32x2V2 reduced -> ArrayRegister<i8,2>) ---
+// --- x2 widen / narrow (I8x2V2 <-> I32x2V2, both reduced) ---
 #[thermite_macros::inline_always]
-impl CastRegister<super::half::I32x2V2> for ArrayRegister<i8, 2> {
+impl CastRegister<I8x2V2> for super::half::I32x2V2 {
+    fn cast_from(value: Storage<I8x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtepi8_epi32(value.0) })
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<U8x2V2> for super::half::U32x2V2 {
+    fn cast_from(value: Storage<U8x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtepu8_epi32(value.0) })
+    }
+}
+// Saturating composes the 32 -> 16 and 16 -> 8 packs, as at x4.
+#[thermite_macros::inline_always]
+impl CastRegister<super::half::I32x2V2> for I8x2V2 {
     fn cast_from(value: Storage<super::half::I32x2V2>) -> Storage<Self> {
-        let mut arr = [0i32; 4];
-        unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0] as i8, arr[1] as i8])
+        ReducedRegister::new(unsafe { arch::_mm_shuffle_epi8(value.0, arch::_mm_narrow_dword_to_byte_maskx_v2()) })
     }
 
-    sat_clamp_narrow8!(super::half::I32x2V2, i32, i8);
+    fn saturating_cast_from(value: Storage<super::half::I32x2V2>) -> Storage<Self> {
+        let words = <super::half16::I16x2V2 as CastRegister<super::half::I32x2V2>>::saturating_cast_from(value);
+        <Self as CastRegister<super::half16::I16x2V2>>::saturating_cast_from(words)
+    }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<super::half::U32x2V2> for ArrayRegister<u8, 2> {
+impl CastRegister<super::half::U32x2V2> for U8x2V2 {
     fn cast_from(value: Storage<super::half::U32x2V2>) -> Storage<Self> {
-        let mut arr = [0u32; 4];
-        unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value.0) };
-        ArrayRegister([arr[0] as u8, arr[1] as u8])
+        ReducedRegister::new(unsafe { arch::_mm_shuffle_epi8(value.0, arch::_mm_narrow_dword_to_byte_maskx_v2()) })
     }
 
-    sat_clamp_narrow8!(super::half::U32x2V2, u32, u8);
+    fn saturating_cast_from(value: Storage<super::half::U32x2V2>) -> Storage<Self> {
+        let words = <super::half16::U16x2V2 as CastRegister<super::half::U32x2V2>>::saturating_cast_from(value);
+        <Self as CastRegister<super::half16::U16x2V2>>::saturating_cast_from(words)
+    }
 }
 
 // ===========================================================================================
@@ -472,44 +495,49 @@ impl CastRegister<super::half::U32x2V2> for ArrayRegister<u8, 2> {
 //
 //   widen 8 -> 64 via `cvtepi8_epi64`/`cvtepu8_epi64` (low 2 bytes -> 2x i64 per call).
 //   narrow 64 -> 8 via `pshufb` gathering byte 0 of each i64 lane, then combining the array lanes.
-//   x2:  ArrayRegister<i8,2> <-> I64x2V2 (native 2-lane).
+//   x2:  I8x2V2 <-> I64x2V2 (native 2-lane).
 //   x4:  I8x4V2 <-> ArrayRegister<I64x2V2, 2> (the v2 i64x4).
 //   x8:  I8x8V2 <-> ArrayRegister<I64x2V2, 4> (the v2 i64x8).
 //   x16: I8x16V2 <-> ArrayRegister<I64x2V2, 8> (the v2 i64x16).
 // ===========================================================================================
 
-// pshufb mask gathering byte 0 of each of 2 i64 lanes (positions 0 and 8) into the low 2 bytes.
-// --- x2 widen i8 -> i64 (ArrayRegister<i8,2> -> I64x2V2 native) ---
+// --- x2 widen / narrow (I8x2V2 <-> I64x2V2 native) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::I64x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        unsafe { arch::_mm_set_epi64x(value.0[1] as i64, value.0[0] as i64) }
+impl CastRegister<I8x2V2> for super::I64x2V2 {
+    fn cast_from(value: Storage<I8x2V2>) -> Storage<Self> {
+        unsafe { arch::_mm_cvtepi8_epi64(value.0) }
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::U64x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        unsafe { arch::_mm_set_epi64x(value.0[1] as i64, value.0[0] as i64) }
+impl CastRegister<U8x2V2> for super::U64x2V2 {
+    fn cast_from(value: Storage<U8x2V2>) -> Storage<Self> {
+        unsafe { arch::_mm_cvtepu8_epi64(value.0) }
     }
 }
 
-// --- x2 narrow i64 -> i8 (I64x2V2 native -> ArrayRegister<i8,2>) ---
+// Byte 0 of each qword into lanes 0 and 1.
+#[inline(always)]
+unsafe fn narrow_qword_to_byte(value: arch::__m128i) -> arch::__m128i {
+    unsafe {
+        arch::_mm_shuffle_epi8(
+            value,
+            arch::_mm_setr_epi8(0, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1),
+        )
+    }
+}
+
 #[thermite_macros::inline_always]
-impl CastRegister<super::I64x2V2> for ArrayRegister<i8, 2> {
+impl CastRegister<super::I64x2V2> for I8x2V2 {
     fn cast_from(value: Storage<super::I64x2V2>) -> Storage<Self> {
-        let mut arr = [0i64; 2];
-        unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value) };
-        ArrayRegister([arr[0] as i8, arr[1] as i8])
+        ReducedRegister::new(unsafe { narrow_qword_to_byte(value) })
     }
 
     sat_clamp_narrow8!(super::I64x2V2, i64, i8);
 }
 #[thermite_macros::inline_always]
-impl CastRegister<super::U64x2V2> for ArrayRegister<u8, 2> {
+impl CastRegister<super::U64x2V2> for U8x2V2 {
     fn cast_from(value: Storage<super::U64x2V2>) -> Storage<Self> {
-        let mut arr = [0u64; 2];
-        unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value) };
-        ArrayRegister([arr[0] as u8, arr[1] as u8])
+        ReducedRegister::new(unsafe { narrow_qword_to_byte(value) })
     }
 
     sat_clamp_narrow8!(super::U64x2V2, u64, u8);
@@ -670,35 +698,29 @@ impl CastRegister<super::U8x16V2> for ArrayRegister<super::U64x2V2, 8> {
 
 // Widen the low 4 i32 lanes of a __m128i into two F64x2 registers (4 f64).
 // Narrow two F64x2 registers (4 f64) into the low 4 i32 lanes of a __m128i (truncating).
-// --- x2 8 <-> f32 (ArrayRegister<i8,2> <-> F32x2V2 reduced) ---
+// --- x2 8 -> f32 / f64: widen the low bytes to i32, then the signed convert (exact for u8) ---
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::half::F32x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        ReducedRegister::new(unsafe {
-            arch::_mm_cvtepi32_ps(arch::_mm_setr_epi32(value.0[0] as i32, value.0[1] as i32, 0, 0))
-        })
+impl CastRegister<I8x2V2> for super::half::F32x2V2 {
+    fn cast_from(value: Storage<I8x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtepi32_ps(arch::_mm_cvtepi8_epi32(value.0)) })
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::half::F32x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        ReducedRegister::new(unsafe {
-            arch::_mm_cvtepi32_ps(arch::_mm_setr_epi32(value.0[0] as i32, value.0[1] as i32, 0, 0))
-        })
-    }
-}
-
-// --- x2 8 <-> f64 (ArrayRegister<i8,2> <-> F64x2V2 native) ---
-#[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<i8, 2>> for super::F64x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<i8, 2>>) -> Storage<Self> {
-        unsafe { arch::_mm_cvtepi32_pd(arch::_mm_setr_epi32(value.0[0] as i32, value.0[1] as i32, 0, 0)) }
+impl CastRegister<U8x2V2> for super::half::F32x2V2 {
+    fn cast_from(value: Storage<U8x2V2>) -> Storage<Self> {
+        ReducedRegister::new(unsafe { arch::_mm_cvtepi32_ps(arch::_mm_cvtepu8_epi32(value.0)) })
     }
 }
 #[thermite_macros::inline_always]
-impl CastRegister<ArrayRegister<u8, 2>> for super::F64x2V2 {
-    fn cast_from(value: Storage<ArrayRegister<u8, 2>>) -> Storage<Self> {
-        unsafe { arch::_mm_cvtepi32_pd(arch::_mm_setr_epi32(value.0[0] as i32, value.0[1] as i32, 0, 0)) }
+impl CastRegister<I8x2V2> for super::F64x2V2 {
+    fn cast_from(value: Storage<I8x2V2>) -> Storage<Self> {
+        unsafe { arch::_mm_cvtepi32_pd(arch::_mm_cvtepi8_epi32(value.0)) }
+    }
+}
+#[thermite_macros::inline_always]
+impl CastRegister<U8x2V2> for super::F64x2V2 {
+    fn cast_from(value: Storage<U8x2V2>) -> Storage<Self> {
+        unsafe { arch::_mm_cvtepi32_pd(arch::_mm_cvtepu8_epi32(value.0)) }
     }
 }
 
@@ -828,91 +850,8 @@ impl CastRegister<super::U8x16V2> for ArrayRegister<super::F64x2V2, 8> {
     }
 }
 
-// ===========================================================================================
-// Mask-side concat: the reduced register is its own Mask, and `FullConcatRegister` requires
-// that Mask to concat from the half's Mask (`ArrayRegister<bool, 2>` for x4<-x2, the x4 mask
-// for x8<-x4). A bool lane maps to a full-width (0xFF / 0x00) 8-bit mask lane.
-// ===========================================================================================
-
-#[inline(always)]
-fn bool_to_i8_mask(b: bool) -> i8 {
-    if b { !0 } else { 0 }
-}
-
-macro_rules! impl_mask_concat_x4_from_bool2 {
-    ($red:ty) => {
-        #[thermite_macros::inline_always]
-        impl ConcatRegister<ArrayRegister<bool, 2>> for $red {
-            fn concat(lo: Storage<ArrayRegister<bool, 2>>, hi: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-                ReducedRegister::new(unsafe {
-                    arch::_mm_setr_epi8(
-                        bool_to_i8_mask(lo.0[0]),
-                        bool_to_i8_mask(lo.0[1]),
-                        bool_to_i8_mask(hi.0[0]),
-                        bool_to_i8_mask(hi.0[1]),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                })
-            }
-
-            fn split(value: Storage<Self>) -> (Storage<ArrayRegister<bool, 2>>, Storage<ArrayRegister<bool, 2>>) {
-                let a = store_bytes(value.0);
-                (
-                    ArrayRegister([a[0] != 0, a[1] != 0]),
-                    ArrayRegister([a[2] != 0, a[3] != 0]),
-                )
-            }
-        }
-
-        #[thermite_macros::inline_always]
-        impl ExtendRegister<ArrayRegister<bool, 2>> for $red {
-            fn extend(value: Storage<ArrayRegister<bool, 2>>) -> Storage<Self> {
-                ReducedRegister::new(unsafe {
-                    arch::_mm_setr_epi8(
-                        bool_to_i8_mask(value.0[0]),
-                        bool_to_i8_mask(value.0[1]),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                })
-            }
-
-            fn narrow(value: Storage<Self>) -> Storage<ArrayRegister<bool, 2>> {
-                let a = store_bytes(value.0);
-                ArrayRegister([a[0] != 0, a[1] != 0])
-            }
-        }
-    };
-}
-
-impl_mask_concat_x4_from_bool2!(I8x4V2);
-impl_mask_concat_x4_from_bool2!(U8x4V2);
-
-// x8 mask <- x4 mask (the x4/x8 reduced registers are their own masks, sharing storage with the
-// native register, so the x8<-x4 concat above already covers the mask side - same type).
+// The reduced registers are their own masks, so the x4<-x2 and x8<-x4 concats above already
+// cover the mask side.
 
 // ===========================================================================================
 // Gather/scatter for the reduced 8-bit registers (indexed by the native 4-/8-lane index types)
@@ -921,7 +860,11 @@ impl_mask_concat_x4_from_bool2!(U8x4V2);
 // ===========================================================================================
 
 macro_rules! impl_indexable8 {
-    ($idx:ty => $($ty:ty),* $(,)?) => {$( impl IndexableRegister<$idx> for $ty {} )*};
+    // Each unsigned index type also brings its signed (offset) twin.
+    ($idx:ty => $($ty:ty),* $(,)?) => {$(
+        impl IndexableRegister<$idx> for $ty {}
+        impl IndexableRegister<<$idx as crate::register::Register>::Signed> for $ty {}
+    )*};
 }
 
 impl_indexable8!(<super::super::X86V2 as crate::simd::Simd>::u32x4 => I8x4V2, U8x4V2);

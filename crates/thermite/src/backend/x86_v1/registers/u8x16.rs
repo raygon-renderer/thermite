@@ -141,6 +141,13 @@ impl ExtendRegister<u8> for U8x16V1 {
 impl Register for U8x16V1 {
     type Element = u8;
 
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8V1: identity, identity;
+        4 => super::U32x4V1: identity, identity;
+        8 => super::U64x2V1: identity, identity;
+    );
+
     type Signed = super::I8x16V1;
     type Unsigned = super::U8x16V1;
 
@@ -152,8 +159,13 @@ impl Register for U8x16V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_cmpgt_epi8(arch::_mm_setzero_si128(), value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no SSE2 blendv: smear the MSB, then the bitwise select
+        Self::blendv(
+            unsafe { arch::_mm_cmpgt_epi8(arch::_mm_setzero_si128(), sel) },
+            on_clear,
+            on_set,
+        )
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -170,7 +182,7 @@ impl Register for U8x16V1 {
         unsafe { arch::_mm_set1_epi8(value as i8) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -178,7 +190,7 @@ impl Register for U8x16V1 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -286,6 +298,10 @@ impl NumericRegister for U8x16V1 {
         Self::new(GenericArray::generate(|i| i as u8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_pairwise_add_epi8x_v1(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi8(lhs, rhs) }
     }
@@ -302,10 +318,10 @@ impl NumericRegister for U8x16V1 {
         unsafe { arch::_mm_mullo_epi8x_v1(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epu8x_v1(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_min_epu8(lhs, rhs) }

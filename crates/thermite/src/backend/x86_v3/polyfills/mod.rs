@@ -8,17 +8,25 @@ pub mod bits;
 pub mod casts;
 pub mod cmp;
 pub mod divider;
+pub mod dot;
+pub mod gather;
 pub mod interleave;
+pub mod lane_split;
 pub mod math;
 pub mod transpose256;
+pub mod widening;
 
 pub use bits::*;
 pub use casts::*;
 pub use cmp::*;
 pub use divider::*;
+pub use dot::*;
+pub use gather::*;
 pub use interleave::*;
+pub use lane_split::*;
 pub use math::*;
 pub use transpose256::*;
+pub use widening::*;
 
 #[inline(always)]
 pub unsafe fn _mm256_blendv_epi32x_v3(ymm0: __m256i, ymm1: __m256i, mask: __m256i) -> __m256i {
@@ -95,9 +103,9 @@ pub unsafe fn _mm256_permutevar4x64_pdx_v3(value: __m256d, idxs: __m256i) -> __m
 /// lane memory-safe but unspecified.
 #[inline(always)]
 pub unsafe fn _mm256_permutev_epi16x_v3(value: __m256i, widx: __m256i) -> __m256i {
-    // Byte-shuffle mask: bytes [2w, 2w+1] per lane. No `& 7` on the within-lane word index is
-    // needed - `pshufb` masks each byte index to its 128-bit lane (`& 15`), so for w in 8..15
-    // the byte `2w` (16..30) folds to `2(w & 7)`, exactly the intended within-lane word.
+    // Byte-shuffle mask: bytes [2w, 2w+1] per lane. The within-lane word index needs no `& 7`
+    // because `pshufb` masks each byte index to its 128-bit lane (`& 15`). For w in 8..15 the
+    // byte `2w` (16..30) therefore folds to `2(w & 7)`, which is the intended within-lane word.
     let byte_mask = _mm256_add_epi16(
         _mm256_mullo_epi16(widx, _mm256_set1_epi16(0x0202u16 as i16)),
         _mm256_set1_epi16(0x0100),
@@ -119,7 +127,7 @@ pub unsafe fn _mm256_permutev_epi16x_v3(value: __m256i, widx: __m256i) -> __m256
 /// Variable within-register permute of 32x8-bit lanes: `result[i] = value[idx[i] & 31]`.
 ///
 /// AVX2 has no full 32-byte cross-lane shuffle (`vpermb` is AVX-512). `pshufb` only shuffles
-/// within each 128-bit lane, so - exactly as in [`_mm256_permutev_epi16x_v3`] - we run it twice
+/// within each 128-bit lane, so as in [`_mm256_permutev_epi16x_v3`] we run it twice
 /// (against `value` and against `value` with its 128-bit halves swapped) and blend per byte by
 /// whether the requested source lives in the same or the other 128-bit half. For 32 byte lanes
 /// the "which half" bit is bit 4 (`idx & 16`), not bit 3.

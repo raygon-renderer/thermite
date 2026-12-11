@@ -179,8 +179,15 @@ impl Register for I32x4V2 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi32(value, 31) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `blendvps` reads only the lane MSB
+        unsafe {
+            arch::_mm_castps_si128(arch::_mm_blendv_ps(
+                arch::_mm_castsi128_ps(on_clear),
+                arch::_mm_castsi128_ps(on_set),
+                arch::_mm_castsi128_ps(sel),
+            ))
+        }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -199,7 +206,7 @@ impl Register for I32x4V2 {
         unsafe { arch::_mm_set1_epi32(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -207,7 +214,7 @@ impl Register for I32x4V2 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -237,6 +244,21 @@ impl Register for I32x4V2 {
 
     fn permutev(value: Storage<Self>, idxs: Storage<Self::Unsigned>) -> Storage<Self> {
         unsafe { arch::_mm_permutevarx_epi32x_v2(value, idxs) }
+    }
+
+    // Byte shuffles over the table's bytes up to 16 entries, the scalar loop past that.
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        if values.len() <= 16 {
+            unsafe {
+                arch::_mm_lookup_epi8x_v2(
+                    values.as_ptr().cast(),
+                    values.len() * 4,
+                    arch::_mm_dword_byte_indices_epi32x_v2(indices),
+                )
+            }
+        } else {
+            crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+        }
     }
 
     compress_via_table!();
@@ -371,11 +393,11 @@ impl NumericRegister for I32x4V2 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epi32x_v1(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -428,6 +450,10 @@ impl SignedRegister for I32x4V2 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I32x4V2 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epi32x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mullhi_epi32x_v2(lhs, rhs) }
     }
@@ -480,7 +506,7 @@ impl IntegerRegister for I32x4V2 {
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm_tzcnt_epi32x_v1(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {

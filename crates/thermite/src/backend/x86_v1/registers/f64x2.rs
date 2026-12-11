@@ -185,11 +185,12 @@ impl Register for F64x2V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // unlike v2/v3, whose `blendv_pd` reads only the MSB of each lane, the
-        // v1 blendv is a full bitwise select - the sign bit must be smeared
+        // v1 blendv is a full bitwise select, so the sign bit must be smeared
         // across the whole lane to form a real mask
-        unsafe { arch::_mm_castsi128_pd(arch::_mm_signbits_epi64x_v1(arch::_mm_castpd_si128(value))) }
+        let mask = unsafe { arch::_mm_castsi128_pd(arch::_mm_signbits_epi64x_v1(arch::_mm_castpd_si128(sel))) };
+        Self::blendv(mask, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -208,7 +209,7 @@ impl Register for F64x2V1 {
         unsafe { arch::_mm_set1_pd(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_pd(ptr) }
     }
 
@@ -216,7 +217,7 @@ impl Register for F64x2V1 {
         unsafe { arch::_mm_loadu_pd(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_pd(ptr, value) }
     }
 
@@ -382,6 +383,11 @@ impl SignedRegister for F64x2V1 {
     const NEG_ONE: Storage<Self> = reg::<Self, 2>([-1.0; 2]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 2>([f64::MIN_POSITIVE; 2]);
 
+    // The sign bit, smeared to a full-lane mask.
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe { arch::_mm_castsi128_pd(arch::_mm_signbits_epi64x_v1(arch::_mm_castpd_si128(value))) }
+    }
+
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)
     }
@@ -466,6 +472,15 @@ impl FloatRegister for F64x2V1 {
     }
 
     const NATIVE_CAP: NativeCapability = NativeCapability::NONE;
+
+    // SSE2's `trunc` is a long polyfill, but a magic-number round-to-nearest quotient does
+    // the same job in two instructions.
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        arch::rem_quot_with::<Self, M, QBITS, QRANGE, false, true>(x, y)
+    }
 }
 
 #[thermite_macros::inline_always]

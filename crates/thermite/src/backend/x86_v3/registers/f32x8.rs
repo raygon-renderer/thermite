@@ -18,8 +18,9 @@ pub struct F32x8V3;
 
 /// Interleaved-complex 4x4 transpose (`(de)interleave_radix_by::<4, 2>`): the `W = 8`
 /// bytes (64-bit effective element) square transpose. A thin adapter over the shared
-/// [`transpose256_w64`](arch::transpose256_w64) - `f32` pairs cast to the pd domain and
-/// back, both casts free. See that function for why the body is register-type-agnostic.
+/// [`transpose256_w64`](arch::transpose256_w64). `f32` pairs cast to the pd domain and
+/// back, and both casts are zero-cost. See that function for why the body is
+/// register-type-agnostic.
 #[inline(always)]
 fn transpose_4x4_pairs(i: [arch::__m256; 4]) -> [arch::__m256; 4] {
     unsafe {
@@ -203,8 +204,9 @@ impl Register for F32x8V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        value // floats support msb masks directly
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vblendvps` reads only the lane MSB
+        unsafe { arch::_mm256_blendv_ps(on_clear, on_set, sel) }
     }
 
     fn new(value: generic_array::GenericArray<f32, Self::Lanes>) -> Storage<Self> {
@@ -223,7 +225,7 @@ impl Register for F32x8V3 {
         unsafe { arch::_mm256_set1_ps(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_ps(ptr) }
     }
 
@@ -240,7 +242,7 @@ impl Register for F32x8V3 {
         unsafe { arch::_mm256_loadu_ps(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_ps(ptr, value) }
     }
 
@@ -262,12 +264,13 @@ impl Register for F32x8V3 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= <Self::Lanes as Unsigned>::USIZE {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            unsafe { arch::_mm256_permutevar8x32_ps(Self::new(padded), indices) }
+            unsafe { arch::_mm256_permutevar8x32_ps(padded, indices) }
         } else {
-            unsafe { <Self as IndexableRegister<Self::Unsigned>>::gather(values.as_ptr(), indices) }
+            // Lookup tables hold at most `i32::MAX` entries, so the indices read
+            // the same as signed offsets and skip the u32 rebase.
+            unsafe { <Self as IndexableRegister<Self::Signed>>::gather(values.as_ptr(), indices) }
         }
     }
 
@@ -367,6 +370,9 @@ impl Register for F32x8V3 {
                 }
                 out
             }
+        } else if const { N == 4 && GROUP == 1 } {
+            // Half-split 4x4 in-lane transpose (see `polyfills::lane_split`).
+            unsafe { arch::lane_split_radix_ps::<N, true>(inputs) }
         } else if const { arch::ladder_viable(N, GROUP, 4) } {
             // Any other pow-2 shape the certified ladder engine covers (see
             // `polyfills::transpose256`): min-round plan found by compile-time search.
@@ -379,7 +385,7 @@ impl Register for F32x8V3 {
 
     fn interleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
         if const { N == 4 && GROUP == 2 } {
-            // The pair transpose is its own inverse - reuse the same 8-op sequence.
+            // The pair transpose is its own inverse, so reuse the same 8-op sequence.
             // SAFETY: `N == 4` on this arm, so indices 0..4 are in bounds.
             unsafe {
                 let t = transpose_4x4_pairs([
@@ -396,7 +402,7 @@ impl Register for F32x8V3 {
                 out
             }
         } else if const { N == 8 && GROUP == 1 } {
-            // The 8x8 transpose is its own inverse - reuse the shared `transpose256_w32`.
+            // The 8x8 transpose is its own inverse: reuse the shared `transpose256_w32`.
             // SAFETY: `N == 8` on this arm, so indices 0..8 are in bounds.
             unsafe {
                 let t = arch::transpose256_w32([
@@ -417,6 +423,8 @@ impl Register for F32x8V3 {
                 }
                 out
             }
+        } else if const { N == 4 && GROUP == 1 } {
+            unsafe { arch::lane_split_radix_ps::<N, false>(inputs) }
         } else if const { arch::ladder_viable(N, GROUP, 4) } {
             // The certified ladder plan run in the inverse direction (DEINT = false).
             let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
@@ -469,52 +477,26 @@ impl InterleaveRegister for F32x8V3 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x8V3> for F32x8V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x8V3>) -> Storage<Self> {
-        unsafe { arch::_mm256_i32gather_ps::<4>(ptr, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x8V3>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm256_mask_i32gather_ps::<4>(src, ptr, indices, mask) }
-    }
+impl_gather_v3! {
+    super::U32x8V3, super::I32x8V3 => F32x8V3, rebase rebase_u32_indices_256;
+    |ptr, indices| arch::_mm256_i32gather_ps::<4>(ptr, indices);
+    |src, mask| arch::_mm256_mask_i32gather_ps::<4>(src, ptr, indices, mask);
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<ArrayRegister<super::U64x4V3, 2>> for F32x8V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<ArrayRegister<super::U64x4V3, 2>>) -> Storage<Self> {
-        let (lo_idx, hi_idx) = <ArrayRegister<super::U64x4V3, 2> as ConcatRegister<super::U64x4V3>>::split(indices);
-
-        unsafe {
-            Self::concat(
-                arch::_mm256_i64gather_ps::<4>(ptr, lo_idx),
-                arch::_mm256_i64gather_ps::<4>(ptr, hi_idx),
-            )
-        }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<ArrayRegister<super::U64x4V3, 2>>,
-    ) -> Storage<Self> {
+impl_gather_v3! {
+    ArrayRegister<super::U64x4V3, 2>, ArrayRegister<super::I64x4V3, 2> => F32x8V3;
+    |ptr, indices| Self::concat(
+        arch::_mm256_i64gather_ps::<4>(ptr, indices.0[0]),
+        arch::_mm256_i64gather_ps::<4>(ptr, indices.0[1]),
+    );
+    |src, mask| {
         let (lo_src, hi_src) = Self::split(src);
         let (lo_mask, hi_mask) = Self::split(mask);
-        let (lo_idx, hi_idx) = <ArrayRegister<super::U64x4V3, 2> as ConcatRegister<super::U64x4V3>>::split(indices);
-
-        unsafe {
-            Self::concat(
-                arch::_mm256_mask_i64gather_ps::<4>(lo_src, ptr, lo_idx, lo_mask),
-                arch::_mm256_mask_i64gather_ps::<4>(hi_src, ptr, hi_idx, hi_mask),
-            )
-        }
-    }
+        Self::concat(
+            arch::_mm256_mask_i64gather_ps::<4>(lo_src, ptr, indices.0[0], lo_mask),
+            arch::_mm256_mask_i64gather_ps::<4>(hi_src, ptr, indices.0[1], hi_mask),
+        )
+    };
 }
 
 #[thermite_macros::inline_always]
@@ -654,6 +636,11 @@ impl NumericRegister for F32x8V3 {
 impl SignedRegister for F32x8V3 {
     const NEG_ONE: Storage<Self> = reg::<Self, 8>([-1.0; 8]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 8>([f32::MIN_POSITIVE; 8]);
+
+    // The sign bit as a full-lane mask.
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe { arch::_mm256_castsi256_ps(arch::_mm256_srai_epi32(arch::_mm256_castps_si256(value), 31)) }
+    }
 
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)

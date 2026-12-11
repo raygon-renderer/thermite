@@ -1,14 +1,53 @@
 use super::*;
 
+/// Truncating `u32` division through f64 with SSE4.1 `roundpd`: the two-constant
+/// form of `_mm256_div_epu32x_v3`, two lanes per `divpd`. The output is
+/// `r = cvtt(2^31 - trunc(q))`, then `q = 2^31 - r` in wrapping integers. `q = 0` and
+/// a zero divisor's `-inf`/NaN both convert to `0x80000000` and come back as 0.
+#[inline(always)]
+pub unsafe fn _mm_div_epu32x_v2(a: __m128i, b: __m128i) -> __m128i {
+    const TRUNC: i32 = _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC;
+
+    let sign = _mm_set1_epi32(i32::MIN);
+    let two31 = _mm_set1_pd(2147483648.0);
+    let a = _mm_xor_si128(a, sign);
+    let b = _mm_xor_si128(b, sign);
+
+    let lo = _mm_div_pd(
+        _mm_add_pd(_mm_cvtepi32_pd(a), two31),
+        _mm_add_pd(_mm_cvtepi32_pd(b), two31),
+    );
+    let lo = _mm_cvttpd_epi32(_mm_sub_pd(two31, _mm_round_pd::<TRUNC>(lo)));
+
+    let hi = _mm_div_pd(
+        _mm_add_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32::<0b11_10_11_10>(a)), two31),
+        _mm_add_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32::<0b11_10_11_10>(b)), two31),
+    );
+    let hi = _mm_cvttpd_epi32(_mm_sub_pd(two31, _mm_round_pd::<TRUNC>(hi)));
+
+    _mm_sub_epi32(sign, _mm_unpacklo_epi64(lo, hi))
+}
+
+/// `_mm_div_epi8x_v1` with SSSE3 `pabsb`/`psignb`: `|a|`, `|b|` through
+/// `_mm_div_epu8x_v1` (exact, `128.5 * 1.5 * 2^-12 < 0.5`), then
+/// `psignb(psignb(q, a), b)` restores the sign. `pabsb` maps `-128` to `0x80`, so
+/// `MIN / -1` keeps `0x80`, the wrapped `MIN`. A zero divisor's quotient is 0, and
+/// `psignb` by a zero `b` zeroes it again (`x / 0 == 0`).
+#[inline(always)]
+pub unsafe fn _mm_div_epi8x_v2(a: __m128i, b: __m128i) -> __m128i {
+    let q = _mm_div_epu8x_v1(_mm_abs_epi8(a), _mm_abs_epi8(b));
+    _mm_sign_epi8(_mm_sign_epi8(q, a), b)
+}
+
 // NOTE: Saturated add/sub use the "sign bit" as the select bit,
 // so when porting to SSE2 it'll need to use the `signbits` methods to properly select with `_mm_blendv_epi8x`
 
 // NOTE: `_mm_blendv_epi8` selects per **byte** using each byte's high bit, so
 // every value used as a select mask must be sign-broadcast across the whole
-// lane (all bytes equal) - a raw operand/result has arbitrary low-byte high
-// bits and would saturate only some bytes of a lane, producing garbage. The
-// `signbits` helpers do that broadcast; `_mm_cmpgt_*` results are already
-// lane-uniform. The boolean logic itself is unchanged.
+// lane (all bytes equal). A raw operand or result has arbitrary high bits in its
+// low bytes, so only some bytes of a lane would saturate. The `signbits` helpers
+// do that broadcast, and `_mm_cmpgt_*` results are already lane-uniform. The
+// boolean logic itself is unchanged.
 
 #[inline(always)]
 pub unsafe fn _mm_adds_epi64x_v2(lhs: __m128i, rhs: __m128i) -> __m128i {

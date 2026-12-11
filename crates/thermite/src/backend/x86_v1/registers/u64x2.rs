@@ -175,8 +175,9 @@ impl Register for U64x2V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        super::I64x2V1::is_negative(value) // reuse signed implementation
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no SSE2 blendv: smear the MSB (signed is_negative), then the bitwise select
+        Self::blendv(super::I64x2V1::is_negative(sel), on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -195,7 +196,7 @@ impl Register for U64x2V1 {
         unsafe { arch::_mm_set1_epi64x(value as i64) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -203,7 +204,7 @@ impl Register for U64x2V1 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -372,7 +373,7 @@ impl NumericRegister for U64x2V1 {
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -386,6 +387,10 @@ impl NumericRegister for U64x2V1 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U64x2V1 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_epu32(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mullhi_epu64x_v1(lhs, rhs) }
     }
@@ -435,7 +440,7 @@ impl IntegerRegister for U64x2V1 {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::sub(Self::splat(64), Self::ilog2p1(value))
+        unsafe { arch::_mm_lzcnt_epi64x_v1(value) }
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
@@ -444,7 +449,11 @@ impl IntegerRegister for U64x2V1 {
 }
 
 #[thermite_macros::inline_always]
-impl UnsignedIntegerRegister for U64x2V1 {}
+impl UnsignedIntegerRegister for U64x2V1 {
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_ilog2p1_epi64x_v1(value) }
+    }
+}
 
 #[thermite_macros::inline_always]
 impl CastRegister<ArrayRegister<U64x2V1, 2>> for super::U32x4V1 {
@@ -456,7 +465,7 @@ impl CastRegister<ArrayRegister<U64x2V1, 2>> for super::U32x4V1 {
     fn saturating_cast_from(value: Storage<ArrayRegister<super::U64x2V1, 2>>) -> Storage<Self> {
         type Src = ArrayRegister<super::U64x2V1, 2>;
         let hi = <Src as Register>::splat(u32::MAX as u64);
-        let clamped = <Src as NumericRegister>::min(value, hi);
+        let clamped = crate::backend::generic::polyfills::saturate_low_bits::<Src>(value, hi);
         <Self as CastRegister<Src>>::cast_from(clamped)
     }
 }

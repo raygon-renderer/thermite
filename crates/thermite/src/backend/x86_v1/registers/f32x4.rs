@@ -178,11 +178,12 @@ impl Register for F32x4V1 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
         // unlike v2/v3, whose `blendv_ps` reads only the MSB of each lane, the
-        // v1 blendv is a full bitwise select - the sign bit must be smeared
+        // v1 blendv is a full bitwise select, so the sign bit must be smeared
         // across the whole lane to form a real mask
-        unsafe { arch::_mm_castsi128_ps(arch::_mm_srai_epi32(arch::_mm_castps_si128(value), 31)) }
+        let mask = unsafe { arch::_mm_castsi128_ps(arch::_mm_srai_epi32(arch::_mm_castps_si128(sel), 31)) };
+        Self::blendv(mask, on_clear, on_set)
     }
 
     fn new(value: GenericArray<f32, Self::Lanes>) -> Storage<Self> {
@@ -201,7 +202,7 @@ impl Register for F32x4V1 {
         unsafe { arch::_mm_set1_ps(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_ps(ptr) }
     }
 
@@ -209,7 +210,7 @@ impl Register for F32x4V1 {
         unsafe { arch::_mm_loadu_ps(ptr) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_ps(ptr, value) }
     }
 
@@ -374,6 +375,11 @@ impl SignedRegister for F32x4V1 {
     const NEG_ONE: Storage<Self> = reg::<Self, 4>([-1.0; 4]);
     const MIN_POSITIVE: Storage<Self> = reg::<Self, 4>([f32::MIN_POSITIVE; 4]);
 
+    // The sign bit, smeared to a full-lane mask (`psrad`).
+    fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
+        unsafe { arch::_mm_castsi128_ps(arch::_mm_srai_epi32(arch::_mm_castps_si128(value), 31)) }
+    }
+
     fn neg(value: Storage<Self>) -> Storage<Self> {
         Self::bitxor(value, Self::NEG_ZERO)
     }
@@ -476,13 +482,21 @@ impl FloatRegister for F32x4V1 {
     }
 
     const NATIVE_CAP: NativeCapability = NativeCapability::NONE;
+
+    // No FMA: the reduction runs in f64, where the residual is exact without Dekker.
+    fn rem_quot<M: crate::rem::RemMode, const QBITS: u32, const QRANGE: u32>(
+        x: Storage<Self>,
+        y: Storage<Self>,
+    ) -> (Storage<Self>, Storage<Self::SignedBits>) {
+        arch::rem_quot_widened::<Self, M, QBITS, QRANGE>(x, y)
+    }
 }
 
 macro_rules! s {
     // Indices are in lane order (`out[i] = src(idx[i])`), matching `swizzle_const`.
     // `MM_SHUFFLE_R!` packs lane 0 into the low bits, which is what `_mm_shuffle_ps`
-    // reads first - using the conventional (high-first) `MM_SHUFFLE!` here reverses
-    // the lanes and corrupts asymmetric patterns.
+    // reads first. The conventional (high-first) `MM_SHUFFLE!` would reverse the
+    // lanes here and corrupt asymmetric patterns.
     ($ty:ty: $v:expr, [$a:literal, $b:literal, $c:literal, $d:literal]) => {
         unsafe { arch::_mm_shuffle_ps::<{ MM_SHUFFLE_R!($a, $b, $c, $d) }>($v, $v) }
     };

@@ -49,14 +49,7 @@ impl CoreRegister for I8x32V3 {
         if const { Z::N >= 32 } {
             value
         } else {
-            let mut arr = [0i8; 32];
-            unsafe { arch::_mm256_storeu_si256(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 32 - Z::N };
-            while i < 32 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::_mm256_loadu_si256(arr.as_ptr() as *const _) }
+            unsafe { arch::_mm256_and_si256(value, arch::_mm256_zeroupper_mask_bytes::<Z, 1>()) }
         }
     }
 
@@ -109,7 +102,7 @@ impl MaskRegister for I8x32V3 {
     }
 
     fn native_bitmask(value: Storage<Self>) -> Option<u64> {
-        // One bit per byte lane, directly - 32 bits, no packing/permute fixup needed.
+        // One bit per byte lane (32 bits), so no packing/permute fixup is needed.
         Some(unsafe { (arch::_mm256_movemask_epi8(value) as u32) as u64 })
     }
 
@@ -142,6 +135,14 @@ impl BitwiseRegister for I8x32V3 {
 
 #[thermite_macros::inline_always]
 impl Register for I8x32V3 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        @lane_split 1 => lane_split_viable, lane_split_radix_si;
+        2 => super::U16x16V3: identity, identity;
+        4 => super::U32x8V3: identity, identity;
+        8 => super::U64x4V3: identity, identity;
+    );
+
     type Element = i8;
 
     type Signed = super::I8x32V3;
@@ -155,8 +156,9 @@ impl Register for I8x32V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm256_cmpgt_epi8(arch::_mm256_setzero_si256(), value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vpblendvb` reads each byte's MSB, which is the lane MSB for 8-bit lanes
+        unsafe { arch::_mm256_blendv_epi8(on_clear, on_set, sel) }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -175,7 +177,7 @@ impl Register for I8x32V3 {
         unsafe { arch::_mm256_set1_epi8(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_si256(ptr as *const _) }
     }
 
@@ -183,7 +185,7 @@ impl Register for I8x32V3 {
         unsafe { arch::_mm256_loadu_si256(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_si256(ptr as *mut _, value) }
     }
 
@@ -224,9 +226,9 @@ impl Register for I8x32V3 {
         unsafe { arch::_mm256_permutev_epi8x_v3(value, idxs) }
     }
 
-    // vpshufb table lookup for 16/32/48/64-entry byte tables, relying on `lookup`'s
-    // in-range contract (bit 7 clear), so indices are not clamped. Other lengths
-    // fall back to the scalar loop inside the polyfill.
+    // vpshufb table lookup up to 64 entries, relying on `lookup`'s
+    // in-range contract (bit 7 clear), so indices are not clamped. Longer tables
+    // take four clamped dword gathers inside the polyfill.
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         unsafe { arch::_mm256_lookup_epi8x_v3(values.as_ptr().cast(), values.len(), indices) }
     }
@@ -277,10 +279,10 @@ impl BitshiftRegister for I8x32V3 {
     const HAS_WIDE_BYTE_SHIFTS: bool = true;
 
     fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm256_bslli_epi128(value, IMM8) }
+        unsafe { arch::_mm256_bslli_si256x_v3::<IMM8>(value) }
     }
     fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm256_bsrli_epi128(value, IMM8) }
+        unsafe { arch::_mm256_bsrli_si256x_v3::<IMM8>(value) }
     }
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm256_sll_epi8x_v3(value, shift) }
@@ -344,6 +346,14 @@ impl NumericRegister for I8x32V3 {
         Self::new(GenericArray::generate(|i| i as i8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_pairwise_add_epi8x_v3(lo, hi) }
+    }
+
+    fn relaxed_pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_pairwise_add_epi8_relaxedx_v3(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_add_epi8(lhs, rhs) }
     }
@@ -360,10 +370,10 @@ impl NumericRegister for I8x32V3 {
         unsafe { arch::_mm256_mullo_epi8x_v3(lhs, rhs) }
     }
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
+        unsafe { arch::_mm256_div_epi8x_v3(lhs, rhs) }
     }
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_rem(b) })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_min_epi8(lhs, rhs) }
@@ -382,7 +392,7 @@ impl SignedRegister for I8x32V3 {
         unsafe { arch::_mm256_sign_epi8(value, Self::NEG_ONE) }
     }
     fn is_negative(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::msb_to_mask(value)
+        unsafe { arch::_mm256_cmpgt_epi8(arch::_mm256_setzero_si256(), value) }
     }
     fn is_positive(value: Storage<Self>) -> Storage<Self::Mask> {
         Self::not(Self::is_negative(value))
@@ -432,7 +442,7 @@ impl IntegerRegister for I8x32V3 {
         super::U8x32V3::leading_zeros(value)
     }
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm256_tzcnt_epi8x_v3(value) }
     }
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {
         Self::leading_zeros(Self::not(value))

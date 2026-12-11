@@ -50,7 +50,7 @@ impl CoreRegister for I32x8V3 {
         } else if const { Z::N == 4 } {
             unsafe { arch::_mm256_zextsi128_si256(arch::_mm256_castsi256_si128(value)) }
         } else {
-            Self::EMPTY // N == 0, so zero everything
+            unsafe { arch::_mm256_and_si256(value, arch::_mm256_zeroupper_mask_epi32::<Z>()) }
         }
     }
 
@@ -174,8 +174,15 @@ impl Register for I32x8V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm256_srai_epi32(value, 31) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vblendvps` reads only the lane MSB
+        unsafe {
+            arch::_mm256_castps_si256(arch::_mm256_blendv_ps(
+                arch::_mm256_castsi256_ps(on_clear),
+                arch::_mm256_castsi256_ps(on_set),
+                arch::_mm256_castsi256_ps(sel),
+            ))
+        }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -194,7 +201,7 @@ impl Register for I32x8V3 {
         unsafe { arch::_mm256_set1_epi32(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_si256(ptr as *const _) }
     }
 
@@ -211,7 +218,7 @@ impl Register for I32x8V3 {
         unsafe { arch::_mm256_loadu_si256(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_si256(ptr as *mut _, value) }
     }
 
@@ -233,12 +240,13 @@ impl Register for I32x8V3 {
 
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
         if values.len() <= <Self::Lanes as Unsigned>::USIZE {
-            let mut padded: GenericArray<Self::Element, Self::Lanes> = unsafe { core::mem::zeroed() };
-            padded[..values.len()].copy_from_slice(values);
+            let padded = crate::backend::generic::polyfills::load_table_prefix::<Self>(values, 0);
 
-            unsafe { arch::_mm256_permutevar8x32_epi32(Self::new(padded), indices) }
+            unsafe { arch::_mm256_permutevar8x32_epi32(padded, indices) }
         } else {
-            unsafe { <Self as IndexableRegister<Self::Unsigned>>::gather(values.as_ptr(), indices) }
+            // Lookup tables hold at most `i32::MAX` entries, so the indices read
+            // the same as signed offsets and skip the u32 rebase.
+            unsafe { <Self as IndexableRegister<Self::Signed>>::gather(values.as_ptr(), indices) }
         }
     }
 
@@ -262,32 +270,33 @@ impl Register for I32x8V3 {
 
     // Square transposes via the shared 256-bit family bodies (see `polyfills::transpose256`).
     // A 32-bit-element register: `(8, 1)` is the 8x8 (W=4 bytes) transpose, `(4, 2)` the 4x4
-    // (W=8 bytes) one - both bit-cast into the shared ps/pd sequences (free casts).
+    // (W=8 bytes) one. Both bit-cast into the shared ps/pd sequences (zero-cost casts).
     fn deinterleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
-        if const { N == 8 && GROUP == 1 } {
-            unsafe { arch::radix_by_w32_si(inputs) }
-        } else if const { N == 4 && GROUP == 2 } {
-            unsafe { arch::radix_by_w64_si(inputs) }
-        } else if const { arch::ladder_viable(N, GROUP, 4) } {
+        crate::const_match! { (N, GROUP);
+            (8, 1) => unsafe { arch::radix_by_w32_si(inputs) },
+            (4, 2) => unsafe { arch::radix_by_w64_si(inputs) },
+            // Half-split 4x4 in-lane transpose (see `polyfills::lane_split`).
+            (4, 1) => unsafe { arch::lane_split_radix_si::<N, 4, true>(inputs) },
             // Certified ladder plan for any other pow-2 shape (see `polyfills::transpose256`).
-            let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
-            unsafe { arch::ladder_radix_by_si::<N, true>(inputs, plan) }
-        } else {
-            crate::backend::generic::polyfills::deinterleave_radix_by_default::<Self, N, GROUP>(inputs)
+            _ if arch::ladder_viable(N, GROUP, 4) => {
+                let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
+                unsafe { arch::ladder_radix_by_si::<N, true>(inputs, plan) }
+            },
+            _ => crate::backend::generic::polyfills::deinterleave_radix_by_default::<Self, N, GROUP>(inputs),
         }
     }
 
     fn interleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
         // Both transposes are self-inverse, so interleave reuses the same bodies.
-        if const { N == 8 && GROUP == 1 } {
-            unsafe { arch::radix_by_w32_si(inputs) }
-        } else if const { N == 4 && GROUP == 2 } {
-            unsafe { arch::radix_by_w64_si(inputs) }
-        } else if const { arch::ladder_viable(N, GROUP, 4) } {
-            let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
-            unsafe { arch::ladder_radix_by_si::<N, false>(inputs, plan) }
-        } else {
-            crate::backend::generic::polyfills::interleave_radix_by_default::<Self, N, GROUP>(inputs)
+        crate::const_match! { (N, GROUP);
+            (8, 1) => unsafe { arch::radix_by_w32_si(inputs) },
+            (4, 2) => unsafe { arch::radix_by_w64_si(inputs) },
+            (4, 1) => unsafe { arch::lane_split_radix_si::<N, 4, false>(inputs) },
+            _ if arch::ladder_viable(N, GROUP, 4) => {
+                let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
+                unsafe { arch::ladder_radix_by_si::<N, false>(inputs, plan) }
+            },
+            _ => crate::backend::generic::polyfills::interleave_radix_by_default::<Self, N, GROUP>(inputs),
         }
     }
 
@@ -343,58 +352,39 @@ impl InterleaveRegister for I32x8V3 {
     }
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<super::U32x8V3> for I32x8V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<super::U32x8V3>) -> Storage<Self> {
-        unsafe { arch::_mm256_i32gather_epi32::<4>(ptr, indices) }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<super::U32x8V3>,
-    ) -> Storage<Self> {
-        unsafe { arch::_mm256_mask_i32gather_epi32::<4>(src, ptr, indices, mask) }
-    }
+impl_gather_v3! {
+    super::U32x8V3, I32x8V3 => I32x8V3, rebase rebase_u32_indices_256;
+    |ptr, indices| arch::_mm256_i32gather_epi32::<4>(ptr, indices);
+    |src, mask| arch::_mm256_mask_i32gather_epi32::<4>(src, ptr, indices, mask);
 }
 
-#[thermite_macros::inline_always]
-impl IndexableRegister<ArrayRegister<super::U64x4V3, 2>> for I32x8V3 {
-    unsafe fn gather(ptr: *const Self::Element, indices: Storage<ArrayRegister<super::U64x4V3, 2>>) -> Storage<Self> {
-        let (lo_idx, hi_idx) = <ArrayRegister<super::U64x4V3, 2> as ConcatRegister<super::U64x4V3>>::split(indices);
-
-        unsafe {
-            Self::concat(
-                arch::_mm256_i64gather_epi32::<4>(ptr, lo_idx),
-                arch::_mm256_i64gather_epi32::<4>(ptr, hi_idx),
-            )
-        }
-    }
-
-    unsafe fn gather_m(
-        src: Storage<Self>,
-        mask: Storage<Self::Mask>,
-        ptr: *const Self::Element,
-        indices: Storage<ArrayRegister<super::U64x4V3, 2>>,
-    ) -> Storage<Self> {
+impl_gather_v3! {
+    ArrayRegister<super::U64x4V3, 2>, ArrayRegister<super::I64x4V3, 2> => I32x8V3;
+    |ptr, indices| Self::concat(
+        arch::_mm256_i64gather_epi32::<4>(ptr, indices.0[0]),
+        arch::_mm256_i64gather_epi32::<4>(ptr, indices.0[1]),
+    );
+    |src, mask| {
         let (lo_src, hi_src) = Self::split(src);
         let (lo_mask, hi_mask) = Self::split(mask);
-        let (lo_idx, hi_idx) = <ArrayRegister<super::U64x4V3, 2> as ConcatRegister<super::U64x4V3>>::split(indices);
-
-        unsafe {
-            Self::concat(
-                arch::_mm256_mask_i64gather_epi32::<4>(lo_src, ptr, lo_idx, lo_mask),
-                arch::_mm256_mask_i64gather_epi32::<4>(hi_src, ptr, hi_idx, hi_mask),
-            )
-        }
-    }
+        Self::concat(
+            arch::_mm256_mask_i64gather_epi32::<4>(lo_src, ptr, indices.0[0], lo_mask),
+            arch::_mm256_mask_i64gather_epi32::<4>(hi_src, ptr, indices.0[1], hi_mask),
+        )
+    };
 }
 
 #[thermite_macros::inline_always]
 impl BitshiftRegister for I32x8V3 {
     const HAS_TRUE_SHIFTV: bool = true;
-    const HAS_WIDE_BYTE_SHIFTS: bool = false;
+    const HAS_WIDE_BYTE_SHIFTS: bool = true;
+
+    fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_bslli_si256x_v3::<IMM8>(value) }
+    }
+    fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_bsrli_si256x_v3::<IMM8>(value) }
+    }
 
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm256_sll_epi32(value, arch::_mm_cvtsi32_si128(shift as i32)) }
@@ -522,11 +512,11 @@ impl NumericRegister for I32x8V3 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm256_div_epi32x_v3(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -579,6 +569,10 @@ impl SignedRegister for I32x8V3 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I32x8V3 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_mul_low_halves_epi32x_v3(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_mullhi_epi32x_v3(lhs, rhs) }
     }
@@ -631,7 +625,7 @@ impl IntegerRegister for I32x8V3 {
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm256_tzcnt_epi32x_v3(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {

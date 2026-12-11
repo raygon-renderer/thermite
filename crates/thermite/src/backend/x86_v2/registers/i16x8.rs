@@ -47,15 +47,7 @@ impl CoreRegister for I16x8V2 {
         if const { Z::N >= 8 } {
             value
         } else {
-            // Zero the upper (8 - N) 16-bit lanes by masking.
-            let mut arr = [0i16; 8];
-            unsafe { arch::_mm_storeu_si128(arr.as_mut_ptr() as *mut _, value) };
-            let mut i = const { 8 - Z::N };
-            while i < 8 {
-                arr[i] = 0;
-                i += 1;
-            }
-            unsafe { arch::_mm_loadu_si128(arr.as_ptr() as *const _) }
+            unsafe { arch::_mm_and_si128(value, arch::_mm_zeroupper_mask_bytes::<Z, 2>()) }
         }
     }
 
@@ -170,6 +162,12 @@ impl ExtendRegister<i16> for I16x8V2 {
 impl Register for I16x8V2 {
     type Element = i16;
 
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        4 => super::U32x4V2: identity, identity;
+        8 => super::U64x2V2: identity, identity;
+    );
+
     type Signed = super::I16x8V2;
     type Unsigned = super::U16x8V2;
 
@@ -184,8 +182,9 @@ impl Register for I16x8V2 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_srai_epi16(value, 15) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // no 16-bit lane-MSB blend: smear the sign across the lane first
+        Self::blendv(unsafe { arch::_mm_srai_epi16(sel, 15) }, on_clear, on_set)
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -202,7 +201,7 @@ impl Register for I16x8V2 {
         unsafe { arch::_mm_set1_epi16(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -210,7 +209,7 @@ impl Register for I16x8V2 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -246,6 +245,11 @@ impl Register for I16x8V2 {
 
     fn permutev(value: Storage<Self>, idxs: Storage<Self::Unsigned>) -> Storage<Self> {
         unsafe { arch::_mm_permutev_epi16x_v2(value, idxs) }
+    }
+
+    // Byte shuffles up to 32 entries, the scalar loop past that.
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        unsafe { arch::_mm_lookup_epi16x_v2(values.as_ptr(), values.len(), indices) }
     }
 
     compress_via_table!();
@@ -333,6 +337,10 @@ impl NumericRegister for I16x8V2 {
         Self::new(GenericArray::generate(|i| i as i16))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_hadd_epi16(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi16(lhs, rhs) }
     }
@@ -354,11 +362,11 @@ impl NumericRegister for I16x8V2 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epi16x_v1(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -402,6 +410,10 @@ impl SignedRegister for I16x8V2 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I16x8V2 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_low_halves_epi16x_v1(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mulhi_epi16(lhs, rhs) }
     }
@@ -446,7 +458,7 @@ impl IntegerRegister for I16x8V2 {
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm_tzcnt_epi16x_v2(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {

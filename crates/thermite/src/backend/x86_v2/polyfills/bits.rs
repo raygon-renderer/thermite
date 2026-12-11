@@ -11,6 +11,66 @@ pub unsafe fn _mm_popcnt_epi8x_v2(v: __m128i) -> __m128i {
     _mm_add_epi8(cnt1, cnt2)
 }
 
+// ---------------------------------------------------------------------------
+// 8-bit bit counts from two `pshufb` nibble tables. Each table covers one
+// nibble with the other nibble's contribution folded in, so a `min` (or `max`)
+// of the two lookups is the answer with no zero-nibble select:
+//
+// - leading zeros: high table maps 0 to 8, low table is offset by 4.
+// - trailing zeros: low table maps 0 to 8, high table is offset by 4.
+// - ilog2p1: high table offset by 4 (0 stays 0), combined with `max`.
+// ---------------------------------------------------------------------------
+
+pub(crate) const LZ8_HI: [i8; 16] = [8, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const LZ8_LO: [i8; 16] = [8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4];
+pub(crate) const TZ8_HI: [i8; 16] = [8, 4, 5, 4, 6, 4, 5, 4, 7, 4, 5, 4, 6, 4, 5, 4];
+pub(crate) const TZ8_LO: [i8; 16] = [8, 0, 1, 0, 2, 0, 1, 0, 3, 0, 1, 0, 2, 0, 1, 0];
+pub(crate) const IL8_HI: [i8; 16] = [0, 5, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8];
+pub(crate) const IL8_LO: [i8; 16] = [0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4];
+
+/// `(table_hi[v >> 4], table_lo[v & 15])` per byte.
+#[inline(always)]
+unsafe fn nibble_lookups(v: __m128i, hi: [i8; 16], lo: [i8; 16]) -> (__m128i, __m128i) {
+    let m = _mm_set1_epi8(0x0F);
+    let th = _mm_loadu_si128(hi.as_ptr().cast());
+    let tl = _mm_loadu_si128(lo.as_ptr().cast());
+    (
+        _mm_shuffle_epi8(th, _mm_and_si128(_mm_srli_epi16(v, 4), m)),
+        _mm_shuffle_epi8(tl, _mm_and_si128(v, m)),
+    )
+}
+
+/// POLYFILL: per-byte `leading_zeros`.
+#[inline(always)]
+pub unsafe fn _mm_lzcnt_epi8x_v2(v: __m128i) -> __m128i {
+    let (h, l) = nibble_lookups(v, LZ8_HI, LZ8_LO);
+    _mm_min_epu8(h, l)
+}
+
+/// POLYFILL: per-byte `trailing_zeros`.
+#[inline(always)]
+pub unsafe fn _mm_tzcnt_epi8x_v2(v: __m128i) -> __m128i {
+    let (h, l) = nibble_lookups(v, TZ8_HI, TZ8_LO);
+    _mm_min_epu8(h, l)
+}
+
+/// POLYFILL: per-byte `ilog2p1`.
+#[inline(always)]
+pub unsafe fn _mm_ilog2p1_epi8x_v2(v: __m128i) -> __m128i {
+    let (h, l) = nibble_lookups(v, IL8_HI, IL8_LO);
+    _mm_max_epu8(h, l)
+}
+
+/// POLYFILL: per-16-bit-lane `leading_zeros` from the byte counts: the high
+/// byte's count, plus the low byte's when the high byte is zero (count 8).
+#[inline(always)]
+pub unsafe fn _mm_lzcnt_epi16x_v2(v: __m128i) -> __m128i {
+    let b = _mm_lzcnt_epi8x_v2(v);
+    let hi = _mm_srli_epi16(b, 8);
+    let lo = _mm_and_si128(b, _mm_set1_epi16(0x00FF));
+    _mm_add_epi16(hi, _mm_and_si128(lo, _mm_cmpeq_epi16(hi, _mm_set1_epi16(8))))
+}
+
 #[inline(always)]
 pub unsafe fn _mm_popcnt_epi16x_v2(v: __m128i) -> __m128i {
     // Per-byte popcount, then sum adjacent byte pairs into 16-bit lanes via maddubs.
@@ -29,6 +89,68 @@ pub unsafe fn _mm_popcnt_epi32x_v2(v: __m128i) -> __m128i {
 #[inline(always)]
 pub unsafe fn _mm_popcnt_epi64x_v2(v: __m128i) -> __m128i {
     _mm_sad_epu8(_mm_popcnt_epi8x_v2(v), _mm_setzero_si128())
+}
+
+// ---------------------------------------------------------------------------
+// 16/64-bit `trailing_zeros` as the popcount of `(x - 1) & !x`, with the
+// inverted nibble table from
+// <https://purplesyringa.moe/blog/vectorized-clz-and-ctz/>.
+//
+// The table holds `4 - popcount(nibble)`. Every byte of the mask has the form
+// `2^k - 1` (the mask is contiguous from bit 0 of the lane), so an index byte
+// with bit 7 set belongs to a 0xFF byte, whose nibbles both want 0: exactly
+// what `pshufb` returns for it. That drops the `& 0x0F` from both lookups. The
+// high-nibble index of a low byte picks up the next byte's low nibble in bits
+// 4..7. Bits 4..6 are ignored, and bit 7 is only set when this byte is 0xFF.
+// Each byte ends up holding `8 - popcount(byte)`, and the per-lane sum undoes
+// the inversion.
+// ---------------------------------------------------------------------------
+
+pub(crate) const INV_POPCNT4: [i8; 16] = [4, 3, 3, 2, 3, 2, 2, 1, 3, 2, 2, 1, 2, 1, 1, 0];
+
+/// `8 - popcount(byte)` for each byte of a `2^k - 1`-shaped mask.
+#[inline(always)]
+unsafe fn inv_popcnt_lowmask_epi8(m: __m128i) -> __m128i {
+    let t = _mm_loadu_si128(INV_POPCNT4.as_ptr().cast());
+    _mm_add_epi8(_mm_shuffle_epi8(t, m), _mm_shuffle_epi8(t, _mm_srli_epi16(m, 4)))
+}
+
+/// POLYFILL: per-16-bit-lane `trailing_zeros`. `pmaddubsw` sums `16 - tz`.
+#[inline(always)]
+pub unsafe fn _mm_tzcnt_epi16x_v2(v: __m128i) -> __m128i {
+    let m = _mm_andnot_si128(v, _mm_add_epi16(v, _mm_set1_epi16(-1)));
+    let s = _mm_maddubs_epi16(inv_popcnt_lowmask_epi8(m), _mm_set1_epi8(1));
+    _mm_sub_epi16(_mm_set1_epi16(16), s)
+}
+
+/// POLYFILL: per-64-bit-lane `trailing_zeros`. `psadbw` against 8 sums
+/// `|(8 - popcount) - 8|`, the popcount itself.
+#[inline(always)]
+pub unsafe fn _mm_tzcnt_epi64x_v2(v: __m128i) -> __m128i {
+    let m = _mm_andnot_si128(v, _mm_add_epi64(v, _mm_set1_epi64x(-1)));
+    _mm_sad_epu8(inv_popcnt_lowmask_epi8(m), _mm_set1_epi8(8))
+}
+
+/// `v`'s low dwords under the high dword of 2^52 (see `top_bit_exponent_epi64`).
+#[inline(always)]
+unsafe fn low_half_bits_epi64_v2(v: __m128i) -> __m128i {
+    _mm_blend_epi16::<0b1100_1100>(v, _mm_set1_epi64x(0x4330_0000_0000_0000))
+}
+
+/// POLYFILL: per-64-bit-lane `leading_zeros`; [`_mm_lzcnt_epi64x_v1`] with a blend.
+#[inline(always)]
+pub unsafe fn _mm_lzcnt_epi64x_v2(v: __m128i) -> __m128i {
+    let e = top_bit_exponent_epi64(v, low_half_bits_epi64_v2(v));
+    _mm_min_epi16(_mm_subs_epu16(_mm_set1_epi64x(1086), e), _mm_set1_epi64x(64))
+}
+
+/// POLYFILL: per-64-bit-lane `ilog2p1`; [`_mm_ilog2p1_epi64x_v1`] with a blend.
+#[inline(always)]
+pub unsafe fn _mm_ilog2p1_epi64x_v2(v: __m128i) -> __m128i {
+    _mm_subs_epu16(
+        top_bit_exponent_epi64(v, low_half_bits_epi64_v2(v)),
+        _mm_set1_epi64x(1022),
+    )
 }
 
 // This kind of sucked, but I'll leave it here for later.
@@ -101,9 +223,10 @@ pub unsafe fn _mm_bswap_pdx_v2(x: __m128d) -> __m128d {
 // below maps a 4-bit nibble `b3 b2 b1 b0` to its bit-spread-by-1 byte
 // `0 b3 0 b2 0 b1 0 b0` (bit `i` -> bit `2i`), so one `pshufb` performs the
 // within-byte 2D spread of every nibble at once. The only per-lane work is
-// isolating each of a coordinate's nibbles into its own byte first - a short
-// shift/mask cascade (cheaper than the full per-bit spread). This beats the
-// generic cascade for the common 2D widths. The same LUT is reused at v3 (256).
+// first isolating each of a coordinate's nibbles into its own byte, which takes
+// a short shift/mask cascade (cheaper than the full per-bit spread). This beats
+// the generic cascade for the common 2D widths. The same LUT is reused at v3
+// (256).
 // ===========================================================================
 
 /// Spread the low 8 bits of each 16-bit lane by one (2D Morton), via the nibble LUT.
@@ -159,10 +282,10 @@ pub unsafe fn _mm_morton2_epu32x_v2(x: __m128i, y: __m128i) -> __m128i {
 // `reverse_morton::<2>` gathers one axis's bits (the even bit positions of the
 // code, after the caller shifts the odd axis down by 1) back to a contiguous low
 // half. Unlike encode, a single `pshufb` recovers only two of a byte's four even
-// bits - its low nibble holds bits 0 and 2 - so the compress uses *two* LUT
-// lookups per byte (low nibble + high nibble) with `MORTON2_COMPRESS_LUT`, then
-// packs the resulting per-byte nibbles. (CLMUL has no decode analogue, so the
-// u64 path stays on the cascade; only the pshufb widths get a decode fast path.)
+// bits (the low nibble holds bits 0 and 2). The compress therefore does _two_
+// lookups per byte (low nibble + high nibble) into the compress LUT, then packs
+// the resulting per-byte nibbles. (CLMUL has no decode analogue, so the u64 path
+// stays on the cascade. Only the pshufb widths get a decode fast path.)
 // ---------------------------------------------------------------------------
 
 // Byte -> 2-bit compress LUT: gather bits 0 and 2 of each byte's low nibble
@@ -171,7 +294,7 @@ pub unsafe fn _mm_morton2_epu32x_v2(x: __m128i, y: __m128i) -> __m128i {
 // same 16 bytes are reused (replicated) by the v3 256-bit decode helpers.
 
 /// Compress the even bits of each 16-bit lane (positions 0,2,...) back into a
-/// contiguous low 8 bits - the inverse of [`_mm_morton2_spread_epu16x_v2`].
+/// contiguous low 8 bits. This is the inverse of [`_mm_morton2_spread_epu16x_v2`].
 #[inline(always)]
 pub unsafe fn _mm_morton2_compress_epu16x_v2(v: __m128i) -> __m128i {
     let lut = _mm_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3);
@@ -185,7 +308,7 @@ pub unsafe fn _mm_morton2_compress_epu16x_v2(v: __m128i) -> __m128i {
 }
 
 /// Compress the even bits of each 32-bit lane (positions 0,2,...) back into a
-/// contiguous low 16 bits - the inverse of [`_mm_morton2_spread_epu32x_v2`].
+/// contiguous low 16 bits, inverting [`_mm_morton2_spread_epu32x_v2`].
 #[inline(always)]
 pub unsafe fn _mm_morton2_compress_epu32x_v2(v: __m128i) -> __m128i {
     let lut = _mm_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3);
@@ -221,51 +344,120 @@ unsafe fn _mm_lookup_scalar_epi8x_v2(values: *const u8, len: usize, idxs: __m128
     _mm_loadu_si128(out.as_ptr() as *const __m128i)
 }
 
-/// Byte-table lookup: `result[i] = values[idx[i]]`, for tables of exactly
-/// 16/32/48/64 entries (one `pshufb` per 16-entry block plus a select tree).
+/// Byte-table lookup: `result[i] = values[idx[i]]`, for tables of 1 to 64
+/// entries (one `pshufb` per 16-entry block plus a select tree).
 ///
 /// `pshufb` reads `block[ctrl & 15]` and zeroes any lane whose control byte has
 /// bit 7 set. `Register::lookup`'s safety contract already requires every index
-/// to be in range, so for these sizes bit 7 is always clear and `idx & 15` is
-/// exactly the within-block offset. Indices are deliberately NOT clamped or
-/// masked here. (Divergence note, same as the NEON `vqtbl` overrides: an
-/// out-of-range index yields a shuffle result rather than the scalar default's
-/// panic, which the `unsafe fn` contract permits.)
+/// to be in range, so bit 7 is always clear and `idx & 15` is exactly the
+/// within-block offset. Indices are deliberately NOT clamped or masked here.
+/// (Divergence note, same as the NEON `vqtbl` overrides: an out-of-range index
+/// yields a shuffle result rather than the scalar default's panic, which the
+/// `unsafe fn` contract permits.)
 ///
-/// Which block a lane wants is bit 4 (32/48/64 entries) and bit 5 (48/64).
+/// The last block is the 16 bytes ending at `len`, so a length that is not a
+/// multiple of 16 needs no copy and reads nothing past the table. Its control is
+/// the index relative to the block start. Lanes that do not select it may see a
+/// negative (zeroing) control, which is discarded. Only tables under 16 entries
+/// are copied into a padded block.
+///
+/// Which block a lane wants is bit 4 and bit 5 of the index.
 /// `_mm_slli_epi16::<3>` / `::<2>` move those into each byte's MSB, the only bit
 /// `pblendvb` inspects. The bits that cross the byte boundary land below bit 7
 /// of the neighbour and are therefore harmless.
 ///
-/// Any other length falls back to the scalar bounds-checked loop.
+/// Longer tables fall back to the scalar bounds-checked loop.
 #[inline(always)]
 pub unsafe fn _mm_lookup_epi8x_v2(values: *const u8, len: usize, idxs: __m128i) -> __m128i {
-    let p = values as *const __m128i;
+    if len == 0 || len > 64 {
+        return _mm_lookup_scalar_epi8x_v2(values, len, idxs);
+    }
 
-    match len {
-        16 => _mm_shuffle_epi8(_mm_loadu_si128(p), idxs),
-        32 => {
+    if len < 16 {
+        let mut padded = [0u8; 16];
+        core::ptr::copy_nonoverlapping(values, padded.as_mut_ptr(), len);
+        return _mm_shuffle_epi8(_mm_loadu_si128(padded.as_ptr() as *const __m128i), idxs);
+    }
+
+    let p = values as *const __m128i;
+    let tail_at = len - 16;
+    let tail_ctrl = if len.is_multiple_of(16) {
+        idxs
+    } else {
+        _mm_sub_epi8(idxs, _mm_set1_epi8(tail_at as i8))
+    };
+    let tail = _mm_shuffle_epi8(_mm_loadu_si128(values.add(tail_at) as *const __m128i), tail_ctrl);
+
+    // full blocks before the tail
+    match (len - 1) / 16 {
+        0 => tail,
+        1 => {
             let t0 = _mm_shuffle_epi8(_mm_loadu_si128(p), idxs);
-            let t1 = _mm_shuffle_epi8(_mm_loadu_si128(p.add(1)), idxs);
-            _mm_blendv_epi8(t0, t1, _mm_slli_epi16::<3>(idxs))
+            _mm_blendv_epi8(t0, tail, _mm_slli_epi16::<3>(idxs))
         }
-        48 => {
+        2 => {
             let t0 = _mm_shuffle_epi8(_mm_loadu_si128(p), idxs);
             let t1 = _mm_shuffle_epi8(_mm_loadu_si128(p.add(1)), idxs);
-            let t2 = _mm_shuffle_epi8(_mm_loadu_si128(p.add(2)), idxs);
             let lo = _mm_blendv_epi8(t0, t1, _mm_slli_epi16::<3>(idxs));
-            _mm_blendv_epi8(lo, t2, _mm_slli_epi16::<2>(idxs))
+            _mm_blendv_epi8(lo, tail, _mm_slli_epi16::<2>(idxs))
         }
-        64 => {
+        _ => {
             let bit4 = _mm_slli_epi16::<3>(idxs);
             let t0 = _mm_shuffle_epi8(_mm_loadu_si128(p), idxs);
             let t1 = _mm_shuffle_epi8(_mm_loadu_si128(p.add(1)), idxs);
             let t2 = _mm_shuffle_epi8(_mm_loadu_si128(p.add(2)), idxs);
-            let t3 = _mm_shuffle_epi8(_mm_loadu_si128(p.add(3)), idxs);
             let lo = _mm_blendv_epi8(t0, t1, bit4);
-            let hi = _mm_blendv_epi8(t2, t3, bit4);
+            let hi = _mm_blendv_epi8(t2, tail, bit4);
             _mm_blendv_epi8(lo, hi, _mm_slli_epi16::<2>(idxs))
         }
-        _ => _mm_lookup_scalar_epi8x_v2(values, len, idxs),
+    }
+}
+
+/// Word indices to the byte indices `[2w, 2w + 1]` of each word (`w * 0x0202 + 0x0100`).
+#[inline(always)]
+pub unsafe fn _mm_word_byte_indices_epi16x_v2(widx: __m128i) -> __m128i {
+    _mm_add_epi16(_mm_mullo_epi16(widx, _mm_set1_epi16(0x0202)), _mm_set1_epi16(0x0100))
+}
+
+/// Dword indices to the byte indices `[4d, 4d + 3]` of each dword. As
+/// `_mm_permutevarx_epi32x_v2`, a `pshufb` broadcast of `4d` rather than a
+/// `pmulld`, minus its `& 3`: table indices reach 15.
+#[inline(always)]
+pub unsafe fn _mm_dword_byte_indices_epi32x_v2(didx: __m128i) -> __m128i {
+    let bases = _mm_shuffle_epi8(
+        _mm_slli_epi32::<2>(didx),
+        _mm_set_epi32(0x0C0C0C0C, 0x08080808, 0x04040404, 0x00000000),
+    );
+    _mm_add_epi8(bases, _mm_set1_epi32(0x03020100))
+}
+
+/// Qword indices to the byte indices `[8q, 8q + 7]` of each qword (indices reach 7).
+#[inline(always)]
+pub unsafe fn _mm_qword_byte_indices_epi64x_v2(qidx: __m128i) -> __m128i {
+    let bases = _mm_shuffle_epi8(_mm_slli_epi64::<3>(qidx), _mm_set_epi64x(0x0808080808080808, 0));
+    _mm_add_epi8(bases, _mm_set1_epi64x(0x0706050403020100))
+}
+
+/// Word-table lookup for tables of 1 to 32 entries, as the byte lookup
+/// [`_mm_lookup_epi8x_v2`] over the table's bytes. Longer tables take the scalar
+/// bounds-checked loop.
+#[inline(always)]
+pub unsafe fn _mm_lookup_epi16x_v2(values: *const i16, len: usize, widx: __m128i) -> __m128i {
+    if len <= 32 {
+        _mm_lookup_epi8x_v2(values as *const u8, len * 2, _mm_word_byte_indices_epi16x_v2(widx))
+    } else {
+        let table = core::slice::from_raw_parts(values, len);
+
+        let mut sel = [0u16; 8];
+        _mm_storeu_si128(sel.as_mut_ptr() as *mut __m128i, widx);
+
+        let mut out = [0i16; 8];
+        let mut i = 0;
+        while i < 8 {
+            out[i] = table[sel[i] as usize];
+            i += 1;
+        }
+
+        _mm_loadu_si128(out.as_ptr() as *const __m128i)
     }
 }

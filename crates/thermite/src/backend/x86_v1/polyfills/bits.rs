@@ -33,10 +33,10 @@ pub unsafe fn _mm_srlv_epi32x_v1(value: __m128i, shifts: __m128i) -> __m128i {
     for (value, shift) in value.iter_mut().zip(shifts) {
         // `wrapping_shr` rather than `>>`: an out-of-range count yields an
         // unspecified value either way, but `>>` *panics* under overflow
-        // checks, which would make a debug build fault on a lane value a
-        // release build shifts. `unbounded_shr` would pin the result to zero,
-        // but costs a compare and a select per lane to tidy up input nothing
-        // promises anything about.
+        // checks, so a debug build would fault on input a release build
+        // accepts. `unbounded_shr` would pin the result to zero, but costs a
+        // compare and a select per lane for input whose result is unspecified
+        // anyway.
         *value = value.wrapping_shr(shift);
     }
 
@@ -134,10 +134,110 @@ pub unsafe fn _mm_popcnt_epi32x_v1(v: __m128i) -> __m128i {
     )
 }
 
+// ---------------------------------------------------------------------------
+// 32-bit bit counts via the f32 exponent.
+//
+// The lane is first reduced to a value whose `cvtdq2ps` conversion cannot
+// round up into the next binade, so the biased exponent `e` (bits 23..31 of
+// the float, sign in bit 8 after the shift) is exactly `127 + floor(log2)`:
+//
+// - trailing zeros: `x & -x` is a single power of two, converted exactly.
+//   `0x80000000` converts to `-2^31`, which still has exponent 158.
+// - leading zeros: `x & !(x >> 1)` keeps the top set bit and clears the one
+//   below it, so the value is below `1.5 * 2^t` and rounds (in any mode) to
+//   at most that. A lane with bit 31 set converts negative, and the sign bit
+//   pushes `e` past 256, and the saturating subtract then sends it to 0.
+//
+// The tail uses byte/word ops so the whole thing stays SSE2. `e` fits in the
+// low word of each dword and the constants have zero high words, so the high
+// word stays zero throughout.
+// ---------------------------------------------------------------------------
+
+/// Biased f32 exponent of `x & !(x >> 1)`, per 32-bit lane.
+#[inline(always)]
+unsafe fn top_bit_exponent_epi32(v: __m128i) -> __m128i {
+    let y = _mm_andnot_si128(_mm_srli_epi32(v, 1), v);
+    _mm_srli_epi32(_mm_castps_si128(_mm_cvtepi32_ps(y)), 23)
+}
+
+/// POLYFILL: per-32-bit-lane `leading_zeros`.
+#[inline(always)]
+pub unsafe fn _mm_lzcnt_epi32x_v1(v: __m128i) -> __m128i {
+    let e = top_bit_exponent_epi32(v);
+    _mm_min_epi16(_mm_subs_epu16(_mm_set1_epi32(158), e), _mm_set1_epi32(32))
+}
+
+/// POLYFILL: per-32-bit-lane `ilog2p1` (`32 - leading_zeros`).
+#[inline(always)]
+pub unsafe fn _mm_ilog2p1_epi32x_v1(v: __m128i) -> __m128i {
+    let e = top_bit_exponent_epi32(v);
+    _mm_min_epi16(_mm_subs_epu16(e, _mm_set1_epi32(126)), _mm_set1_epi32(32))
+}
+
+/// POLYFILL: per-32-bit-lane `trailing_zeros`. The exponent byte plus 129
+/// wraps to `tz` (and to 129 for a zero lane); `min_epu8` with 32 clamps the
+/// zero lane and clears the sign bit that `0x80000000` leaves in byte 1.
+#[inline(always)]
+pub unsafe fn _mm_tzcnt_epi32x_v1(v: __m128i) -> __m128i {
+    let p = _mm_and_si128(v, _mm_sub_epi32(_mm_setzero_si128(), v));
+    let e = _mm_srli_epi32(_mm_castps_si128(_mm_cvtepi32_ps(p)), 23);
+    _mm_min_epu8(_mm_add_epi8(e, _mm_set1_epi32(129)), _mm_set1_epi32(32))
+}
+
 /// POLYFILL: per-`i64`-lane population count (`psadbw` sums bytes per 64-bit half).
 #[inline(always)]
 pub unsafe fn _mm_popcnt_epi64x_v1(v: __m128i) -> __m128i {
     _mm_sad_epu8(_mm_popcnt_epi8x_v1(v), _mm_setzero_si128())
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit bit counts via the f64 exponent.
+//
+// Below AVX-512 there is no 64-bit integer -> f64 conversion, and a rounded one
+// could carry into the next binade anyway. Instead each 32-bit half becomes an
+// exact double by the usual magic-number trick: place the half in the mantissa
+// of 2^84 (high half, unit 2^32) or 2^52 (low half) and subtract that power. A
+// nonzero high half is at least 2^32, above any low half, so the `max` of the
+// two is the half holding the top set bit, and its biased exponent `e` is
+// exactly `1023 + floor(log2(x))`. A zero lane gives +0.0, so `e = 0`. `e`
+// fits the low word of each qword and the constants have zero high words, so
+// the word-granular tails keep the high words zero.
+// ---------------------------------------------------------------------------
+
+/// Biased f64 exponent of the top set bit per 64-bit lane. `lo` is `v` with
+/// each high dword replaced by `0x43300000` (the high dword of 2^52).
+#[inline(always)]
+pub(crate) unsafe fn top_bit_exponent_epi64(v: __m128i, lo: __m128i) -> __m128i {
+    let two84 = _mm_set1_epi64x(0x4530_0000_0000_0000);
+    let two52 = _mm_set1_epi64x(0x4330_0000_0000_0000);
+    let hi = _mm_sub_pd(
+        _mm_castsi128_pd(_mm_or_si128(_mm_srli_epi64(v, 32), two84)),
+        _mm_castsi128_pd(two84),
+    );
+    let lo = _mm_sub_pd(_mm_castsi128_pd(lo), _mm_castsi128_pd(two52));
+    _mm_srli_epi64(_mm_castpd_si128(_mm_max_pd(hi, lo)), 52)
+}
+
+/// `v`'s low dwords under the high dword of 2^52, without `pblendw`.
+#[inline(always)]
+unsafe fn low_half_bits_epi64(v: __m128i) -> __m128i {
+    _mm_or_si128(
+        _mm_and_si128(v, _mm_set1_epi64x(0xFFFF_FFFF)),
+        _mm_set1_epi64x(0x4330_0000_0000_0000),
+    )
+}
+
+/// POLYFILL: per-64-bit-lane `leading_zeros` (`1086 - e`, 64 for a zero lane).
+#[inline(always)]
+pub unsafe fn _mm_lzcnt_epi64x_v1(v: __m128i) -> __m128i {
+    let e = top_bit_exponent_epi64(v, low_half_bits_epi64(v));
+    _mm_min_epi16(_mm_subs_epu16(_mm_set1_epi64x(1086), e), _mm_set1_epi64x(64))
+}
+
+/// POLYFILL: per-64-bit-lane `ilog2p1` (`e - 1022`, saturating to 0 for a zero lane).
+#[inline(always)]
+pub unsafe fn _mm_ilog2p1_epi64x_v1(v: __m128i) -> __m128i {
+    _mm_subs_epu16(top_bit_exponent_epi64(v, low_half_bits_epi64(v)), _mm_set1_epi64x(1022))
 }
 
 #[inline(always)]
@@ -171,6 +271,24 @@ pub unsafe fn _mm_zeroupper_mask_epi32<Z: ZeroUpper>() -> __m128i {
         i32::from_bool(1 < Z::N),
         i32::from_bool(2 < Z::N),
         i32::from_bool(3 < Z::N),
+    )
+}
+
+/// All-ones in the low `Z::N` lanes of `SIZE`-byte elements, zero above.
+#[inline(always)]
+pub unsafe fn _mm_zeroupper_mask_bytes<Z: ZeroUpper, const SIZE: usize>() -> __m128i {
+    core::mem::transmute(
+        const {
+            let mut m = [0u8; 16];
+            let mut i = 0;
+            while i < 16 {
+                if i / SIZE < Z::N {
+                    m[i] = 0xFF;
+                }
+                i += 1;
+            }
+            m
+        },
     )
 }
 
@@ -237,11 +355,11 @@ pub unsafe fn _mm_sra_epi8x_v1(v: __m128i, shift: u32) -> __m128i {
 // staying in registers throughout instead of round-tripping through memory.
 //
 // Only bits `0..log2(width)` of the count are ever examined, so a count of `s`
-// behaves as `s & (width - 1)`. That is not an accident to be tidied up later:
-// it matches the scalar oracle, because Rust's `<<`/`>>` mask the shift amount
-// (`3u8 << 8 == 3`). Hardware `vpsllvd` instead flushes to zero for
-// out-of-range counts, so the two conventions genuinely differ. Masking is the
-// one the differential suite compares against, and here it costs nothing.
+// behaves as `s & (width - 1)`. This is intentional and matches the scalar
+// oracle, because Rust's `<<`/`>>` mask the shift amount (`3u8 << 8 == 3`).
+// Hardware `vpsllvd` flushes to zero for out-of-range counts instead, so the two
+// conventions differ. The differential suite compares against masking, which
+// costs no extra instructions here.
 //
 // Composition is exact for all three shift kinds: `(x << a) << b == x << (a+b)`,
 // and likewise for logical and arithmetic right shifts, so applying the
@@ -373,11 +491,10 @@ pub unsafe fn _mm_mulhi_epu8x_v1(a: __m128i, b: __m128i) -> __m128i {
 // and extract ONE bitmask, instead of a movemask + popcount per register.
 //
 // `_mm_packs_epi32`/`_mm_packs_epi16` saturate signed, which maps an all-ones
-// lane (-1) to -1 and an all-zeros lane to 0 - both mask lanes survive the
-// narrowing exactly. The pack interleaves its two sources, so the lane ORDER of
-// the result is scrambled; a population count cannot observe that, which is
-// precisely why this is only legal for `count_set` and not for
-// `first_set`/`last_set`.
+// lane (-1) to -1 and an all-zeros lane to 0, so both kinds of mask lane
+// survive the narrowing exactly. At 128 bits the pack keeps lane order
+// (`[sat(a), sat(b)]`), unlike the 256-bit form, which packs within each
+// 128-bit half.
 // ---------------------------------------------------------------------------
 
 /// POLYFILL: set lanes across two 32-bit-lane masks.
@@ -407,12 +524,12 @@ pub unsafe fn _mm_count_mask2_epi16x_v1(a: __m128i, b: __m128i) -> usize {
 
 /// POLYFILL: total set lanes across `N` 32-bit-lane masks.
 ///
-/// Descending ladder: fours, then a pair, then a single. Four is the ceiling
-/// for 32-bit lanes - two narrowing steps reach 8-bit lanes, which is the floor
-/// (`movmskb` is already one bit per byte, and there is nothing narrower to
-/// pack to). Larger `N` is therefore chunks of four, which is optimal: OR-ing
-/// several chunks' bitmasks into one word to save popcounts costs exactly the
-/// shift-and-or it saves.
+/// Descending ladder: fours, then a pair, then a single. Four is the most that
+/// can be merged for 32-bit lanes, because two narrowing steps reach 8-bit
+/// lanes and there is nothing narrower to pack to (`movmskb` is already one bit
+/// per byte). Larger `N` is handled as chunks of four. Merging several chunks'
+/// bitmasks into one word would save popcounts, but the shift-and-or it needs
+/// costs as much as the popcounts saved.
 #[inline(always)]
 pub unsafe fn _mm_count_mask_epi32x_v1<const N: usize>(values: [__m128i; N]) -> usize {
     let mut total = 0;

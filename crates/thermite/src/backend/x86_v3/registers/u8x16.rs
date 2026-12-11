@@ -144,6 +144,13 @@ impl ExtendRegister<u8> for U8x16V3 {
 
 #[thermite_macros::inline_always]
 impl Register for U8x16V3 {
+    impl_interleave_by_via_wider!(
+        @square interleave;
+        2 => super::U16x8V3: identity, identity;
+        4 => super::U32x4V3: identity, identity;
+        8 => super::U64x2V3: identity, identity;
+    );
+
     type Element = u8;
 
     type Signed = super::I8x16V3;
@@ -157,8 +164,9 @@ impl Register for U8x16V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm_cmpgt_epi8(arch::_mm_setzero_si128(), value) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vpblendvb` reads each byte's MSB, which is the lane MSB for 8-bit lanes
+        unsafe { arch::_mm_blendv_epi8(on_clear, on_set, sel) }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -175,7 +183,7 @@ impl Register for U8x16V3 {
         unsafe { arch::_mm_set1_epi8(value as i8) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -183,7 +191,7 @@ impl Register for U8x16V3 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -218,11 +226,11 @@ impl Register for U8x16V3 {
         super::I8x16V3::permutev(value, idxs)
     }
 
-    // pshufb table lookup for 16/32/48/64-entry byte tables, relying on `lookup`'s
-    // in-range contract (bit 7 clear), so indices are not clamped. Other lengths
-    // fall back to the scalar loop inside the polyfill.
+    // pshufb table lookup up to 64 entries, relying on `lookup`'s
+    // in-range contract (bit 7 clear), so indices are not clamped. Longer tables
+    // take four clamped dword gathers inside the polyfill.
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
-        unsafe { arch::_mm_lookup_epi8x_v2(values.as_ptr().cast(), values.len(), indices) }
+        unsafe { arch::_mm_lookup_epi8x_v3(values.as_ptr().cast(), values.len(), indices) }
     }
 
     compress_via_wide!();
@@ -321,6 +329,10 @@ impl NumericRegister for U8x16V3 {
         Self::new(GenericArray::generate(|i| i as u8))
     }
 
+    fn pairwise_sum(lo: Storage<Self>, hi: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_pairwise_add_epi8x_v1(lo, hi) }
+    }
+
     fn add(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_add_epi8(lhs, rhs) }
     }
@@ -342,11 +354,11 @@ impl NumericRegister for U8x16V3 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm_div_epu8x_v3(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -395,7 +407,7 @@ impl IntegerRegister for U8x16V3 {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::sub(Self::splat(8), Self::ilog2p1(value))
+        unsafe { arch::_mm_lzcnt_epi8x_v2(value) }
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
@@ -404,7 +416,11 @@ impl IntegerRegister for U8x16V3 {
 }
 
 #[thermite_macros::inline_always]
-impl UnsignedIntegerRegister for U8x16V3 {}
+impl UnsignedIntegerRegister for U8x16V3 {
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_ilog2p1_epi8x_v2(value) }
+    }
+}
 
 // Saturating narrow u16x16 -> u8x16. `vpackuswb` reads a *signed* source, so clamp the
 // high end with `vpminuw` first (lanes are already >= 0); then pack and restitch lanes.
@@ -424,12 +440,21 @@ impl CastRegister<super::U16x16V3> for U8x16V3 {
     }
 }
 
-// u32x16 -> u8x16: compose (u32x16 -> u16x16 -> u8x16).
+// u32x16 -> u8x16: clamp once to 0xFF, then two packs that see only in-range values.
+// `vpackusdw` works per 128-bit half, so the bytes come out as dword groups
+// [a0-3, b0-3, a4-7, b4-7] and one `pshufd` restores the order.
 #[thermite_macros::inline_always]
 impl CastRegister<ArrayRegister<super::U32x8V3, 2>> for U8x16V3 {
     fn saturating_cast_from(value: Storage<ArrayRegister<super::U32x8V3, 2>>) -> Storage<Self> {
-        let words = <super::U16x16V3 as CastRegister<ArrayRegister<super::U32x8V3, 2>>>::saturating_cast_from(value);
-        <Self as CastRegister<super::U16x16V3>>::saturating_cast_from(words)
+        unsafe {
+            let m = arch::_mm256_set1_epi32(0xFF);
+            let w = arch::_mm256_packus_epi32(
+                arch::_mm256_min_epu32(value.0[0], m),
+                arch::_mm256_min_epu32(value.0[1], m),
+            );
+            let b = arch::_mm_packus_epi16(arch::_mm256_castsi256_si128(w), arch::_mm256_extracti128_si256(w, 1));
+            arch::_mm_shuffle_epi32(b, 0b11_01_10_00)
+        }
     }
 
     fn cast_from(value: Storage<ArrayRegister<super::U32x8V3, 2>>) -> Storage<Self> {

@@ -3,17 +3,17 @@
 //!
 //! A square `(de)interleave_radix_by::<N, GROUP>` (`N * GROUP == LANES`) on a 256-bit
 //! register is an `N x N` transpose of `W = GROUP * sizeof(element)`-wide elements.
-//! **It depends only on `W`, not on whether the lanes are float or int** - the shuffle
-//! instructions act on bit patterns, and every 256-bit register has the same two-128-bit-
-//! half sublane structure. So there is exactly one optimal sequence per width
-//! `W in {4, 8, ...} bytes` (`N in {8, 4, ...}`), written once here and reused by every
-//! register via a free `cast*` into the ps/pd domain the sequence is spelled in.
+//! **It depends only on `W`, not on whether the lanes are float or int**, because the
+//! shuffle instructions act on bit patterns and every 256-bit register has the same
+//! two-128-bit-half sublane structure. One sequence per width `W in {4, 8, ...} bytes`
+//! (`N in {8, 4, ...}`) is therefore written once here and reused by every register via a
+//! zero-cost `cast*` into the ps/pd domain the sequence is written in.
 //!
-//! This is why the per-register natives collapse: `f32x8` `(8,1)`, `i32x8`/`u32x8` `(8,1)`,
+//! The per-register natives therefore share code: `f32x8` `(8,1)`, `i32x8`/`u32x8` `(8,1)`,
 //! `i16x16` `(8,2)`, `i8x32` `(8,4)` are ALL the `W = 4` (8x8, 32-bit) transpose; `f32x8`
 //! `(4,2)`, `f64x4`/`i64x4`/`u64x4` `(4,1)`, `i32x8` `(4,2)` are ALL the `W = 8` (4x4,
-//! 64-bit) transpose. Each register's arm bit-casts into the shared body (the cast is a
-//! no-op - `castps_si256`/`castsi256_ps`/... emit nothing).
+//! 64-bit) transpose. Each register's arm bit-casts into the shared body (the casts
+//! `castps_si256`/`castsi256_ps`/... emit no instructions).
 //!
 //! Each transpose is its own inverse, so `interleave_radix_by` reuses the same body. All
 //! `#[inline(always)]` to lower inside the caller's `target_feature` context.
@@ -24,7 +24,7 @@ use super::*;
 /// register whose effective element width is 32 bits (`f32x8`/`i32x8`/`u32x8` at
 /// `GROUP=1`, `i16x16` at `GROUP=2`, `i8x32` at `GROUP=4`). Spelled in the ps domain
 /// (`shuffle_ps` is a two-source within-128 shuffle; int callers `castsi256_ps` in,
-/// `castps_si256` out - both free). 8 `unpck` + 8 `shuffle` (within-128) + 8
+/// `castps_si256` out, both zero-cost). 8 `unpck` + 8 `shuffle` (within-128) + 8
 /// `permute2f128` (the only lane crossings). `out[j].lane(l) == in[l].lane(j)`.
 #[inline(always)]
 pub unsafe fn transpose256_w32(i: [__m256; 8]) -> [__m256; 8] {
@@ -130,24 +130,24 @@ pub unsafe fn radix_by_w64_si<const N: usize>(inputs: [__m256i; N]) -> [__m256i;
 // Every pow-2 stride permutation is a rotation of the flat index bits, and the
 // optimal AVX2 realization is Eklundh-style: `min(log2 N, log2 M)` two-source
 // rounds of `N` ops each (`M` = groups per register), where each round is a
-// fixed-width block combine - `perm2f128` when the round crosses the 128-bit
+// fixed-width block combine: `perm2f128` when the round crosses the 128-bit
 // halves, bare `unpck`/`shufps` otherwise. The square natives above
 // (`transpose256_w32`/`w64`) are the `N == M` special case of this scheme.
 //
 // The general rectangular case differs only in WHICH rounds run and where the
-// outputs land (a register permutation - free, like `digit_reversal`). Hand-
-// deriving that per shape is exactly the whack-a-mole this engine kills:
-// instead, a compile-time SEARCH simulates a small family of candidate plans
-// on group indices and emits the first plan whose result is exactly a register
-// relabel of the target - a correctness certificate. No certificate, no
-// ladder: the caller falls back to the portable engine. A certified plan is
-// correct by construction, and every branch below folds because the plan comes
-// from an inline `const` block at the call site.
+// outputs land (a register permutation, which costs nothing, like
+// `digit_reversal`). Rather than deriving that by hand for each shape, a
+// compile-time SEARCH simulates a small family of candidate plans on group
+// indices and emits the first plan whose result is exactly a register relabel
+// of the target. That exact match is the "certificate" referred to below. If no
+// plan matches, there is no ladder and the caller falls back to the portable
+// engine. A certified plan is correct by construction, and every branch below
+// folds because the plan comes from an inline `const` block at the call site.
 //
-// One ps-domain core serves the whole family: pd/int registers bit-cast in and
-// out for free, declaring their group width in 32-bit slots (f64 GROUP=1 -> 2
-// slots; i16 GROUP=2 -> 1 slot). Widths below 32 bits would need epi16/epi8
-// rungs - not implemented; those shapes simply never certify.
+// One ps-domain core serves the whole family. pd/int registers bit-cast in and
+// out at zero cost, declaring their group width in 32-bit slots (f64 GROUP=1 ->
+// 2 slots, i16 GROUP=2 -> 1 slot). Widths below 32 bits would need epi16/epi8
+// rungs, which are not implemented, so those shapes never certify.
 
 /// Cap on `N` for the ladder engine (relabel tables and simulation grids are
 /// sized by it). Shapes with more registers fall back.
@@ -317,9 +317,9 @@ const fn ilog2(mut v: usize) -> usize {
 
 /// Compile-time plan search for `deinterleave_radix_by` over `n` registers of
 /// `8 / g` groups (`g` = group width in 32-bit slots). Tries a small curated
-/// family of candidates - every injective rung sequence of the required length
-/// (w32 in either flavor, w64, w128; distinct widths) crossed with both
-/// pairing/placement styles per round - and returns the first that simulates
+/// family of candidates (every injective rung sequence of the required length,
+/// from w32 in either flavor, w64 and w128 with distinct widths, crossed with both
+/// pairing/placement styles per round) and returns the first that simulates
 /// to an exact register relabel of the target. `ok == false` if none does or
 /// the shape is out of scope.
 pub const fn ladder_search(n: usize, g: usize) -> LadderPlan {
@@ -334,7 +334,7 @@ pub const fn ladder_search(n: usize, g: usize) -> LadderPlan {
     let m = 8 / g;
     if m < 2 {
         // One group per register: pure register relabeling, but then the
-        // caller's shape is degenerate (identity for deinterleave) - skip.
+        // caller's shape is degenerate (identity for deinterleave), so skip.
         return LADDER_NONE;
     }
 
@@ -347,7 +347,7 @@ pub const fn ladder_search(n: usize, g: usize) -> LadderPlan {
     // (the information-theoretic optimum; finds the square shapes and most
     // N > M shapes quickly). The bare rungs carry positional side-effects (an
     // unpck rotates the remaining position bits while exchanging one), so some
-    // shapes have no min-round plan in this family - for those, later passes
+    // shapes have no min-round plan in this family. For those, later passes
     // allow one then two extra rounds with repeated widths, still much cheaper
     // than the canonical-op engines (1 op per output per round vs 2; e.g.
     // (32, 1) needs min+2 = 5 rounds = 160 ops vs the staged engine's ~320).
@@ -378,7 +378,7 @@ pub const fn ladder_search(n: usize, g: usize) -> LadderPlan {
 /// The space is pruned by two empirical structure facts (every plan ever
 /// certified obeys them, and they keep the const evaluation fast enough for
 /// rustc's long-running-const-eval budget): the style is uniform across rounds,
-/// and the crossing rung (w128) appears only in the LAST round - except at
+/// and the crossing rung (w128) appears only in the LAST round, except at
 /// `g == 4`, where it is the only rung there is.
 const fn ladder_pass(n: usize, g: usize, rounds: usize, distinct: bool) -> Option<LadderPlan> {
     // Rung candidates by width: w32 has two flavors (0 = unpck, 1 = shufps
@@ -456,8 +456,8 @@ const fn ladder_pass(n: usize, g: usize, rounds: usize, distinct: bool) -> Optio
 /// [`ladder_search`] for a register of `elem_bytes`-wide elements: converts the
 /// caller's `GROUP` into 32-bit slots (`g = group * elem_bytes / 4`). Group widths
 /// that are not a whole number of 32-bit slots (16/8-bit elements at small GROUP)
-/// would need epi16/epi8 rungs - not implemented, so they report not-ok and the
-/// caller falls back.
+/// would need epi16/epi8 rungs, which are not implemented, so they report not-ok
+/// and the caller falls back.
 pub const fn ladder_search_elem(n: usize, group: usize, elem_bytes: usize) -> LadderPlan {
     let bytes = group * elem_bytes;
     if !bytes.is_multiple_of(4) {
@@ -466,14 +466,13 @@ pub const fn ladder_search_elem(n: usize, group: usize, elem_bytes: usize) -> La
     ladder_search(n, bytes / 4)
 }
 
-/// Whether the ladder should run for this shape - the register arms gate on this.
-/// Currently every certified plan is profitable: measured on AVX2 (bench `radixby`,
-/// arm vs the portable route): (8,2) 6.4 vs 9.8 ns, (16,4) 9.8 vs 13.6, (16,2) 10.2
-/// vs 14.9, (16,1) 12.0 vs 24.9 (2.1x), (32,1) 56 vs 58. That held ONLY after the
-/// plan moved to by-value passing + literal-unrolled rounds - with `&plan` the rung
-/// dispatch survived as runtime branches and the big shapes were 3-5x SLOWER than
-/// their fallbacks. If the engine grows shapes with much larger `N * rounds`,
-/// re-measure before assuming this stays true.
+/// Whether the ladder should run for this shape. The register arms gate on this.
+/// Every certified plan is currently profitable against the portable route on AVX2
+/// (bench `radixby`), by the widest margin at `(16, 1)` and only barely at `(32, 1)`.
+/// This depends on by-value plan passing and literal-unrolled rounds. With `&plan`
+/// the rung dispatch survives as runtime branches and the big shapes run several
+/// times SLOWER than their fallbacks. If the engine grows shapes with much larger
+/// `N * rounds`, re-measure before assuming this stays true.
 pub const fn ladder_viable(n: usize, group: usize, elem_bytes: usize) -> bool {
     ladder_search_elem(n, group, elem_bytes).ok
 }
@@ -526,10 +525,11 @@ unsafe fn ladder_round_ps<const N: usize>(buf: &mut [__m256; N], rung: u8, inv: 
 }
 
 /// The ladder engine core, ps domain. `plan` MUST come from an inline `const`
-/// block at the call site and be passed BY VALUE - through a reference LLVM
+/// block at the call site and be passed BY VALUE. Through a reference, LLVM
 /// keeps the plan in memory and the rung dispatch survives as runtime branches
 /// (measured: the isolated (8, 2) probe kept 36 branches via `&plan`, and folds
-/// to a straight line by value. SROA only explodes the struct when it owns it).
+/// to a straight line by value. SROA only splits the struct into scalars when
+/// the function owns it).
 /// The round loop is literal-unrolled for the same reason. `DEINT` selects the
 /// direction: `true` runs the plan as searched (rounds then relabel gather);
 /// `false` runs the exact inverse (relabel scatter, then the rounds reversed
@@ -543,7 +543,7 @@ pub unsafe fn ladder_radix_by_ps<const N: usize, const DEINT: bool>(
 
     let mut buf = inputs;
 
-    if !DEINT {
+    if const { !DEINT } {
         // Interleave: scatter through the inverse relabel first.
         let tmp = buf;
         let mut j = 0;
@@ -556,8 +556,8 @@ pub unsafe fn ladder_radix_by_ps<const N: usize, const DEINT: bool>(
 
     // Rounds, literal-unrolled (<= 6 by construction). Deinterleave runs them
     // forward (block size N halving); interleave in reverse (growing back).
-    // The inverse of (pair p -> place q) is (pair q -> place p) - the flipped
-    // style - and the w32 rung flavor flips (`!DEINT`).
+    // The inverse of (pair p -> place q) is (pair q -> place p), which is the
+    // flipped style, and the w32 rung flavor flips too (`!DEINT`).
     macro_rules! round {
         ($step:literal) => {
             if $step < plan.rounds {
@@ -579,7 +579,7 @@ pub unsafe fn ladder_radix_by_ps<const N: usize, const DEINT: bool>(
     round!(4);
     round!(5);
 
-    if DEINT {
+    if const { DEINT } {
         // Gather through the relabel: out[j] = buf[relabel[j]].
         let tmp = buf;
         let mut j = 0;
@@ -643,8 +643,8 @@ mod tests {
 
     /// Which `(n, g)` shapes the plan search certifies, and with what plans. Purely
     /// const-eval (no AVX2 execution), so it runs anywhere. The `ok` expectations pin
-    /// the engine's coverage - if a search change loses a shape, this fails loudly
-    /// instead of silently falling back to a slower path.
+    /// the engine's coverage. If a search change loses a shape, this test fails
+    /// instead of the shape silently falling back to a slower path.
     #[test]
     fn ladder_certification_coverage() {
         // (n, g_slots, expect_ok)
@@ -662,8 +662,9 @@ mod tests {
             (32, 1, true),
             (8, 2, true),
             (16, 2, true),
-            // (32, 2): only two rung widths exist at g == 2, not enough freedom to
-            // cancel the rotation debt of 5 register bits - falls back (legitimately).
+            // (32, 2): only two rung widths exist at g == 2, which is not enough
+            // freedom to undo the rotation of 5 register-index bits, so it falls back
+            // (expected).
             (32, 2, false),
             (8, 4, true),
             (16, 4, true),

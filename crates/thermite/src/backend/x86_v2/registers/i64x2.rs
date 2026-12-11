@@ -184,8 +184,15 @@ impl Register for I64x2V2 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        Self::is_negative(value)
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `blendvpd` reads only the lane MSB
+        unsafe {
+            arch::_mm_castpd_si128(arch::_mm_blendv_pd(
+                arch::_mm_castsi128_pd(on_clear),
+                arch::_mm_castsi128_pd(on_set),
+                arch::_mm_castsi128_pd(sel),
+            ))
+        }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -204,7 +211,7 @@ impl Register for I64x2V2 {
         unsafe { arch::_mm_set1_epi64x(value) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm_load_si128(ptr as *const _) }
     }
 
@@ -212,7 +219,7 @@ impl Register for I64x2V2 {
         unsafe { arch::_mm_loadu_si128(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm_store_si128(ptr as *mut _, value) }
     }
 
@@ -251,9 +258,24 @@ impl Register for I64x2V2 {
 
     fn permutev(value: Storage<Self>, idxs: Storage<Self::Unsigned>) -> Storage<Self> {
         // The pshufb-based variable 64-bit permute lives in this backend's own
-        // polyfills; `compress` sits on `permutev`, so without this override
-        // every 64-bit partition step ran the generic scalar re-gather.
+        // polyfills. `compress` is built on `permutev`, so without this override
+        // every 64-bit partition step would run the generic scalar re-gather.
         unsafe { arch::_mm_permutevarx_epi64x_v2(value, idxs) }
+    }
+
+    // Byte shuffles over the table's bytes up to 8 entries, the scalar loop past that.
+    unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
+        if values.len() <= 8 {
+            unsafe {
+                arch::_mm_lookup_epi8x_v2(
+                    values.as_ptr().cast(),
+                    values.len() * 8,
+                    arch::_mm_qword_byte_indices_epi64x_v2(indices),
+                )
+            }
+        } else {
+            crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+        }
     }
 
     compress_via_table!();
@@ -385,11 +407,11 @@ impl NumericRegister for I64x2V2 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a.wrapping_div(b) })
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -447,6 +469,10 @@ impl SignedRegister for I64x2V2 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for I64x2V2 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm_mul_epi32(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm_mullhi_epi64x_v1(lhs, rhs) }
     }
@@ -496,13 +522,11 @@ impl IntegerRegister for I64x2V2 {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        use crate::register::UnsignedIntegerRegister;
-
-        Self::sub(Self::splat(64), super::U64x2V2::ilog2p1(value))
+        unsafe { arch::_mm_lzcnt_epi64x_v2(value) }
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::count_ones(Self::sub(Self::bitand(value, Self::neg(value)), Self::ONE))
+        unsafe { arch::_mm_tzcnt_epi64x_v2(value) }
     }
 
     fn leading_ones(value: Storage<Self>) -> Storage<Self> {

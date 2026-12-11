@@ -36,37 +36,32 @@ pub unsafe fn _mm_cvtps_epu32x_v1(x: __m128) -> __m128i {
     ))
 }
 
-/// POLYFILL: full-range `f64x2 -> u32x2` conversion (truncating). SSE2-clean
-/// copy of the v2 algorithm.
+/// POLYFILL: `f64x2 -> u32x2` truncating conversion for inputs in `[0, 2^32)`, result in the
+/// low 64 bits, upper lanes zero. Lanes at or above 2^31 convert `x - 2^31` (exact, and
+/// non-negative so `cvttpd2dq` truncates the right way) and get the top bit back by XOR.
 #[inline(always)]
-pub unsafe fn _mm_cvtpd_epu32x_v1(xmm0: __m128d) -> __m128i {
-    // 1. Threshold: 2^31
-    let bound = _mm_set1_pd(f64::from_bits(0x41e0000000000000));
-
-    // 2. Mask: xmm0 < 2^31, as 64-bit lane masks
-    let cmp_mask = _mm_cmplt_pd(xmm0, bound);
-
-    // 3. Align the 64-bit masks to the packed 32-bit output lanes
-    let mask_32 = _mm_shuffle_epi32(_mm_castpd_si128(cmp_mask), 0b11_11_10_00);
-
-    // 4. High-range path (offset conversion)
-    let offset_converted = _mm_xor_si128(
-        _mm_cvttpd_epi32(_mm_sub_pd(xmm0, bound)),
-        _mm_set1_epi32(0x80000000u32 as i32),
+pub unsafe fn _mm_cvtpd_epu32x_v1(x: __m128d) -> __m128i {
+    let two31 = _mm_set1_pd(2147483648.0);
+    let big = _mm_cmpge_pd(x, two31);
+    let t = _mm_cvttpd_epi32(_mm_sub_pd(x, _mm_and_pd(big, two31)));
+    let flip = _mm_and_si128(
+        _mm_shuffle_epi32(_mm_castpd_si128(big), 0b10_00_10_00),
+        _mm_setr_epi32(i32::MIN, i32::MIN, 0, 0),
     );
+    _mm_xor_si128(t, flip)
+}
 
-    // 5. Low-range path (direct conversion)
-    let direct_converted = _mm_cvttpd_epi32(xmm0);
-
-    // 6. Bitwise blend: (direct & mask) | (offset & ~mask)
-    _mm_or_si128(
-        _mm_and_si128(mask_32, direct_converted),
-        _mm_andnot_si128(mask_32, offset_converted),
-    )
+/// POLYFILL: `f64x2 -> u32x2` saturating cast (`f64 as u32`), upper lanes zero. `maxpd`
+/// returns its second operand on NaN, so NaN and negatives become 0. The top is clamped to
+/// `u32::MAX` (exact in f64) before the in-range conversion.
+#[inline(always)]
+pub unsafe fn _mm_cvtpd_epu32_satx_v1(x: __m128d) -> __m128i {
+    let x = _mm_min_pd(_mm_max_pd(x, _mm_setzero_pd()), _mm_set1_pd(4294967295.0));
+    _mm_cvtpd_epu32x_v1(x)
 }
 
 /// POLYFILL: full-range `f64x2 -> i64x2` conversion (truncating) via two
-/// scalar `cvttsd` instructions (SSE2, x86-64 only - same as the v2 version).
+/// scalar `cvttsd` instructions (SSE2, x86-64 only, same as the v2 version).
 #[inline(always)]
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn _mm_cvtpd_epi64x_v1(x: __m128d) -> __m128i {
@@ -104,6 +99,27 @@ pub unsafe fn _mm_cvtps_epi32_satx_v1(x: __m128) -> __m128i {
     let nan = _mm_castps_si128(_mm_cmpunord_ps(x, x));
 
     _mm_andnot_si128(nan, _mm_xor_si128(t, hi))
+}
+
+/// POLYFILL: `f64x2 -> i32x2` saturating cast (`f64 as i32`), result in the low 64 bits,
+/// upper lanes zero. NaN is zeroed in the float domain and the top clamped to `i32::MAX`
+/// (exact in f64). Below `i32::MIN` `cvttpd2dq` already returns `i32::MIN`.
+#[inline(always)]
+pub unsafe fn _mm_cvtpd_epi32_satx_v1(x: __m128d) -> __m128i {
+    let x = _mm_and_pd(x, _mm_cmpord_pd(x, x));
+    _mm_cvttpd_epi32(_mm_min_pd(x, _mm_set1_pd(2147483647.0)))
+}
+
+/// POLYFILL: two `f64x2` -> `i32x4`, truncating (`cvttpd2dq` over two registers).
+#[inline(always)]
+pub unsafe fn _mm_cvtt2pd_epi32x_v1(v: [__m128d; 2]) -> __m128i {
+    _mm_unpacklo_epi64(_mm_cvttpd_epi32(v[0]), _mm_cvttpd_epi32(v[1]))
+}
+
+/// POLYFILL: two `f64x2` -> `i32x4`, saturating. See `_mm_cvtpd_epi32_satx_v1`.
+#[inline(always)]
+pub unsafe fn _mm_cvt2pd_epi32_satx_v1(v: [__m128d; 2]) -> __m128i {
+    _mm_unpacklo_epi64(_mm_cvtpd_epi32_satx_v1(v[0]), _mm_cvtpd_epi32_satx_v1(v[1]))
 }
 
 /// POLYFILL: `f32x4 -> u32x4` saturating cast (`f32 as u32`: NaN and negatives
@@ -182,8 +198,8 @@ pub unsafe fn _mm_cvtepi64_pdx_v1(v: __m128i) -> __m128d {
 /// Exact for every `u32` and branchless, via the standard magic-constant trick:
 /// a `u32` fits in a `f64` mantissa with room to spare, so zero-extending it
 /// into the low bits of the `f64` encoding of `2^52` yields exactly `2^52 + x`,
-/// and one subtraction recovers `x`. No rounding step is involved, so this is
-/// bit-exact rather than merely accurate.
+/// and one subtraction recovers `x`. Neither step rounds, so the result is
+/// bit-exact.
 #[inline(always)]
 pub unsafe fn _mm_cvtepu32_pdx_v1(v: __m128i) -> __m128d {
     let magic_i = _mm_set1_epi64x(0x4330000000000000u64 as i64); // 2^52 as f64 bits
@@ -193,14 +209,14 @@ pub unsafe fn _mm_cvtepu32_pdx_v1(v: __m128i) -> __m128d {
     _mm_sub_pd(_mm_castsi128_pd(biased), _mm_castsi128_pd(magic_i))
 }
 
-/// POLYFILL: `_mm_cvtepi32_epi64` (SSE4.1 `pmovsxdq`) - sign-extend the low
+/// POLYFILL: `_mm_cvtepi32_epi64` (SSE4.1 `pmovsxdq`). Sign-extends the low
 /// two `i32` lanes to `i64`.
 #[inline(always)]
 pub unsafe fn _mm_cvtepi32_epi64x_v1(v: __m128i) -> __m128i {
     _mm_unpacklo_epi32(v, _mm_srai_epi32(v, 31))
 }
 
-/// POLYFILL: `_mm_cvtepu32_epi64` (SSE4.1 `pmovzxdq`) - zero-extend the low
+/// POLYFILL: `_mm_cvtepu32_epi64` (SSE4.1 `pmovzxdq`). Zero-extends the low
 /// two `u32` lanes to `u64`.
 #[inline(always)]
 pub unsafe fn _mm_cvtepu32_epi64x_v1(v: __m128i) -> __m128i {

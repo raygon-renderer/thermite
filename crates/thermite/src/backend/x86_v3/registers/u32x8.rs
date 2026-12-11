@@ -167,8 +167,15 @@ impl Register for U32x8V3 {
         value
     }
 
-    fn msb_to_mask(value: Storage<Self>) -> Storage<Self::Mask> {
-        unsafe { arch::_mm256_srai_epi32(value, 31) }
+    fn blendv_msb(sel: Storage<Self>, on_clear: Storage<Self>, on_set: Storage<Self>) -> Storage<Self> {
+        // `vblendvps` reads only the lane MSB
+        unsafe {
+            arch::_mm256_castps_si256(arch::_mm256_blendv_ps(
+                arch::_mm256_castsi256_ps(on_clear),
+                arch::_mm256_castsi256_ps(on_set),
+                arch::_mm256_castsi256_ps(sel),
+            ))
+        }
     }
 
     fn new(value: GenericArray<Self::Element, Self::Lanes>) -> Storage<Self> {
@@ -187,7 +194,7 @@ impl Register for U32x8V3 {
         unsafe { arch::_mm256_set1_epi32(value as i32) }
     }
 
-    unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {
+    unsafe fn load_aligned(ptr: *const Self::Element) -> Storage<Self> {
         unsafe { arch::_mm256_load_si256(ptr as *const _) }
     }
 
@@ -204,7 +211,7 @@ impl Register for U32x8V3 {
         unsafe { arch::_mm256_loadu_si256(ptr as *const _) }
     }
 
-    unsafe fn store(ptr: *mut Self::Element, value: Storage<Self>) {
+    unsafe fn store_aligned(ptr: *mut Self::Element, value: Storage<Self>) {
         unsafe { arch::_mm256_store_si256(ptr as *mut _, value) }
     }
 
@@ -246,32 +253,33 @@ impl Register for U32x8V3 {
         unsafe { arch::_mm256_permutevar8x32_epi32(value, idxs) }
     }
 
-    // Square transposes via the shared 256-bit family bodies (identical to `I32x8V3` -
+    // Square transposes via the shared 256-bit family bodies (identical to `I32x8V3`, as
     // both are raw `__m256i`). `(8, 1)` -> 8x8 W=4, `(4, 2)` -> 4x4 W=8; self-inverse.
     fn deinterleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
-        if const { N == 8 && GROUP == 1 } {
-            unsafe { arch::radix_by_w32_si(inputs) }
-        } else if const { N == 4 && GROUP == 2 } {
-            unsafe { arch::radix_by_w64_si(inputs) }
-        } else if const { arch::ladder_viable(N, GROUP, 4) } {
+        crate::const_match! { (N, GROUP);
+            (8, 1) => unsafe { arch::radix_by_w32_si(inputs) },
+            (4, 2) => unsafe { arch::radix_by_w64_si(inputs) },
+            // Half-split 4x4 in-lane transpose (see `polyfills::lane_split`).
+            (4, 1) => unsafe { arch::lane_split_radix_si::<N, 4, true>(inputs) },
             // Certified ladder plan for any other pow-2 shape (see `polyfills::transpose256`).
-            let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
-            unsafe { arch::ladder_radix_by_si::<N, true>(inputs, plan) }
-        } else {
-            crate::backend::generic::polyfills::deinterleave_radix_by_default::<Self, N, GROUP>(inputs)
+            _ if arch::ladder_viable(N, GROUP, 4) => {
+                let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
+                unsafe { arch::ladder_radix_by_si::<N, true>(inputs, plan) }
+            },
+            _ => crate::backend::generic::polyfills::deinterleave_radix_by_default::<Self, N, GROUP>(inputs),
         }
     }
 
     fn interleave_radix_by<const N: usize, const GROUP: usize>(inputs: [Storage<Self>; N]) -> [Storage<Self>; N] {
-        if const { N == 8 && GROUP == 1 } {
-            unsafe { arch::radix_by_w32_si(inputs) }
-        } else if const { N == 4 && GROUP == 2 } {
-            unsafe { arch::radix_by_w64_si(inputs) }
-        } else if const { arch::ladder_viable(N, GROUP, 4) } {
-            let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
-            unsafe { arch::ladder_radix_by_si::<N, false>(inputs, plan) }
-        } else {
-            crate::backend::generic::polyfills::interleave_radix_by_default::<Self, N, GROUP>(inputs)
+        crate::const_match! { (N, GROUP);
+            (8, 1) => unsafe { arch::radix_by_w32_si(inputs) },
+            (4, 2) => unsafe { arch::radix_by_w64_si(inputs) },
+            (4, 1) => unsafe { arch::lane_split_radix_si::<N, 4, false>(inputs) },
+            _ if arch::ladder_viable(N, GROUP, 4) => {
+                let plan = const { arch::ladder_search_elem(N, GROUP, 4) };
+                unsafe { arch::ladder_radix_by_si::<N, false>(inputs, plan) }
+            },
+            _ => crate::backend::generic::polyfills::interleave_radix_by_default::<Self, N, GROUP>(inputs),
         }
     }
 
@@ -315,7 +323,7 @@ impl InterleaveRegister for U32x8V3 {
 #[thermite_macros::inline_always]
 impl<I> IndexableRegister<I> for U32x8V3
 where
-    I: UnsignedIntegerRegister<Lanes = Self::Lanes>,
+    I: IntegerRegister<Lanes = Self::Lanes>,
     super::I32x8V3: IndexableRegister<I>,
 {
     unsafe fn gather(ptr: *const Self::Element, indices: Storage<I>) -> Storage<Self> {
@@ -339,7 +347,14 @@ where
 #[thermite_macros::inline_always]
 impl BitshiftRegister for U32x8V3 {
     const HAS_TRUE_SHIFTV: bool = true;
-    const HAS_WIDE_BYTE_SHIFTS: bool = false;
+    const HAS_WIDE_BYTE_SHIFTS: bool = true;
+
+    fn bshli<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_bslli_si256x_v3::<IMM8>(value) }
+    }
+    fn bshri<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_bsrli_si256x_v3::<IMM8>(value) }
+    }
 
     fn shl(value: Storage<Self>, shift: u32) -> Storage<Self> {
         unsafe { arch::_mm256_sll_epi32(value, arch::_mm_cvtsi32_si128(shift as i32)) }
@@ -479,11 +494,11 @@ impl NumericRegister for U32x8V3 {
     }
 
     fn div(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a / b })
+        unsafe { arch::_mm256_div_epu32x_v3(lhs, rhs) }
     }
 
     fn rem(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
-        Self::zip(lhs, rhs, |a, b| if b == 0 { 0 } else { a % b })
+        crate::backend::generic::polyfills::int_rem_via_div::<Self>(lhs, rhs)
     }
 
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
@@ -497,6 +512,10 @@ impl NumericRegister for U32x8V3 {
 
 #[thermite_macros::inline_always]
 impl IntegerRegister for U32x8V3 {
+    fn mul_low_halves(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_mul_low_halves_epu32x_v3(lhs, rhs) }
+    }
+
     fn mulhi(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         unsafe { arch::_mm256_mullhi_epu32x_v3(lhs, rhs) }
     }
@@ -540,7 +559,7 @@ impl IntegerRegister for U32x8V3 {
     }
 
     fn leading_zeros(value: Storage<Self>) -> Storage<Self> {
-        Self::sub(Self::splat(32), Self::ilog2p1(value))
+        unsafe { arch::_mm256_lzcnt_epi32x_v3(value) }
     }
 
     fn trailing_zeros(value: Storage<Self>) -> Storage<Self> {
@@ -551,6 +570,9 @@ impl IntegerRegister for U32x8V3 {
 
 #[thermite_macros::inline_always]
 impl UnsignedIntegerRegister for U32x8V3 {
+    fn ilog2p1(value: Storage<Self>) -> Storage<Self> {
+        unsafe { arch::_mm256_ilog2p1_epi32x_v3(value) }
+    }
     /// 2D Morton via a 256-bit PSHUFB nibble-LUT; every other `N` uses the
     /// generic cascade.
     fn morton<const N: usize>(values: [Storage<Self>; N]) -> Storage<Self> {

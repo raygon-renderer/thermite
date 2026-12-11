@@ -155,6 +155,26 @@ pub unsafe fn _mm256_cvtps_epu32_satx_v3(x: __m256) -> __m256i {
     _mm256_or_si256(t, hi)
 }
 
+/// POLYFILL: `f64x4 -> i32x4` saturating cast (`f64 as i32`).
+/// See `_mm_cvtpd_epi32_satx_v1`.
+#[inline(always)]
+pub unsafe fn _mm256_cvtpd_epi32_satx_v3(x: __m256d) -> __m128i {
+    let x = _mm256_and_pd(x, _mm256_cmp_pd(x, x, _CMP_ORD_Q));
+    _mm256_cvttpd_epi32(_mm256_min_pd(x, _mm256_set1_pd(2147483647.0)))
+}
+
+/// POLYFILL: two `f64x4` -> `i32x8`, truncating (`cvttpd2dq` over two registers).
+#[inline(always)]
+pub unsafe fn _mm256_cvtt2pd_epi32x_v3(v: [__m256d; 2]) -> __m256i {
+    _mm256_set_m128i(_mm256_cvttpd_epi32(v[1]), _mm256_cvttpd_epi32(v[0]))
+}
+
+/// POLYFILL: two `f64x4` -> `i32x8`, saturating. See `_mm_cvtpd_epi32_satx_v1`.
+#[inline(always)]
+pub unsafe fn _mm256_cvt2pd_epi32_satx_v3(v: [__m256d; 2]) -> __m256i {
+    _mm256_set_m128i(_mm256_cvtpd_epi32_satx_v3(v[1]), _mm256_cvtpd_epi32_satx_v3(v[0]))
+}
+
 /// POLYFILL: `f64x4 -> i64x4` saturating cast (`f64 as i64`).
 #[inline(always)]
 pub unsafe fn _mm256_cvtpd_epi64_satx_v3(x: __m256d) -> __m256i {
@@ -193,21 +213,19 @@ pub unsafe fn _mm256_cvtps_epu32x_v3(x: __m256) -> __m256i {
     _mm256_castps_si256(xmm0)
 }
 
+/// POLYFILL: `f64x4 -> u32x4` truncating conversion for inputs in `[0, 2^32)`. See
+/// `_mm_cvtpd_epu32x_v2`.
 #[inline(always)]
-pub unsafe fn _mm256_cvtpd_epu32x_v3(ymm0: __m256d) -> __m128i {
-    let ymm1 = _mm256_set1_pd(f64::from_bits(0x41e0000000000000));
-    let ymm2 = _mm256_cmp_pd(ymm0, ymm1, _CMP_LT_OQ);
-    let xmm2 = _mm256_castpd256_pd128(ymm2); // lower half of ymm2
-    let xmm3 = _mm256_extractf128_pd(ymm2, 1);
-    let xmm2 = _mm_packs_epi32(_mm_castpd_si128(xmm2), _mm_castpd_si128(xmm3));
-    let ymm1 = _mm256_sub_pd(ymm0, ymm1);
-    let xmm1 = _mm256_cvttpd_epi32(ymm1);
-    let xmm3 = _mm_set1_ps(f32::from_bits(0x80000000));
-    let xmm1 = _mm_xor_ps(_mm_castsi128_ps(xmm1), xmm3);
-    let xmm0 = _mm256_cvttpd_epi32(ymm0);
-    let xmm0 = _mm_blendv_ps(xmm1, _mm_castsi128_ps(xmm0), _mm_castsi128_ps(xmm2));
+pub unsafe fn _mm256_cvtpd_epu32x_v3(x: __m256d) -> __m128i {
+    let t = _mm256_sub_pd(_mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x), _mm256_set1_pd(2147483648.0));
+    _mm_xor_si128(_mm256_cvttpd_epi32(t), _mm_set1_epi32(i32::MIN))
+}
 
-    _mm_castps_si128(xmm0)
+/// POLYFILL: `f64x4 -> u32x4` saturating cast (`f64 as u32`). See `_mm_cvtpd_epu32_satx_v1`.
+#[inline(always)]
+pub unsafe fn _mm256_cvtpd_epu32_satx_v3(x: __m256d) -> __m128i {
+    let x = _mm256_min_pd(_mm256_max_pd(x, _mm256_setzero_pd()), _mm256_set1_pd(4294967295.0));
+    _mm256_cvtpd_epu32x_v3(x)
 }
 
 #[inline(always)]
@@ -277,29 +295,25 @@ pub unsafe fn _mm256_cvtepi64_epi32_v3(x: __m256i) -> __m128i {
 // `_mm_narrow_dword_to_byte_maskx_v2`, `_mm_narrow_dword_to_word_maskx_v2`,
 // `_mm_narrow_qword_to_byte_maskx_v2`, `_mm_narrow_qword_to_word_maskx_v2`.
 
-// Narrow 16x i16 (256-bit) -> 16 i8 (`as`-style truncation), low byte of each lane. Split the
-// 256-bit source into two 128-bit halves, pshufb each to pack its 8 low bytes into the low 64
-// bits, then merge: a "cvtepi16_epi8" over a 256-bit register.
+// Narrow 16x i16 (256-bit) -> 16 i8 (`as`-style truncation), low byte of each lane: one
+// in-lane pshufb packs each half's 8 bytes into its low qword, then `vpermq` joins the two
+// qwords. A "cvtepi16_epi8" over a 256-bit register.
 #[inline(always)]
 pub unsafe fn _mm256_cvtepi16_epi8x_v3(value: __m256i) -> __m128i {
-    let lo = _mm256_castsi256_si128(value); // lanes 0..8
-    let hi = _mm256_extracti128_si256(value, 1); // lanes 8..16
-    let mask = _mm_narrow_word_to_byte_maskx_v2();
-    let lo = _mm_shuffle_epi8(lo, mask); // 8 bytes in low 64 bits
-    let hi = _mm_shuffle_epi8(hi, mask);
-    _mm_unpacklo_epi64(lo, hi) // 16 bytes
+    let mask = _mm256_broadcastsi128_si256(_mm_narrow_word_to_byte_maskx_v2());
+    let packed = _mm256_shuffle_epi8(value, mask); // 8 bytes in qwords 0 and 2
+    _mm256_castsi256_si128(_mm256_permute4x64_epi64(packed, 0b00_00_10_00))
 }
 
-// Narrow 8x i32 (256-bit) -> 8 i8 (low byte of each lane) into the low 8 bytes of a __m128i:
-// a "cvtepi32_epi8" over a 256-bit register.
+// Narrow 8x i32 (256-bit) -> 8 i8 (low byte of each lane) into the low 8 bytes of a __m128i,
+// upper bytes zero: in-lane pshufb to dwords 0 and 4, `vpermd` joins them. A "cvtepi32_epi8"
+// over a 256-bit register.
 #[inline(always)]
 pub unsafe fn _mm256_cvtepi32_epi8x_v3(value: __m256i) -> __m128i {
-    let lo = _mm256_castsi256_si128(value); // lanes 0..4
-    let hi = _mm256_extracti128_si256(value, 1); // lanes 4..8
-    let mask = _mm_narrow_dword_to_byte_maskx_v2();
-    let lo = _mm_shuffle_epi8(lo, mask); // 4 bytes in low 32 bits
-    let hi = _mm_shuffle_epi8(hi, mask);
-    _mm_unpacklo_epi32(lo, hi) // 8 bytes in low 64 bits
+    let mask = _mm256_broadcastsi128_si256(_mm_narrow_dword_to_byte_maskx_v2());
+    let packed = _mm256_shuffle_epi8(value, mask); // 4 bytes in dwords 0 and 4, zeros elsewhere
+    let joined = _mm256_permutevar8x32_epi32(packed, _mm256_setr_epi32(0, 4, 1, 1, 1, 1, 1, 1));
+    _mm256_castsi256_si128(joined)
 }
 
 // Narrow 2x i32x8 (16 i32) -> 16 i8: each half narrows to 8 bytes in the low 64 bits; merge into
@@ -309,16 +323,12 @@ pub unsafe fn _mm_cvt2epi32x8_epi8x_v3(v: [__m256i; 2]) -> __m128i {
     _mm_unpacklo_epi64(_mm256_cvtepi32_epi8x_v3(v[0]), _mm256_cvtepi32_epi8x_v3(v[1]))
 }
 
-// Pack the 4 i64 lanes of a 256-bit register into the low 4 bytes of a __m128i (byte 0 of each):
-// a "cvtepi64_epi8" over a 256-bit register.
+// Pack the 4 i64 lanes of a 256-bit register into the low 4 bytes of a __m128i (byte 0 of each),
+// upper bytes zero: `vpermd` to i32x4, then one pshufb. A "cvtepi64_epi8" over a 256-bit
+// register.
 #[inline(always)]
 pub unsafe fn _mm256_cvtepi64_epi8x_v3(value: __m256i) -> __m128i {
-    let lo = _mm256_castsi256_si128(value); // lanes 0..2
-    let hi = _mm256_extracti128_si256(value, 1); // lanes 2..4
-    let mask = _mm_narrow_qword_to_byte_maskx_v2();
-    let lo = _mm_shuffle_epi8(lo, mask); // 2 bytes in low 16 bits
-    let hi = _mm_shuffle_epi8(hi, mask);
-    _mm_unpacklo_epi16(lo, hi) // 4 bytes in low 32 bits
+    _mm_shuffle_epi8(_mm256_cvtepi64_epi32_v3(value), _mm_narrow_dword_to_byte_maskx_v2())
 }
 
 // Narrow 2x i64x4 (8 i64) -> 8 i8: each half narrows to 4 bytes in the low 32 bits; merge into 8
@@ -338,16 +348,12 @@ pub unsafe fn _mm_cvt2pd4_epi8x_v3(v: [__m256d; 2]) -> __m128i {
     _mm_unpacklo_epi32(lo, hi) // 8 bytes in low 64 bits
 }
 
-// Pack the 4 i64 lanes of a 256-bit register into the low 4 words of a __m128i (word 0 of each):
-// a "cvtepi64_epi16" over a 256-bit register.
+// Pack the 4 i64 lanes of a 256-bit register into the low 4 words of a __m128i (word 0 of each),
+// upper words zero: `vpermd` to i32x4, then one pshufb. A "cvtepi64_epi16" over a 256-bit
+// register.
 #[inline(always)]
 pub unsafe fn _mm256_cvtepi64_epi16x_v3(value: __m256i) -> __m128i {
-    let lo = _mm256_castsi256_si128(value); // lanes 0..2
-    let hi = _mm256_extracti128_si256(value, 1); // lanes 2..4
-    let mask = _mm_narrow_qword_to_word_maskx_v2();
-    let lo = _mm_shuffle_epi8(lo, mask); // 2 words in low 32 bits
-    let hi = _mm_shuffle_epi8(hi, mask);
-    _mm_unpacklo_epi32(lo, hi) // 4 words in low 64 bits
+    _mm_shuffle_epi8(_mm256_cvtepi64_epi32_v3(value), _mm_narrow_dword_to_word_maskx_v2())
 }
 
 // Narrow 2x i64x4 (8 i64) -> 8 i16: each half narrows to 4 words in the low 64 bits; merge into 8
@@ -357,16 +363,14 @@ pub unsafe fn _mm_cvt2epi64x4_epi16x_v3(v: [__m256i; 2]) -> __m128i {
     _mm_unpacklo_epi64(_mm256_cvtepi64_epi16x_v3(v[0]), _mm256_cvtepi64_epi16x_v3(v[1]))
 }
 
-// Pack the low word of each of 8 i32 lanes (256-bit) into the low 8 words of a __m128i: a
-// "cvtepi32_epi16" over a 256-bit register.
+// Pack the low word of each of 8 i32 lanes (256-bit) into the low 8 words of a __m128i: one
+// in-lane pshufb to qwords 0 and 2, `vpermq` joins them. A "cvtepi32_epi16" over a 256-bit
+// register.
 #[inline(always)]
 pub unsafe fn _mm256_cvtepi32_epi16x_v3(value: __m256i) -> __m128i {
-    let lo = _mm256_castsi256_si128(value); // lanes 0..4
-    let hi = _mm256_extracti128_si256(value, 1); // lanes 4..8
-    let mask = _mm_narrow_dword_to_word_maskx_v2();
-    let lo = _mm_shuffle_epi8(lo, mask); // 4 words in low 64 bits
-    let hi = _mm_shuffle_epi8(hi, mask);
-    _mm_unpacklo_epi64(lo, hi) // 8 words
+    let mask = _mm256_broadcastsi128_si256(_mm_narrow_dword_to_word_maskx_v2());
+    let packed = _mm256_shuffle_epi8(value, mask); // 4 words in qwords 0 and 2
+    _mm256_castsi256_si128(_mm256_permute4x64_epi64(packed, 0b00_00_10_00))
 }
 
 // Narrow 2x f64x4 (8 f64) -> 8 i16: truncate each lane to i32x4, pshufb each to 4 words, merge

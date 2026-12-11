@@ -41,17 +41,194 @@ impl_has_isa!(
     X86V1: F32x4V1, I32x4V1, U32x4V1, F64x2V1, I64x2V1, U64x2V1, I16x8V1, U16x8V1, I8x16V1, U8x16V1
 );
 
+impl_block_register_single!(
+    F32x4V1, I32x4V1, U32x4V1, F64x2V1, I64x2V1, U64x2V1, I16x8V1, U16x8V1, I8x16V1, U8x16V1
+);
+
+// 1-lane registers over the bare scalar, tagged X86V1.
+pub mod f32x1;
+pub mod f64x1;
+pub mod i32x1;
+pub mod i64x1;
+pub mod u32x1;
+pub mod u64x1;
+
+pub use f32x1::F32x1V1;
+pub use f64x1::F64x1V1;
+pub use i32x1::I32x1V1;
+pub use i64x1::I64x1V1;
+pub use u32x1::U32x1V1;
+pub use u64x1::U64x1V1;
+
+impl_newregister!(F32x1V1, F64x1V1, I32x1V1, I64x1V1, U32x1V1, U64x1V1);
+
+impl_has_isa!(X86V1: F32x1V1, F64x1V1, I32x1V1, I64x1V1, U32x1V1, U64x1V1);
+
+impl_block_register_single!(@partial F32x1V1, F64x1V1, I32x1V1, I64x1V1, U32x1V1, U64x1V1);
+
+/// Plain `as` / `transmute` casts between 1-lane registers, the same lowering as the
+/// scalar oracle's (`Storage` is the bare element on both sides).
+macro_rules! impl_x1_casts {
+    (@bits $($from:ty => ($($to:ty),+)),* $(,)?) => {$($(
+        impl crate::register::BitCastRegister<$from> for $to {
+            #[inline(always)]
+            fn from_bits(value: Storage<$from>) -> Storage<Self> {
+                #[allow(clippy::useless_transmute, unnecessary_transmutes)]
+                unsafe { core::mem::transmute(value) }
+            }
+        }
+    )+)*};
+
+    (@as $($from:ty => ($($to:ty),+)),* $(,)?) => {$($(
+        impl crate::register::CastRegister<$from> for $to {
+            #[inline(always)]
+            fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                value as _
+            }
+        }
+    )+)*};
+
+    // Into the bare 8/16-bit scalars: the scalar backend's own cast from the element.
+    (@narrow $($from:ty: $fe:ty => ($($to:ty),+)),* $(,)?) => {$($(
+        impl crate::register::CastRegister<$from> for $to {
+            #[inline(always)]
+            fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                <$to as crate::register::CastRegister<$fe>>::cast_from(value)
+            }
+
+            #[inline(always)]
+            fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
+                <$to as crate::register::CastRegister<$fe>>::saturating_cast_from(value)
+            }
+        }
+    )+)*};
+
+    // Same-signedness narrowing: `as` wraps, saturating clamps.
+    (@sat $($from:ty: $fe:ty => $to:ty: $te:ty),* $(,)?) => {$(
+        impl crate::register::CastRegister<$from> for $to {
+            #[inline(always)]
+            fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                value as $te
+            }
+
+            #[inline(always)]
+            fn saturating_cast_from(value: Storage<$from>) -> Storage<Self> {
+                value.clamp(<$te>::MIN as $fe, <$te>::MAX as $fe) as $te
+            }
+        }
+    )*};
+}
+
+impl_x1_casts! {
+    @bits
+    F32x1V1 => (F32x1V1, I32x1V1, U32x1V1),
+    I32x1V1 => (F32x1V1, I32x1V1, U32x1V1),
+    U32x1V1 => (F32x1V1, I32x1V1, U32x1V1),
+    F64x1V1 => (F64x1V1, I64x1V1, U64x1V1),
+    I64x1V1 => (F64x1V1, I64x1V1, U64x1V1),
+    U64x1V1 => (F64x1V1, I64x1V1, U64x1V1),
+}
+
+// Float -> int `as` is already the saturating form, which is what both strengths
+// default to here.
+impl_x1_casts! {
+    @as
+    F32x1V1 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    I32x1V1 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    U32x1V1 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    F64x1V1 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    I64x1V1 => (F32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    U64x1V1 => (F32x1V1, I32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    i8 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    u8 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    i16 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+    u16 => (F32x1V1, I32x1V1, U32x1V1, F64x1V1, I64x1V1, U64x1V1),
+}
+
+impl_x1_casts! {
+    @sat
+    I64x1V1: i64 => I32x1V1: i32,
+    U64x1V1: u64 => U32x1V1: u32,
+}
+
+impl_x1_casts! {
+    @narrow
+    F32x1V1: f32 => (i8, u8, i16, u16),
+    I32x1V1: i32 => (i8, u8, i16, u16),
+    U32x1V1: u32 => (i8, u8, i16, u16),
+    F64x1V1: f64 => (i8, u8, i16, u16),
+    I64x1V1: i64 => (i8, u8, i16, u16),
+    U64x1V1: u64 => (i8, u8, i16, u16),
+}
+
+macro_rules! impl_x1_extend {
+    ($($r:ty),* $(,)?) => {$(
+        impl crate::register::ExtendRegister<$r> for $r {
+            #[inline(always)]
+            fn extend(value: Storage<$r>) -> Storage<Self> {
+                value
+            }
+
+            #[inline(always)]
+            fn narrow(value: Storage<Self>) -> Storage<$r> {
+                value
+            }
+        }
+    )*};
+}
+
+impl_x1_extend!(F32x1V1, F64x1V1, I32x1V1, I64x1V1, U32x1V1, U64x1V1);
+
+/// Concat/extend from the 1-lane registers into the x2 registers. `Storage` matches the
+/// bare element's, so these forward to the existing element impls.
+macro_rules! impl_x1_concat {
+    ($($half:ty: $e:ty => $full:ty),* $(,)?) => {$(
+        impl ConcatRegister<$half> for $full {
+            #[inline(always)]
+            fn concat(lo: Storage<$half>, hi: Storage<$half>) -> Storage<Self> {
+                <Self as ConcatRegister<$e>>::concat(lo, hi)
+            }
+
+            #[inline(always)]
+            fn split(value: Storage<Self>) -> (Storage<$half>, Storage<$half>) {
+                <Self as ConcatRegister<$e>>::split(value)
+            }
+        }
+
+        impl crate::register::ExtendRegister<$half> for $full {
+            #[inline(always)]
+            fn extend(value: Storage<$half>) -> Storage<Self> {
+                <Self as crate::register::ExtendRegister<$e>>::extend(value)
+            }
+
+            #[inline(always)]
+            fn narrow(value: Storage<Self>) -> Storage<$half> {
+                <Self as crate::register::ExtendRegister<$e>>::narrow(value)
+            }
+        }
+    )*};
+}
+
+impl_x1_concat! {
+    F32x1V1: f32 => half::F32x2V1,
+    I32x1V1: i32 => half::I32x2V1,
+    U32x1V1: u32 => half::U32x2V1,
+    F64x1V1: f64 => F64x2V1,
+    I64x1V1: i64 => I64x2V1,
+    U64x1V1: u64 => U64x2V1,
+}
+
 use crate::{
-    element::FindUSize,
+    element::FindPointerSize,
     isa::InstructionSet,
-    register::{IndexableRegister, Storage, array::ArrayRegister},
+    register::{ConcatRegister, IndexableRegister, Storage, array::ArrayRegister},
     simd::{HasIsa, NativeIsa, NativeSimd, Simd, Simd3, Simd3A},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct X86V1;
 
-impl HasIsa for X86V1 {
+unsafe impl HasIsa for X86V1 {
     type Native = Self;
 
     const ISA: InstructionSet = InstructionSet::X86V1;
@@ -102,7 +279,11 @@ impl NativeSimd for X86V1 {
 
 // Scatter/Gather is not available in x86v1, so we must use fallback impls
 macro_rules! impl_indexable {
-    ($idx:ty => $($ty:ty),* $(,)?) => {$( impl IndexableRegister<$idx> for $ty {} )*};
+    // Each unsigned index type also brings its signed (offset) twin.
+    ($idx:ty => $($ty:ty),* $(,)?) => {$(
+        impl IndexableRegister<$idx> for $ty {}
+        impl IndexableRegister<<$idx as crate::register::Register>::Signed> for $ty {}
+    )*};
 }
 
 impl_indexable!(<X86V1 as Simd>::u32x2 => F64x2V1, I64x2V1, U64x2V1);
@@ -110,11 +291,14 @@ impl_indexable!(<X86V1 as Simd>::u64x2 => F64x2V1, I64x2V1, U64x2V1);
 impl_indexable!(<X86V1 as Simd>::u32x4 => F32x4V1, I32x4V1, U32x4V1, <X86V1 as Simd>::u64x4, <X86V1 as Simd>::i64x4, <X86V1 as Simd>::f64x4);
 impl_indexable!(<X86V1 as Simd>::u64x4 => F32x4V1, I32x4V1, U32x4V1);
 
+#[thermite_macros::simd_grid_impl]
 impl Simd for X86V1 {
-    type usizex2 = <() as FindUSize<(), Self::u32x2, Self::u64x2>>::Output;
-    type usizex4 = <() as FindUSize<(), Self::u32x4, Self::u64x4>>::Output;
-    type usizex8 = <() as FindUSize<(), Self::u32x8, Self::u64x8>>::Output;
-    type usizex16 = <() as FindUSize<(), Self::u32x16, Self::u64x16>>::Output;
+    type f32x1 = F32x1V1;
+    type i32x1 = I32x1V1;
+    type u32x1 = U32x1V1;
+    type f64x1 = F64x1V1;
+    type i64x1 = I64x1V1;
+    type u64x1 = U64x1V1;
 
     type f32x2 = half::F32x2V1;
     type i32x2 = half::I32x2V1;
@@ -128,28 +312,8 @@ impl Simd for X86V1 {
     type i64x2 = I64x2V1;
     type u64x2 = U64x2V1;
 
-    type f32x8 = ArrayRegister<F32x4V1, 2>;
-    type i32x8 = ArrayRegister<I32x4V1, 2>;
-    type u32x8 = ArrayRegister<U32x4V1, 2>;
-
-    type f64x4 = ArrayRegister<F64x2V1, 2>;
-    type i64x4 = ArrayRegister<I64x2V1, 2>;
-    type u64x4 = ArrayRegister<U64x2V1, 2>;
-
-    type f64x8 = ArrayRegister<F64x2V1, 4>;
-    type i64x8 = ArrayRegister<I64x2V1, 4>;
-    type u64x8 = ArrayRegister<U64x2V1, 4>;
-
-    type f32x16 = ArrayRegister<F32x4V1, 4>;
-    type i32x16 = ArrayRegister<I32x4V1, 4>;
-    type u32x16 = ArrayRegister<U32x4V1, 4>;
-
-    type f64x16 = ArrayRegister<F64x2V1, 8>;
-    type i64x16 = ArrayRegister<I64x2V1, 8>;
-    type u64x16 = ArrayRegister<U64x2V1, 8>;
-
-    type i16x2 = ArrayRegister<i16, 2>;
-    type u16x2 = ArrayRegister<u16, 2>;
+    type i16x2 = half16::I16x2V1;
+    type u16x2 = half16::U16x2V1;
 
     type i16x4 = half16::I16x4V1;
     type u16x4 = half16::U16x4V1;
@@ -157,35 +321,24 @@ impl Simd for X86V1 {
     type i16x8 = I16x8V1;
     type u16x8 = U16x8V1;
 
-    type i16x16 = ArrayRegister<I16x8V1, 2>;
-    type u16x16 = ArrayRegister<U16x8V1, 2>;
-
     type i8x16 = I8x16V1;
     type u8x16 = U8x16V1;
 
-    type i8x2 = ArrayRegister<i8, 2>;
-    type u8x2 = ArrayRegister<u8, 2>;
+    type i8x2 = half8::I8x2V1;
+    type u8x2 = half8::U8x2V1;
     type i8x4 = half8::I8x4V1;
     type u8x4 = half8::U8x4V1;
     type i8x8 = half8::I8x8V1;
     type u8x8 = half8::U8x8V1;
 }
 
-impl Simd3 for X86V1 {
-    type usizex3 = <Self as Simd3A>::usizex3A;
-
-    type f32x3 = <Self as Simd3A>::f32x3A;
-    type i32x3 = <Self as Simd3A>::i32x3A;
-    type u32x3 = <Self as Simd3A>::u32x3A;
-
-    type f64x3 = <Self as Simd3A>::f64x3A;
-    type i64x3 = <Self as Simd3A>::i64x3A;
-    type u64x3 = <Self as Simd3A>::u64x3A;
-}
+// No true 3-lane registers: every slot is the padded `Simd3A` one.
+#[thermite_macros::simd_grid_impl]
+impl Simd3 for X86V1 {}
 
 // fp8 pack/unpack (generic branchless defaults) on the u8 ladder -> matching f32 widths.
 impl_packed_fp8!(
-    ArrayRegister<u8, 2> => half::F32x2V1,
+    half8::U8x2V1 => half::F32x2V1,
     half8::U8x4V1 => F32x4V1,
     half8::U8x8V1 => ArrayRegister<F32x4V1, 2>,
     U8x16V1 => ArrayRegister<F32x4V1, 4>,
@@ -204,7 +357,8 @@ impl_sad_native_u64!(U8x16V1 => (U16x8V1, U32x4V1, U64x2V1) via _mm_sad_epu8);
 // Sub-native byte ladder: lane-wise (see `impl_sad_scalar!`).
 impl_sad_scalar! {
     half8::U8x8V1 => (half16::U16x4V1, half::U32x2V1, u64),
-    half8::U8x4V1 => (ArrayRegister<u16, 2>, u32, u64),
+    half8::U8x4V1 => (half16::U16x2V1, u32, u64),
+    half8::U8x2V1 => (u16, u32, u64),
 }
 
 // SAD on wider elements: `u16` pairs/quads -> `u32`/`u64`, `u32` pairs -> `u64`. Same
@@ -220,14 +374,64 @@ impl_sad_u32!(@swar U32x4V1 => U64x2V1);
 
 // Sub-native rungs: lane-wise.
 impl_sad_u16!(@scalar half16::U16x4V1 => (half::U32x2V1, u64));
+impl_sad_u16!(@scalar half16::U16x2V1 => (u32, u64));
 impl_sad_u32!(@scalar half::U32x2V1 => u64);
+
+// Widening multiply. Even/odd is the x86 multiplies' own layout, except for `u16`, where
+// `pmullw` + `pmulhuw` + unpack gives lane order in 4 ops and even/odd needs 8.
+impl_widening_mul! {
+    @native EvenOdd:
+    U8x16V1 => U16x8V1: (_mm_wmul_evenodd_epu8x_v1, _mm_wmul_lohi_epu8x_v1),
+    I8x16V1 => I16x8V1: (_mm_wmul_evenodd_epi8x_v1, _mm_wmul_lohi_epi8x_v1),
+    I16x8V1 => I32x4V1: (_mm_wmul_evenodd_epi16x_v1, _mm_wmul_lohi_epi16x_v1),
+    U32x4V1 => U64x2V1: (_mm_wmul_evenodd_epu32x_v1, _mm_wmul_lohi_epu32x_v1),
+    I32x4V1 => I64x2V1: (_mm_wmul_evenodd_epi32x_v1, _mm_wmul_lohi_epi32x_v1),
+}
+impl_widening_mul!(@native LoHi: U16x8V1 => U32x4V1: (_mm_wmul_evenodd_epu16x_v1, _mm_wmul_lohi_epu16x_v1));
+
+impl_widening_mul! {
+    @lanes
+    half8::U8x8V1 => half16::U16x4V1,
+    half8::U8x4V1 => half16::U16x2V1,
+    half8::I8x8V1 => half16::I16x4V1,
+    half8::I8x4V1 => half16::I16x2V1,
+    half8::U8x2V1 => u16,
+    half8::I8x2V1 => i16,
+    half16::U16x2V1 => u32,
+    half16::I16x2V1 => i32,
+    half16::U16x4V1 => half::U32x2V1,
+    half16::I16x4V1 => half::I32x2V1,
+    half::U32x2V1 => u64,
+    half::I32x2V1 => i64,
+}
+
+// Dot-accumulate. Sub-native rungs take the lane loop.
+impl_dot_add! {
+    @lanes
+    half8::U8x4V1, half8::I8x4V1 => u32, i32;
+    half8::U8x8V1, half8::I8x8V1 => half::U32x2V1, half::I32x2V1;
+    half16::U16x2V1, half16::I16x2V1 => u32, i32;
+    half16::U16x4V1, half16::I16x4V1 => half::U32x2V1, half::I32x2V1;
+    half16::U16x4V1, half16::I16x4V1 => u64, i64;
+    half::U32x2V1, half::I32x2V1 => u64, i64;
+}
+
+// Byte quads and word pairs on `pmaddwd`; SSE2 has no `pmaddubsw`, so relaxed is exact.
+impl_dot_add!(@native bytes U8x16V1, I8x16V1 => U32x4V1, I32x4V1: (_mm_dpb_epi32x_v1, _mm_dpbs_epi32x_v1, _mm_dpb_epi32x_v1));
+impl_dot_add!(@native words U16x8V1, I16x8V1 => U32x4V1, I32x4V1: (_mm_dpw_epi32x_v1, _mm_dpws_epi32x_v1));
+
+impl_dot_add! {
+    @generic
+    U16x8V1, I16x8V1 => U64x2V1, I64x2V1;
+    U32x4V1, I32x4V1 => U64x2V1, I64x2V1;
+}
 
 // 16-bit gather/scatter falls back to scalar (no hardware support on x86v1).
 impl_indexable!(U16x8V1 => I16x8V1, U16x8V1);
 impl_indexable!(<X86V1 as Simd>::u32x8 => I16x8V1, U16x8V1);
 impl_indexable!(<X86V1 as Simd>::u64x8 => I16x8V1, U16x8V1);
-impl_indexable!(<X86V1 as Simd>::u32x2 => ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>);
-impl_indexable!(<X86V1 as Simd>::u64x2 => ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>);
+impl_indexable!(<X86V1 as Simd>::u32x2 => half16::I16x2V1, half16::U16x2V1, half8::I8x2V1, half8::U8x2V1);
+impl_indexable!(<X86V1 as Simd>::u64x2 => half16::I16x2V1, half16::U16x2V1, half8::I8x2V1, half8::U8x2V1);
 impl_indexable!(<X86V1 as Simd>::u64x16 => ArrayRegister<I16x8V1, 2>, ArrayRegister<U16x8V1, 2>);
 
 // Native 8-bit: same-width self-indexing plus the 16-lane usize/u32/u64 index trio (scalar-
@@ -236,6 +440,23 @@ impl_indexable!(U8x16V1 => I8x16V1, U8x16V1);
 impl_indexable!(<X86V1 as Simd>::u32x16 => I8x16V1, U8x16V1);
 impl_indexable!(<X86V1 as Simd>::u64x16 => I8x16V1, U8x16V1);
 
+// 32-lane slots: the index pairs and casts whose chunk counts are more than 2x apart.
+impl_indexable!(ArrayRegister<U32x4V1, 8> => ArrayRegister<I8x16V1, 2>, ArrayRegister<U8x16V1, 2>);
+impl_indexable!(ArrayRegister<U64x2V1, 16> => ArrayRegister<I8x16V1, 2>, ArrayRegister<U8x16V1, 2>);
+impl_indexable!(ArrayRegister<U64x2V1, 16> => ArrayRegister<I16x8V1, 4>, ArrayRegister<U16x8V1, 4>);
+impl_cast_array_2_8!(I8x16V1, U8x16V1 => [F32x4V1, I32x4V1, U32x4V1]);
+impl_packed_fp8!(ArrayRegister<U8x16V1, 2> => ArrayRegister<F32x4V1, 8>);
+
+// Same-width reinterprets of the 256-bit family, two 128-bit halves each.
+impl_bit_casts_array_halves! {
+    U8x16V1 as U16x8V1,
+    U8x16V1 as U32x4V1,
+    U8x16V1 as U64x2V1,
+    U16x8V1 as U32x4V1,
+    U16x8V1 as U64x2V1,
+    U32x4V1 as U64x2V1,
+}
+
 impl_concat_bool_register2!(f32, half::F32x2V1);
 impl_concat_bool_register2!(u32, half::U32x2V1);
 impl_concat_bool_register2!(i32, half::I32x2V1);
@@ -243,6 +464,11 @@ impl_concat_bool_register2!(i32, half::I32x2V1);
 impl_concat_bool_register2!(f64, F64x2V1);
 impl_concat_bool_register2!(u64, U64x2V1);
 impl_concat_bool_register2!(i64, I64x2V1);
+
+impl_concat_bool_register2!(i16, half16::I16x2V1);
+impl_concat_bool_register2!(u16, half16::U16x2V1);
+impl_concat_bool_register2!(i8, half8::I8x2V1);
+impl_concat_bool_register2!(u8, half8::U8x2V1);
 
 impl_bit_casts! {
     F64x2V1 as I64x2V1 => _mm_castpd_si128, // f64x2 -> i64x2
@@ -309,18 +535,12 @@ impl_type_casts! {
 }
 
 impl_float_to_int_casts! {
-    // truncate toward zero - `cast` is "like `as`" for in-range inputs;
+    // truncate toward zero: `cast` is "like `as`" for in-range inputs.
     // `sat` = the `as`-exact saturating variant (also `cast` under strict_ieee754)
     F32x4V1 as I32x4V1 => _mm_cvttps_epi32 sat _mm_cvtps_epi32_satx_v1, // f32x4 -> i32x4
     F32x4V1 as U32x4V1 => _mm_cvtps_epu32x_v1 sat _mm_cvtps_epu32_satx_v1, // f32x4 -> u32x4
     F64x2V1 as I64x2V1 => _mm_cvtpd_epi64x_v1 sat _mm_cvtpd_epi64_satx_v1 | _mm_cvtpd_epi64x_limited_v1, // f64x2 -> i64x2
     F64x2V1 as U64x2V1 => _mm_cvtpd_epu64x_v1 sat _mm_cvtpd_epu64_satx_v1 | _mm_cvtpd_epu64x_limited_v1, // f64x2 -> u64x2
-}
-
-// `u64x4 -> f32x4`, the one int -> float pair with no direct instruction on x86.
-// Composed through f64, where both legs already exist.
-impl_cast_via! {
-    ArrayRegister<U64x2V1, 2> as F32x4V1 => via ArrayRegister<F64x2V1, 2>,
 }
 
 // Cross-width float -> int saturating casts, one row per Simd lane count
@@ -331,10 +551,58 @@ impl_cast_via! {
 // covers array<->array pairs whose lengths differ by a factor of two, bottoming
 // out in the x4 impls stamped here).
 impl_float_cast_matrix! {
+    @via_i32
     [half::F32x2V1, F64x2V1, half::I32x2V1, half::U32x2V1, I64x2V1, U64x2V1,
-        ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>],
+        half16::I16x2V1, half16::U16x2V1, half8::I8x2V1, half8::U8x2V1],
     [F32x4V1, ArrayRegister<F64x2V1, 2>, I32x4V1, U32x4V1, ArrayRegister<I64x2V1, 2>, ArrayRegister<U64x2V1, 2>,
         half16::I16x4V1, half16::U16x4V1, half8::I8x4V1, half8::U8x4V1],
+}
+
+// f64 -> i32 on `cvttpd2dq`, which the matrix above builds the narrower f64 rows on.
+#[thermite_macros::inline_always]
+impl crate::register::CastRegister<F64x2V1> for half::I32x2V1 {
+    fn cast_from(value: Storage<F64x2V1>) -> Storage<Self> {
+        crate::register::reduced::ReducedRegister::new(unsafe { arch::_mm_cvttpd_epi32(value) })
+    }
+
+    fn saturating_cast_from(value: Storage<F64x2V1>) -> Storage<Self> {
+        crate::register::reduced::ReducedRegister::new(unsafe { arch::_mm_cvtpd_epi32_satx_v1(value) })
+    }
+}
+
+#[thermite_macros::inline_always]
+impl crate::register::CastRegister<ArrayRegister<F64x2V1, 2>> for I32x4V1 {
+    fn cast_from(value: Storage<ArrayRegister<F64x2V1, 2>>) -> Storage<Self> {
+        unsafe { arch::_mm_cvtt2pd_epi32x_v1(value.0) }
+    }
+
+    fn saturating_cast_from(value: Storage<ArrayRegister<F64x2V1, 2>>) -> Storage<Self> {
+        unsafe { arch::_mm_cvt2pd_epi32_satx_v1(value.0) }
+    }
+}
+
+#[thermite_macros::inline_always]
+impl crate::register::CastRegister<F64x2V1> for half::U32x2V1 {
+    fn cast_from(value: Storage<F64x2V1>) -> Storage<Self> {
+        crate::register::reduced::ReducedRegister::new(unsafe { arch::_mm_cvtpd_epu32x_v1(value) })
+    }
+
+    fn saturating_cast_from(value: Storage<F64x2V1>) -> Storage<Self> {
+        crate::register::reduced::ReducedRegister::new(unsafe { arch::_mm_cvtpd_epu32_satx_v1(value) })
+    }
+}
+
+#[thermite_macros::inline_always]
+impl crate::register::CastRegister<ArrayRegister<F64x2V1, 2>> for U32x4V1 {
+    fn cast_from(value: Storage<ArrayRegister<F64x2V1, 2>>) -> Storage<Self> {
+        let [lo, hi] = value.0;
+        unsafe { arch::_mm_unpacklo_epi64(arch::_mm_cvtpd_epu32x_v1(lo), arch::_mm_cvtpd_epu32x_v1(hi)) }
+    }
+
+    fn saturating_cast_from(value: Storage<ArrayRegister<F64x2V1, 2>>) -> Storage<Self> {
+        let [lo, hi] = value.0;
+        unsafe { arch::_mm_unpacklo_epi64(arch::_mm_cvtpd_epu32_satx_v1(lo), arch::_mm_cvtpd_epu32_satx_v1(hi)) }
+    }
 }
 
 // Sign-changing integer casts. Same row layout and same "only the pairs the
@@ -343,7 +611,7 @@ impl_float_cast_matrix! {
 // to exactly the instructions of its same-signedness twin.
 impl_sign_cast_matrix! {
     [half::F32x2V1, F64x2V1, half::I32x2V1, half::U32x2V1, I64x2V1, U64x2V1,
-        ArrayRegister<i16, 2>, ArrayRegister<u16, 2>, ArrayRegister<i8, 2>, ArrayRegister<u8, 2>],
+        half16::I16x2V1, half16::U16x2V1, half8::I8x2V1, half8::U8x2V1],
     [F32x4V1, ArrayRegister<F64x2V1, 2>, I32x4V1, U32x4V1, ArrayRegister<I64x2V1, 2>, ArrayRegister<U64x2V1, 2>,
         half16::I16x4V1, half16::U16x4V1, half8::I8x4V1, half8::U8x4V1],
 }
@@ -367,16 +635,13 @@ impl_cast_from_via! {
     ArrayRegister<U64x2V1, 8> as ArrayRegister<I16x8V1, 2> => via ArrayRegister<U16x8V1, 2>,
 }
 
-// 64-bit int -> f32, composed through f64. The double rounding is harmless:
-// f64's 53 mantissa bits are past the 2p+2 threshold at which rounding to f64
-// and then to f32 provably matches rounding straight to f32.
-//
-// `cast_from` only - an int -> float conversion cannot leave the destination's
-// range, only lose precision, so a saturating body would be dead weight.
-impl_cast_from_via! {
+// 64-bit int -> f32, which x86 has no instruction for below AVX-512. Composed
+// through f64 with the input rounded to odd first, so it rounds once like `as`.
+impl_cast_int64_to_f32_via! {
     I64x2V1 as half::F32x2V1 => via F64x2V1,
     U64x2V1 as half::F32x2V1 => via F64x2V1,
     ArrayRegister<I64x2V1, 2> as F32x4V1 => via ArrayRegister<F64x2V1, 2>,
+    ArrayRegister<U64x2V1, 2> as F32x4V1 => via ArrayRegister<F64x2V1, 2>,
 }
 
 // 32-bit int -> f64. Both lowerings are pure SSE2, so they live in the v1
@@ -403,8 +668,9 @@ impl_sign_cast_matrix_8_to_32_64! {
         I8x16V1, U8x16V1],
 }
 
-// The 8 <-> 16 pairs; the x2 row already has them from the scalar impls.
+// The 8 <-> 16 pairs.
 impl_sign_cast_matrix_8_16! {
+    [half16::I16x2V1, half16::U16x2V1, half8::I8x2V1, half8::U8x2V1],
     [half16::I16x4V1, half16::U16x4V1, half8::I8x4V1, half8::U8x4V1],
     [I16x8V1, U16x8V1, half8::I8x8V1, half8::U8x8V1],
     [ArrayRegister<I16x8V1, 2>, ArrayRegister<U16x8V1, 2>, I8x16V1, U8x16V1],
@@ -414,19 +680,26 @@ impl_cast_via! {
     // x8
     ArrayRegister<F32x4V1, 2> as I16x8V1 => via ArrayRegister<I32x4V1, 2>,
     ArrayRegister<F32x4V1, 2> as half8::I8x8V1 => via ArrayRegister<I32x4V1, 2>,
-    ArrayRegister<F32x4V1, 2> as U16x8V1 => via ArrayRegister<U32x4V1, 2>,
-    ArrayRegister<F32x4V1, 2> as half8::U8x8V1 => via ArrayRegister<U32x4V1, 2>,
-    ArrayRegister<F64x2V1, 4> as I16x8V1 => via ArrayRegister<I64x2V1, 4>,
-    ArrayRegister<F64x2V1, 4> as half8::I8x8V1 => via ArrayRegister<I64x2V1, 4>,
-    ArrayRegister<F64x2V1, 4> as U16x8V1 => via ArrayRegister<U64x2V1, 4>,
-    ArrayRegister<F64x2V1, 4> as half8::U8x8V1 => via ArrayRegister<U64x2V1, 4>,
+    ArrayRegister<F64x2V1, 4> as I16x8V1 => via ArrayRegister<I32x4V1, 2>,
+    ArrayRegister<F64x2V1, 4> as half8::I8x8V1 => via ArrayRegister<I32x4V1, 2>,
     // x16
     ArrayRegister<F32x4V1, 4> as I8x16V1 => via ArrayRegister<I32x4V1, 4>,
-    ArrayRegister<F32x4V1, 4> as U8x16V1 => via ArrayRegister<U32x4V1, 4>,
-    ArrayRegister<F64x2V1, 8> as ArrayRegister<I16x8V1, 2> => via ArrayRegister<I64x2V1, 8>,
-    ArrayRegister<F64x2V1, 8> as ArrayRegister<U16x8V1, 2> => via ArrayRegister<U64x2V1, 8>,
-    ArrayRegister<F64x2V1, 8> as I8x16V1 => via ArrayRegister<I64x2V1, 8>,
-    ArrayRegister<F64x2V1, 8> as U8x16V1 => via ArrayRegister<U64x2V1, 8>,
+    ArrayRegister<F64x2V1, 8> as ArrayRegister<I16x8V1, 2> => via ArrayRegister<I32x4V1, 4>,
+    ArrayRegister<F64x2V1, 8> as I8x16V1 => via ArrayRegister<I32x4V1, 4>,
+}
+
+// float -> u16/u8 goes through i32: SSE has no f32 -> u32 conversion and f64 -> u64/i64
+// is emulated.
+impl_cast_via_signed! {
+    // x8
+    ArrayRegister<F32x4V1, 2> as U16x8V1 => via ArrayRegister<I32x4V1, 2> as ArrayRegister<U32x4V1, 2>,
+    ArrayRegister<F32x4V1, 2> as half8::U8x8V1 => via ArrayRegister<I32x4V1, 2> as ArrayRegister<U32x4V1, 2>,
+    ArrayRegister<F64x2V1, 4> as U16x8V1 => via ArrayRegister<I32x4V1, 2> as ArrayRegister<U32x4V1, 2>,
+    ArrayRegister<F64x2V1, 4> as half8::U8x8V1 => via ArrayRegister<I32x4V1, 2> as ArrayRegister<U32x4V1, 2>,
+    // x16
+    ArrayRegister<F32x4V1, 4> as U8x16V1 => via ArrayRegister<I32x4V1, 4> as ArrayRegister<U32x4V1, 4>,
+    ArrayRegister<F64x2V1, 8> as ArrayRegister<U16x8V1, 2> => via ArrayRegister<I32x4V1, 4> as ArrayRegister<U32x4V1, 4>,
+    ArrayRegister<F64x2V1, 8> as U8x16V1 => via ArrayRegister<I32x4V1, 4> as ArrayRegister<U32x4V1, 4>,
 }
 
 impl_mask_casts! {
