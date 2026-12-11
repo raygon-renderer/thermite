@@ -306,7 +306,7 @@ fn hypot_gradient_at_origin_is_finite() {
     }
 }
 
-/// The slice-taking `hypot_s`/`inv_hypot` are a second implementation of the analytic
+/// The slice-taking `hypot_s`/`inv_hypot_s` are a second implementation of the analytic
 /// gradient, so both of the const form's properties have to be pinned on them separately:
 /// the ordinary gradient, and the origin guard.
 ///
@@ -324,7 +324,7 @@ fn slice_hypot_gradient_matches_the_const_form() {
     assert!(close(h.dual[1].extract::<0>(), 0.8, 1e-12));
 
     // ih = 1/5; d(1/h)/dx = -x/h^3 = -3/125, and -4/125 for y.
-    let ih = D::inv_hypot(&[x, y]);
+    let ih = D::inv_hypot_s(&[x, y]);
     assert!(close(ih.re.extract::<0>(), 0.2, 1e-12));
     assert!(close(ih.dual[0].extract::<0>(), -3.0 / 125.0, 1e-12));
     assert!(close(ih.dual[1].extract::<0>(), -4.0 / 125.0, 1e-12));
@@ -345,7 +345,7 @@ fn slice_hypot_gradient_at_origin_is_finite() {
     let h = D::hypot_s(&[x, y]);
     assert!(close(h.re.extract::<0>(), 0.0, 1e-12));
 
-    let ih = D::inv_hypot(&[x, y]);
+    let ih = D::inv_hypot_s(&[x, y]);
     assert!(
         ih.re.extract::<0>().is_infinite(),
         "1/0 is the norm's inverse at the origin"
@@ -357,8 +357,8 @@ fn slice_hypot_gradient_at_origin_is_finite() {
         assert!(close(d, 0.0, 1e-12), "hypot_s gradient at origin = {d}");
 
         let d = ih.dual[k].extract::<0>();
-        assert!(!d.is_nan(), "inv_hypot gradient at origin was NaN (k={k})");
-        assert!(close(d, 0.0, 1e-12), "inv_hypot gradient at origin = {d}");
+        assert!(!d.is_nan(), "inv_hypot_s gradient at origin was NaN (k={k})");
+        assert!(close(d, 0.0, 1e-12), "inv_hypot_s gradient at origin = {d}");
     }
 }
 
@@ -431,6 +431,24 @@ fn mix_and_lerp() {
     let l = t.lerp(a, b);
     assert!(close(l.re.extract::<0>(), 4.0, 1e-12));
     assert!(close(l.dual[0].extract::<0>(), 8.0, 1e-12));
+}
+
+/// The value part rounds as the plain `mix` does, and the partials with respect to `t`, `a` and
+/// `b` are `b - a`, `1 - t` and `t`, at inputs where the lerp forms round differently.
+#[test]
+fn mix_value_matches_plain() {
+    type D3 = Dual<V, 3>;
+    for (t, a, b) in [(0.4, 0.1, 0.8), (0.3, -1.7, 2.9e3), (1.0 / 3.0, 0.7, 0.1), (0.0, 5.5, -2.0), (1.0, 5.5, -2.0)] {
+        let (tv, av, bv) = (V::splat(t), V::splat(a), V::splat(b));
+        let m = D3::variable(tv, 0).mix(D3::variable(av, 1), D3::variable(bv, 2));
+        let plain = tv.mix(av, bv).extract::<0>();
+        assert_eq!(m.re.extract::<0>().to_bits(), plain.to_bits(), "value at ({t}, {a}, {b})");
+        let want = [b - a, 1.0 - t, t];
+        for (i, w) in want.iter().enumerate() {
+            let g = m.dual[i].extract::<0>();
+            assert!(close(g, *w, 1e-12 * w.abs().max(1.0)), "d{i} at ({t}, {a}, {b}): {g} vs {w}");
+        }
+    }
 }
 
 #[test]
@@ -552,7 +570,13 @@ fn sinhc_and_cosh_m1_derivatives() {
     for &x in &[-3.0, -0.5, 1e-6, 0.5, 1.0, 3.0] {
         let r = sh.ad([V::splat(x)]);
         let want = x.sinh() / x;
-        let dwant = (x.cosh() - want) / x;
+        // `(cosh x - sinhc x) / x` cancels at small x (both terms tend to 1), so the oracle is
+        // the series there, as for cosh_m1 below: x/3 + x^3/30, next term x^5/840.
+        let dwant = if x.abs() < 1e-3 {
+            x / 3.0 + x.powi(3) / 30.0
+        } else {
+            (x.cosh() - want) / x
+        };
         assert!(close(r.re.extract::<0>(), want, want.abs() * 1e-13), "sinhc({x})");
         assert!(
             close(r.dual[0].extract::<0>(), dwant, dwant.abs() * 1e-9 + 1e-13),
@@ -720,4 +744,109 @@ fn atanhc_derivative() {
     let r = f.ad([V::splat(0.0)]);
     assert_eq!(r.re.extract::<0>(), 1.0);
     assert_eq!(r.dual[0].extract::<0>(), 0.0);
+}
+
+/// Second derivative of `sqrt` through `Dual<Dual>` where the argument is stationary.
+/// `f = sqrt(g)`, `g = x^2 - 2x + 5`: at x = 1, g = 4, g' = 0, g'' = 2, so f' = 0 and
+/// f'' = g'' / (2 sqrt(g)) = 0.5. The zero-tangent guard in `sqrt` must only fire at the
+/// singularity (g = 0), not wherever the first-order tangent happens to vanish.
+#[test]
+fn nested_sqrt_at_a_stationary_argument() {
+    type DD = Dual<Dual<V, 1>, 1>;
+    let x = DD::variable(Dual::variable(V::splat(1.0), 0), 0);
+    let g = x * x - (x + x) + DD::constant(Dual::constant(V::splat(5.0)));
+    let f = g.sqrt();
+    assert_eq!(f.re.re.extract::<0>(), 2.0);
+    assert_eq!(f.dual[0].re.extract::<0>(), 0.0, "f'(1)");
+    assert_eq!(f.dual[0].dual[0].extract::<0>(), 0.5, "f''(1)");
+}
+
+/// `Dual` as a bag of components: a non-finite tangent is caught even with a finite value,
+/// both by `is_finite`/`is_nan` and by the component traits.
+#[test]
+fn bag_semantics_catch_tangent_only_non_finite() {
+    use thermite::math::ErrorNorm;
+
+    let v = |x: f64| V::splat(x);
+    let inf = D::new(v(1.0), [v(0.0), v(f64::INFINITY)]);
+    let nan = D::new(v(1.0), [v(f64::NAN), v(0.0)]);
+    let ok = D::new(v(1.0), [v(2.0), v(-3.0)]);
+
+    // Classification goes by the value (an infinite tangent is finite-classified), and the
+    // component traits are the strict check.
+    assert!(inf.is_finite().all() && !inf.all_components_finite().all());
+    assert!(!inf.is_nan().any());
+    assert!(nan.is_nan().all() && nan.any_component_nan().all() && !nan.is_finite().all());
+    assert!(ok.is_finite().all() && !ok.is_nan().any());
+
+    // Components in field order. Elementwise ops ignore the product rule.
+    assert_eq!(D::COMPONENTS, 3);
+    assert_eq!(ok.component(2).extract::<0>(), -3.0);
+    let sq = ok.component_mul(ok);
+    assert_eq!(
+        [sq.re, sq.dual[0], sq.dual[1]].map(|c| c.extract::<0>()),
+        [1.0, 4.0, 9.0]
+    );
+    assert_eq!(ok.component_abs().max_component().extract::<0>(), 3.0);
+    assert_eq!(ok.min_component().extract::<0>(), -3.0);
+    assert_eq!(ok.sum_components().extract::<0>(), 0.0);
+
+    // Each part against its own scale: a converged value with a large derivative error
+    // is not within tolerance.
+    let tol = v(1e-3);
+    let scale = D::new(v(1.0), [v(1.0), v(1.0)]);
+    let err = D::new(v(1e-6), [v(1e-6), v(0.5)]);
+    assert!(!err.within(scale, tol).any());
+    assert!(err.exceeds(scale, tol).all());
+    assert!(D::new(v(1e-6), [v(1e-6), v(1e-4)]).within(scale, tol).all());
+    assert_eq!(err.error_ratio(scale).extract::<0>(), 0.5);
+}
+
+/// Nested composites flatten: `Dual<Dual<V, 2>, 3>` is a bag of `3 * 4` plain vectors.
+#[test]
+fn nested_dual_flattens() {
+    type DD = Dual<Dual<V, 2>, 3>;
+    assert_eq!(DD::COMPONENTS, 12);
+    let mut x = DD::splat_components(V::splat(0.0));
+    let mut i = 0;
+    while i < DD::COMPONENTS {
+        x = x.with_component(i, V::splat(i as f64));
+        i += 1;
+    }
+    // Depth first: the value's bag, then each tangent's.
+    assert_eq!(x.re.dual[1].extract::<0>(), 2.0);
+    assert_eq!(x.dual[0].re.extract::<0>(), 3.0);
+    assert_eq!(x.dual[2].dual[1].extract::<0>(), 11.0);
+    assert_eq!(x.max_component().extract::<0>(), 11.0);
+    assert_eq!(x.sum_components().extract::<0>(), 66.0);
+    assert!(!x.with_component(7, V::splat(f64::NAN)).all_components_finite().any());
+}
+
+/// `is_finite`, `is_infinite` and `is_nan` partition: exactly one holds for every value.
+#[test]
+fn classification_partitions() {
+    let v = |x: f64| V::splat(x);
+    let (inf, nan) = (f64::INFINITY, f64::NAN);
+    // (value, tangent) -> expected (finite, infinite, nan)
+    for (re, t, want) in [
+        (1.0, inf, (true, false, false)),
+        (1.0, nan, (false, false, true)),
+        (inf, nan, (false, false, true)),
+        (inf, 1.0, (false, true, false)),
+        (nan, 1.0, (false, false, true)),
+        (1.0, 1.0, (true, false, false)),
+    ] {
+        let d = D::new(v(re), [v(0.0), v(t)]);
+        let got = (d.is_finite().all(), d.is_infinite().all(), d.is_nan().all());
+        assert_eq!(got, want, "value {re}, tangent {t}");
+    }
+}
+
+#[test]
+fn into_vector_lifts_to_constant_duals() {
+    type D = Dual<Vector<f64>, 2>;
+    let a: D = 0.5f64.into_vector();
+    let b: D = Vector::<f64>::splat(3.0).into_vector();
+    assert_eq!((a.re.extract::<0>(), b.re.extract::<0>()), (0.5, 3.0));
+    assert!(a.dual.iter().chain(&b.dual).all(|d| d.extract::<0>() == 0.0));
 }

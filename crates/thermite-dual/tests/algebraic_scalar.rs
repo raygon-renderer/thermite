@@ -1,12 +1,11 @@
 //! The Poisson exponent's error-free transformations survive `algebraic-scalar`.
 //!
 //! This is not really about duals. It tests `thermite-special`'s Poisson kernel on a plain
-//! `Vector<f64>`, and lives here because `thermite-special`'s test suite dev-depends on
-//! `thermite-compensated`, which at the time refused the feature at compile time. Now that
-//! it no longer does, this file could move to `thermite-special/tests`.
+//! `Vector<f64>`, and could equally live in `thermite-special/tests`, since
+//! `thermite-compensated` (a dev-dependency there) accepts the feature.
 //!
-//! `generic::poisson` used to spell two error-free transformations inline with `+`/`-`,
-//! which the feature folds to zero. Both now route through
+//! An error-free transformation spelled inline with `+`/`-` is folded to zero by the
+//! feature, so `generic::poisson` routes both of its transformations through
 //! `SpecializedSpecialMath::exp_two_sum`, whose `ps`/`pd` overrides use the strict
 //! `FloatVectorWithBits::two_sum`. Run both ways:
 //!
@@ -80,7 +79,7 @@ fn pmf_parts_keeps_its_second_word() {
 ///
 /// `exp` reduces as `x - r*ln2_hi - r*ln2_lo`. A reassociable multiply lets the optimizer
 /// factor that into `r * (hi + lo)`, rounding the split constant back to one word, with
-/// error scaling as `r ~ x / ln2`. Before the fix: 1.95 / 76.4 / 43.9 ulp at
+/// error scaling as `r ~ x / ln2`. Reassociated: 1.95 / 76.4 / 43.9 ulp at
 /// `x = -11 / -302 / -511`. Every two-word reduction in `ps.rs`/`pd.rs` goes through the
 /// scalar backend's `_e` overrides, so this one probe covers the family.
 #[test]
@@ -111,7 +110,7 @@ fn cody_waite_reductions_keep_their_guarantee() {
 
 /// The trig `pi/2` reduction, three words (four in f32) subtracted in order. The sharper
 /// probe: `exp` has two terms and LLVM happened not to re-bracket them once the multiply
-/// was strict, but at three or four it does. At `x = 1e5` before the fix:
+/// was strict, but at three or four it does. At `x = 1e5`:
 ///
 /// | scalar `nmul_adde` | sin |
 /// |---|---|

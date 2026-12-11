@@ -11,8 +11,8 @@ use crate::{Dual, DualValue};
 /// Implemented for every function or closure taking `N` arguments of type
 /// `Dual<V, N>` (for `N` in `1..=12`). [`ad`](AutoDiff::ad) takes the `N` raw inputs,
 /// seeds input `i` as the `i`-th independent variable (`Dual::variable(inputs[i], i)`),
-/// evaluates the function, and returns its result -- whose dual parts are the gradient
-/// with respect to the inputs.
+/// evaluates the function, and returns its result. The result's dual parts are the
+/// gradient with respect to the inputs.
 ///
 /// The inputs are an array `[V; N]`, which fixes both the value type `V` and the arity
 /// `N` at the call site, so the matching impl (and the function's required signature) is
@@ -40,7 +40,7 @@ use crate::{Dual, DualValue};
 ///
 /// Functions written generically against the Thermite trait bounds (the intended style)
 /// work directly: the input array fixes `V` (hence the dual element `Dual<V, N>`), and the
-/// function's type parameter is inferred to that -- no turbofish or closure wrapper.
+/// function's type parameter is inferred to that, with no turbofish or closure wrapper.
 ///
 /// ```
 /// # use thermite::prelude::*;
@@ -64,8 +64,8 @@ use crate::{Dual, DualValue};
 ///
 /// This requires the dual element to satisfy the function's bounds. For the math traits the
 /// inner `V` must be a real [`FloatVector`](thermite::prelude::FloatVector) (e.g.
-/// `Vector<f64>`), since `Dual<Vector<R>, N>` implements `FloatVector` + the math traits;
-/// a scalar inner like `Dual<f64, N>` only supports arithmetic.
+/// `Vector<f64>`), since `Dual<Vector<R>, N>` implements `FloatVector` + the math traits.
+/// A scalar inner like `Dual<f64, N>` only supports arithmetic.
 pub trait AutoDiff<V: DualValue, const N: usize>: Sized {
     /// The wrapped function's return type.
     type Output;

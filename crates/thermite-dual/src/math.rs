@@ -17,9 +17,11 @@
 
 use thermite::math::FloatConsts;
 use thermite::math::algorithms::reduce_in_place;
-use thermite::math::policy::Policy;
+use thermite::math::base::{Base, Base2, Base10, BaseE, Dynamic, Fixed, OnePlus, PowerBase, PowerKind};
+use thermite::math::policy::{Policy, PrecisionPolicy};
 use thermite::math::specialized::{
-    SpecializedCoreMath, SpecializedRealMath, SpecializedSpatialMath, SpecializedTranscendentalMath,
+    SpecializedCoreMath, SpecializedExperimentalMath, SpecializedRealMath, SpecializedSpatialMath,
+    SpecializedTranscendentalMath,
 };
 use thermite::math::{PrimalProjection, RealMathWithPolicy};
 use thermite::prelude::*;
@@ -111,14 +113,14 @@ impl<V: DualMathVector, const N: usize> SpecializedCoreMath<Dual<V::Element, N>>
         Dual { re, dual }
     }
 
-    /// The product is a genuine dual multiply (both operands vary), but the addend is
-    /// a constant, so only the value part moves. The default would lift `a` into a
-    /// `Dual` with `N` zero derivatives and add those too, and `d + 0.0` does not fold
-    /// to `d` (it is wrong for `-0.0`), so those adds would survive to run time.
+    /// The product is a full dual multiply (both operands vary), but the addend is a
+    /// constant, so only the value part changes. The default would lift `a` into a
+    /// `Dual` with `N` zero derivatives and add those too. `d + 0.0` does not fold to `d`
+    /// (it is wrong for `-0.0`), so those adds would survive to run time.
     ///
     /// The value is the inner `mul_adde`, the same op the plain vector's default uses,
     /// so the primal stays bit-identical to the plain evaluation. A multiply followed
-    /// by an add rounds twice and drifted by an ulp from the plain `poly_primal` on
+    /// by an add rounds twice, and measured an ulp away from the plain `Primal` polynomial on
     /// hardware with FMA (aarch64, where the scalar backend fuses).
     #[inline(always)]
     fn mul_add_primal<P: Policy>(self, m: Self, a: Self::Primal) -> Self {
@@ -160,7 +162,10 @@ impl<V: DualMathVector, const N: usize> SpecializedCoreMath<Dual<V::Element, N>>
     }
 }
 
-impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::Element, N>> for Dual<V, N> {
+impl<V, E, const N: usize> SpecializedTranscendentalMath<Dual<E, N>> for Dual<V, N>
+where
+    V: DualMathVector + FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
+{
     #[inline(always)]
     fn sin_cos<P: Policy>(self) -> (Self, Self) {
         let (s, c) = self.re.sin_cos_p::<P>();
@@ -302,63 +307,39 @@ impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::El
     #[inline(always)]
     fn powf<P: Policy>(self, e: Self) -> Self {
         let v = self.re.powf_p::<P>(e.re);
-        // d/dx x^y = y x^(y-1) = y * (x^y) / x = e.re * v / x;  d/dy x^y = x^y ln x
-        let a = e.re * v / self.re;
+        // d/dx x^y = y x^(y-1) = y * (x^y) / x = e.re * v / x,  d/dy x^y = x^y ln x
+        let mut a = e.re * v / self.re;
 
-        /// Kernel for [`FloatVector::with_bits`]: bitwise-OR all `N` exponent-derivative
-        /// components into one accumulator (a [`FloatVectorWithBits`] is a
-        /// [`BitwiseVector`], so `|` applies directly to the floats) and report whether
-        /// it is all-zero, i.e. whether the exponent is a constant. Returns `None` on
-        /// backends without bit access, where the caller falls back to the full path.
-        struct ExpIsConstKernel;
-
-        impl<O: FloatVector, const N: usize> AsFloatVectorWithBitsKernel<O, N> for ExpIsConstKernel {
-            type Output = bool;
-
-            #[inline(always)]
-            fn with_bits<
-                W: FloatVectorWithBits<
-                        Element = O::Element,
-                        Lanes = O::Lanes,
-                        Mask = O::Mask,
-                        Signed = O::Signed,
-                        Unsigned = O::Unsigned,
-                        ExtendedPrecision = O::ExtendedPrecision,
-                    > + CastVector<O>,
-            >(
-                self,
-                mut v: [W; N],
-            ) -> bool {
-                reduce_in_place(&mut v, |x, y| x | y);
-                v[0].is_all_zero()
-            }
+        // `v / x` is 0/0 at x = 0 for y > 0. `y x^(y-1)` is the same derivative without the
+        // division (0 for y > 1, y at y = 1, inf below).
+        let zero = self.re.is_zero();
+        if thermite::unlikely(zero.any()) {
+            a = zero.select(e.re * self.re.powf_p::<P>(e.re - V::ONE), a);
         }
 
         // The d/dy term (x^y ln x) needs a `ln` (a full transcendental) and its
         // x<=0 NaN handling, but is only live when the exponent actually carries a
         // derivative. For the common `x.powf(const)` case every `e.dual` is zero,
         // so detect that and skip the whole d/dy term, falling back to the plain
-        // base-direction chain rule. Bit-capable backends do it as a single
-        // OR-reduce of the partials' bits, while types without bit access (e.g.
-        // Compensated) take the numeric `is_all_zero` per partial instead.
-        let exp_is_const = match <V as FloatVector>::with_bits(e.dual, ExpIsConstKernel) {
-            Some(is_const) => is_const,
-            None => {
-                let mut is_const = true;
+        // base-direction chain rule.
+        if thermite::likely(exponent_is_constant(e.dual)) {
+            // `a` is infinite at the origin for 0 < y < 1. As in `sqrt`, a zero tangent there
+            // stays zero rather than becoming `inf * 0`.
+            let singular = a.is_infinite();
+            if thermite::unlikely(singular.any()) {
+                let mut dual = self.dual;
                 let mut i = 0;
                 while i < N {
-                    is_const &= e.dual[i].is_all_zero();
+                    let d = dual[i];
+                    dual[i] = (singular & d.is_zero()).select(d, a * d);
                     i += 1;
                 }
-                is_const
+                return Dual { re: v, dual };
             }
-        };
-
-        if thermite::likely(exp_is_const) {
             return self.chain(v, a);
         }
 
-        // ln(x) is -inf/NaN for x <= 0; zero the d/dy contribution there so a
+        // ln(x) is -inf/NaN for x <= 0. Zero the d/dy contribution there so a
         // finite primal (e.g. an integer exponent over a negative base) isn't
         // NaN-poisoned by `b * 0`. Where the exponent varies and x <= 0 the result
         // is already NaN via `v`/`a`, so this is safe.
@@ -371,6 +352,57 @@ impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::El
             i += 1;
         }
         Dual { re: v, dual }
+    }
+
+    /// The reduction behind `power`: the real two-word `pow_reduce` on the values, and
+    /// the derivatives of the fraction by hand. `k` is integer-valued, so it carries none.
+    /// `f = y log2(b) - k` with `b = x` (or `1 + x`), so `df/dx = y / (b ln 2)` and
+    /// `df/dy = log2(b)`. The `log2` is only formed when the exponent varies, as in
+    /// [`powf`](Self::powf), and zeroed for `b <= 0` so a constant exponent over a
+    /// negative base is not NaN-poisoned.
+    #[inline(always)]
+    fn pow_reduce<P: Policy, const ONE_PLUS: bool>(self, y: Self) -> (Self, Self, Self) {
+        let (k, f, f_lo) = <V as SpecializedTranscendentalMath<E>>::pow_reduce::<P, ONE_PLUS>(self.re, y.re);
+
+        let b = if const { ONE_PLUS } { self.re + V::ONE } else { self.re };
+        let a = y.re / (b * V::LN_2);
+
+        let mut dual = self.dual;
+        let mut i = 0;
+
+        if thermite::likely(exponent_is_constant(y.dual)) {
+            while i < N {
+                dual[i] = a * dual[i];
+                i += 1;
+            }
+        } else {
+            let l2 = if const { ONE_PLUS } {
+                self.re.ln_1p_p::<P>() * V::LOG2_E
+            } else {
+                self.re.log2_p::<P>()
+            };
+            let l2 = l2.nz(b.cmp_le(V::ZERO));
+
+            while i < N {
+                dual[i] = a.mul_adde(dual[i], l2 * y.dual[i]);
+                i += 1;
+            }
+        }
+
+        // The low word rides as a constant: the fraction's derivative covers `f + f_lo`.
+        (Self::constant(k), Self { re: f, dual }, Self::constant(f_lo))
+    }
+
+    /// The real `log_reduce` on the value (so `logarithm`'s value is the real kernel's,
+    /// bit for bit) and `d/dy log2(b) = 1 / (b ln 2)` on the fraction. `k` is integer-valued
+    /// and carries none.
+    #[inline(always)]
+    fn log_reduce<P: Policy, const ONE_PLUS: bool, const NATURAL: bool>(self) -> (Self, Self) {
+        let (k, f) = <V as SpecializedTranscendentalMath<E>>::log_reduce::<P, ONE_PLUS, NATURAL>(self.re);
+        let b = if const { ONE_PLUS } { self.re + V::ONE } else { self.re };
+        // `d/dy ln b = 1 / b`, `d/dy log2 b = log2(e) / b`.
+        let factor = if const { NATURAL } { V::ONE / b } else { V::LOG2_E / b };
+        (Self::constant(k), self.chain(f, factor))
     }
 
     #[inline(always)]
@@ -468,9 +500,13 @@ impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::El
         // Only cos is needed for the derivative, and cos_p is a dedicated primitive on
         // f32 (cheaper than sin_cos, which would also compute the unused sine).
         let c = self.re.cos_p::<P>();
-        // f(x) = sin(x)/x, f'(x) = (cos(x) - sinc(x)) / x, with f'(0) = 0
-        let factor = (c - v) / self.re;
-        let factor = self.re.is_zero().select(V::ZERO, factor);
+        // f(x) = sin(x)/x, f'(x) = (cos(x) - sinc(x)) / x. Near the origin both terms tend to 1
+        // and the quotient cancels, so the series takes over there. See `sinc_deriv_series`.
+        let quotient = (c - v) / self.re;
+        let factor = match near_origin(self.re, V::ONE) {
+            Some(near) => near.select(sinc_deriv_series::<V, false>(self.re), quotient),
+            None => quotient,
+        };
         self.chain(v, factor)
     }
 
@@ -517,19 +553,15 @@ impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::El
     #[inline(always)]
     fn atanhc<P: Policy>(self) -> Self {
         let v = self.re.atanhc_p::<P>();
-        // f(x) = atanh(x)/x, f'(x) = (1/(1-x^2) - atanhc(x)) / x, with f'(0) = 0 since f is
-        // even. Same shape and same guard as `sinc` above: the quotient is 0/0 at the origin.
-        //
-        // Known limitation, shared with `sinc`'s override and inherited from the same shape:
-        // both terms tend to 1 and differ by 2x^2/3, so the subtraction loses about
-        // 1.5*eps/x^2 in relative terms, a few ulp by |x| = 0.2, but ~2e-4 at 1e-6. The
-        // primal is unaffected, and only the derivative cancels. Fixing it properly wants an
-        // `atanhc_m1` primitive (atanh(x)/x - 1) so that (g-1) - (f-1) is formed from two
-        // small quantities instead. `log1pmx` alone does not get there, since
-        // atanh(x) - x = (log1pmx(x) - log1pmx(-x))/2 cancels its own x^2/2 terms.
+        // f(x) = atanh(x)/x, f'(x) = (1/(1-x^2) - atanhc(x)) / x. Both terms tend to 1 and
+        // differ by 2x^2/3, so near the origin the series takes over, as in `sinc`. Its terms
+        // only fall as x^2, hence the smaller radius.
         let d = (V::ONE - self.re.square()).approx_reciprocal_p::<P>();
-        let factor = (d - v) / self.re;
-        let factor = self.re.is_zero().select(V::ZERO, factor);
+        let quotient = (d - v) / self.re;
+        let factor = match near_origin(self.re, V::HALF) {
+            Some(near) => near.select(atanhc_deriv_series(self.re), quotient),
+            None => quotient,
+        };
         self.chain(v, factor)
     }
 
@@ -537,21 +569,27 @@ impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::El
     fn sinhc<P: Policy>(self) -> Self {
         let v = self.re.sinhc_p::<P>();
         let c = self.re.cosh_p::<P>();
-        // f(x) = sinh(x)/x, f'(x) = (cosh(x) - sinhc(x)) / x, with f'(0) = 0. Same shape as
-        // `sinc` above, and the same reason for the guard: the quotient is 0/0 at the origin.
-        let factor = (c - v) / self.re;
-        let factor = self.re.is_zero().select(V::ZERO, factor);
+        // f(x) = sinh(x)/x, f'(x) = (cosh(x) - sinhc(x)) / x: `sinc`'s shape and its series.
+        let quotient = (c - v) / self.re;
+        let factor = match near_origin(self.re, V::ONE) {
+            Some(near) => near.select(sinc_deriv_series::<V, true>(self.re), quotient),
+            None => quotient,
+        };
         self.chain(v, factor)
     }
 
     // Default is `sinc(self * PI)`; use the dedicated `sinc_pi`/`cos_pi` primitives.
-    // sinc_pi(x) = sin(pi x)/(pi x); f'(x) = (cos(pi x) - sinc_pi(x)) / x, f'(0) = 0.
+    // sinc_pi(x) = sin(pi x)/(pi x), f'(x) = (cos(pi x) - sinc_pi(x)) / x, which near the
+    // origin is `pi sinc'(pi x)` by `sinc`'s series.
     #[inline(always)]
     fn sinc_pi<P: Policy>(self) -> Self {
         let v = self.re.sinc_pi_p::<P>();
         let c = self.re.cos_pi_p::<P>();
-        let factor = (c - v) / self.re;
-        let factor = self.re.is_zero().select(V::ZERO, factor);
+        let quotient = (c - v) / self.re;
+        let factor = match near_origin(self.re, V::FRAC_1_PI) {
+            Some(near) => near.select(V::PI * sinc_deriv_series::<V, false>(V::PI * self.re), quotient),
+            None => quotient,
+        };
         self.chain(v, factor)
     }
 
@@ -572,6 +610,179 @@ impl<V: DualMathVector, const N: usize> SpecializedTranscendentalMath<Dual<V::El
         // catastrophic cancellation near x = 0, where the derivative blows up to 1/x.
         self.chain(v, self.re.exp_m1_p::<P>().approx_reciprocal_p::<P>())
     }
+}
+
+/// `power` on a dual: reduce in dual arithmetic (the real two-word reduction on the
+/// values, derivatives by hand in [`pow_reduce`](SpecializedTranscendentalMath::pow_reduce)
+/// or through the dual arithmetic of a fixed base's `reduce`), finish on the real kernel,
+/// and chain: `d/df` of `2^(k - shift) 2^f` (or `e^f`) is the value itself, times `ln 2`
+/// in log2 units. For `M1` the value is `(b^y - 1) 2^-shift`, so `2^-shift` is put back
+/// before it becomes the derivative factor.
+impl<V, E, const N: usize> SpecializedExperimentalMath<Dual<E, N>> for Dual<V, N>
+where
+    E: FloatElement,
+    V: DualMathVector + FloatVector<Element = E> + SpecializedExperimentalMath<E>,
+{
+    #[inline(always)]
+    fn exponential<P: Policy, B: Base<Dual<E, N>>, const SCALE: i32, const M1: bool>(self) -> Self {
+        let scale = V::splat(E::from_int(SCALE as thermite::LargeInt));
+        Self::power::<P, Fixed<B>, M1>(Self::ZERO, self, Self::constant(scale))
+    }
+
+    #[inline(always)]
+    fn power_reduced<P: Policy, K: PowerKind, const M1: bool>(
+        x0: Self,
+        y: Self,
+        k: Self,
+        f: Self,
+        f_lo: Self,
+        shift: Self,
+    ) -> Self {
+        let v = V::power_reduced::<P, K, M1>(x0.re, y.re, k.re, f.re, f_lo.re, shift.re);
+
+        let u = if const { M1 } {
+            // Not `v + 2^-shift`: that cancels exactly where `M1` matters (`expm1(-40)` is
+            // `-1` to the last bit, and its derivative `e^-40` would read 0). The plain
+            // value from the same tail instead, a second reconstruction on the rare form.
+            V::power_reduced::<P, K, false>(x0.re, y.re, k.re, f.re, f_lo.re, shift.re)
+        } else {
+            v
+        };
+        let factor = if const { K::NATURAL } { u } else { u * V::LN_2 };
+
+        f.chain(v, factor)
+    }
+}
+
+/// The power kinds over a dual element: as over a real one (the core impls are
+/// real-only), in dual arithmetic, so the base word carries its derivative.
+impl<E, const N: usize> PowerBase<Dual<E, N>> for Dynamic
+where
+    Dual<E, N>: FloatElement,
+{
+    #[inline(always)]
+    fn base<V: FloatVector<Element = Dual<E, N>>>(x: V) -> V {
+        x
+    }
+
+    #[inline(always)]
+    fn reduce<P: Policy, V>(x: V, y: V) -> (V, V, V)
+    where
+        V: FloatVector<Element = Dual<E, N>> + SpecializedTranscendentalMath<Dual<E, N>>,
+    {
+        V::pow_reduce::<P, false>(x, y)
+    }
+
+    #[inline(always)]
+    fn from_log<P: Policy, V>(x: V, k: V, f: V) -> V
+    where
+        V: FloatVector<Element = Dual<E, N>> + SpecializedTranscendentalMath<Dual<E, N>> + FloatConsts,
+    {
+        thermite::math::base::dynamic_from_log::<P, V, Dual<E, N>,false>(x, k, f)
+    }
+}
+
+impl<E, const N: usize> PowerBase<Dual<E, N>> for OnePlus
+where
+    Dual<E, N>: FloatElement,
+{
+    #[inline(always)]
+    fn base<V: FloatVector<Element = Dual<E, N>>>(x: V) -> V {
+        // IEEE 754 `compound` is invalid below `x = -1`, as in the real impl.
+        let b = V::ONE + x;
+        b.is_negative().select(V::NAN, b)
+    }
+
+    #[inline(always)]
+    fn reduce<P: Policy, V>(x: V, y: V) -> (V, V, V)
+    where
+        V: FloatVector<Element = Dual<E, N>> + SpecializedTranscendentalMath<Dual<E, N>>,
+    {
+        V::pow_reduce::<P, true>(x, y)
+    }
+
+    #[inline(always)]
+    fn from_log<P: Policy, V>(x: V, k: V, f: V) -> V
+    where
+        V: FloatVector<Element = Dual<E, N>> + SpecializedTranscendentalMath<Dual<E, N>> + FloatConsts,
+    {
+        thermite::math::base::dynamic_from_log::<P, V, Dual<E, N>,true>(x, k, f)
+    }
+}
+
+/// The real bases over a dual element: the same Cody-Waite reductions as the real
+/// impls in `thermite::math::base` (constants verbatim from there), written in the
+/// dual's own arithmetic, so `r`'s derivative is `y`'s times `ln(base)` and `k`'s is
+/// zero, as they should be. From the `split` tier up the fraction is two words, formed
+/// as the real impl forms them, so the value is the real kernel's bit for bit.
+macro_rules! impl_dual_base {
+    ($($base:ident for $elem:ty { log_factor: $lf:expr, fast_max: $fm:expr, log2_base: $l2b:expr, hi: $hi:expr, lo: $lo:expr, post: $post:expr, split: $split:ident })*) => {$(
+        impl<const N: usize> Base<Dual<$elem, N>> for $base {
+            const LOG_FACTOR: Dual<$elem, N> = Dual::constant($lf);
+            const FAST_MAX_EXP: Dual<$elem, N> = Dual::constant($fm);
+
+            #[inline(always)]
+            fn reduce<P: Policy, V>(x: V) -> (V, V, V)
+            where
+                V: FloatVector<Element = Dual<$elem, N>>,
+            {
+                macro_rules! c {
+                    ($v:expr) => { V::splat(Dual::<$elem, N>::constant($v)) };
+                }
+                let k = (x * c!($l2b)).round();
+                let r1 = k.mul_adde(c!($hi), x);
+                if const { P::POLICY.precision.lt(PrecisionPolicy::$split) } {
+                    let r = k.mul_adde(c!($lo), r1);
+                    return (k, r * c!($post), <V as FloatVector>::NEG_ZERO);
+                }
+
+                // The real reduction's two words, the same operations on the value: `k lo`
+                // unrounded against `r1`, and with an FMA the product's exact error.
+                let c = k * c!($lo);
+                if const { $post == 1.0 } {
+                    return (k, r1, c);
+                }
+                let post = c!($post);
+                let f = r1 * post;
+                if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
+                    (k, f, c.mul_adde(post, r1.mul_sub(post, f)))
+                } else {
+                    (k, f, c * post)
+                }
+            }
+        }
+    )*};
+}
+
+impl_dual_base! {
+    BaseE for f32 { log_factor: 1.0, fast_max: 88.3, log2_base: core::f32::consts::LOG2_E, hi: -0.693359375, lo: 2.12194440e-4, post: 1.0, split: Best }
+    BaseE for f64 { log_factor: 1.0, fast_max: 709.42, log2_base: core::f64::consts::LOG2_E, hi: -0.693145751953125, lo: -1.42860682030941723212e-6, post: 1.0, split: Average }
+    Base10 for f32 { log_factor: core::f32::consts::LOG10_E, fast_max: 37.9, log2_base: core::f32::consts::LOG2_10, hi: -0.301025391, lo: -4.60503907e-6, post: core::f32::consts::LN_10, split: Best }
+    Base10 for f64 { log_factor: core::f64::consts::LOG10_E, fast_max: 307.65, log2_base: core::f64::consts::LOG2_10, hi: -0.30102999554947019, lo: -1.1451100899212592e-10, post: core::f64::consts::LN_10, split: Average }
+}
+
+/// Base 2 needs no constants: `x - round(x)` is exact, handed on in log2 units.
+macro_rules! impl_dual_base2 {
+    ($($elem:ty: $lf:expr, $fm:expr;)*) => {$(
+        impl<const N: usize> Base<Dual<$elem, N>> for Base2 {
+            const LOG_FACTOR: Dual<$elem, N> = Dual::constant($lf);
+            const FAST_MAX_EXP: Dual<$elem, N> = Dual::constant($fm);
+
+            #[inline(always)]
+            fn reduce<P: Policy, V>(x: V) -> (V, V, V)
+            where
+                V: FloatVector<Element = Dual<$elem, N>>,
+            {
+                let k = x.round();
+                (k, x - k, <V as FloatVector>::NEG_ZERO)
+            }
+        }
+    )*};
+}
+
+impl_dual_base2! {
+    f32: core::f32::consts::LOG2_E, 126.0;
+    f64: core::f64::consts::LOG2_E, 1022.0;
 }
 
 impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, N>> for Dual<V, N> {
@@ -639,7 +850,7 @@ impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, 
 
         let ih = <V as thermite::math::SpatialMathWithPolicy>::inv_hypot_n_p::<P, K>(re);
         // -1/||v||^3, undefined at the origin (ih = inf there, and the cube can
-        // overflow near it); zero the gradient wherever the factor isn't finite so
+        // overflow near it). Zero the gradient wherever the factor isn't finite so
         // it can't poison `factor * acc` into a NaN.
         let factor = (ih * ih * ih).neg();
         let factor = factor.zz(factor.is_finite());
@@ -673,8 +884,89 @@ impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, 
 
     /// The runtime-length [`inv_hypot_n`](Self::inv_hypot_n). See [`hypot_s`](Self::hypot_s).
     #[inline(always)]
-    fn inv_hypot<P: Policy>(values: &[Self]) -> Self {
+    fn inv_hypot_s<P: Policy>(values: &[Self]) -> Self {
         slice_hypot::<V, N, P, true>(values)
+    }
+}
+
+impl<V, E, const N: usize> SpecializedRealMath<Dual<E, N>> for Dual<V, N>
+where
+    V: DualMathVector + FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
+{
+    #[inline(always)]
+    fn atan2<P: Policy>(self, x: Self) -> Self {
+        let v = self.re.atan2_p::<P>(x.re);
+        // d/da atan2(a,b) = b/(a^2+b^2); d/db = -a/(a^2+b^2)
+        let denom = self.re.mul_adde(self.re, x.re * x.re);
+        let inv = denom.approx_reciprocal_p::<P>();
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            // (b*a' - a*b') / denom  =  fnma(a, b', b*a') * (1/denom)
+            dual[i] = self.re.nmul_adde(x.dual[i], x.re * self.dual[i]) * inv;
+            i += 1;
+        }
+        Dual { re: v, dual }
+    }
+
+    // For N >= 3 the default runs a Newton iteration (with a derivative-damping clamp and
+    // tolerance branching), so differentiating _through_ it would corrupt the dual parts.
+    // Instead compute the value with the inner scalar-Newton primitive and apply the
+    // implicit-function-theorem derivative: for `t = smoothstep^{-1}(y)`, `dt/dy = 1 / smoothstep'(t)`.
+    // `smoothstep_derivative` already carries the `1/(b-a)` edge factor, so its reciprocal is the
+    // exact `dt/dy` even with edges (which are treated as constant parameters here).
+    #[inline(always)]
+    fn inverse_smoothstep<P: Policy, const M: usize>(y: Self, edges: Option<(Self, Self)>) -> Self {
+        let edges_re = edges.map(|(a, b)| (a.re, b.re));
+        let t = y.re.inverse_smoothstep_p::<P, M>(edges_re);
+        let dprime = t.smoothstep_derivative_p::<P, M>(edges_re);
+        y.chain(t, dprime.approx_reciprocal_p::<P>())
+    }
+}
+/// Whether every derivative component of an exponent is zero, i.e. the exponent is a
+/// constant. Bit-capable backends do it as one OR-reduce of the partials' bits. Types
+/// without bit access (e.g. `Compensated`) take the numeric `is_all_zero` per partial.
+#[inline(always)]
+fn exponent_is_constant<V: DualMathVector, const N: usize>(dual: [V; N]) -> bool {
+    /// Kernel for [`FloatVector::with_bits`]: bitwise-OR all `N` exponent-derivative
+    /// components into one accumulator (a [`FloatVectorWithBits`] is a
+    /// [`BitwiseVector`], so `|` applies directly to the floats) and report whether
+    /// it is all-zero. Returns `None` on backends without bit access.
+    struct ExpIsConstKernel;
+
+    impl<O: FloatVector, const N: usize> AsFloatVectorWithBitsKernel<O, N> for ExpIsConstKernel {
+        type Output = bool;
+
+        #[inline(always)]
+        fn with_bits<
+            W: FloatVectorWithBits<
+                    Element = O::Element,
+                    Lanes = O::Lanes,
+                    Mask = O::Mask,
+                    Signed = O::Signed,
+                    Unsigned = O::Unsigned,
+                    ExtendedPrecision = O::ExtendedPrecision,
+                > + CastVector<O>,
+        >(
+            self,
+            mut v: [W; N],
+        ) -> bool {
+            reduce_in_place(&mut v, |x, y| x | y);
+            v[0].is_all_zero()
+        }
+    }
+
+    match <V as FloatVector>::with_bits(dual, ExpIsConstKernel) {
+        Some(is_const) => is_const,
+        None => {
+            let mut is_const = true;
+            let mut i = 0;
+            while i < N {
+                is_const &= dual[i].is_all_zero();
+                i += 1;
+            }
+            is_const
+        }
     }
 }
 
@@ -744,34 +1036,48 @@ fn slice_hypot<V: DualMathVector, const N: usize, P: Policy, const INV: bool>(va
     Dual { re, dual }
 }
 
-impl<V: DualMathVector, const N: usize> SpecializedRealMath<Dual<V::Element, N>> for Dual<V, N> {
-    #[inline(always)]
-    fn atan2<P: Policy>(self, x: Self) -> Self {
-        let v = self.re.atan2_p::<P>(x.re);
-        // d/da atan2(a,b) = b/(a^2+b^2); d/db = -a/(a^2+b^2)
-        let denom = self.re.mul_adde(self.re, x.re * x.re);
-        let inv = denom.approx_reciprocal_p::<P>();
-        let mut dual = self.dual;
-        let mut i = 0;
-        while i < N {
-            // (b*a' - a*b') / denom  =  fnma(a, b', b*a') * (1/denom)
-            dual[i] = self.re.nmul_adde(x.dual[i], x.re * self.dual[i]) * inv;
-            i += 1;
-        }
-        Dual { re: v, dual }
-    }
 
-    // For N >= 3 the default runs a Newton iteration (with a derivative-damping clamp and
-    // tolerance branching), so differentiating *through* it would corrupt the dual parts.
-    // Instead compute the value with the inner scalar-Newton primitive and apply the
-    // implicit-function-theorem derivative: for `t = smoothstep^{-1}(y)`, `dt/dy = 1 / smoothstep'(t)`.
-    // `smoothstep_derivative` already carries the `1/(b-a)` edge factor, so its reciprocal is the
-    // exact `dt/dy` even with edges (which are treated as constant parameters here).
-    #[inline(always)]
-    fn inverse_smoothstep<P: Policy, const M: usize>(y: Self, edges: Option<(Self, Self)>) -> Self {
-        let edges_re = edges.map(|(a, b)| (a.re, b.re));
-        let t = y.re.inverse_smoothstep_p::<P, M>(edges_re);
-        let dprime = t.smoothstep_derivative_p::<P, M>(edges_re);
-        y.chain(t, dprime.approx_reciprocal_p::<P>())
+/// The lanes of `x` within `radius` of the origin, or `None` when there are none, so the
+/// series below is only paid for when some lane needs it.
+#[inline(always)]
+fn near_origin<V: FloatVector>(x: V, radius: V) -> Option<V::Mask> {
+    let near = x.abs().cmp_le(radius);
+    if near.any() { Some(near) } else { None }
+}
+
+/// `sinc'(x)` (or `sinhc'` when `HYPERBOLIC`) as its Taylor series, for `|x| <= 1`.
+///
+/// The quotient `(cos x - sinc x) / x` subtracts two values that both tend to 1: it reads
+/// exactly 0 below `|x|` of about 1e-8 and loses `2 log2(1/x)` bits above that. The series
+/// `x sum_{k>=1} c_k x^{2k-2}`, `c_k = (-+1)^k / ((2k-1)! (2k+1))`, has no cancellation and
+/// no 0/0, and evaluated in `V`'s own arithmetic a nested dual differentiates it, so every
+/// higher derivative at the origin is right too (`sinc''(0) = -1/3`), not the zero a select
+/// would substitute. Horner runs on the term ratios `c_k / c_{k-1} = -+1 / ((2k-2)(2k+1))`,
+/// small integers exact at every width. Ten terms: the tenth is below `2^-60` at `|x| = 1`.
+#[inline(always)]
+fn sinc_deriv_series<V: FloatVector, const HYPERBOLIC: bool>(x: V) -> V {
+    let sign: thermite::LargeInt = if HYPERBOLIC { 1 } else { -1 };
+    let u = x * x;
+    let mut acc = V::ONE;
+    let mut k: thermite::LargeInt = 10;
+    while k >= 2 {
+        let r = V::splat(<V::Element as FloatElement>::from_ratio(sign, (2 * k - 2) * (2 * k + 1)));
+        acc = (u * r).mul_adde(acc, V::ONE);
+        k -= 1;
     }
+    x * acc * V::splat(<V::Element as FloatElement>::from_ratio(sign, 3))
+}
+
+/// `atanhc'(x) = x sum_{k>=1} (2k / (2k+1)) x^{2k-2}` for `|x| <= 1/2`, for the reasons
+/// given at [`sinc_deriv_series`]. The terms fall only as `x^2`: thirty reach `2^-60` at 1/2.
+#[inline(always)]
+fn atanhc_deriv_series<V: FloatVector>(x: V) -> V {
+    let u = x * x;
+    let mut acc = V::splat(<V::Element as FloatElement>::from_ratio(60, 61));
+    let mut k: thermite::LargeInt = 29;
+    while k >= 1 {
+        acc = acc.mul_adde(u, V::splat(<V::Element as FloatElement>::from_ratio(2 * k, 2 * k + 1)));
+        k -= 1;
+    }
+    x * acc
 }

@@ -101,9 +101,9 @@ fn derivative_in_k_imp() {
         let psi = (V::splat(kv) + V::ONE).digamma().extract::<0>();
         let want = p * (lv.ln() - psi);
 
-        // `k = 0` matters: `pmf_parts` used to dodge `0 * ln 0` by selecting the whole
-        // `k * ln lambda` term away, which has the right value and the wrong derivative
-        // (off by 50% at lambda = 0.75, 86% at 37.125).
+        // `k = 0` matters: dodging `0 * ln 0` by selecting the whole `k * ln lambda` term
+        // away gives the right value and the wrong derivative (off by 50% at
+        // lambda = 0.75, 86% at 37.125).
         let scale = want.abs().max(got.abs());
         assert!(
             (got - want).abs() <= 1e-11 * scale,

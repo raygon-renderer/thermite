@@ -4,7 +4,7 @@
 
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAssign, Sub, SubAssign};
 
-use thermite::tribool::{self, Tribool};
+use thermite::tribool::Tribool;
 use thermite::vector::ops::{MulAddAssignExt, MulAddExt, Square};
 
 pub mod ad;
@@ -17,6 +17,20 @@ pub mod special;
 pub use ad::AutoDiff;
 pub use vector::DualFloatVector;
 
+/// A multidual number: a primal value plus `N` first-order derivative parts.
+///
+/// See the [crate docs](crate) for the high-level idea. The derivative parts are
+/// indexed `0..N` and correspond to the `N` independent directions that were
+/// seeded into the computation.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, thermite::ComponentVector, thermite::ErrorNorm)]
+#[repr(C)]
+pub struct Dual<V, const N: usize> {
+    /// The primal value (the "real" part).
+    pub re: V,
+    /// The `N` first-order derivative components.
+    pub dual: [V; N],
+}
+
 /// A value usable as the primal/derivative storage of a [`Dual`].
 ///
 /// Implemented for the scalar float elements (`f32`, `f64`) and for every
@@ -25,8 +39,8 @@ pub use vector::DualFloatVector;
 /// (`Dual<f32, N>`, the [`Element`](thermite::element::Element) of a dual
 /// vector) and at the vector level (`Dual<Vector<R>, N>`).
 ///
-/// The scalar element impls only provide arithmetic,
-/// the transcendental math library requires a real
+/// The scalar element impls only provide arithmetic.
+/// The transcendental math library requires a real
 /// [`FloatVector`](thermite::prelude::FloatVector) inner type.
 pub trait DualValue:
     Copy
@@ -98,20 +112,6 @@ impl<V: thermite_compensated::ScalarValue> DualValue for thermite_compensated::C
     }
 }
 
-/// A multidual number: a primal value plus `N` first-order derivative parts.
-///
-/// See the [crate docs](crate) for the high-level idea. The derivative parts are
-/// indexed `0..N` and correspond to the `N` independent directions that were
-/// seeded into the computation.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-#[repr(C)]
-pub struct Dual<V, const N: usize> {
-    /// The primal value (the "real" part).
-    pub re: V,
-    /// The `N` first-order derivative components.
-    pub dual: [V; N],
-}
-
 impl<V: DualValue, const N: usize> Default for Dual<V, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -134,8 +134,8 @@ impl<V: DualValue, const N: usize> Dual<V, N> {
 
     /// Create a dual from a primal value with all derivatives zero.
     ///
-    /// Use this for *constants* in a differentiated computation -- values that do
-    /// not depend on any seeded variable.
+    /// Use this for _constants_ in a differentiated computation, meaning values that
+    /// do not depend on any seeded variable.
     #[inline(always)]
     pub const fn constant(re: V) -> Self {
         Self {
@@ -458,8 +458,8 @@ where
 // SPEED, not about a single rounding: every variant here is `N + 1` inner FMAs, so
 // it avoids the slow emulation exactly when the inner type does. Reporting `False`
 // on FMA hardware would push kernels that pick a reduction under that gate onto
-// their non-FMA arm for duals only - slower, and a different rounding of the same
-// math, which breaks the primal's bit-identity with the plain vector. The `_e`
+// their non-FMA arm for duals only. That arm is slower and rounds the same math
+// differently, which breaks the primal's bit-identity with the plain vector. The `_e`
 // variants use the inner estimating FMA, the exact ones the inner exact FMA, so
 // the two coincide for a dual exactly when they coincide inside.
 

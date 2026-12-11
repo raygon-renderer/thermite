@@ -3,9 +3,11 @@
 
 use std::f64::consts::PI;
 
+use thermite::math::policy::DefaultPolicy;
+use thermite::math::policy::policies::BestPrecision;
 use thermite::prelude::*;
 use thermite_dual::Dual;
-use thermite_special::{RealPrimalMath, RealSpecialMath, SpecialMath};
+use thermite_special::{RealPrimalMath, RealSpecialMath, SpecialMath, SpecialMathWithPolicy};
 use thermite_special::bessel::{Ai, AiPrime, Bi, BiPrime, I, J, K, Scaled, Y};
 
 type V = Vector<f64>;
@@ -51,6 +53,47 @@ fn lambert_w_principal_branch() {
     // W e^W == x == 1
     assert!(close(w * w.exp(), 1.0, 1e-9));
     assert!(close(w0.dual[0].extract::<0>(), w / (1.0 + w), 1e-9));
+}
+
+#[test]
+fn lambert_w_principal_branch_at_the_origin() {
+    // W0(0) = 0 and W0'(0) = 1: the series is W = x - x^2 + ...
+    let x = D::variable(V::splat(0.0), 0);
+    let (w0, _wm1) = x.lambert_w();
+    assert_eq!(w0.re.extract::<0>(), 0.0);
+    assert_eq!(w0.dual[0].extract::<0>(), 1.0, "W0'(0)");
+    assert_eq!(w0.dual[1].extract::<0>(), 0.0);
+}
+
+#[test]
+fn erfc_and_erfcx_past_the_cancellation() {
+    // `1 - erf` is zero past x ~ 6 and `e^{x^2} erfc` overflows past x ~ 26.6, so both must
+    // come from the inner kernels. References are mpmath at 40 digits. Derivatives are
+    // -2/sqrt(pi) e^{-x^2} and 2x erfcx(x) - 2/sqrt(pi), taken by mpmath.diff for erfcx.
+    let rel = |got: f64, want: f64| ((got - want) / want).abs();
+
+    let r = D::variable(V::splat(6.0), 0).erfc();
+    let (v, d) = (r.re.extract::<0>(), r.dual[0].extract::<0>());
+    assert!(rel(v, 2.1519736712498913117e-17) < 1e-13, "erfc(6) = {v:e}");
+    assert!(rel(d, -2.6173012392492648292e-16) < 1e-13, "erfc'(6) = {d:e}");
+
+    // The value is held to `erfcx`'s own contract (thermite-special `tests/erfcx.rs`: 1e-12
+    // at Best, 1e-9 at the default tier). The derivative `2x v - 2/sqrt(pi)` carries the
+    // value's relative error times 2x v / |d| ~ 2x^2 + 1, which is the budget below.
+    for &(x, want_v, want_d) in &[
+        (3.0f64, 0.17900115118138995042f64, -0.05437226000717287138f64),
+        (30.0, 0.018795888861416751497, -0.00062583541050748406864),
+    ] {
+        let amp = 2.0 * x * want_v / want_d.abs();
+        for (tier, r, tol_v) in [
+            ("default", D::variable(V::splat(x), 0).erfcx(), 1e-9),
+            ("best", D::variable(V::splat(x), 0).erfcx_p::<BestPrecision<DefaultPolicy>>(), 1e-12),
+        ] {
+            let (v, d) = (r.re.extract::<0>(), r.dual[0].extract::<0>());
+            assert!(rel(v, want_v) < tol_v, "{tier} erfcx({x}) = {v:e}");
+            assert!(rel(d, want_d) < tol_v * (amp + 1.0), "{tier} erfcx'({x}) = {d:e}");
+        }
+    }
 }
 
 #[test]
@@ -569,14 +612,13 @@ fn zeta_derivative_through_the_functional_equation() {
 
 // --- Bessel, all four families ---
 //
-// The identities being checked reach DOWN one order, which is the whole reason these can be
-// differentiated at all with only orders 0 and 1 of J/Y available:
+// The identities being checked reach DOWN one order, so the derivative at order N needs only
+// orders N and N-1:
 //
 //     I_N' =  I_{N-1} - (N/x) I_N      K_N' = -K_{N-1} - (N/x) K_N
 //     J_N' =  J_{N-1} - (N/x) J_N      Y_N' =  Y_{N-1} - (N/x) Y_N
 //
-// The textbook spelling `J_N' = (J_{N-1} - J_{N+1})/2` needs order N+1, and believing that was
-// the documented reason `bessel_j` sat disabled crate-wide for want of "orders beyond J_0".
+// The textbook form `J_N' = (J_{N-1} - J_{N+1})/2` would need order N+1 as well.
 
 /// Central difference of a scalar function, for checking a dual derivative independently.
 fn central<F: Fn(f64) -> f64>(f: F, x: f64) -> f64 {
@@ -1140,4 +1182,212 @@ fn sici_derivative_on_the_negative_axis() {
         assert!(close(si.dual[0].extract::<0>(), x.sin() / x, 1e-13), "Si' at {x}");
         assert!(close(ci.dual[0].extract::<0>(), x.cos() / x, 1e-13), "Ci' at {x}");
     }
+}
+
+/// `d/dx` of a scaled modified Bessel function through `Dual`: cylindrical `e^{-x} I_n` /
+/// `e^{x} K_n`, or spherical `e^{-x} i_n` / `e^{x} k_n`.
+fn scaled_ik_deriv(kind: char, n: i32, sph: bool, x: f64) -> f64 {
+    let d = D::variable(V::splat(x), 0);
+    let r = match (kind, n, sph) {
+        ('I', 0, false) => d.bessel_n::<Scaled<I>, 0>(),
+        ('I', 1, false) => d.bessel_n::<Scaled<I>, 1>(),
+        ('I', 2, false) => d.bessel_n::<Scaled<I>, 2>(),
+        ('K', 0, false) => d.bessel_n::<Scaled<K>, 0>(),
+        ('K', 1, false) => d.bessel_n::<Scaled<K>, 1>(),
+        ('K', 2, false) => d.bessel_n::<Scaled<K>, 2>(),
+        ('I', 0, true) => d.sph_bessel_n::<Scaled<I>, 0>(),
+        ('I', 1, true) => d.sph_bessel_n::<Scaled<I>, 1>(),
+        ('I', 2, true) => d.sph_bessel_n::<Scaled<I>, 2>(),
+        ('K', 0, true) => d.sph_bessel_n::<Scaled<K>, 0>(),
+        ('K', 1, true) => d.sph_bessel_n::<Scaled<K>, 1>(),
+        _ => d.sph_bessel_n::<Scaled<K>, 2>(),
+    };
+    r.dual[0].extract::<0>()
+}
+
+#[test]
+fn scaled_bessel_derivatives_keep_precision_at_large_x() {
+    // The recurrence form `F_{n-1} - F_n - ...` subtracts two neighbours that agree to leading
+    // order in `1/x`, losing about `log2 x` bits: 1e5 ulp for `e^{-x} I_0'` at x = 1e4. Far
+    // lanes difference the Hankel series term by term. Values: mpmath at 50 digits,
+    // `diff` of the scaled function itself.
+    #[rustfmt::skip]
+    const CASES: &[(char, i32, bool, f64, f64)] = &[
+        ('I', 0, false, 25.37, -0.0015849664901405357),
+        ('I', 0, true, 25.37, -0.0007768355108291647),
+        ('I', 1, false, 25.37, -0.0014902722553519873),
+        ('I', 1, true, 25.37, -0.0007155950290925336),
+        ('I', 2, false, 25.37, -0.0012250523395024191),
+        ('I', 2, true, 25.37, -0.0006039765870152053),
+        ('K', 0, false, 25.37, -0.00483403479166722),
+        ('K', 0, true, 25.37, -0.002440500733868578),
+        ('K', 1, false, 25.37, -0.005117184306533692),
+        ('K', 1, true, 25.37, -0.002632893381394678),
+        ('K', 2, false, 25.37, -0.006021926270164232),
+        ('K', 2, true, 25.37, -0.0030518042938638052),
+        ('I', 0, false, 311.73, -3.6285730796612124e-05),
+        ('I', 0, true, 311.73, -5.1453249224270995e-06),
+        ('I', 1, false, 311.73, -3.611098836530823e-05),
+        ('I', 1, true, 311.73, -5.11231350278557e-06),
+        ('I', 2, false, 311.73, -3.558956611867142e-05),
+        ('I', 2, true, 311.73, -5.046767202136542e-06),
+        ('K', 0, false, 311.73, -0.00011372104822347987),
+        ('K', 0, true, 311.73, -1.616451497662945e-05),
+        ('K', 1, false, 311.73, -0.00011426782082740128),
+        ('K', 1, true, 311.73, -1.6268223410059852e-05),
+        ('K', 2, false, 311.73, -0.00011591690162147353),
+        ('K', 2, true, 311.73, -1.647713736719248e-05),
+        ('I', 0, false, 9876.5, -2.0323193819897727e-07),
+        ('I', 0, true, 9876.5, -5.125826100880271e-09),
+        ('I', 1, false, 9876.5, -2.0320107143190725e-07),
+        ('I', 1, true, 9876.5, -5.1247881165536615e-09),
+        ('I', 2, false, 9876.5, -2.03108486757462e-07),
+        ('I', 2, true, 9876.5, -5.12271262083412e-09),
+        ('K', 0, false, 9876.5, -6.384234816841528e-07),
+        ('K', 0, true, 9876.5, -1.6103257622104276e-08),
+        ('K', 1, false, 9876.5, -6.385204402206748e-07),
+        ('K', 1, true, 9876.5, -1.610651854603929e-08),
+        ('K', 2, false, 9876.5, -6.388113649144723e-07),
+        ('K', 2, true, 9876.5, -1.6113041879674298e-08),
+    ];
+    for &(kind, n, sph, x, want) in CASES {
+        let got = scaled_ik_deriv(kind, n, sph, x);
+        let ulps = ((got - want) / want).abs() / f64::EPSILON;
+        let name = if sph { "spherical" } else { "cylindrical" };
+        assert!(ulps <= 16.0, "{name} scaled {kind}_{n}'({x}): got {got}, want {want}, {ulps:.1} ulp");
+    }
+}
+
+#[test]
+fn spherical_order_zero_derivatives_hold_at_small_x() {
+    // `j_0' = -j_1` and `i_0' = i_1`. The recurrence `f_{-1} - f_0/x` subtracts two `1/x`
+    // terms to leave about `x/3`: 2e8 ulp at x = 1e-4. Values: mpmath, `diff` of
+    // `sin x / x` and `sinh x / x`.
+    #[rustfmt::skip]
+    const CASES: &[(f64, f64, f64)] = &[
+        (0.000137, -4.5666666580954895e-05, 4.566666675237843e-05),
+        (0.0031, -0.0010333323403003407, 0.0010333343263670075),
+        (0.0917, -0.030540971210810983, 0.030592377560748358),
+    ];
+    for &(x, dj, di) in CASES {
+        let d = D::variable(V::splat(x), 0);
+        for (name, got, want) in [
+            ("j_0", d.sph_bessel_n::<J, 0>().dual[0].extract::<0>(), dj),
+            ("i_0", d.sph_bessel_n::<I, 0>().dual[0].extract::<0>(), di),
+        ] {
+            let ulps = ((got - want) / want).abs() / f64::EPSILON;
+            assert!(ulps <= 8.0, "{name}'({x}): got {got}, want {want}, {ulps:.1} ulp");
+        }
+    }
+}
+
+#[test]
+fn sinc_family_derivatives_hold_near_the_origin() {
+    // `(cos x - sinc x) / x` subtracts two values that both tend to 1: it read exactly 0
+    // below about 1e-8 and ~1e6 ulp at 1e-3. Values: mpmath `diff` at 80 digits, in the
+    // order sinc, sinhc, atanhc, sinc_pi.
+    #[rustfmt::skip]
+    const CASES: &[(f64, [f64; 4])] = &[
+        (1e-10, [-3.3333333333333335e-11, 3.3333333333333335e-11, 6.666666666666667e-11, -3.289868133696453e-10]),
+        (1e-06, [-3.333333333333e-07, 3.3333333333336665e-07, 6.666666666674666e-07, -3.289868133693206e-06]),
+        (0.001, [-0.0003333333000000012, 0.00033333336666666784, 0.0006666674666675239, -0.0032898648867278964]),
+        (0.3, [-0.09910288804064188, 0.10090289768350584, 0.22389694963575504, -0.9020281301388888]),
+    ];
+    for &(x, want) in CASES {
+        let d = D::variable(V::splat(x), 0);
+        let got = [d.sinc(), d.sinhc(), d.atanhc(), d.sinc_pi()].map(|r| r.dual[0].extract::<0>());
+        for (name, (g, w)) in ["sinc", "sinhc", "atanhc", "sinc_pi"].iter().zip(got.into_iter().zip(want)) {
+            let ulps = ((g - w) / w).abs() / f64::EPSILON;
+            assert!(ulps <= 4.0, "{name}'({x}): got {g}, want {w}, {ulps:.1} ulp");
+        }
+    }
+}
+
+#[test]
+fn sinc_family_second_derivatives_at_the_origin() {
+    // A select at the origin that replaces the whole nested factor reads f''(0) as 0. Exact
+    // values: sinc -1/3, sinhc 1/3, atanhc 2/3, sinc_pi -pi^2/3, Li_3 2/2^3. Also
+    // `Si'' = sinc'` at 1e-3, where a plain `sin x / x` form cancels (mpmath).
+    type DD = Dual<D, 1>;
+    let dd = |x: f64| DD::variable(D::variable(V::splat(x), 0), 0);
+    let second = |r: DD| r.dual[0].dual[0].extract::<0>();
+    for (name, got, want) in [
+        ("sinc", second(dd(0.0).sinc()), -1.0 / 3.0),
+        ("sinhc", second(dd(0.0).sinhc()), 1.0 / 3.0),
+        ("atanhc", second(dd(0.0).atanhc()), 2.0 / 3.0),
+        ("sinc_pi", second(dd(0.0).sinc_pi()), -3.289868133696453),
+        ("Li_3", second(dd(0.0).polylog(thermite_special::PolylogOrder::Integer(3))), 0.25),
+        ("Si", second(dd(1e-3).sici().0), -0.0003333333000000012),
+    ] {
+        let ulps = ((got - want) / want).abs() / f64::EPSILON;
+        assert!(ulps <= 2.0, "{name}'': got {got}, want {want}, {ulps:.1} ulp");
+    }
+}
+
+#[test]
+fn phi1_derivatives_hold_at_and_near_the_origin() {
+    // `phi_1 = expm1(z)/z` differentiated by the quotient rule cancelled near 0 (1e8 ulp at
+    // 1e-4) and a select made it 0 at the origin, where it is 1/2. Values: mpmath,
+    // `phi_1' = phi_1 - phi_2` and `phi_1'' = phi_1 - 2 phi_2 + 2 phi_3`.
+    #[rustfmt::skip]
+    const CASES: &[(f64, f64, f64)] = &[
+        (0.0, 0.5, 1.0 / 3.0),
+        (1e-12, 0.5000000000003333, 0.33333333333358334),
+        (0.0001, 0.5000333345833666, 0.3333583343333611),
+        (0.37, 0.6422731392410926, 0.44104955724632183),
+        (3.0, 4.5745637607083705, 3.645469800590309),
+        (-0.3, 0.41040347904185304, 0.2666291246732941),
+        (-5.0, 0.03838289272021949, 0.014005567688270703),
+        (-200.0, 2.5e-05, 2.5e-07),
+    ];
+    type DD = Dual<D, 1>;
+    for &(z, d1, d2) in CASES {
+        let first = D::variable(V::splat(z), 0).phi_n::<1>().dual[0].extract::<0>();
+        let r = DD::variable(D::variable(V::splat(z), 0), 0).phi_n::<1>();
+        let runtime = D::variable(V::splat(z), 0).phi(1).dual[0].extract::<0>();
+        for (what, got, want) in [("phi_1'", first, d1), ("phi_1' (runtime n)", runtime, d1), ("phi_1''", r.dual[0].dual[0].extract::<0>(), d2)] {
+            let ulps = ((got - want) / want).abs() / f64::EPSILON;
+            assert!(ulps <= 8.0, "{what}({z}): got {got}, want {want}, {ulps:.1} ulp");
+        }
+    }
+}
+
+#[test]
+fn phi_second_derivatives_hold_near_the_origin() {
+    // The kernel's adaptive series stops when the VALUE has converged, which on a dual reads
+    // only the primal. The derivative channels need a few more terms (without them, 1e8 ulp
+    // at 1e-4).
+    // Values: mpmath, `phi_k'' = phi_k - 2k phi_{k+1} + k(k+1) phi_{k+2}`.
+    #[rustfmt::skip]
+    const CASES: &[(f64, f64, f64)] = &[
+        (1e-08, 0.08333333383333333, 0.01666666675),
+        (0.0001, 0.08333833350000397, 0.016667500023810018),
+        (0.5, 0.11304640760871398, 0.021496127237931466),
+        (-1.5, 0.03547748782520989, 0.008194077570239535),
+    ];
+    type DD = Dual<D, 1>;
+    for &(z, d2, d3) in CASES {
+        let x = || DD::variable(D::variable(V::splat(z), 0), 0);
+        for (name, got, want) in [
+            ("phi_2''", x().phi_n::<2>().dual[0].dual[0].extract::<0>(), d2),
+            ("phi_3''", x().phi_n::<3>().dual[0].dual[0].extract::<0>(), d3),
+            ("phi_2'' (runtime n)", x().phi(2).dual[0].dual[0].extract::<0>(), d2),
+        ] {
+            let ulps = ((got - want) / want).abs() / f64::EPSILON;
+            assert!(ulps <= 16.0, "{name}({z}): got {got}, want {want}, {ulps:.1} ulp");
+        }
+    }
+}
+
+#[test]
+fn langevin_third_derivative_at_the_origin() {
+    // `L'(x) = 1/3 - x^2/15 + ...`. A bare 1/3 at the origin drops the curvature, so
+    // `L'''(0)` reads 0 through a triply nested dual. Exact: -2/15.
+    type D3 = Dual<Dual<D, 1>, 1>;
+    let x = D3::variable(Dual::variable(D::variable(V::splat(0.0), 0), 0), 0);
+    let r = x.langevin();
+    assert_eq!(r.dual[0].dual[0].re.extract::<0>(), 0.0, "L''(0)");
+    let got = r.dual[0].dual[0].dual[0].extract::<0>();
+    let want = -2.0 / 15.0;
+    assert!(((got - want) / want).abs() <= 2.0 * f64::EPSILON, "L'''(0): got {got}, want {want}");
 }

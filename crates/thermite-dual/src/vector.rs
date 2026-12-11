@@ -12,10 +12,10 @@
 //! Building a `Dual` vector from a *compile-time constant* element (via
 //! [`SplatConst`]/[`const_splat!`](thermite::const_splat) and the
 //! [`NewVector`]/[`const_new!`](thermite::const_new) machinery) splats the
-//! primal `re` correctly and sets the derivative parts to zero -- i.e. it treats
-//! a compile-time constant as having zero derivative, which is the correct and
-//! desired behaviour for every constant the library actually produces (`ZERO`,
-//! `ONE`, `PI`, polynomial coefficients, ...). The runtime [`splat`] and [`new`]
+//! primal `re` and sets the derivative parts to zero. A compile-time constant is
+//! treated as having zero derivative, which is correct for every constant the
+//! library produces (`ZERO`, `ONE`, `PI`, polynomial coefficients, ...). The runtime
+//! [`splat`] and [`new`]
 //! constructors preserve derivative parts fully. (A non-array const path that
 //! preserved arbitrary per-component derivatives would require const generic
 //! recursion over `[V; N]`, which is unstable.)
@@ -24,6 +24,7 @@
 //! [`new`]: GenericVector::new
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ops::{Add, Div, Mul, Rem, Sub};
 
 use num_traits::Bounded;
@@ -40,21 +41,34 @@ use thermite::{LargeInt, prelude::*};
 
 use crate::{Dual, DualValue};
 
-/// Build a `[_; $n]` array from a per-index expression without a closure, so it
-/// always inlines under `#[target_feature]` -- unlike `core::array::from_fn` /
-/// `array::map`, which are only `#[inline]` and can be left out-of-line (dropping
-/// the target feature). The body is pasted directly into a `while` loop.
-macro_rules! array_each {
-    ([$init:expr; $n:expr], |$j:ident| $body:expr) => {{
-        let mut out = [$init; $n];
-        let mut $j = 0usize;
-        while $j < $n {
-            out[$j] = $body;
-            $j += 1;
+macro_rules! impl_float_consts {
+    ($($name:ident),* $(,)?) => {
+        impl<V: DualValue + thermite::math::FloatConsts, const N: usize> thermite::math::FloatConsts for Dual<V, N> {
+            $(const $name: Self = Self::constant(<V as thermite::math::FloatConsts>::$name);)*
         }
-        out
-    }};
+    };
 }
+
+/// Marker type splatting a compile-time integer constant as `Dual<E, DN>`
+/// (with zero derivative).
+pub struct DualIntConst<E, const DN: usize, const VAL: LargeInt>(PhantomData<E>);
+
+/// Marker type splatting a compile-time rational constant `N/D` as `Dual<E, DN>`
+/// (with zero derivative).
+pub struct DualRatioConst<E, const DN: usize, const NUM: LargeInt, const DEN: LargeInt>(PhantomData<E>);
+
+// =====================================================================================
+// Compile-time splat / new machinery (re correct, derivatives zeroed -- see module docs)
+// =====================================================================================
+
+/// `SplatConst<V::Element>` carrier extracting the `re` part of a `Dual` element constant.
+struct DualReSplat<E, V, const N: usize>(PhantomData<(E, V)>);
+
+/// `NewConst<V::Element, Lanes>` carrier extracting the per-lane `re` parts of a `Dual` element array.
+struct DualReNew<C, V, const N: usize>(PhantomData<(C, V)>);
+
+/// `VectorValue` implementor for per-lane (`new`) construction of `Dual` vectors.
+pub struct DualNewImpl;
 
 /// A real [`FloatVector`] usable as the inner storage of a [`Dual`] vector.
 ///
@@ -98,6 +112,155 @@ impl<V: DualFloatVector, const N: usize> Swizzle<V::Lanes> for Dual<V, N> {
     }
 }
 
+// Builds a `Dual` by applying `$f` to each component of `$a` (and `$b`).
+macro_rules! map_parts {
+    ($a:expr, |$x:ident| $f:expr) => {{
+        let a = $a;
+        let re = {
+            let $x = a.re;
+            $f
+        };
+        let mut dual = [re; N];
+        thermite::__unroll_small!(const for j < N {
+            let $x = a.dual[j];
+            dual[j] = $f;
+        });
+        Dual { re, dual }
+    }};
+    ($a:expr, $b:expr, |$x:ident, $y:ident| $f:expr) => {{
+        let (a, b) = ($a, $b);
+        let re = {
+            let ($x, $y) = (a.re, b.re);
+            $f
+        };
+        let mut dual = [re; N];
+        thermite::__unroll_small!(const for j < N {
+            let ($x, $y) = (a.dual[j], b.dual[j]);
+            dual[j] = $f;
+        });
+        Dual { re, dual }
+    }};
+}
+
+// Block ops apply to the primal and every derivative alike. A block of a dual
+// vector is the dual of the components' blocks.
+impl<V, const N: usize> BlockVector for Dual<V, N>
+where
+    V: DualFloatVector + BlockVector<Block: DualFloatVector>,
+{
+    type Block = Dual<V::Block, N>;
+    type Blocks = V::Blocks;
+
+    const BLOCKS: usize = V::BLOCKS;
+
+    #[inline(always)]
+    fn extract_block<const K: usize>(self) -> Dual<V::Block, N> {
+        map_parts!(self, |v| v.extract_block::<K>())
+    }
+
+    #[inline(always)]
+    fn insert_block<const K: usize>(self, block: Dual<V::Block, N>) -> Self {
+        map_parts!(self, block, |v, b| v.insert_block::<K>(b))
+    }
+
+    #[inline(always)]
+    fn broadcast_block(block: Dual<V::Block, N>) -> Self {
+        map_parts!(block, |b| V::broadcast_block(b))
+    }
+
+    #[inline(always)]
+    fn to_blocks(self) -> GenericArray<Dual<V::Block, N>, V::Blocks> {
+        let mut out = MaybeUninit::<GenericArray<Dual<V::Block, N>, V::Blocks>>::uninit();
+        let dst = out.as_mut_ptr().cast::<Dual<V::Block, N>>();
+
+        let re = self.re.to_blocks();
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: `out` has `BLOCKS` slots; fields are written through raw pointers.
+            unsafe { (&raw mut (*dst.add(i)).re).write(re[i]) };
+        });
+
+        // `chunks`, not `const for`: nested literal unrolls multiply the expanded source.
+        thermite::__unroll_small!(chunks for j < N {
+            let d = self.dual[j].to_blocks();
+            thermite::__unroll_small!(const for i < (V::BLOCKS) {
+                // SAFETY: as above; `dual` has `N` slots.
+                unsafe { (&raw mut (*dst.add(i)).dual).cast::<V::Block>().add(j).write(d[i]) };
+            });
+        });
+
+        // SAFETY: every field of every slot was written above.
+        unsafe { out.assume_init() }
+    }
+
+    #[inline(always)]
+    fn from_blocks(blocks: GenericArray<Dual<V::Block, N>, V::Blocks>) -> Self {
+        let mut re = MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+        let re_dst = re.as_mut_ptr().cast::<V::Block>();
+        thermite::__unroll_small!(const for i < (V::BLOCKS) {
+            // SAFETY: the array has `BLOCKS` slots.
+            unsafe { re_dst.add(i).write(blocks[i].re) };
+        });
+
+        // SAFETY: every slot was written above.
+        let re = V::from_blocks(unsafe { re.assume_init() });
+        let mut dual = [re; N];
+
+        thermite::__unroll_small!(chunks for j < N {
+            let mut d = MaybeUninit::<GenericArray<V::Block, V::Blocks>>::uninit();
+            let d_dst = d.as_mut_ptr().cast::<V::Block>();
+            thermite::__unroll_small!(const for i < (V::BLOCKS) {
+                // SAFETY: the array has `BLOCKS` slots.
+                unsafe { d_dst.add(i).write(blocks[i].dual[j]) };
+            });
+
+            // SAFETY: every slot was written above.
+            dual[j] = V::from_blocks(unsafe { d.assume_init() });
+        });
+
+        Dual { re, dual }
+    }
+
+    #[inline(always)]
+    fn extract_block_mask<const K: usize>(mask: V::Mask) -> <V::Block as GenericVector>::Mask {
+        V::extract_block_mask::<K>(mask)
+    }
+
+    #[inline(always)]
+    fn insert_block_mask<const K: usize>(mask: V::Mask, block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::insert_block_mask::<K>(mask, block)
+    }
+
+    #[inline(always)]
+    fn broadcast_block_mask(block: <V::Block as GenericVector>::Mask) -> V::Mask {
+        V::broadcast_block_mask(block)
+    }
+
+    #[inline(always)]
+    fn permute_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self) -> Self {
+        map_parts!(self, |v| v.permute_in_blocks_const::<I>())
+    }
+
+    #[inline(always)]
+    fn shuffle_in_blocks_const<I: SwizzleIndices<<V::Block as GenericVector>::Lanes>>(self, other: Self) -> Self {
+        map_parts!(self, other, |a, b| a.shuffle_in_blocks_const::<I>(b))
+    }
+
+    #[inline(always)]
+    fn interleave_lower_in_blocks(self, other: Self) -> Self {
+        map_parts!(self, other, |a, b| a.interleave_lower_in_blocks(b))
+    }
+
+    #[inline(always)]
+    fn interleave_upper_in_blocks(self, other: Self) -> Self {
+        map_parts!(self, other, |a, b| a.interleave_upper_in_blocks(b))
+    }
+
+    #[inline(always)]
+    fn select_blocks<const PICK: u32>(self, other: Self) -> Self {
+        map_parts!(self, other, |a, b| a.select_blocks::<PICK>(b))
+    }
+}
+
 // =====================================================================================
 // Element stack: Dual<E, N> as a scalar element
 // =====================================================================================
@@ -134,14 +297,6 @@ impl<E: DualValue + SignedElement, const N: usize> SignedElement for Dual<E, N> 
         Self::constant(self.re.signum())
     }
 }
-
-/// Marker type splatting a compile-time integer constant as `Dual<E, DN>`
-/// (with zero derivative).
-pub struct DualIntConst<E, const DN: usize, const VAL: LargeInt>(PhantomData<E>);
-
-/// Marker type splatting a compile-time rational constant `N/D` as `Dual<E, DN>`
-/// (with zero derivative).
-pub struct DualRatioConst<E, const DN: usize, const NUM: LargeInt, const DEN: LargeInt>(PhantomData<E>);
 
 impl<E: DualValue + FloatElement, const DN: usize, const VAL: LargeInt> SplatConst<Dual<E, DN>>
     for DualIntConst<E, DN, VAL>
@@ -200,17 +355,9 @@ impl<V: DualValue, const N: usize> thermite::const_default::ConstDefault for Dua
     const DEFAULT: Self = Self::ZERO;
 }
 
-macro_rules! impl_float_consts {
-    ($($name:ident),* $(,)?) => {
-        impl<V: DualValue + thermite::math::FloatConsts, const N: usize> thermite::math::FloatConsts for Dual<V, N> {
-            $(const $name: Self = Self::constant(<V as thermite::math::FloatConsts>::$name);)*
-        }
-    };
-}
-
 thermite::for_each_float_const!(impl_float_consts);
 
-impl<V: thermite::simd::HasIsa, const N: usize> thermite::simd::HasIsa for Dual<V, N> {
+unsafe impl<V: thermite::simd::HasIsa, const N: usize> thermite::simd::HasIsa for Dual<V, N> {
     type Native = V::Native;
 
     const ISA: thermite::isa::InstructionSet = V::ISA;
@@ -280,41 +427,6 @@ impl<V: DualFloatVector, const N: usize> thermite::sort::SortKey<Self> for Dual<
     }
 }
 
-/// Scalar insertion walk over whole lanes, for widths past the network ladder.
-/// Quadratic, like core's `sort_any`; compares composite elements through
-/// `PartialOrd`.
-#[inline(always)]
-fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
-where
-    V::Element: PartialOrd,
-{
-    let mut out = v;
-    let mut i = 1;
-    while i < V::LANES {
-        let key = out.extractv(i);
-        let mut j = i;
-        while j > 0 {
-            let prev = out.extractv(j - 1);
-            let misplaced = if O::IS_ASCENDING { prev > key } else { prev < key };
-            if !misplaced {
-                break;
-            }
-            out = out.insertv(j, prev);
-            j -= 1;
-        }
-        out = out.insertv(j, key);
-        i += 1;
-    }
-    out
-}
-
-// =====================================================================================
-// Compile-time splat / new machinery (re correct, derivatives zeroed -- see module docs)
-// =====================================================================================
-
-/// `SplatConst<V::Element>` carrier extracting the `re` part of a `Dual` element constant.
-struct DualReSplat<E, V, const N: usize>(PhantomData<(E, V)>);
-
 impl<E, V: DualFloatVector, const N: usize> SplatConst<V::Element> for DualReSplat<E, V, N>
 where
     E: SplatConst<Dual<V::Element, N>>,
@@ -332,9 +444,6 @@ impl<V: DualFloatVector, const N: usize, E: SplatConst<Dual<V::Element, N>>> Vec
         dual: [<V as NumericVector>::ZERO; N],
     };
 }
-
-/// `NewConst<V::Element, Lanes>` carrier extracting the per-lane `re` parts of a `Dual` element array.
-struct DualReNew<C, V, const N: usize>(PhantomData<(C, V)>);
 
 impl<C, V: DualFloatVector, const N: usize> NewConst<V::Element, V::Lanes> for DualReNew<C, V, N>
 where
@@ -355,9 +464,6 @@ where
     };
 }
 
-/// `VectorValue` implementor for per-lane (`new`) construction of `Dual` vectors.
-pub struct DualNewImpl;
-
 impl<T, V: DualFloatVector, const N: usize> VectorValue<T, Dual<V, N>> for DualNewImpl
 where
     T: NewConst<Dual<V::Element, N>, V::Lanes>,
@@ -366,6 +472,22 @@ where
         re: const_new::<V, V::Lanes, DualReNew<T, V, N>>(),
         dual: [<V as NumericVector>::ZERO; N],
     };
+}
+
+/// Build a `[_; $n]` array from a per-index expression without a closure, so it
+/// always inlines under `#[target_feature]`. `core::array::from_fn` and
+/// `array::map` are only `#[inline]` and can be left out-of-line (dropping the target
+/// feature). The body is pasted directly into a `while` loop.
+macro_rules! array_each {
+    ([$init:expr; $n:expr], |$j:ident| $body:expr) => {{
+        let mut out = [$init; $n];
+        let mut $j = 0usize;
+        while $j < $n {
+            out[$j] = $body;
+            $j += 1;
+        }
+        out
+    }};
 }
 
 impl<V: DualFloatVector, const N: usize> NewVector<Dual<V::Element, N>, V::Lanes> for Dual<V, N> {
@@ -398,6 +520,24 @@ where
 // =====================================================================================
 // GenericVector
 // =====================================================================================
+
+/// Component-wise: the value and every derivative lift alike, so `Dual<f32, N>` broadcasts into
+/// `Dual<f32x4, N>` and a `Dual<V, N>` passes through, derivatives kept.
+impl<V, W: Copy, const N: usize> thermite::into_vector::IntoVector<Dual<W, N>> for Dual<V, N>
+where
+    V: thermite::into_vector::IntoVector<W>,
+{
+    const IS_VECTOR: bool = V::IS_VECTOR;
+
+    #[inline(always)]
+    fn into_vector(self) -> Dual<W, N> {
+        let re = self.re.into_vector();
+        Dual {
+            re,
+            dual: array_each!([re; N], |i| self.dual[i].into_vector()),
+        }
+    }
+}
 
 impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
@@ -456,6 +596,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
 
     const EMPTY: Self = Self::ZERO;
     const LANES: usize = V::LANES;
+    const IS_COMPOSITE: bool = true;
 
     type Lanes = V::Lanes;
 
@@ -535,17 +676,16 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
         }
     }
 
-    // Composite element alignment only guarantees the alignment of a single
-    // `V::Element`, so aligned load/store just forward to the unaligned path -
-    // there is no separate "aligned" fast path to take.
+    // The deinterleave engine has no aligned variant, so `load`/`store` (and the
+    // `load_aligned`/`store_aligned` defaults through them) take the unaligned path.
     #[inline(always)]
     unsafe fn load(ptr: *const Self::Element) -> Self {
         unsafe { Self::load_unaligned(ptr) }
     }
 
     /// A `Dual` element is `#[repr(C)]` over `1 + N` floats, so a single
-    /// element is exactly [`load_deinterleaved::<1>`](Self::load_deinterleaved)
-    /// - which routes through the inner vector's tuned register engine, not a
+    /// element is [`load_deinterleaved::<1>`](Self::load_deinterleaved), which
+    /// routes through the inner vector's tuned register engine rather than a
     /// scalar lane-by-lane loop.
     #[inline(always)]
     unsafe fn load_unaligned(ptr: *const Self::Element) -> Self {
@@ -560,11 +700,11 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
 
     /// A `Dual` element is `#[repr(C)]` over `1 + N` floats (the primal, then
     /// the `N` derivative parts), so `M` interleaved `Dual` streams are
-    /// exactly `M * (N + 1)` interleaved float streams. That is precisely the
-    /// factorization [`StreamGroup`] exists for: this hands `M` and `N`
-    /// straight to the inner vector's [`GenericVector::load_deinterleaved_grouped`]
-    /// (a NEON `LD2`/`LD3`/`LD4`, or a shuffle network on x86), for any `M`
-    /// and `N` - no dispatch ladder, no scalar fallback.
+    /// `M * (N + 1)` interleaved float streams. That is the factorization
+    /// [`StreamGroup`] describes, so this passes `M` and `N` directly to the inner
+    /// vector's [`GenericVector::load_deinterleaved_grouped`] (a NEON
+    /// `LD2`/`LD3`/`LD4`, or a shuffle network on x86). It works for any `M` and `N`
+    /// without a dispatch ladder or a scalar fallback.
     #[inline(always)]
     unsafe fn load_deinterleaved<const M: usize>(ptr: *const Self::Element) -> [Self; M] {
         let groups = unsafe { V::load_deinterleaved_grouped::<M, N>(ptr as *const V::Element) };
@@ -606,7 +746,9 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
         let mut out = src;
         for i in 0..Self::LANES {
             if flags.extractv(i) != zero {
-                out = out.insertv(i, unsafe { ptr.add(i).read() });
+                // `wrapping_add`: `ptr` may lie outside the allocation when its
+                // leading lanes are masked off.
+                out = out.insertv(i, unsafe { ptr.wrapping_add(i).read() });
             }
         }
         out
@@ -617,7 +759,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
         unsafe { Self::load_m(Self::EMPTY, mask, ptr) }
     }
 
-    // See the note on `load` above: aligned store forwards to unaligned.
+    // See the note on `load` above.
     #[inline(always)]
     unsafe fn store(self, ptr: *mut Self::Element) {
         unsafe { self.store_unaligned(ptr) }
@@ -628,6 +770,9 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
         unsafe { Self::store_interleaved::<1>(ptr, [self]) }
     }
 
+    /// NOT non-temporal: a plain [`store`](Self::store). Streaming needs the
+    /// `1 + N` interleaved chunks in registers, and `interleave_radix::<{ N + 1 }>`
+    /// is not expressible on stable, so the grouped engine only stores.
     #[inline(always)]
     unsafe fn store_streaming(self, ptr: *mut Self::Element) {
         unsafe { self.store(ptr) }
@@ -671,8 +816,8 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
         (lo, hi)
     }
 
-    // `M` is the radix (input count); `N` is the (fixed) derivative-part count.
-    // Each component - `re` and each of the `N` duals - is radix-interleaved
+    // `M` is the radix (input count), and `N` is the (fixed) derivative-part count.
+    // Each component (`re` and each of the `N` duals) is radix-interleaved
     // independently across the `M` inputs.
     #[inline(always)]
     fn interleave_radix<const M: usize>(inputs: [Self; M]) -> [Self; M] {
@@ -780,7 +925,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
         let zero = <<V::Signed as GenericVector>::Element as Element>::ZERO;
         for i in 0..Self::LANES {
             if flags.extractv(i) != zero {
-                unsafe { ptr.add(i).write(self.extractv(i)) };
+                unsafe { ptr.wrapping_add(i).write(self.extractv(i)) }; // see `load_m`
             }
         }
     }
@@ -1071,27 +1216,6 @@ impl<V: DualFloatVector, const N: usize> Bounded for Dual<V, N> {
 }
 
 // =====================================================================================
-// Square (masked) -- needed by NumericVector
-// =====================================================================================
-
-impl<V: DualFloatVector, const N: usize> SquareMasked<V::Mask> for Dual<V, N> {
-    #[inline(always)]
-    fn square_c(self, mask: V::Mask) -> Self::Output {
-        mask.select(self.square(), self)
-    }
-
-    #[inline(always)]
-    fn square_m(self, src: Self, mask: V::Mask) -> Self::Output {
-        mask.select(self.square(), src)
-    }
-
-    #[inline(always)]
-    fn square_z(self, mask: V::Mask) -> Self::Output {
-        mask.select(self.square(), Self::ZERO)
-    }
-}
-
-// =====================================================================================
 // Masked arithmetic ops (select-based, like thermite-compensated)
 // =====================================================================================
 
@@ -1177,36 +1301,33 @@ macro_rules! impl_masked {
     }};
 }
 
+// =====================================================================================
+// Square (masked) -- needed by NumericVector
+// =====================================================================================
+
+impl<V: DualFloatVector, const N: usize> SquareMasked<V::Mask> for Dual<V, N> {
+    #[inline(always)]
+    fn square_c(self, mask: V::Mask) -> Self::Output {
+        mask.select(self.square(), self)
+    }
+
+    #[inline(always)]
+    fn square_m(self, src: Self, mask: V::Mask) -> Self::Output {
+        mask.select(self.square(), src)
+    }
+
+    #[inline(always)]
+    fn square_z(self, mask: V::Mask) -> Self::Output {
+        mask.select(self.square(), Self::ZERO)
+    }
+}
+
 impl_masked!(MUL_ADD: mul_add, mul_sub, nmul_add, nmul_sub, mul_adde, mul_sube, nmul_adde, nmul_sube);
 impl_masked!(Add::add);
 impl_masked!(Sub::sub);
 impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
-
-// =====================================================================================
-// Lane-alternating add/sub (`AddSubExt`). `addsub` is linear, so it differentiates
-// exactly like an add: apply it component-wise. The building block is `neg_even`,
-// which flips the sign of the even lanes of every stored component (exact) via the
-// inner vector's `addsub(0, w) = [-w0, w1, -w2, ...]`. Then:
-//   addsub(a, b)      = a + neg_even(b)
-//   fmaddsub(a, b, c) = a*b + neg_even(c)   (via the inner product-rule mul_adde)
-//   fmsubadd(a, b, c) = a*b - neg_even(c)
-// =====================================================================================
-
-#[inline(always)]
-fn neg_even_dual<V: DualFloatVector, const N: usize>(x: Dual<V, N>) -> Dual<V, N> {
-    let mut dual = x.dual;
-    let mut i = 0;
-    while i < N {
-        dual[i] = V::ZERO.addsub(dual[i]);
-        i += 1;
-    }
-    Dual {
-        re: V::ZERO.addsub(x.re),
-        dual,
-    }
-}
 
 impl<V: DualFloatVector, const N: usize> AddSubExt for Dual<V, N> {
     type Output = Self;
@@ -1223,6 +1344,27 @@ impl<V: DualFloatVector, const N: usize> AddSubExt for Dual<V, N> {
     fn fmsubadd(self, b: Self, c: Self) -> Self {
         self.mul_sube(b, neg_even_dual(c))
     }
+}
+
+// `_c`/`_m`/`_z` masked variants of the inherent unary (`fn m(self) -> Self`) and
+// binary (`fn m(self, Self) -> Self`) vector ops, as plain blends, using the same
+// select pattern `impl_masked!` uses for the `core::ops` methods above. Invoked
+// inside the relevant trait impls below.
+macro_rules! dual_masked {
+    (unary: $($m:ident),* $(,)?) => { paste::paste! {
+        $(
+            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
+        )*
+    }};
+    (binary: $($m:ident),* $(,)?) => { paste::paste! {
+        $(
+            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
+        )*
+    }};
 }
 
 impl<V: DualFloatVector, const N: usize> AddSubExtMasked<V::Mask> for Dual<V, N> {
@@ -1264,27 +1406,6 @@ impl<V: DualFloatVector, const N: usize> AddSubExtMasked<V::Mask> for Dual<V, N>
     fn fmsubadd_z(self, mask: V::Mask, b: Self, c: Self) -> Self {
         mask.select(self.fmsubadd(b, c), Self::EMPTY)
     }
-}
-
-// `_c`/`_m`/`_z` masked variants of the inherent unary (`fn m(self) -> Self`) and
-// binary (`fn m(self, Self) -> Self`) vector ops, as plain blends -- the same
-// select pattern `impl_masked!` uses for the `core::ops` methods above. Invoked
-// inside the relevant trait impls below.
-macro_rules! dual_masked {
-    (unary: $($m:ident),* $(,)?) => { paste::paste! {
-        $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
-        )*
-    }};
-    (binary: $($m:ident),* $(,)?) => { paste::paste! {
-        $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
-        )*
-    }};
 }
 
 // =====================================================================================
@@ -1332,8 +1453,8 @@ impl<V: DualFloatVector, const N: usize> NumericVector for Dual<V, N> {
     // routing mask from `re` and moves every derivative component through the same
     // permutation and select (`thermite::sort::sort_lanes_by_key`), so a sorted dual
     // is the dual of the sorted inputs. Widths past the network ladder take the
-    // scalar walk (whose composite `PartialOrd` tie-breaks by derivatives - ties by
-    // key are unspecified order either way).
+    // scalar walk, whose composite `PartialOrd` tie-breaks by derivatives. The order of
+    // ties by key is unspecified either way.
     #[inline(always)]
     fn sort_by<O: thermite::sort::SortOrder>(self) -> Self {
         if const { Self::LANES <= 16 && Self::LANES.is_power_of_two() } {
@@ -1370,26 +1491,28 @@ impl<V: DualFloatVector, const N: usize> NumericVector for Dual<V, N> {
         Self { re, dual }
     }
 
-    // Ordering of a dual is by its primal, so let the inner vector's SIMD
-    // arg_minmax locate the winning lanes, then extract that lane's primal and
-    // derivative components -- never a scalar per-lane comparison.
+    // Ordering of a dual is by its primal, so reduce the primal in SIMD, find
+    // its lane with `index_of`, then extract that lane's primal and derivative
+    // components, with no scalar per-lane comparison. The primal extremum
+    // always comes from a lane (NaN included), so the `unwrap_or` never fires.
     #[inline(always)]
     fn min_element(self) -> Self::Element {
-        let (lo, _) = self.re.arg_minmax();
-        self.extractv(lo)
+        self.extractv(self.re.index_of(self.re.min_element()).unwrap_or(0))
     }
 
     #[inline(always)]
     fn max_element(self) -> Self::Element {
-        let (_, hi) = self.re.arg_minmax();
-        self.extractv(hi)
+        self.extractv(self.re.index_of(self.re.max_element()).unwrap_or(0))
     }
 
-    // One arg_minmax for both ends.
+    // One primal reduction for both ends.
     #[inline(always)]
     fn min_max_element(self) -> (Self::Element, Self::Element) {
-        let (lo, hi) = self.re.arg_minmax();
-        (self.extractv(lo), self.extractv(hi))
+        let (lo, hi) = self.re.min_max_element();
+        (
+            self.extractv(self.re.index_of(lo).unwrap_or(0)),
+            self.extractv(self.re.index_of(hi).unwrap_or(0)),
+        )
     }
 
     // Sum is linear, so it commutes with the value/derivative split: reduce each
@@ -1461,7 +1584,8 @@ impl<V: DualFloatVector, const N: usize> NumericVector for Dual<V, N> {
     #[inline(always)] fn offset() -> Self { Self::constant(V::offset()) }
     #[inline(always)] fn indexed() -> Self { Self::constant(V::indexed()) }
 
-    #[inline(always)] fn arg_minmax(self) -> (usize, usize) { self.re.arg_minmax() }
+    // Matches `cmp_eq`, which compares the primal.
+    #[inline(always)] fn index_of(self, x: Self::Element) -> Option<usize> { self.re.index_of(x.re) }
 
     // Product rule by a (possibly-dual) scalar, splatting the scalar components directly into
     // the inner ops rather than building an intermediate splatted `Dual` and going through `Mul`
@@ -1598,9 +1722,28 @@ impl<V: DualFloatVector, const N: usize> FloatVector for Dual<V, N> {
     const HAS_APPROX_RCP: bool = V::HAS_APPROX_RCP;
     const HAS_APPROX_RSQRT: bool = V::HAS_APPROX_RSQRT;
 
-    #[inline(always)] fn is_infinite(self) -> Self::Mask { self.re.is_infinite() }
-    #[inline(always)] fn is_finite(self) -> Self::Mask { self.re.is_finite() }
-    #[inline(always)] fn is_nan(self) -> Self::Mask { self.re.is_nan() }
+    // A partition: NaN if any part is NaN, else finite or infinite by the value. An
+    // infinite derivative is finite-classified. Strict callers use `all_components_finite`.
+    #[inline(always)]
+    fn is_infinite(self) -> Self::Mask {
+        self.re.is_infinite().bitandnot(self.is_nan())
+    }
+
+    #[inline(always)]
+    fn is_finite(self) -> Self::Mask {
+        self.re.is_finite().bitandnot(self.is_nan())
+    }
+
+    #[inline(always)]
+    fn is_nan(self) -> Self::Mask {
+        let mut m = self.re.is_nan();
+        let mut i = 0;
+        while i < N {
+            m |= self.dual[i].is_nan();
+            i += 1;
+        }
+        m
+    }
     #[inline(always)] fn is_zero_or_subnormal(self) -> Self::Mask { self.re.is_zero_or_subnormal() }
     #[inline(always)] fn is_normal(self) -> Self::Mask { self.re.is_normal() }
     #[inline(always)] fn is_subnormal(self) -> Self::Mask { self.re.is_subnormal() }
@@ -1612,13 +1755,16 @@ impl<V: DualFloatVector, const N: usize> FloatVector for Dual<V, N> {
         // nonzero tangent and wrong along a zero one, where `inf * 0` would poison a
         // derivative that is exactly zero. A constant zero under a square root is ordinary
         // (Carlson's `R_J(0, ..)` inside every third-kind elliptic integral), so the zero
-        // tangent is kept as it is rather than multiplied.
+        // tangent is kept as it is rather than multiplied. Only at the singularity: on a
+        // nested dual `is_zero` sees just the tangent's own value, so a stationary argument
+        // elsewhere would otherwise skip scaling its higher-order parts.
         let factor = V::HALF / s;
+        let singular = factor.is_infinite();
         let mut dual = self.dual;
         let mut i = 0;
         while i < N {
             let d = dual[i];
-            dual[i] = d.is_zero().select(d, factor * d);
+            dual[i] = (singular & d.is_zero()).select(d, factor * d);
             i += 1;
         }
         Self { re: s, dual }
@@ -1668,9 +1814,70 @@ impl<V: DualFloatVector, const N: usize> FloatVector for Dual<V, N> {
         }
     }
 
-    // mix(t) = a*(1 - t) + b*t = a + (b - a)*t, composed through dual arithmetic.
-    #[inline(always)] fn mix(self, a: Self, b: Self) -> Self { a + (b - a) * self }
+    // The value is the primal mix, so it rounds as the plain op does. The slopes are
+    // (1 - t) a' + t b' + (b - a) t', exact at both ends.
+    #[inline(always)]
+    fn mix(self, a: Self, b: Self) -> Self {
+        let (t, ba) = (self.re, b.re - a.re);
+        let one_m_t = V::ONE - t;
+        Dual {
+            re: t.mix(a.re, b.re),
+            dual: array_each!([ba; N], |i| ba.mul_adde(self.dual[i], a.dual[i].mul_adde(one_m_t, b.dual[i] * t))),
+        }
+    }
 
     dual_masked!(unary: sqrt, rsqrt, rcp, floor, ceil, round, trunc, fract, signed_zero, next_up, next_down);
     dual_masked!(binary: mul_sign);
 }
+/// Scalar insertion walk over whole lanes, for widths past the network ladder.
+/// Quadratic, like core's `sort_any`. Compares composite elements through
+/// `PartialOrd`.
+#[inline(always)]
+fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
+where
+    V::Element: PartialOrd,
+{
+    let mut out = v;
+    let mut i = 1;
+    while i < V::LANES {
+        let key = out.extractv(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = out.extractv(j - 1);
+            let misplaced = if O::IS_ASCENDING { prev > key } else { prev < key };
+            if !misplaced {
+                break;
+            }
+            out = out.insertv(j, prev);
+            j -= 1;
+        }
+        out = out.insertv(j, key);
+        i += 1;
+    }
+    out
+}
+
+// =====================================================================================
+// Lane-alternating add/sub (`AddSubExt`). `addsub` is linear, so it differentiates
+// exactly like an add: apply it component-wise. The building block is `neg_even`,
+// which flips the sign of the even lanes of every stored component (exact) via the
+// inner vector's `addsub(0, w) = [-w0, w1, -w2, ...]`. Then:
+//   addsub(a, b)      = a + neg_even(b)
+//   fmaddsub(a, b, c) = a*b + neg_even(c)   (via the inner product-rule mul_adde)
+//   fmsubadd(a, b, c) = a*b - neg_even(c)
+// =====================================================================================
+
+#[inline(always)]
+fn neg_even_dual<V: DualFloatVector, const N: usize>(x: Dual<V, N>) -> Dual<V, N> {
+    let mut dual = x.dual;
+    let mut i = 0;
+    while i < N {
+        dual[i] = V::ZERO.addsub(dual[i]);
+        i += 1;
+    }
+    Dual {
+        re: V::ZERO.addsub(x.re),
+        dual,
+    }
+}
+

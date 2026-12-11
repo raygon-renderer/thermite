@@ -6,9 +6,9 @@
 //! [`RealSpecialMath`](thermite_special::RealSpecialMath) APIs (and `_p`
 //! variants).
 //!
-//! As with the core math module, only the handful of *required* primitives are
+//! As with the core math module, only the handful of _required_ primitives are
 //! written by hand (value from the inner primitive, derivative via the chain
-//! rule); every default (`erfc`, `logistic_sigmoid`, `softplus`,
+//! rule). Every default (`logistic_sigmoid`, `softplus`,
 //! `hermite`, `chebyshev`, `jacobi`, `legendre`, `gaussian`, `gelu`, `swish`,
 //! `algebraic_*`, `gaussian_integral`, ...) composes out of dual arithmetic and
 //! is therefore differentiated automatically.
@@ -16,18 +16,13 @@
 //! The Gamma-derivative family is closed under differentiation through
 //! `polygamma`: its runtime order means `psi_n' = psi_{n+1}` is just `n + 1`, so
 //! `digamma`, `trigamma` and `polygamma` itself all differentiate to any nesting
-//! depth. (`trigamma` was a `todo!()` until polygamma existed, because each fixed
-//! order's derivative needed the next order.)
+//! depth.
 //!
 //! The Bessel families differentiate through identities that reach **down** one
-//! order, never up (see the note above `bessel_i` below, and the entry it
-//! corrects). This doc used to say `bessel_j` was unimplemented "because only
-//! order 0 exists upstream, so `J_n' = (J_{n-1} - J_{n+1})/2` cannot be formed".
-//! Both halves of that were wrong. It is implemented.
+//! order, never up (see the note above `bessel_i` below).
 //!
-//! Airy is the easiest of the lot, because `w'' = x w` **is** its definition: the
-//! derivative of each value is the other one, and the derivative of that is `x`
-//! times the first. The scaled forms carry the scaling's own derivative,
+//! Airy is the simplest, because it is defined by `w'' = x w`. The derivative of each
+//! value is the other one, and the derivative of that is `x` times the first. The scaled forms carry the scaling's own derivative,
 //! `d\zeta/dx = \sqrt{x}`, which does not cancel.
 //!
 //! ## Not implemented (`todo!()`)
@@ -35,6 +30,7 @@
 //! The runtime-order Bessel entries `bessel_iv` / `bessel_kv` / `bessel_jv` /
 //! `bessel_yv`, which inherit the composite defaults. Nothing else here panics.
 
+use thermite::into_vector::Promote;
 use thermite::math::PrimalProjection;
 use thermite::math::policy::Policy;
 use thermite_special::specialized::{
@@ -47,6 +43,35 @@ use thermite::prelude::*;
 
 use crate::Dual;
 use crate::math::DualMathVector;
+
+// --- Spherical harmonics: seeding-aware fast paths ---
+//
+// The generic default would build a coefficient table IN DUAL ARITHMETIC (taking
+// square roots of dual numbers whose derivatives are identically zero) and then run
+// the whole recurrence with a derivative riding along every operation. Both are
+// avoidable whenever the inputs are seeded the way callers actually seed them, and the
+// two cases worth catching are cheap to recognise at runtime because a seeded dual part
+// is a splat of exactly 0 or exactly 1.
+//
+// Nothing here narrows the impl's bounds. The gradients come from the free function
+// `sh_eval_d_impl`, which needs only `FloatVector`, rather than from the `_d` trait
+// method, which lives on `RealPrimalMath` and is deliberately absent on `Dual`. So
+// nested `Dual<Dual<..>>` keeps working and simply recurses into its own fast paths.
+
+/// What [`classify`] found in one input's dual part.
+///
+/// Three counters rather than an enum, so the scan that fills them is straight-line
+/// arithmetic: no early exit, no `Option` state machine, nothing that stops LLVM from
+/// unrolling a loop whose trip count is a const generic.
+#[derive(Clone, Copy)]
+struct Seeding {
+    /// Components that are neither exactly zero nor exactly one, across all lanes.
+    other: u32,
+    /// Components that are exactly one across all lanes.
+    ones: u32,
+    /// Sum of the indices of those components, i.e. the slot itself once `ones == 1`.
+    slot: u32,
+}
 
 /// Inner vector requirements for the dual special-function library.
 pub trait DualSpecialVector: DualMathVector + SpecialMathWithPolicy + RealSpecialMathWithPolicy {}
@@ -137,6 +162,27 @@ where
         self.chain(v, factor)
     }
 
+    /// The trait default is `1 - erf`, which cancels to zero past `x ~ 6` (binary64), so the
+    /// value comes from the inner `erfc` instead.
+    #[inline(always)]
+    fn erfc<P: Policy>(self) -> Self {
+        let v = self.re.erfc_p::<P>();
+        // d/dx erfc(x) = -2/sqrt(pi) * e^(-x^2)
+        let factor = -V::FRAC_2_SQRT_PI * (self.re * self.re).neg().exp_p::<P>();
+        self.chain(v, factor)
+    }
+
+    /// The trait default is `e^{x^2} erfc(x)` formed directly, which overflows where the
+    /// inner `erfcx` does not.
+    #[inline(always)]
+    fn erfcx<P: Policy>(self) -> Self {
+        let v = self.re.erfcx_p::<P>();
+        // d/dx erfcx(x) = 2x erfcx(x) - 2/sqrt(pi). Cancels relatively as x grows (the
+        // derivative falls off like x^-2), in the derivative only.
+        let factor = (self.re + self.re).mul_sube(v, V::FRAC_2_SQRT_PI);
+        self.chain(v, factor)
+    }
+
     /// `M` rather than `N` because `N` is already this impl's dual-part count.
     #[inline(always)]
     fn expint_n<P: Policy, const M: usize>(self) -> Self {
@@ -165,8 +211,15 @@ where
     fn lambert_w<P: Policy>(self) -> (Self, Self) {
         let (w0, wm1) = self.re.lambert_w_p::<P>();
         // W'(x) = W / (x (1 + W)) = W / (x*W + x)
-        let f0 = w0 / self.re.mul_adde(w0, self.re);
+        let mut f0 = w0 / self.re.mul_adde(w0, self.re);
         let fm1 = wm1 / self.re.mul_adde(wm1, self.re);
+
+        // That form is 0/0 at the origin, where W0 = 0 and W0' = 1. Since x = W e^W, the
+        // same derivative is 1 / (e^W (1 + W)), which has no singularity there.
+        let zero = self.re.is_zero();
+        if thermite::unlikely(zero.any()) {
+            f0 = zero.select(V::ONE / (w0.exp_p::<P>() * (V::ONE + w0)), f0);
+        }
         (self.chain(w0, f0), self.chain(wm1, fm1))
     }
 
@@ -217,8 +270,7 @@ where
     fn trigamma<P: Policy>(self) -> Self {
         // Reached through the specialized trait, like `digamma`'s derivative above.
         let v = SpecializedSpecialMath::trigamma::<P>(self.re);
-        // psi_1' = psi_2, reachable now that `polygamma`'s runtime order closed the
-        // Gamma-derivative family (this was a `todo!()` while orders were fixed).
+        // psi_1' = psi_2, reachable because `polygamma` takes its order at runtime.
         self.chain(v, self.re.polygamma_p::<P>(2))
     }
 
@@ -249,10 +301,8 @@ where
     //     J_N' =  J_{N-1} - (N/x) J_N      Y_N' =  Y_{N-1} - (N/x) Y_N
     //
     // and at N = 0 the negative order folds back (`I_{-1} = I_1`, `J_{-1} = -J_1`), so the
-    // pattern never needs order N+1. That matters more than it looks: the textbook spelling
-    // `J_N' = (J_{N-1} - J_{N+1})/2` DOES need N+1, and believing it was the reason
-    // `bessel_j` was disabled crate-wide with a note saying orders beyond J_0 had to exist
-    // first. They did not.
+    // pattern never needs order N+1. The textbook spelling `J_N' = (J_{N-1} - J_{N+1})/2`
+    // does need N+1, which makes it look like every order has to exist first.
     //
     // `M` rather than `N` throughout: `N` is already this impl's dual-part count.
     //
@@ -505,9 +555,43 @@ where
         self.chain(v, self.re.polygamma_p::<P>(n + 1))
     }
 
+    /// `phi_1 = expm1(z)/z` gets its own derivative, from its neighbours (see [`phi1_deriv`]):
+    /// the quotient rule through the kernel cancels near the origin and a select makes it 0
+    /// there. Higher orders keep the kernel's own path: below `|z| = N` it is a series,
+    /// which in dual arithmetic already differentiates without cancelling.
+    #[inline(always)]
+    fn phi_n<P: Policy, const M: usize>(self) -> Self {
+        if const { M == 1 } {
+            let v = self.re.phi_n_p::<P, 1>();
+            return self.chain(v, phi1_deriv::<P, V>(self.re, v));
+        }
+        thermite_special::specialized::generic::phi::phi_internal_n::<Self, Dual<E, N>, P, M, true>(
+            self,
+            P::POLICY.max_iterations,
+        )
+    }
+
+    #[inline(always)]
+    fn phi<P: Policy>(self, n: u32) -> Self {
+        if n == 1 {
+            let v = self.re.phi_p::<P>(1);
+            return self.chain(v, phi1_deriv::<P, V>(self.re, v));
+        }
+        thermite_special::specialized::generic::phi::phi_internal::<Self, Dual<E, N>, P, true>(
+            self,
+            n,
+            P::POLICY.max_iterations,
+        )
+    }
+
     /// `Li_s'(z) = Li_{s-1}(z) / z`: the order steps down by one, in whichever class it
     /// was given, so the family closes at every depth the same way `polygamma` does. At the
-    /// origin the ratio's limit is 1 (`Li_{s-1}(z) ~ z` there).
+    /// origin the ratio is 0/0 and takes its first-order form instead, so a nested dual gets
+    /// `Li_s''(0) = 2^{1-s}` rather than the zero slope of a bare limit 1.
+    ///
+    /// Known limitation: the first derivative is accurate everywhere, but a nested dual's
+    /// second derivative near (not at) the origin comes through the quotient rule as
+    /// `(Li_{s-2} - Li_{s-1}) / z^2`, which cancels by about `2^{s+1} / |z|`.
     ///
     /// The `Real` payload is this vector's element, a dual number. Only its value is used.
     /// A derivative with respect to the _order_ (`-sum ln k z^k / k^s`, its own Dirichlet
@@ -519,56 +603,38 @@ where
         order: thermite_special::PolylogOrder<Dual<E, N>, <<Self as GenericVector>::Signed as GenericVector>::Element>,
     ) -> Self {
         use thermite_special::PolylogOrder;
-        let (order, lower) = match order {
-            PolylogOrder::Integer(n) => (PolylogOrder::Integer(n), PolylogOrder::Integer(n - <_ as Element>::ONE)),
+        let (order, lower, s) = match order {
+            PolylogOrder::Integer(n) => (
+                PolylogOrder::Integer(n),
+                PolylogOrder::Integer(n - <_ as Element>::ONE),
+                V::from_signed_integer(<V as GenericVector>::Signed::splat(n)),
+            ),
             PolylogOrder::Real(s) => {
                 if s.dual.iter().any(|d| *d != E::ZERO) {
                     todo!("polylog's derivative with respect to the order is not implemented; pass a constant order")
                 }
-                (PolylogOrder::Real(s.re), PolylogOrder::Real(s.re - E::ONE))
+                (PolylogOrder::Real(s.re), PolylogOrder::Real(s.re - E::ONE), V::splat(s.re))
             }
         };
         let v = self.re.polylog_p::<P>(order);
         let ratio = self.re.polylog_p::<P>(lower) / self.re;
-        let factor = self.re.cmp_eq(V::ZERO).select(V::ONE, ratio);
+        let zero = self.re.cmp_eq(V::ZERO);
+        let factor = if zero.any() {
+            // The ratio is 0/0 in every channel at the origin, where its value is 1. A plain
+            // inner vector needs only that. A composite one also carries z's dual parts, which
+            // must reach the factor's own through its slope there, `2^{1-s}`: the first-order
+            // form `1 + 2^{1-s} z` forwards them where a bare 1 would drop them.
+            let at_zero = if const { V::IS_COMPOSITE } {
+                (V::ONE - s).exp2_p::<P>().mul_adde(self.re, V::ONE)
+            } else {
+                V::ONE
+            };
+            zero.select(at_zero, ratio)
+        } else {
+            ratio
+        };
         self.chain(v, factor)
     }
-
-    // TEMP(bessel_j): disabled until orders beyond J_0 exist. See thermite-special/src/lib.rs.
-    // Would need adjacent orders J_(n-1), J_(n+1) for J_n' anyway.
-    //#[inline(always)]
-    //fn bessel_j<P: Policy, const M: i32>(self) -> Self {
-    //    todo!()
-    //}
-}
-
-// --- Spherical harmonics: seeding-aware fast paths ---
-//
-// The generic default would build a coefficient table IN DUAL ARITHMETIC (taking
-// square roots of dual numbers whose derivatives are identically zero) and then run
-// the whole recurrence with a derivative riding along every operation. Both are
-// avoidable whenever the inputs are seeded the way callers actually seed them, and the
-// two cases worth catching are cheap to recognise at runtime because a seeded dual part
-// is a splat of exactly 0 or exactly 1.
-//
-// Nothing here narrows the impl's bounds. The gradients come from the free function
-// `sh_eval_d_impl`, which needs only `FloatVector`, rather than from the `_d` trait
-// method, which lives on `RealPrimalMath` and is deliberately absent on `Dual`. So
-// nested `Dual<Dual<..>>` keeps working and simply recurses into its own fast paths.
-
-/// What [`classify`] found in one input's dual part.
-///
-/// Three counters rather than an enum, so the scan that fills them is straight-line
-/// arithmetic: no early exit, no `Option` state machine, nothing that stops LLVM from
-/// unrolling a loop whose trip count is a const generic.
-#[derive(Clone, Copy)]
-struct Seeding {
-    /// Components that are neither exactly zero nor exactly one, across all lanes.
-    other: u32,
-    /// Components that are exactly one across all lanes.
-    ones: u32,
-    /// Sum of the indices of those components, i.e. the slot itself once `ones == 1`.
-    slot: u32,
 }
 
 impl Seeding {
@@ -587,47 +653,20 @@ impl Seeding {
     }
 }
 
-/// Classifies a dual part, branchlessly.
-///
-/// Each comparison is over all lanes, so a partially seeded register (some lanes a
-/// variable, some not) correctly lands in `other` and takes the general path.
-#[inline(always)]
-fn classify<V: FloatVector, const N: usize>(dual: &[V; N]) -> Seeding {
-    let mut other = 0;
-    let mut ones = 0;
-    let mut slot = 0;
-
-    let mut i = 0;
-    while i < N {
-        let is_zero = dual[i].cmp_eq(V::ZERO).all() as u32;
-        let is_one = dual[i].cmp_eq(V::ONE).all() as u32;
-
-        // A component cannot be both, so the two flags are disjoint and `1 - (a | b)`
-        // is exactly "neither".
-        other += 1 - (is_zero | is_one);
-        ones += is_one;
-        slot += is_one * i as u32;
-
-        i += 1;
-    }
-
-    Seeding { other, ones, slot }
-}
-
 // Same bound as the `SpecializedSpecialMath` impl above, which this one requires, plus the
 // real-only specialized trait for the `_with_deriv` forms the overrides below read.
 impl<V, E, const N: usize> SpecializedRealSpecialMath<Dual<E, N>> for Dual<V, N>
 where
     V: DualSpecialVector + FloatVector<Element = E> + SpecializedSpecialMath<E> + SpecializedRealSpecialMath<E>,
 {
-    /// The easiest rule in the file: `C' = cos(pi x^2/2)` and `S' = sin(pi x^2/2)` are the
-    /// integrands the pair is defined by.
+    /// `C' = cos(pi x^2/2)` and `S' = sin(pi x^2/2)` are the integrands that define the
+    /// pair, so the derivative needs no further work.
     ///
-    /// It reuses the kernel's own two-word phase rather than `x*x*0.5`, and has to.
-    /// Past the crossover the _values_ have settled to `1/2` plus a `1/(pi x)` ripple,
-    /// but the derivatives are still oscillating at full amplitude, so a phase that is
-    /// merely good enough for the values is nowhere near good enough here: at
-    /// `x = 98765` the naive phase is 5.3e-6 off, which is the whole derivative.
+    /// It must reuse the kernel's own two-word phase rather than `x*x*0.5`. Past the
+    /// crossover the _values_ have settled to `1/2` plus a `1/(pi x)` ripple, but the
+    /// derivatives still oscillate at full amplitude, so a phase accurate enough for the
+    /// values is not accurate enough here. At `x = 98765` the naive phase is 5.3e-6 off,
+    /// and the derivative carries that error at full amplitude.
     #[inline(always)]
     fn fresnel<P: Policy>(self) -> (Self, Self) {
         let (s, c) = self.re.fresnel_p::<P>();
@@ -645,15 +684,13 @@ where
     /// `cos(x)/x`.
     #[inline(always)]
     fn sici<P: Policy>(self) -> (Self, Self) {
-        // Si' = sin x / x, Ci' = cos x / x (on the negative axis too, since the kernel takes
-        // Ci at |x|): one sin_cos and one reciprocal serve both. Si' is exactly 1 at the
-        // origin, where the quotient is 0/0.
+        // Si' = sinc x, Ci' = cos x / x (on the negative axis too, since the kernel takes
+        // Ci at |x|). `sinc` rather than `sin x / x` with a select at the origin: a nested
+        // dual then differentiates `sinc` itself, so `Si'''(0) = -1/3` is not lost.
         let (si, ci) = self.re.sici_p::<P>();
-        let (sin_x, cos_x) = self.re.sin_cos_p::<P>();
-        let inv_x = self.re.approx_reciprocal_p::<P>();
-        // TODO: Revisit this with better precision?
-        let dsi = self.re.is_zero().select(V::ONE, sin_x * inv_x);
-        (self.chain(si, dsi), self.chain(ci, cos_x * inv_x))
+        let dsi = self.re.sinc_p::<P>();
+        let cos_x = self.re.cos_p::<P>();
+        (self.chain(si, dsi), self.chain(ci, cos_x * self.re.approx_reciprocal_p::<P>()))
     }
 
     /// Delegates to the inner vector: the table is primal-typed at every layer, so
@@ -702,16 +739,16 @@ where
         } else if identity {
             // The duals are exactly d/d(x,y,z): one shared recurrence via the analytic
             // gradient form. That kernel runs in `V` (a nested dual keeps its inner
-            // derivatives), so lift the primal table first (the identity copy for a
+            // derivatives), so promote the primal table first (the identity copy for a
             // plain real `V`).
             let (sx, sy, sz) = (sx.slot as usize, sy.slot as usize, sz.slot as usize);
-            let lifted = table.lift::<V>();
+            let promoted = Promote::promote::<V>(table);
 
             let mut values = [V::ZERO; M];
             let mut ddx = [V::ZERO; M];
             let mut ddy = [V::ZERO; M];
             let mut ddz = [V::ZERO; M];
-            sh_eval_d_impl::<V, L, M>(&lifted, x.re, y.re, z.re, &mut values, &mut ddx, &mut ddy, &mut ddz);
+            sh_eval_d_impl::<V, L, M>(&promoted, x.re, y.re, z.re, &mut values, &mut ddx, &mut ddy, &mut ddz);
 
             let mut i = 0;
             while i < M {
@@ -723,7 +760,7 @@ where
                 i += 1;
             }
         } else {
-            // A genuine Jacobian: the recurrence runs in dual arithmetic, but the
+            // A general Jacobian: the recurrence runs in dual arithmetic, but the
             // coefficients stay primal-typed, so each coefficient multiply is
             // `Dual * real` rather than `Dual * Dual`.
             sh_eval_mixed_impl::<Self, V, L, M>(table, x, y, z, out);
@@ -740,18 +777,17 @@ where
     ///   duals are then exactly `$\partial Y/\partial(x,y,z)$`, which the analytic
     ///   gradient form produces from one shared recurrence rather than by carrying three
     ///   derivatives through every operation.
-    /// * **Anything else**: a genuine Jacobian, and the generic dual path is what it is
-    ///   for.
+    /// * **Anything else**: a general Jacobian, which takes the generic dual path.
     ///
     /// The classification costs `3 * N` all-lane comparisons against splat constants,
-    /// against a kernel that is `O(L^2)` dual operations, so it is noise even when it
-    /// declines.
+    /// against a kernel that is `O(L^2)` dual operations, so it is negligible even when
+    /// no shortcut applies.
     ///
     /// Note this is the _value_ form. If you want `$\partial/\partial(x,y,z)$` and
     /// nothing more, call
     /// [`spherical_harmonics_d`](thermite_special::RealPrimalMath::spherical_harmonics_d)
     /// on the real vector directly. Identity-seeding a dual to recover it works, and
-    /// takes this path, but asks for a wrapper the answer never needed.
+    /// takes this path, but wraps the result in a dual it does not need.
     #[inline(always)]
     fn spherical_harmonics<P: Policy, const L: usize, const M: usize, const CS: bool>(
         x: Self,
@@ -908,22 +944,21 @@ where
     ///
     /// The triple is closed under `d/du` (`sn' = cn dn`, `cn' = -sn dn`,
     /// `dn' = -k^2 sn cn`), so once the values are in hand every derivative component is a
-    /// product of values already computed. The ladder runs entirely on real vectors and
-    /// three multiplies finish the job.
+    /// product of values already computed. The ladder runs entirely on real vectors, and
+    /// three multiplies produce the derivatives.
     ///
     /// That is better conditioned as well as faster than letting the generic body run in dual
-    /// arithmetic. The ladder stops on a convergence test, `Dual` lowers comparisons
-    /// to the value part alone (`Dual::cmp_le` reads `self.re`), and so a differentiated
-    /// iteration stops when the _value_ has converged, with the derivative getting however
-    /// many rungs that happened to buy. Taking the derivative from a closed form removes the
-    /// question.
+    /// arithmetic. The ladder stops on a convergence test, and `Dual` lowers comparisons
+    /// to the value part alone (`Dual::cmp_le` reads `self.re`). A differentiated iteration
+    /// therefore stops when the _value_ has converged, and the derivative gets however many
+    /// rungs that happens to be. Taking the derivative from a closed form avoids that.
     ///
     /// The shortcut only covers a derivative in `u`. Differentiating in the **modulus** is a
-    /// genuinely different computation (it needs the incomplete integral of the second kind
-    /// at the amplitude, which this function never forms), so a dual-valued `k` falls back to
-    /// the generic ladder in dual arithmetic and inherits the convergence caveat above. The
-    /// test is on `k`'s derivative components being identically zero, which is the
-    /// overwhelmingly common case: `k` is normally a fixed material or geometric parameter.
+    /// different computation (it needs the incomplete integral of the second kind at the
+    /// amplitude, which this function never forms), so a dual-valued `k` falls back to the
+    /// generic ladder in dual arithmetic and inherits the convergence caveat above. The
+    /// test is on `k`'s derivative components being identically zero, which is by far the
+    /// most common case: `k` is normally a fixed material or geometric parameter.
     #[inline(always)]
     fn jacobi_elliptic<P: Policy>(u: Self, k: Self) -> (Self, Self, Self) {
         let mut k_is_constant = true;
@@ -1003,6 +1038,33 @@ impl<V, E: 'static, const N: usize> thermite_special::specialized::ExpIntDetails
 {
 }
 
+/// Classifies a dual part, branchlessly.
+///
+/// Each comparison is over all lanes, so a partially seeded register (some lanes a
+/// variable, some not) correctly lands in `other` and takes the general path.
+#[inline(always)]
+fn classify<V: FloatVector, const N: usize>(dual: &[V; N]) -> Seeding {
+    let mut other = 0;
+    let mut ones = 0;
+    let mut slot = 0;
+
+    let mut i = 0;
+    while i < N {
+        let is_zero = dual[i].cmp_eq(V::ZERO).all() as u32;
+        let is_one = dual[i].cmp_eq(V::ONE).all() as u32;
+
+        // A component cannot be both, so the two flags are disjoint and `1 - (a | b)`
+        // is exactly "neither".
+        other += 1 - (is_zero | is_one);
+        ones += is_one;
+        slot += is_one * i as u32;
+
+        i += 1;
+    }
+
+    Seeding { other, ones, slot }
+}
+
 /// `L'(x)` given `l = L(x)`, without the real kernel's tables (they are private to
 /// `thermite-special`, and `langevin_d` lives on `RealPrimalMath`, which an inner dual
 /// need not have).
@@ -1019,10 +1081,16 @@ fn langevin_deriv<P: Policy, V: DualMathVector>(x: V, l: V) -> V {
 
     // 1 - L(L + 2/x). L is odd so L/x = |L|/|x|.
     let mut dl = l.nmul_adde(l, (l.abs() + l.abs()).nmul_adde(rcp, V::ONE));
-    // 0/0 at exactly zero, where L'(0) = 1/3.
-    dl = x
-        .is_zero()
-        .select(V::splat(<V::Element as FloatElement>::ConstRatio::<1, 3>::VALUE), dl);
+    // 0/0 at exactly zero, where L'(0) = 1/3. L' is even, so a bare 1/3 already has the right
+    // (zero) slope. A composite `x` also carries the curvature, `L'(x) = 1/3 - x^2/15 + ...`,
+    // which the second-order form forwards and a constant would drop.
+    let third = V::splat(<V::Element as FloatElement>::ConstRatio::<1, 3>::VALUE);
+    let at_zero = if const { V::IS_COMPOSITE } {
+        x.square().mul_adde(V::splat(<V::Element as FloatElement>::from_ratio(-1, 15)), third)
+    } else {
+        third
+    };
+    dl = x.is_zero().select(at_zero, dl);
 
     if const { P::POLICY.avoid_branching } || !is_small.all() {
         // Clamped so x = inf gives 0 rather than inf*0 (see the real kernel).
@@ -1034,4 +1102,29 @@ fn langevin_deriv<P: Policy, V: DualMathVector>(x: V, l: V) -> V {
     }
 
     dl
+}
+
+/// `phi_1'(z)` from its neighbours, given `v = phi_1(z)`.
+///
+/// Two exact identities, each well conditioned on its own side of `z = -1`:
+///
+/// * `phi_1 - phi_2`: `1 - 1/2` at the origin, so no worse than a factor of 3 there, but for
+///   `z << 0` both terms tend to `-1/z` and it cancels by `|z|`.
+/// * `(e^z - phi_1) / z`: exact as `z -> -inf`, but 0/0 at the origin.
+///
+/// The two cancellation factors cross at `z = -1` (mpmath). Both are identities, so a nested
+/// dual differentiates whichever a lane takes exactly, and `phi_2` reaches the kernel's
+/// series. The same pair generalises (`phi_k - k phi_{k+1}`, `(phi_{k-1} - k phi_k)/z`),
+/// but for `k >= 2` its cancellation (about `2k`) is worse than the kernel's own path.
+#[inline(always)]
+fn phi1_deriv<P: Policy, V: DualSpecialVector>(z: V, v: V) -> V {
+    let far = z.cmp_lt(-V::ONE);
+    let mut d = V::ZERO;
+    if !far.all() {
+        d = v - z.phi_p::<P>(2);
+    }
+    if far.any() {
+        d = far.select((z.exp_p::<P>() - v) / z, d);
+    }
+    d
 }

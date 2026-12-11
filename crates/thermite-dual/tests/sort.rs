@@ -128,6 +128,28 @@ mod x86 {
         check!("x86_v3 Dual<f32x16, 2>", f32x16, 2);
     }
 
+    /// `min_element`/`max_element` extract the lane `index_of` finds for the
+    /// primal extremum. A NaN primal once made that index 64 (B17), an
+    /// out-of-range extract.
+    #[test]
+    fn min_max_element_nan_primal() {
+        use thermite::backend::x86_v3::f32x8;
+        type D = Dual<f32x8, 1>;
+
+        for nan_lanes in [&[3usize][..], &[0, 5], &[0, 1, 2, 3, 4, 5, 6, 7]] {
+            let mut v = D::default();
+            for lane in 0..8 {
+                let re = if nan_lanes.contains(&lane) { f32::NAN } else { primal(lane) };
+                v = v.insertv(lane, Dual { re, dual: [deriv(lane, 0)] });
+            }
+            let (rlo, rhi) = v.re.min_max_element();
+            let (lo, hi) = (v.re.index_of(rlo).unwrap(), v.re.index_of(rhi).unwrap());
+            let (mn, mx) = v.min_max_element();
+            assert_eq!(encode(&mn), encode(&v.extractv(lo)), "min for NaN lanes {nan_lanes:?}");
+            assert_eq!(encode(&mx), encode(&v.extractv(hi)), "max for NaN lanes {nan_lanes:?}");
+        }
+    }
+
     #[test]
     fn v2() {
         use thermite::backend::x86_v2::{f32x4, f32x8};

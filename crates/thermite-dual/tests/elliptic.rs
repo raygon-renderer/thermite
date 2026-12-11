@@ -10,7 +10,7 @@
 //! function in every argument.
 //!
 //! How closely the value tracks is a policy-tier question, and both tiers are checked here.
-//! Below `Best`, a real vector lowers a polynomial with Estrin (`poly_n_internal`) to buy
+//! Below `Best`, a real vector lowers a polynomial with Estrin (`poly_internal`) to buy
 //! ILP, while a composite takes the plain Horner default - a composite already saturates
 //! the ILP Estrin exists to expose, so it is deliberately left out of that path. Same
 //! polynomial, different bracketing, so the primal agrees to an ulp rather than to the
