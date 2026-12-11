@@ -19,8 +19,8 @@ const CONDITIONAL: &str = "conditional";
 /// ```
 ///
 /// an `and` plus the op, versus the op plus a select. Cheaper on every backend
-/// (SSE2 emulates `blendv` with three instructions; where `vblendvps` exists it
-/// is still a longer-latency, more port-constrained uop than `vandps`), and it
+/// (SSE2 emulates `blendv` with three instructions, and where `vblendvps` exists it
+/// is still a longer-latency, more port-constrained uop than `vandps`). It also
 /// keeps the mask off the result's critical path.
 ///
 /// Gated on `HAS_EQUAL_SIZE_MASK` like the `_z` variants: the rewrite needs a
@@ -34,11 +34,11 @@ const CONDITIONAL: &str = "conditional";
 /// - `add`/`sub`: additive identity. `sub` is bit-exact everywhere (`-0.0 - 0.0`
 ///   is `-0.0`). `add` has one accepted deviation: `+0.0` is not the additive
 ///   identity under round-to-nearest, so a masked-off `-0.0` lane comes back
-///   `+0.0` where `blendv` preserved the sign. The hand-written `add_c`
+///   `+0.0` where `blendv` would preserve the sign. The hand-written `add_c`
 ///   overrides in the AVX2 float registers already make that trade.
 /// - `saturating_add`/`saturating_sub`: saturation never triggers against zero.
 /// - `abs_diff` (unsigned only): `(a -| 0) | (0 -| a) == a`.
-/// - `addsub`: `a +/- 0.0` per alternating lane; same signed-zero deviation as
+/// - `addsub`: `a +/- 0.0` per alternating lane, with the same signed-zero deviation as
 ///   `add` on the lanes that add.
 /// - `mul_sign`: `value ^ (NEG_ZERO & 0) == value`, bit-exactly.
 ///
@@ -49,7 +49,7 @@ const CONDITIONAL: &str = "conditional";
 ///
 /// The maskable operand is not a `Storage<Self>` for the scalar- and
 /// immediate-shift families, `scale`, `broadcastv`, and the `div_*` divider ops.
-/// Variable shifts (`shlv`/`shrv`/`srav`) *are* zero-identity, but take a
+/// Variable shifts (`shlv`/`shrv`/`srav`) _are_ zero-identity, but take a
 /// `Storage<Self::Unsigned>` and would need a cross-register mask cast.
 const ZERO_IDENTITY_RHS: &[&str] = &[
     "bitxor",
@@ -101,7 +101,7 @@ fn zero_identity_rhs(sig: &syn::Signature) -> Option<&Ident> {
     }
 }
 
-/// Exactly `Storage<Self>` -- not `Storage<Self::Unsigned>`, not `Self::Element`.
+/// Exactly `Storage<Self>`, excluding `Storage<Self::Unsigned>` and `Self::Element`.
 fn is_self_storage_type(ty: &Type) -> bool {
     let Type::Path(tp) = ty else { return false };
     let Some(last) = tp.path.segments.last() else {
@@ -205,7 +205,7 @@ pub fn derive_has_isa_inner(input: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     quote! {
-        impl #impl_generics #krate::simd::HasIsa for #name #ty_generics #where_clause {
+        unsafe impl #impl_generics #krate::simd::HasIsa for #name #ty_generics #where_clause {
             type Native = <#isa_param as #krate::simd::HasIsa>::Native;
 
             const ISA: #krate::isa::InstructionSet = <#isa_param as #krate::simd::HasIsa>::ISA;
@@ -350,7 +350,7 @@ pub fn double_pump_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStr
         // always mark as #[inline(always)], even if there is a custom body
         method.attrs.push(parse_quote!(#[inline(always)]));
 
-        // 1. Generate base body if empty
+        // Generate base body if empty
         if method.block.stmts.is_empty() {
             let (args_0, args_1) = split_args_for_dp_call(&method.sig.inputs);
 
@@ -489,7 +489,7 @@ pub fn array_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         };
 
-        // 1. Generate base body if empty
+        // Generate base body if empty
         if method.block.stmts.is_empty() {
             let body = make_body(&method.sig, name);
             method.block = parse_quote!( #body );
@@ -570,7 +570,7 @@ pub fn reduced_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStream 
         // always mark as #[inline(always)], even if there is a custom body
         method.attrs.push(parse_quote!(#[inline(always)]));
 
-        // 1. Generate base body if empty
+        // Generate base body if empty
         if method.block.stmts.is_empty() {
             let args = args_for_reduced_call(&method.sig.inputs);
 

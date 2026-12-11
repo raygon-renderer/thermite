@@ -18,16 +18,16 @@
 //!
 //! Each `__math_surface!` link appends an `@surface { family XMath { fns } }`
 //! block, so this macro receives the complete callable surface (signatures
-//! plus the trace-relevant tags), with no source scraping and nothing to
-//! regenerate: a function added to core appears here at the next compile.
+//! plus the trace-relevant tags): a function added to core appears here at
+//! the next compile.
 //!
 //! Per public math fn (minus `#[compose]`/`#[kind]`/`#[scalar_form]`, which
 //! coarse mode records as compositions, and minus `blocked` families, whose
 //! trait bounds `Symbolic` cannot satisfy) this emits one `Op` variant and
 //! one recording method in the family's `Specialized*Math` impl for
 //! `Trace<Symbolic<T>, W>`. The `vector` block contributes name-only
-//! variants for the hand-written vector-primitive impls (compiler-enforced,
-//! since every entry exists because a call site names `Op::Variant`).
+//! variants for the hand-written vector-primitive impls (a missing entry
+//! fails to compile at the call site that names `Op::Variant`).
 //!
 //! `statics` lists fns whose public form takes `self` but whose
 //! `Specialized*` declaration is an associated fn with a named first
@@ -161,8 +161,7 @@ impl Parse for Input {
     }
 }
 
-/// The lowering class of one argument type: the port of the generator's
-/// `classify`.
+/// The lowering class of one argument type.
 enum Arg {
     /// A trace value (`Self`, its integer siblings): a node operand.
     Plain,
@@ -206,18 +205,20 @@ fn classify(ty: &Type, fn_name: &Ident) -> syn::Result<Arg> {
 /// `format_args!("{N}, {n}")` for the node's immediate, if any: const
 /// generics first, then host-scalar arguments, declaration order.
 fn imm_expr(sig: &syn::Signature, imm_args: &[Ident]) -> Option<TokenStream2> {
-    let mut parts = Vec::new();
+    let mut parts: Vec<&Ident> = Vec::new();
     for p in &sig.generics.params {
         if let syn::GenericParam::Const(c) = p {
-            parts.push(c.ident.to_string());
+            parts.push(&c.ident);
         }
     }
-    parts.extend(imm_args.iter().map(|i| i.to_string()));
+    parts.extend(imm_args);
     if parts.is_empty() {
         return None;
     }
-    let fmt = parts.iter().map(|p| format!("{{{p}}}")).collect::<Vec<_>>().join(", ");
-    Some(quote! { format_args!(#fmt) })
+    // Explicit arguments, not inline `{n}` captures: the idents keep their own spans, so an argument
+    // declared inside a macro_rules expansion (hygiene) still resolves.
+    let fmt = vec!["{}"; parts.len()].join(", ");
+    Some(quote! { format_args!(#fmt #(, #parts)*) })
 }
 
 /// `crate::value::opK[_imm](Op::V, [imm,] operands...)`.
@@ -241,6 +242,19 @@ fn fixed_call(variant: &Ident, imm: &Option<TokenStream2>, operands: &[TokenStre
             quote! { crate::value::#h(Op::#variant, #imm_arg &[#(#operands),*]) }
         }
     }
+}
+
+/// Temporary, behind `temp-skip-unlowerable`: a fn with an argument type `classify` has no
+/// rule for (e.g. `bessel`'s `BesselOrder`), or with type parameters (surface fns bound on traits
+/// `op.rs` does not import, or named `W` like the impl's width), is left out, so its default body records
+/// as a composition, instead of failing the whole expansion. Remove once the surface lowers fully.
+fn lowerable(f: &SurfaceFn) -> bool {
+    !cfg!(feature = "temp-skip-unlowerable")
+        || (f.sig.generics.type_params().next().is_none()
+            && f.sig.inputs.iter().all(|a| match a {
+                FnArg::Typed(t) => classify(&t.ty, &f.sig.ident).is_ok(),
+                FnArg::Receiver(_) => true,
+            }))
 }
 
 fn emit_method(f: &SurfaceFn, statics: &[Ident]) -> syn::Result<TokenStream2> {
@@ -376,7 +390,7 @@ pub fn coarse_ops_inner(input: TokenStream) -> TokenStream {
         if input.blocked.iter().any(|b| b == &family.name) {
             continue;
         }
-        let live: Vec<&SurfaceFn> = family.fns.iter().filter(|f| !f.skip).collect();
+        let live: Vec<&SurfaceFn> = family.fns.iter().filter(|f| !f.skip && lowerable(f)).collect();
         for f in &live {
             variants.push((camel(&f.sig.ident.to_string()), f.sig.ident.to_string()));
             vm_arms.push(replay_arm(f).unwrap_or_else(|| {
@@ -436,7 +450,7 @@ pub fn coarse_ops_inner(input: TokenStream) -> TokenStream {
         variants.push((variant, name));
     }
 
-    // --- the generated VM arms (VM-2) ------------------------------------
+    // --- the generated VM arms -------------------------------------------
     let replay = match &input.vm_bounds {
         Some(bounds) => quote! {
             /// Generated math replay arms: one per coarse `Op`, each calling
@@ -500,9 +514,8 @@ pub fn coarse_ops_inner(input: TokenStream) -> TokenStream {
         /// Every operation a trace can record: one variant per public math
         /// function (coarse nodes) plus the vector-primitive surface the
         /// hand-written impls bind. Generated by `coarse_ops!` from the
-        /// surface `math_traits!` exports (nothing to regenerate), and the
-        /// whole surface is always present regardless of how the trace was
-        /// produced.
+        /// surface `math_traits!` exports. The whole surface is present
+        /// regardless of how the trace was produced.
         ///
         /// Discriminants are NOT stable across compiler-visible surface
         /// changes. Serialization must key on [`name`](Op::name).
@@ -532,8 +545,8 @@ pub fn coarse_ops_inner(input: TokenStream) -> TokenStream {
 
 /// The generated VM arm for one math fn: fetch typed operands, call the
 /// real `_p` method under the caller's policy, store the result. `None`
-/// when the signature needs machinery the VM does not have yet (VM-3
-/// immediate lowering, sequence/option arities): those get an explicit
+/// when the signature needs machinery the VM does not have yet (immediate
+/// lowering, sequence/option arities): those get an explicit
 /// `Unsupported` arm naming the reason.
 fn replay_arm(f: &SurfaceFn) -> Option<TokenStream2> {
     let sig = &f.sig;
@@ -542,7 +555,7 @@ fn replay_arm(f: &SurfaceFn) -> Option<TokenStream2> {
     let variant = camel(&name.to_string());
 
     // Any generic parameter means a const-generic immediate or a type
-    // parameter: VM-3 territory.
+    // parameter, which needs immediate lowering the VM does not have yet.
     if !sig.generics.params.is_empty() {
         return None;
     }

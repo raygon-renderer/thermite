@@ -1,13 +1,12 @@
-//! Helper macros for the `decl_math!` region markers.
+//! Region-marker helpers for `math_traits!`.
 //!
-//! The `decl_math!` forwarders bracket every public math call between
+//! The `math_traits!` forwarders bracket every public math call between
 //! `_enter`/`_exit` hints so a symbolic trace can collapse the call to a
 //! single node. For that node to be _reconstructible_ (replayed by calling
 //! the real function), the markers must also carry the call's operands,
 //! results and immediates. Which treatment each piece gets depends on its
-//! type. `macro_rules!` cannot inspect a captured `:ty`, so these three
-//! function-like macros do the classification, and `decl_math!` just
-//! invokes them per argument / per return.
+//! type, and `math_traits!` classifies each argument and return with the
+//! functions here.
 //!
 //! Classification, by syntactic type:
 //!
@@ -17,9 +16,9 @@
 //! - `[Self; N]`, `&[Self]`: element-wise threaded.
 //! - `Option<(Self, Self)>`: threaded when `Some`.
 //! - `&mut [Self; N]` is an out-parameter: its slots are threaded as
-//!   _results_ after the call (`region_out!`).
+//!   _results_ after the call ([`out_param`]).
 //! - Host scalars (`i32`, `u32`, ...) and element slices: formatted into
-//!   the region's immediate (`region_imm!`), alongside const generics.
+//!   the region's immediate ([`imm_format`]), alongside const generics.
 //! - Everything else (`Self::Primal` coefficient tables, `ShTable`
 //!   references, policies): passed through untouched and absent from the
 //!   marker. `Self::Primal` is deliberately unthreaded: the math traits do

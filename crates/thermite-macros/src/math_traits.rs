@@ -1,4 +1,4 @@
-//! `math_traits!`: the unified `decl_math!` replacement.
+//! `math_traits!`: generates the math-trait family from Rust trait declarations.
 //!
 //! One function-like macro, consumed by both `thermite` and
 //! `thermite-special`, that takes REAL Rust trait declarations and generates
@@ -6,17 +6,21 @@
 //!
 //! ```ignore
 //! math_traits! {
-//!     #![thermite = crate]          // path to the thermite crate (`crate` or `thermite`)
-//!     #![scalar = ScalarMath]       // name of the scalar aggregate pair
+//!     #![thermite(crate)]           // path to the thermite crate (`crate` or `thermite`)
+//!     #![scalar(ScalarMath)]        // name of the scalar aggregate pair (optional)
+//!     #![specialized(specialized)]  // path prefix for the `Specialized*` traits (optional)
+//!     #![surface]                   // emit the surface exporter macro (optional)
 //!
 //!     #[element(FloatElement)]      // bound on E in the blanket impl (optional)
 //!     pub trait CoreMath: FloatVector + PrimalProjection {
-//!         fn poly(self, coeffs: &[Self::Element]) -> Self;
+//!         fn approx_reciprocal(self) -> Self;
 //!         fn nth_root_n<const N: usize>(self) -> Self;
 //!         #[vector_only]            // no scalar_ form (signature names vector-only types)
-//!         fn poly_primal(self, coeffs: &[Self::Primal]) -> Self;
+//!         fn poly<C: PolyCoeffs<Self>>(self, coeffs: C) -> Self;
 //!         #[kind]                   // request-struct method: body is `kind.eval::<P>()`
 //!         fn carlson<K: CarlsonKind<Output = Self>>(kind: K) -> Self;
+//!         #[kind]                   // with a receiver: body is `kind.eval::<P>(self)`
+//!         fn window<K: WindowKind<Output = Self>>(self, kind: K) -> Self;
 //!         #[scalar_form((self, coeffs: &[Self]) -> Self)] // different scalar spelling
 //!         fn legendre_series(self, coeffs: &[Self::Element]) -> Self;
 //!     }
@@ -61,9 +65,10 @@ enum FnKind {
     Plain,
     /// No scalar form (the signature names types a bare scalar cannot spell).
     VectorOnly,
-    /// Request-struct method: the forwarder body is `kind.eval::<P>()`, and
-    /// the scalar form goes through `WrapTo`. The path is the kind trait,
-    /// extracted from the `K` generic's bound with its arguments stripped.
+    /// Request-struct method: the forwarder body is `kind.eval::<P>()`, or
+    /// `kind.eval::<P>(self)` with a receiver, and the scalar form goes
+    /// through `WrapTo`. The path is the kind trait, extracted from the `K`
+    /// generic's bound with its arguments stripped.
     Kind(syn::Path),
     /// Scalar form exists but with a different spelling (`Self::Primal`
     /// tables collapse to plain `Self` at width 1).
@@ -112,7 +117,7 @@ struct Input {
     /// Emit the surface exporter macro (`#![surface]`, or `#![surface(name)]`
     /// to override the default `__math_surface`, needed when one crate has
     /// several invocations). Opt-in, consumed by thermite-trace's
-    /// `coarse_ops!` chain and, later, the VM's composite-replay generation.
+    /// `coarse_ops!` chain.
     surface: Option<Ident>,
     /// Path prefix for the `Specialized*` traits (`#![specialized(self)]`).
     /// Defaults to `specialized`.
@@ -167,12 +172,11 @@ impl Parse for Input {
             } else if attr.path().is_ident("specialized") {
                 specialized = attr.parse_args()?;
             } else {
-                return Err(syn::Error::new(attr.span(), "unknown option; expected #![thermite = ...] or #![scalar = ...]"));
+                return Err(syn::Error::new(attr.span(), "unknown option; expected #![thermite(..)], #![scalar(..)], #![surface] or #![specialized(..)]"));
             }
         }
-        // `#![thermite = crate]` parses as a name-value inner attribute only
-        // with a literal. Accept the `#![thermite(crate)]` form via parse_args
-        // above, and default sensibly.
+        // Only the list form `#![thermite(crate)]` is accepted, since a
+        // name-value attribute needs a literal.
         let thermite = thermite.ok_or_else(|| input.error("missing #![thermite(...)] option"))?;
 
         let mut families = Vec::new();
@@ -441,7 +445,11 @@ fn forwarder(cx: &Cx, spec_path: &syn::Path, family: &Family, f: &MathFn) -> Tok
     // forwarder carries the `_p` suffix.
     let target = &f.sig.ident;
     let call = if is_kind {
-        quote! { kind.eval::<P>() }
+        if f.sig.receiver().is_some() {
+            quote! { kind.eval::<P>(self) }
+        } else {
+            quote! { kind.eval::<P>() }
+        }
     } else {
         quote! { <V as #spec_path::#spec<E>>::#target::<P #(, #names)*>(#(#args),*) }
     };
@@ -523,7 +531,7 @@ pub fn math_traits_inner(input: TokenStream) -> TokenStream {
              Each function carries a leading `P:\u{20}Policy` generic controlling the\n\
              precision/performance trade-off. For convenience, [`{name}`] provides the same\n\
              set of operations under [`DefaultPolicy`]. Every floating-point vector type\n\
-             implementing [`specialized::{spec}`](specialized::{spec}) implements both\n\
+             implementing [`specialized::{spec}`] implements both\n\
              automatically.",
             spec = spec,
         );
@@ -553,7 +561,7 @@ pub fn math_traits_inner(input: TokenStream) -> TokenStream {
             "{base} math functions for floating-point vectors using the default policy.\n\n\
              The same operations as [`{with_policy}`], with every method's leading policy\n\
              fixed to [`DefaultPolicy`]. Implementors of [`{with_policy}`] automatically\n\
-             implement this trait; each method here has a `_p`-suffixed counterpart there.",
+             implement this trait. Each method here has a `_p`-suffixed counterpart there.",
         );
 
         out.extend(quote! {
@@ -601,8 +609,8 @@ pub fn math_traits_inner(input: TokenStream) -> TokenStream {
     if let Some(surface_name) = &surface {
     // A `#[doc(hidden)]` callback macro handing the whole declared surface
     // (signatures + trace-relevant tags, docs stripped) to a consumer.
-    // thermite-trace's `coarse_ops!` reads the callable surface through it,
-    // replacing source-scraping. Chain-composable: each exporter
+    // thermite-trace's `coarse_ops!` reads the callable surface through it.
+    // Chain-composable: each exporter
     // appends its `@surface` block after any it received.
     let fam_blocks = families.iter().map(|family| {
         let name = &family.name;
@@ -668,19 +676,25 @@ fn scalar_aggregate(
                 FnKind::Kind(ktrait) => {
                     let sname = format_ident!("scalar_{}", f.sig.ident);
                     let sname_p = format_ident!("scalar_{}_p", f.sig.ident);
+                    // A receiver (`t.window(kind)`) is wrapped and handed to `eval`.
+                    let (recv, recv_arg, eval_arg) = if f.sig.receiver().is_some() {
+                        (quote! { self, }, quote! { self, }, quote! { Unwrap::wrap(self) })
+                    } else {
+                        (quote! {}, quote! {}, quote! {})
+                    };
                     wp_decls.push(quote! {
-                        #(#fattrs)* fn #sname_p<P: Policy, K: WrapTo>(kind: K) -> Self
+                        #(#fattrs)* fn #sname_p<P: Policy, K: #path::math::scalar::WrapTo>(#recv kind: K) -> Self
                         where K::Wrapped: #ktrait, <K::Wrapped as #ktrait>::Output: Unwrap<Unwrapped = Self>;
                     });
                     d_defaults.push(quote! {
-                        #(#fattrs)* #[inline(always)] fn #sname<K: WrapTo>(kind: K) -> Self
+                        #(#fattrs)* #[inline(always)] fn #sname<K: #path::math::scalar::WrapTo>(#recv kind: K) -> Self
                         where K::Wrapped: #ktrait, <K::Wrapped as #ktrait>::Output: Unwrap<Unwrapped = Self>
-                        { #scalar_wp::#sname_p::<DefaultPolicy, K>(kind) }
+                        { #scalar_wp::#sname_p::<DefaultPolicy, K>(#recv_arg kind) }
                     });
                     impls.push(quote! {
-                        #(#fattrs)* #[skip_dispatch] #[inline(always)] fn #sname_p<P: Policy, K: WrapTo>(kind: K) -> Self
+                        #(#fattrs)* #[skip_dispatch] #[inline(always)] fn #sname_p<P: Policy, K: #path::math::scalar::WrapTo>(#recv kind: K) -> Self
                         where K::Wrapped: #ktrait, <K::Wrapped as #ktrait>::Output: Unwrap<Unwrapped = Self>
-                        { Unwrap::unwrap(<K::Wrapped as Unwrap>::wrap(kind).eval::<P>()) }
+                        { Unwrap::unwrap(<K::Wrapped as Unwrap>::wrap(kind).eval::<P>(#eval_arg)) }
                     });
                 }
                 FnKind::Plain | FnKind::ScalarForm(_) => {
@@ -761,8 +775,8 @@ fn scalar_aggregate(
          vector math traits.\n\n\
          # Limitations\n\n\
          This trait is **only** implemented for bare scalar types. Code that is generic over\n\
-         a `FloatVector` bound will not accept a bare `f32` or `f64` - the scalar must be\n\
-         wrapped in `Vector` first (e.g., `Vector::<f32>(x)`) to satisfy that bound.\n\
+         a `FloatVector` bound will not accept a bare `f32` or `f64`. Wrap the scalar in\n\
+         `Vector` first (e.g. `Vector::<f32>(x)`) to satisfy that bound.\n\
          [`{scalar}`] provides the default-policy spelling.",
         family_links_wp.join("\n"),
     );
@@ -774,7 +788,7 @@ fn scalar_aggregate(
          All methods are prefixed with `scalar_`. See [`{scalar_wp}`] for the policy-aware\n\
          variant, which additionally carries a `_p` suffix on each method.\n\n\
          # Limitations\n\n\
-         Implemented **only** for bare scalar types; see [`{scalar_wp}`]. All types\n\
+         Implemented **only** for bare scalar types (see [`{scalar_wp}`]). All types\n\
          implementing [`{scalar_wp}`] automatically implement this trait.",
         family_links_d.join("\n"),
     );

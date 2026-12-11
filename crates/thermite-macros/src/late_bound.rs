@@ -29,7 +29,7 @@ pub fn is_late_bound<'a>(
     where_clause: Option<&syn::WhereClause>,
     inputs: impl IntoIterator<Item = &'a syn::FnArg>,
 ) -> bool {
-    // 1. Explicit bounds on the lifetime itself make it early-bound (e.g., <'a: 'b>)
+    // 1. Explicit bounds on the lifetime itself make it early-bound (e.g. `<'a: 'b>`)
     if !lf_param.bounds.is_empty() {
         return false;
     }
