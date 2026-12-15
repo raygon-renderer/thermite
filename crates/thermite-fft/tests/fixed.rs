@@ -56,23 +56,13 @@ fn boxed_signal<E: FftReal, const N: usize>(seed: u64) -> (Box<[Complex<E>; N]>,
     (narrow.into_boxed_slice().try_into().unwrap(), wide)
 }
 
-#[cfg(feature = "const-twiddles")]
+/// A plan on the heap (large plans would overflow a test thread's stack).
 fn boxed_plan<E: FixedElement, const N: usize>(dir: Direction) -> Box<FixedFft<E, N>> {
-    Box::new(FixedFft::<E, N>::new(dir))
-}
-
-/// A plan built in place on the heap (large plans would overflow a test thread's stack).
-#[cfg(not(feature = "const-twiddles"))]
-fn boxed_plan<E: FixedElement, const N: usize>(dir: Direction) -> Box<FixedFft<E, N>> {
-    let mut slot = Box::<FixedFft<E, N>>::new_uninit();
-    FixedFft::<E, N>::new_in(&mut slot, dir);
-    // SAFETY: `new_in` initialized it.
-    unsafe { slot.assume_init() }
+    FixedFft::<E, N>::new_boxed(dir)
 }
 
 fn boxed_scratch<E: FixedElement, const N: usize>() -> Box<FixedScratch<E, N>> {
-    // SAFETY: all-zero bytes are valid floats.
-    unsafe { Box::<FixedScratch<E, N>>::new_zeroed().assume_init() }
+    FixedScratch::<E, N>::new_boxed()
 }
 
 /// The heap `SinglePlan`, whose planner is per element type.
@@ -387,6 +377,49 @@ fn real_transforms() {
     check_real::<f64, 512>();
     check_real::<f32, 60>();
     check_real::<f64, 1001>();
+}
+
+/// Real plans built on the heap and in place give what `new` gives, bit for bit; and a
+/// length whose plan would overflow a test thread's stack runs from the heap.
+#[test]
+fn real_plans_off_the_stack() {
+    fn same<E: FixedRealElement, const H: usize>() {
+        let n = 2 * H;
+        let mut rng = StdRng::seed_from_u64(17 ^ n as u64);
+        let x: Vec<E> = (0..n).map(|_| E::from_f64(rng.random_range(-1.0..1.0))).collect();
+        let zero = E::from_f64(0.0);
+        let mut scratch = boxed_scratch::<E, H>();
+        let mut want = vec![Complex { re: zero, im: zero }; H + 1];
+        FixedRfft::<E, H>::new(Direction::Forward).process_r2c(&x, &mut want, Some(&mut scratch));
+        let mut got = vec![Complex { re: zero, im: zero }; H + 1];
+        FixedRfft::<E, H>::new_boxed(Direction::Forward).process_r2c(&x, &mut got, Some(&mut scratch));
+        assert!(got == want, "H={H}: boxed differs");
+        #[cfg(not(feature = "const-twiddles"))]
+        {
+            let mut slot = Box::new(core::mem::MaybeUninit::<FixedRfft<E, H>>::uninit());
+            FixedRfft::<E, H>::new_in(&mut slot, Direction::Forward).process_r2c(&x, &mut got, Some(&mut scratch));
+            assert!(got == want, "H={H}: in place differs");
+        }
+    }
+    same::<f32, 8>();
+    same::<f32, 1024>();
+    same::<f64, 512>();
+
+    // 2^17 samples: r2c then c2r gives N x back
+    const H: usize = 1 << 16;
+    let n = 2 * H;
+    let mut rng = StdRng::seed_from_u64(23);
+    let x: Vec<f32> = (0..n).map(|_| rng.random_range(-1.0..1.0)).collect();
+    let mut scratch = FixedScratch::<f32, H>::new_boxed();
+    let mut spec = vec![Complex { re: 0.0f32, im: 0.0 }; H + 1];
+    FixedRfft::<f32, H>::new_boxed(Direction::Forward).process_r2c(&x, &mut spec, Some(&mut scratch));
+    let mut back = vec![0.0f32; n];
+    FixedRfft::<f32, H>::new_boxed(Direction::Inverse).process_c2r(&spec, &mut back, Some(&mut scratch));
+    let bound = 16.0 * f64::from(f32::EPSILON) * 17.0 * n as f64;
+    for (j, (b, a)) in back.iter().zip(&x).enumerate() {
+        let d = (f64::from(*b) - n as f64 * f64::from(*a)).abs();
+        assert!(d <= bound, "N={n} sample {j}: roundtrip off by {d:e} > {bound:e}");
+    }
 }
 
 /// A fixed backend through `process_with`: the scalar backend (one lane, every length on the

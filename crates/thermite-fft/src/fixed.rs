@@ -1,5 +1,6 @@
 //! Fixed-size, allocation-free complex transforms: the length is a const generic, the
-//! twiddles live inline in the plan value, and nothing here touches `alloc`.
+//! twiddles live inline in the plan value, and nothing here allocates except the `new_boxed`
+//! constructors.
 //!
 //! ```
 //! use thermite_complex::Complex;
@@ -45,6 +46,7 @@
 //! Storage is `2 N + TAIL` scalars of `E` (see [`TAIL`]). The planar and Stockham layouts
 //! need about `2 N`, and the mid-size codelets' pre-duplicated tables up to `2 N + 1280`.
 
+use alloc::boxed::Box;
 use core::marker::PhantomData;
 #[cfg(not(feature = "const-twiddles"))]
 use core::mem::MaybeUninit;
@@ -384,16 +386,12 @@ impl<E: Copy, const N: usize> Tables<E, N> {
     /// Total scalars.
     pub const LEN: usize = 2 * N + TAIL;
 
-    /// Write scalar `i`.
+    /// Every scalar, in index order, to write (the table builders take this, so one builder
+    /// serves every length).
     #[inline(always)]
-    const fn set(&mut self, i: usize, v: E) {
-        if i < N {
-            self.main[0][i] = v;
-        } else if i < 2 * N {
-            self.main[1][i - N] = v;
-        } else {
-            self.tail[i - 2 * N] = v;
-        }
+    const fn flat_mut(&mut self) -> &mut [E] {
+        // SAFETY: as in `flat`.
+        unsafe { core::slice::from_raw_parts_mut(core::ptr::from_mut(self).cast::<E>(), Self::LEN) }
     }
 
     /// Every scalar, in index order.
@@ -407,7 +405,7 @@ impl<E: Copy, const N: usize> Tables<E, N> {
 }
 
 /// Caller-provided working memory: two aligned `N`-value buffers. Large lengths should keep
-/// one (in a `static`, or anywhere off the stack) and use
+/// one off the stack ([`Self::new_boxed`], or a `static`) and use
 /// [`FixedFft::process_with_scratch`]: [`FixedFft::process`] puts one on the stack.
 #[repr(C, align(64))]
 pub struct FixedScratch<E, const N: usize> {
@@ -424,6 +422,13 @@ impl<E: FixedElement, const N: usize> FixedScratch<E, N> {
             im: <E as thermite::element::Element>::ZERO,
         };
         Self { a: [z; N], b: [z; N] }
+    }
+
+    /// Zeroed scratch on the heap, never passing through the stack.
+    #[must_use]
+    pub fn new_boxed() -> Box<Self> {
+        // SAFETY: all-zero bytes are valid floats.
+        unsafe { Box::new_zeroed().assume_init() }
     }
 }
 
@@ -448,12 +453,13 @@ fn complex_at<E>(tw: &[E], at: usize, len: usize) -> &[Complex<E>] {
 
 /// Stamps a table builder for one element type: `$($k)*` is `const` or nothing, `$tw` the
 /// twiddle source `(index, modulus, dir) -> (re, im)`. Each layout mirrors its heap
-/// builder (named per arm), and `tests/fixed.rs` checks them bit for bit.
+/// builder (named per arm), and `tests/fixed.rs` checks them bit for bit. The length is a
+/// run-time argument and the table a flat slice ([`Tables::flat_mut`]), so one copy of the
+/// builder serves every length.
 macro_rules! builder {
     ($name:ident, $E:ty, [$($k:tt)*], $tw:path) => {
         #[allow(clippy::too_many_lines)]
-        $($k)* fn $name<const N: usize>(t: &mut Tables<$E, N>, lanes: usize, narrow: usize, dir: Direction) {
-            let n = N;
+        $($k)* fn $name(t: &mut [$E], n: usize, lanes: usize, narrow: usize, dir: Direction) {
             let zero: $E = 0.0;
             match kind(n, lanes, narrow) {
                 // `small::build_table` at two lanes.
@@ -474,8 +480,8 @@ macro_rules! builder {
                             crate::small::K::Rot => if fwd { (zero, -zero) } else { (-zero, zero) },
                             crate::small::K::NegRot => if fwd { (-zero, zero) } else { (zero, -zero) },
                         };
-                        t.set(2 * j, a);
-                        t.set(2 * j + 1, b);
+                        t[2 * j] = a;
+                        t[2 * j + 1] = b;
                         j += 1;
                     }
                 }
@@ -525,8 +531,8 @@ macro_rules! builder {
                                 let w = $tw(e, m, dir);
                                 let mut l = 0;
                                 while l < W {
-                                    t.set((base + e) * W + l, w.0);
-                                    t.set(im + (base + e) * W + l, w.1);
+                                    t[(base + e) * W + l] = w.0;
+                                    t[im + (base + e) * W + l] = w.1;
                                     l += 1;
                                 }
                                 e += 1;
@@ -547,8 +553,8 @@ macro_rules! builder {
                             let mut l = 0;
                             while l < W {
                                 let w = $tw(k1 * (2 * cs + l / 2), n, dir);
-                                t.set(slot * W + l, w.0);
-                                t.set(im + slot * W + l, w.1);
+                                t[slot * W + l] = w.0;
+                                t[im + slot * W + l] = w.1;
                                 l += 1;
                             }
                             k1 += 1;
@@ -566,8 +572,8 @@ macro_rules! builder {
                                 let w = $tw(e, m, dir);
                                 let mut l = 0;
                                 while l < W {
-                                    t.set((base + e) * W + l, w.0);
-                                    t.set(im + (base + e) * W + l, w.1);
+                                    t[(base + e) * W + l] = w.0;
+                                    t[im + (base + e) * W + l] = w.1;
                                     l += 1;
                                 }
                                 e += 1;
@@ -592,8 +598,8 @@ macro_rules! builder {
                             let mut l = 0;
                             while l < p {
                                 let w = $tw((p0 + l) * j, n, dir);
-                                t.set(at, w.0);
-                                t.set(g + at, w.1);
+                                t[at] = w.0;
+                                t[g + at] = w.1;
                                 at += 1;
                                 l += 1;
                             }
@@ -602,8 +608,8 @@ macro_rules! builder {
                         gi += 1;
                     }
                     let w16 = $tw(1, 16, Direction::Inverse);
-                    t.set(2 * g, w16.0);
-                    t.set(2 * g + 1, w16.1);
+                    t[2 * g] = w16.0;
+                    t[2 * g + 1] = w16.1;
                     if n != p * p {
                         $name::stockham(t, 2 * g + 2, m, dir);
                     }
@@ -617,8 +623,8 @@ macro_rules! builder {
 
             /// One codelet slot (8 lanes): lane `l` holds `W_n^{row * (col0 + l / 2)}`.
             #[inline(always)]
-            pub(super) $($k)* fn slot8<const N: usize>(
-                t: &mut Tables<$E, N>,
+            pub(super) $($k)* fn slot8(
+                t: &mut [$E],
                 im: usize,
                 slot: usize,
                 n: usize,
@@ -630,14 +636,14 @@ macro_rules! builder {
                 let mut l = 0;
                 while l < W {
                     let w = $tw(row * (col0 + l / 2), n, dir);
-                    t.set(slot * W + l, w.0);
-                    t.set(im + slot * W + l, w.1);
+                    t[slot * W + l] = w.0;
+                    t[im + slot * W + l] = w.1;
                     l += 1;
                 }
             }
 
             /// `twiddles::build_stockham` for `len`, as complex pairs from scalar `at`.
-            pub(super) $($k)* fn stockham<const N: usize>(t: &mut Tables<$E, N>, mut at: usize, len: usize, dir: Direction) {
+            pub(super) $($k)* fn stockham(t: &mut [$E], mut at: usize, len: usize, dir: Direction) {
                 if len <= 1 {
                     return;
                 }
@@ -652,8 +658,8 @@ macro_rules! builder {
                         let mut k = 1;
                         while k < r.get() {
                             let w = $tw(p * k, n, dir);
-                            t.set(at, w.0);
-                            t.set(at + 1, w.1);
+                            t[at] = w.0;
+                            t[at + 1] = w.1;
                             at += 2;
                             k += 1;
                         }
@@ -662,8 +668,8 @@ macro_rules! builder {
                     let mut k = 1;
                     while k <= r.stage_roots() {
                         let w = $tw(k, r.get(), Direction::Inverse);
-                        t.set(at, w.0);
-                        t.set(at + 1, w.1);
+                        t[at] = w.0;
+                        t[at + 1] = w.1;
                         at += 2;
                         k += 1;
                     }
@@ -675,8 +681,8 @@ macro_rules! builder {
                     let mut j = 0;
                     while j < roots.len() {
                         let w = $tw(roots[j].1, roots[j].0, Direction::Inverse);
-                        t.set(at, w.0);
-                        t.set(at + 1, w.1);
+                        t[at] = w.0;
+                        t[at + 1] = w.1;
                         at += 2;
                         j += 1;
                     }
@@ -804,14 +810,14 @@ impl<C: GenericVector, const N: usize, const FWD: bool> ConstTables<C, N, FWD> {
     #[allow(long_running_const_eval)]
     const F32: Tables<f32, N> = {
         let mut t = Tables { main: [[0.0; N]; 2], tail: [0.0; TAIL] };
-        build_ct_f32(&mut t, C::LANES, 4, Self::DIR);
+        build_ct_f32(t.flat_mut(), N, C::LANES, 4, Self::DIR);
         t
     };
 
     #[allow(long_running_const_eval)]
     const F64: Tables<f64, N> = {
         let mut t = Tables { main: [[0.0; N]; 2], tail: [0.0; TAIL] };
-        build_ct_f64(&mut t, C::LANES, 2, Self::DIR);
+        build_ct_f64(t.flat_mut(), N, C::LANES, 2, Self::DIR);
         t
     };
 }
@@ -997,7 +1003,7 @@ macro_rules! impl_fixed {
 
             #[cfg(not(feature = "const-twiddles"))]
             fn build<const N: usize>(t: &mut Tables<Self, N>, lanes: usize, dir: Direction) {
-                $build::<N>(t, lanes, $nl, dir);
+                $build(t.flat_mut(), N, lanes, $nl, dir);
             }
 
             fn run<const N: usize>(
@@ -1073,7 +1079,7 @@ pub trait FixedElement: FftReal + sealed::Sealed {
 /// and any backend works.
 ///
 /// Without `const-twiddles` the plan holds `2 N + TAIL` scalars inline. For large `N`
-/// build it in place with [`Self::new_in`].
+/// build it in place with [`Self::new_in`], or on the heap with [`Self::new_boxed`].
 #[derive(Clone)]
 pub struct FixedFft<E: FixedElement, const N: usize> {
     #[cfg(not(feature = "const-twiddles"))]
@@ -1110,19 +1116,33 @@ impl<E: FixedElement, const N: usize> FixedFft<E, N> {
         Self::init_lanes(slot, E::native_lanes(), dir)
     }
 
-    fn init_lanes(slot: &mut MaybeUninit<Self>, lanes: usize, dir: Direction) -> &mut Self {
-        const { check_len(N) };
+    /// [`Self::new`] on the heap, never passing through the stack.
+    #[must_use]
+    pub fn new_boxed(dir: Direction) -> Box<Self> {
+        let mut plan = Box::<Self>::new_uninit();
+        Self::new_in(&mut plan, dir);
+        // SAFETY: `new_in` wrote every field.
+        unsafe { plan.assume_init() }
+    }
 
+    fn init_lanes(slot: &mut MaybeUninit<Self>, lanes: usize, dir: Direction) -> &mut Self {
         // SAFETY: all-zero bytes are a valid `Self` (floats, a `usize`, and `Forward`, the
         // first variant of a fieldless enum).
         let this = unsafe {
             core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
             slot.assume_init_mut()
         };
-        this.lanes = lanes;
-        this.dir = dir;
-        E::build::<N>(&mut this.tables, lanes, dir);
+        this.fill(lanes, dir);
         this
+    }
+
+    /// Makes an all-zero plan a plan for `lanes` lanes in direction `dir`.
+    fn fill(&mut self, lanes: usize, dir: Direction) {
+        const { check_len(N) };
+
+        self.lanes = lanes;
+        self.dir = dir;
+        E::build::<N>(&mut self.tables, lanes, dir);
     }
 
     /// A plan for an arbitrary lane count, for the layout tests.
@@ -1163,6 +1183,12 @@ impl<E: FixedElement, const N: usize> FixedFft<E, N> {
     #[must_use]
     pub const fn new_for<S: Simd>(dir: Direction) -> Self {
         Self::new(dir)
+    }
+
+    /// [`Self::new`] in a `Box` (the plan holds only its direction).
+    #[must_use]
+    pub fn new_boxed(dir: Direction) -> Box<Self> {
+        Box::new(Self::new(dir))
     }
 
     #[inline(always)]
@@ -1277,15 +1303,15 @@ const fn split_len(h: usize) -> usize {
 /// Stamps the split/merge table builder (`RealSinglePlan`'s `tw_re`/`tw_im`, re then im).
 macro_rules! split_builder {
     ($name:ident, $E:ty, [$($k:tt)*], $tw:path) => {
-        $($k)* fn $name<const H: usize>(t: &mut Tables<$E, H>) {
-            let r = split_len(H);
+        $($k)* fn $name(t: &mut [$E], h: usize) {
+            let r = split_len(h);
             let mut k = 0;
-            while k <= H / 2 {
-                let w = $tw(k, 2 * H, Direction::Forward);
-                t.set(2 * k, w.0);
-                t.set(2 * k + 1, w.0);
-                t.set(r + 2 * k, w.1);
-                t.set(r + 2 * k + 1, w.1);
+            while k <= h / 2 {
+                let w = $tw(k, 2 * h, Direction::Forward);
+                t[2 * k] = w.0;
+                t[2 * k + 1] = w.0;
+                t[r + 2 * k] = w.1;
+                t[r + 2 * k + 1] = w.1;
                 k += 1;
             }
         }
@@ -1309,13 +1335,13 @@ struct ConstSplit<const H: usize>;
 impl<const H: usize> ConstSplit<H> {
     const F32: Tables<f32, H> = {
         let mut t = Tables { main: [[0.0; H]; 2], tail: [0.0; TAIL] };
-        split_ct_f32(&mut t);
+        split_ct_f32(t.flat_mut(), H);
         t
     };
 
     const F64: Tables<f64, H> = {
         let mut t = Tables { main: [[0.0; H]; 2], tail: [0.0; TAIL] };
-        split_ct_f64(&mut t);
+        split_ct_f64(t.flat_mut(), H);
         t
     };
 }
@@ -1338,7 +1364,7 @@ macro_rules! impl_real {
         impl FixedRealElement for $E {
             #[cfg(not(feature = "const-twiddles"))]
             fn build_split<const H: usize>(t: &mut Tables<Self, H>) {
-                $build::<H>(t);
+                $build(t.flat_mut(), H);
             }
 
             #[cfg(feature = "const-twiddles")]
@@ -1381,6 +1407,9 @@ pub trait FixedRealElement: FixedElement {
 ///
 /// Generic over the half length `H`, since `[T; N / 2 + 1]` cannot be named on stable. The
 /// real-side buffers are slices with checked lengths.
+///
+/// Without `const-twiddles` the plan holds `4 H + 2 TAIL` scalars inline. For large `H`
+/// build it in place with [`Self::new_in`], or on the heap with [`Self::new_boxed`].
 #[derive(Clone)]
 pub struct FixedRfft<E: FixedRealElement, const H: usize> {
     inner: FixedFft<E, H>,
@@ -1399,13 +1428,32 @@ impl<E: FixedRealElement, const H: usize> FixedRfft<E, H> {
     /// A plan for this machine's native backend: `Forward` is r2c, `Inverse` c2r.
     #[must_use]
     pub fn new(dir: Direction) -> Self {
-        // SAFETY: all-zero bytes are valid floats.
-        let mut split: Tables<E, H> = unsafe { core::mem::zeroed() };
-        E::build_split::<H>(&mut split);
-        Self {
-            inner: FixedFft::new(dir),
-            split,
-        }
+        let mut slot = MaybeUninit::<Self>::uninit();
+        Self::new_in(&mut slot, dir);
+        // SAFETY: `new_in` wrote every field.
+        unsafe { slot.assume_init() }
+    }
+
+    /// [`Self::new`] built in place, so a large plan never passes through the stack.
+    pub fn new_in(slot: &mut MaybeUninit<Self>, dir: Direction) -> &mut Self {
+        // SAFETY: all-zero bytes are a valid `Self` (a zeroed `FixedFft`, see its `init_lanes`,
+        // and floats).
+        let this = unsafe {
+            core::ptr::write_bytes(slot.as_mut_ptr(), 0, 1);
+            slot.assume_init_mut()
+        };
+        this.inner.fill(E::native_lanes(), dir);
+        E::build_split::<H>(&mut this.split);
+        this
+    }
+
+    /// [`Self::new`] on the heap, never passing through the stack.
+    #[must_use]
+    pub fn new_boxed(dir: Direction) -> Box<Self> {
+        let mut plan = Box::<Self>::new_uninit();
+        Self::new_in(&mut plan, dir);
+        // SAFETY: `new_in` wrote every field.
+        unsafe { plan.assume_init() }
     }
 
     #[inline(always)]
@@ -1420,6 +1468,12 @@ impl<E: FixedRealElement, const H: usize> FixedRfft<E, H> {
     #[must_use]
     pub const fn new(dir: Direction) -> Self {
         Self { inner: FixedFft::new(dir) }
+    }
+
+    /// [`Self::new`] in a `Box` (the plan holds only its direction).
+    #[must_use]
+    pub fn new_boxed(dir: Direction) -> Box<Self> {
+        Box::new(Self::new(dir))
     }
 
     #[inline(always)]
