@@ -7,6 +7,7 @@ use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, RemAss
 use thermite::tribool::Tribool;
 use thermite::vector::ops::{MulAddAssignExt, MulAddExt, Square};
 
+mod index_layout;
 pub mod math;
 mod table_layout;
 mod vector;

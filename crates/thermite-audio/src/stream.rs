@@ -5,7 +5,7 @@
 use thermite::generic_array::GenericArray;
 use thermite::prelude::*;
 
-use crate::stream_ring::{fits, wrapped};
+use crate::stream_ring::wrapped;
 
 /// Lanes `0..n` from `p[0..n]`, zeros above.
 ///
@@ -56,9 +56,9 @@ pub(crate) unsafe fn store_n<W: GenericVector>(v: W, p: *mut W::Element, n: usiz
 #[inline(always)]
 #[thermite::no_panic]
 pub(crate) unsafe fn ring_load<W: GenericVector>(p: *const W::Element, rows: usize, s: usize) -> W {
-    // SAFETY (both branches): `fits` means the `LANES` elements from `s` are inside the
-    // ring, and `wrapped` is below `rows` for a nonzero `rows` (proved in `stream_ring`).
-    if fits(rows, s, W::LANES) {
+    // SAFETY (both branches): `s + W::LANES <= rows` means the `LANES` elements from `s`
+    // are inside the ring, and `wrapped` is below `rows` for nonzero `rows` (proved in `stream_ring`).
+    if s + W::LANES <= rows {
         unsafe { W::load(p.add(s)) }
     } else {
         let mut a: GenericArray<W::Element, W::Lanes> = GenericArray::default();
@@ -79,7 +79,7 @@ pub(crate) unsafe fn ring_load<W: GenericVector>(p: *const W::Element, rows: usi
 #[thermite::no_panic]
 pub(crate) unsafe fn ring_store<W: GenericVector>(v: W, p: *mut W::Element, rows: usize, s: usize, n: usize) {
     // SAFETY: as in `ring_load`.
-    if n == W::LANES && fits(rows, s, W::LANES) {
+    if n == W::LANES && s + W::LANES <= rows {
         unsafe { v.store(p.add(s)) }
     } else {
         let mut a: GenericArray<W::Element, W::Lanes> = GenericArray::default();

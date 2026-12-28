@@ -35,6 +35,7 @@ use thermite::vector::ops::{AddSubExt, AddSubExtMasked, MulAddAssignExt, MulAddE
 // `tests/algebraic_scalar.rs` pins this.
 
 pub mod consts;
+mod layout;
 pub mod math;
 
 #[cfg(feature = "special")]
@@ -2231,7 +2232,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     #[inline(always)]
     #[may_panic]
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self {
-        if values.len() > Self::LANES * 2 {
+        if !crate::layout::lookup_fits(values.len(), Self::LANES) {
             // for large lookup tables just fallback to scalar
             let mut res = Self::EMPTY;
 
@@ -2246,7 +2247,8 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
             return res;
         }
 
-        let values = unsafe  {
+        // SAFETY: `lookup_fits` proves `2 * values.len() <= i32::MAX` in `layout`.
+        let values = unsafe {
             core::slice::from_raw_parts(values.as_ptr() as *const V::Element, values.len() * 2)
         };
 

@@ -4,6 +4,7 @@ use thermite::{prelude::*, register::Lanes, simd::FixedWidthSimd as FWS};
 
 pub mod chacha;
 pub mod distr;
+mod layout;
 pub mod philox;
 pub mod squares;
 pub mod xoshiro;

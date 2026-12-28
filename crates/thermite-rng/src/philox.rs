@@ -12,6 +12,7 @@
 use thermite::{prelude::*, register::Lanes, simd::FixedWidthSimd as FWS};
 
 use crate::SimdRng;
+use crate::layout::BufCursor;
 
 /// Round multipliers (`PHILOX_M4x32_0`, `PHILOX_M4x32_1`).
 const M: [u32; 2] = [0xD251_1F53, 0xCD9E_8D57];
@@ -71,7 +72,7 @@ pub struct Philox4x32Rng<V, const ROUNDS: usize = DEFAULT_ROUNDS> {
     key: [u32; 2],
     counter: u128,
     buf: [V; 4],
-    next: usize,
+    cursor: BufCursor<4>,
 }
 
 #[thermite::no_panic_all]
@@ -79,7 +80,12 @@ impl<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize> Philox4x32Rng
     /// Stream for `key` (low word first) starting at counter 0.
     #[inline(always)]
     pub fn new(key: u64) -> Self {
-        Philox4x32Rng { key: [key as u32, (key >> 32) as u32], counter: 0, buf: [V::ZERO; 4], next: 4 }
+        Philox4x32Rng {
+            key: [key as u32, (key >> 32) as u32],
+            counter: 0,
+            buf: [V::ZERO; 4],
+            cursor: BufCursor::empty(),
+        }
     }
 
     /// The next counter to be evaluated (buffered words already drawn from).
@@ -92,7 +98,7 @@ impl<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize> Philox4x32Rng
     #[inline(always)]
     pub fn set_counter(&mut self, counter: u128) {
         self.counter = counter;
-        self.next = 4;
+        self.cursor.reset();
     }
 
     /// The next `LANES` counters' four output words, lane `i` = counter
@@ -107,14 +113,11 @@ impl<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize> Philox4x32Rng
     /// Next output word vector.
     #[inline(always)]
     pub fn next_u32(&mut self) -> V {
-        // `>=` rather than `==`: it bounds the index below with no check.
-        if self.next >= 4 {
+        if self.cursor.is_empty() {
             self.buf = self.next_block();
-            self.next = 0;
+            self.cursor.rewind();
         }
-        let r = self.buf[self.next];
-        self.next += 1;
-        r
+        self.buf[self.cursor.take()]
     }
 }
 

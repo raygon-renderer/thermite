@@ -96,14 +96,10 @@ impl<const K: usize, N: ArrayLength> SwizzleIndices<N> for XorIdx<K, N> {
         let mut idxs: GenericArray<u32, N> = unsafe { core::mem::zeroed() };
         let ptr = &mut idxs as *mut GenericArray<u32, N> as *mut u32;
 
-        // A stage wider than the register is dead code the caller's `if const`
-        // ladder never reaches, but its indices are still const-evaluated and
-        // must stay in range. Out-of-range swizzle indices are UB by contract.
-        let k = if K < N::USIZE { K } else { 0 };
-
         let mut i = 0;
         while i < N::USIZE {
-            unsafe { *ptr.add(i) = (i ^ k) as u32 };
+            // SAFETY: `xor_lane` proves `< N::USIZE` in `layout`.
+            unsafe { *ptr.add(i) = crate::layout::xor_lane(i, K, N::USIZE) };
             i += 1;
         }
         idxs
@@ -118,12 +114,10 @@ impl<const K: usize, N: ArrayLength> SwizzleIndices<N> for RevIdx<K, N> {
         let mut idxs: GenericArray<u32, N> = unsafe { core::mem::zeroed() };
         let ptr = &mut idxs as *mut GenericArray<u32, N> as *mut u32;
 
-        // As above: clamp rather than emit an out-of-range index.
-        let k = if K < N::USIZE { K } else { N::USIZE };
-
         let mut i = 0;
         while i < N::USIZE {
-            unsafe { *ptr.add(i) = ((i & !(k - 1)) | (k - 1 - (i & (k - 1)))) as u32 };
+            // SAFETY: `rev_lane` proves `< N::USIZE` in `layout`.
+            unsafe { *ptr.add(i) = crate::layout::rev_lane(i, K, N::USIZE) };
             i += 1;
         }
         idxs

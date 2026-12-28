@@ -67,6 +67,7 @@ pub mod cached_key;
 pub mod columns;
 pub mod kv;
 pub mod kv_base;
+mod layout;
 pub mod merge;
 pub mod partition;
 mod partition_drive;

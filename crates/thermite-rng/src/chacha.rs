@@ -15,6 +15,9 @@ use core::marker::PhantomData;
 use thermite::{prelude::*, register::Lanes, simd::FixedWidthSimd as FWS};
 
 use crate::SimdRng;
+use crate::layout::{BufCursor, MAX_LANES, STAGED_WORDS, fill_batch, tail_blocks};
+
+pub use crate::layout::BLOCK_WORDS;
 
 /// `"expand 32-byte k"` as little-endian words.
 const CONSTANTS: [u32; 4] = [
@@ -23,12 +26,6 @@ const CONSTANTS: [u32; 4] = [
     u32::from_le_bytes(*b"2-by"),
     u32::from_le_bytes(*b"te k"),
 ];
-
-/// Words per block.
-pub const BLOCK_WORDS: usize = 16;
-
-/// Largest lane count [`ChaCha::fill`] stages a partial batch for.
-const MAX_LANES: usize = 64;
 
 #[inline(always)]
 #[thermite::no_panic]
@@ -180,23 +177,23 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
     pub fn fill(&mut self, out: &mut [u32]) {
         assert!(V::LANES <= MAX_LANES, "lane count above MAX_LANES");
 
-        let batch = BLOCK_WORDS * V::LANES;
+        let batch = fill_batch(V::LANES);
         let mut chunks = out.chunks_exact_mut(batch);
         for chunk in &mut chunks {
             let blocks = self.next_blocks();
-            // SAFETY: `chunk` holds exactly `16 * LANES` words.
+            // SAFETY: `chunk` holds `batch == 16 * LANES` words (proved in `layout::fill_batch`).
             unsafe { V::store_interleaved::<BLOCK_WORDS>(chunk.as_mut_ptr(), blocks) };
         }
 
         let tail = chunks.into_remainder();
         if !tail.is_empty() {
             let start = self.counter;
-            let mut staged = [0u32; BLOCK_WORDS * MAX_LANES];
+            let mut staged = [0u32; STAGED_WORDS];
             let blocks = self.next_blocks();
-            // SAFETY: `staged` holds at least `16 * LANES` words.
+            // SAFETY: `STAGED_WORDS >= batch == 16 * LANES` (proved in `layout::fill_batch`).
             unsafe { V::store_interleaved::<BLOCK_WORDS>(staged.as_mut_ptr(), blocks) };
             tail.copy_from_slice(&staged[..tail.len()]);
-            self.counter = start.wrapping_add(tail.len().div_ceil(BLOCK_WORDS) as u64);
+            self.counter = start.wrapping_add(tail_blocks(tail.len(), V::LANES));
         }
     }
 }
@@ -209,7 +206,7 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
 pub struct ChaChaRng<V, const DOUBLE_ROUNDS: usize> {
     core: ChaCha<V, DOUBLE_ROUNDS>,
     buf: [V; BLOCK_WORDS],
-    next: usize,
+    cursor: BufCursor<BLOCK_WORDS>,
 }
 
 #[thermite::no_panic_all]
@@ -217,7 +214,7 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
     /// Buffered generator starting at `core`'s position.
     #[inline(always)]
     pub fn new(core: ChaCha<V, DOUBLE_ROUNDS>) -> Self {
-        ChaChaRng { core, buf: [V::ZERO; BLOCK_WORDS], next: BLOCK_WORDS }
+        ChaChaRng { core, buf: [V::ZERO; BLOCK_WORDS], cursor: BufCursor::empty() }
     }
 
     /// The underlying generator, positioned after the buffered batch.
@@ -229,14 +226,11 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
     /// Next keystream word vector.
     #[inline(always)]
     pub fn next_u32(&mut self) -> V {
-        // `>=` rather than `==`: it bounds the index below with no check.
-        if self.next >= BLOCK_WORDS {
+        if self.cursor.is_empty() {
             self.buf = self.core.next_blocks();
-            self.next = 0;
+            self.cursor.rewind();
         }
-        let r = self.buf[self.next];
-        self.next += 1;
-        r
+        self.buf[self.cursor.take()]
     }
 }
 

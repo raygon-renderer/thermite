@@ -684,6 +684,12 @@ fn partition_by<VK: NumericVector, S: Streams<VK>, P: PartitionPredicate<VK>, H:
     num: usize,
     pivot: VK,
 ) -> (usize, bool) {
+    const {
+        assert!(
+            VK::LANES <= crate::layout::MAX_LANES,
+            "partition requires registers of at most 64 lanes"
+        )
+    };
     let n = VK::LANES;
     let block = UNROLL * n;
 

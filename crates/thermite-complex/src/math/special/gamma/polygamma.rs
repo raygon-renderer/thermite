@@ -56,15 +56,11 @@ pub(crate) fn polygamma_impl<P: Policy, V: RealFloatVector>(z: Complex<V>, n: u3
 where
     V::Element: FloatElementWithBits + BernoulliNumbers + CotPiDerivatives + Factorials,
 {
-    let sign_neg = (n - 1) & 1 == 1;
-
-    let (fac_nm1, fac_n) = match (
-        <V::Element as Factorials>::FACTORIALS.get(n as usize - 1),
-        <V::Element as Factorials>::FACTORIALS.get(n as usize),
-    ) {
-        (Some(&a), Some(&b)) => (a, b),
-        _ => return Complex::new(V::NAN, V::NAN),
+    let facts = <V::Element as Factorials>::FACTORIALS;
+    let Some((sign_neg, nm1, ni)) = crate::index_layout::polygamma_order(n, facts.len()) else {
+        return Complex::new(V::NAN, V::NAN);
     };
+    let (fac_nm1, fac_n) = (facts[nm1], facts[ni]);
 
     // Reflect the left half-plane. The cot term is added at the end.
     let reflect = z.re.cmp_lt(V::HALF);
@@ -72,7 +68,7 @@ where
 
     // --- Forward recurrence up to the series' reach ---
     let shift = V::splat(<V::Element as thermite::element::FloatElement>::from_int(
-        (shift_base + 4 * n) as LargeInt,
+        shift_base.saturating_add(n.saturating_mul(4)) as LargeInt,
     ));
     let mut rec = Complex::<V>::ZERO;
     let mut active = w.re.cmp_lt(shift);

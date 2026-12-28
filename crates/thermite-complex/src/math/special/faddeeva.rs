@@ -102,26 +102,26 @@ where
 {
     let (zr, zi) = (z.re, z.im);
 
+    let Some((&first, rest)) = a.split_first() else {
+        return Complex::ZERO;
+    };
+
     // p = p*z + c, with c real:
     //   re = p.re*zr - p.im*zi + c
     //   im = p.re*zi + p.im*zr
-    let mut re = V::from_primal(<V::Primal as GenericVector>::splat(a[0]));
+    let mut re = V::from_primal(<V::Primal as GenericVector>::splat(first));
     let mut im = V::ZERO;
 
-    let mut i = 1usize;
-    while i < N {
-        unsafe { core::hint::assert_unchecked(i < N) };
-
+    for &ci in rest {
         // `c` stays in the PRIMAL, so a composite adds it to its value component only.
         // The coefficient rides inside the negated FMA rather than being added after,
         // which saves one instruction and one rounding per term. See `mul_add_primal`.
-        let c = <V::Primal as GenericVector>::splat(a[i]);
+        let c = <V::Primal as GenericVector>::splat(ci);
         let next_re = re.mul_adde(zr, im.nmul_add_primal::<P>(zi, c));
         let next_im = re.mul_adde(zi, im * zr);
 
         re = next_re;
         im = next_im;
-        i += 1;
     }
 
     Complex::new(re, im)

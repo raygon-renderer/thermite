@@ -276,18 +276,19 @@ pub(crate) fn trigamma_impl<P: Policy, V: RealFloatVector, const NB: usize>(
     // Horner in u^2, leading term first. The coefficients are real, so each step is
     // two FMAs on the real part (the coefficient rides the second) and two on the
     // imaginary, never a complex multiply followed by a separate add.
-    let mut tail = Complex::real(V::splat(bernoulli[NB - 1]));
-    let mut i = NB - 1;
-    while i > 0 {
-        i -= 1;
-
-        let c = V::splat(bernoulli[i]);
-
-        tail = Complex::new(
-            tail.im.nmul_adde(u2.im, tail.re.mul_adde(u2.re, c)),
-            tail.re.mul_adde(u2.im, tail.im * u2.re),
-        );
-    }
+    let tail = if let Some((&last, rest)) = bernoulli.split_last() {
+        let mut t = Complex::real(V::splat(last));
+        for &bi in rest.iter().rev() {
+            let c = V::splat(bi);
+            t = Complex::new(
+                t.im.nmul_adde(u2.im, t.re.mul_adde(u2.re, c)),
+                t.re.mul_adde(u2.im, t.im * u2.re),
+            );
+        }
+        t
+    } else {
+        Complex::ZERO
+    };
 
     let psi = acc + u + u2 * V::HALF + (u2 * u) * tail;
 

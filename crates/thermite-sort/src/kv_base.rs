@@ -519,9 +519,7 @@ where
         return;
     }
 
-    let full = len / n;
-    let rem = len % n;
-    let chunks = len.div_ceil(n).next_power_of_two();
+    let (full, rem, chunks) = crate::layout::base_chunk_plan(len, n);
     let kp = keys.as_mut_ptr();
     let vp = vals.as_mut_ptr();
 

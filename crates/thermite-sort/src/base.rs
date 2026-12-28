@@ -35,6 +35,7 @@ use thermite::element::Element;
 use thermite::prelude::*;
 use thermite::sort::SortOrder;
 
+use crate::layout::{MAX_LANES, base_chunk_plan};
 use crate::merge::MergeVector;
 
 /// Chunks in the widest block; vqsort uses 16 rows as well.
@@ -44,18 +45,13 @@ use crate::merge::MergeVector;
 /// anything. AVX-512 has 32 zmm registers and could take a 32-row block,
 /// doubling the keys sorted per leaf and removing a partition level, which
 /// needs a 32-input columnar network and a fifth row stage per merge.
-pub const MAX_CHUNKS: usize = 16;
+pub use crate::layout::MAX_CHUNKS;
 
 /// Largest slice [`base_case`] can sort, in elements.
 #[inline(always)]
 pub fn max_len<V: NumericVector>() -> usize {
     MAX_CHUNKS * V::LANES
 }
-
-/// Widest register this stages a ragged tail for, in lanes. Only one vector's
-/// worth is ever needed, so this is 64 elements of stack rather than the
-/// `MAX_CHUNKS * LANES` the old whole-block scratch cost.
-const MAX_LANES: usize = 64;
 
 /// Sort `keys` in `O` order. Requires `keys.len() <= max_len::<V>()`.
 ///
@@ -81,9 +77,7 @@ pub fn base_case<V: MergeVector, O: SortOrder>(keys: &mut [V::Element]) {
     }
 
     let sentinel = O::last_value::<V>();
-    let full = len / n; // whole vectors, readable in place
-    let rem = len % n; // keys in the ragged final vector
-    let chunks = len.div_ceil(n).next_power_of_two();
+    let (full, rem, chunks) = base_chunk_plan(len, n);
     let ptr = keys.as_mut_ptr();
 
     // The one vector that needs staging: real keys then sentinel.

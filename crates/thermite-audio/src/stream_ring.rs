@@ -6,18 +6,6 @@
 #[cfg(thermite_creusot)]
 use creusot_std::prelude::*;
 
-/// Whether the `lanes` positions from `s` all lie before the end of a ring of `rows`, so
-/// one contiguous access covers them.
-#[cfg_attr(thermite_creusot,
-    requires(s@ + lanes@ <= usize::MAX@),
-    ensures(result == (s@ + lanes@ <= rows@)),
-)]
-#[inline(always)]
-#[cfg_attr(not(thermite_creusot), thermite::no_panic)]
-pub(crate) fn fits(rows: usize, s: usize, lanes: usize) -> bool {
-    s + lanes <= rows
-}
-
 /// Position `s + j` masked into a ring of `rows`: below `rows` for any nonzero `rows`.
 /// (Only a power of two makes it the position modulo `rows`; the bound does not need it.)
 #[cfg_attr(thermite_creusot,

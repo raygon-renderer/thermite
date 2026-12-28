@@ -253,63 +253,23 @@ pub(crate) fn choose_pivot<V: NumericVector, O: SortOrder>(keys: &[V::Element]) 
 where
     V::Element: PartialOrd,
 {
-    let n = keys.len();
-    if n < 8 {
-        return keys[median3_idx::<V, O>(keys, 0, n / 2, n - 1)];
+    struct SliceOracle<'a, V: NumericVector, O: SortOrder>(&'a [V::Element], core::marker::PhantomData<(V, O)>);
+
+    impl<V: NumericVector, O: SortOrder> crate::layout::PivotOracle for SliceOracle<'_, V, O>
+    where
+        V::Element: PartialOrd,
+    {
+        #[inline(always)]
+        unsafe fn median3(&self, a: usize, b: usize, c: usize) -> usize {
+            median3_idx::<V, O>(self.0, a, b, c)
+        }
     }
 
-    let d8 = n / 8;
-    let i = if n < PSEUDO_MEDIAN_REC_THRESHOLD {
-        median3_idx::<V, O>(keys, 0, d8 * 4, d8 * 7)
-    } else {
-        median3_rec::<V, O>(keys, 0, d8 * 4, d8 * 7, d8, MAX_SAMPLE_DEPTH)
-    };
-    debug_assert!(i < n);
-    // SAFETY: every index the sampler produces is a section start, and each
-    // section lies inside `keys`. See `median3_rec`.
+    let oracle = SliceOracle::<V, O>(keys, core::marker::PhantomData);
+    let i = crate::layout::sample_pivot_index(&oracle, keys.len());
+    debug_assert!(i < keys.len());
+    // SAFETY: `sample_pivot_index` proves `i < keys.len()` in `layout`.
     unsafe { *keys.get_unchecked(i) }
-}
-
-/// Below this, sample three points; above, sample each of the three recursively.
-const PSEUDO_MEDIAN_REC_THRESHOLD: usize = 64;
-
-/// Cap on [`median3_rec`]'s recursion depth, bounding the sample at
-/// `3^(1 + MAX_SAMPLE_DEPTH)` points regardless of input size.
-///
-/// Uncapped by default, matching ipnsort. Capping it makes the sample a
-/// constant size, as vqsort's does; that trades pivot quality on structured
-/// input for sampling cost, and the sampling here is well under 1% of the
-/// sort either way.
-const MAX_SAMPLE_DEPTH: u32 = u32::MAX;
-
-/// Recurse while each section is still large enough to be worth sampling.
-///
-/// Invariant, which is what licenses the unchecked loads in [`median3_idx`]:
-/// each of `a`, `b`, `c` starts a section of length `n` lying wholly inside
-/// `keys`. It holds at entry (`choose_pivot` passes `0`, `4*(len/8)`,
-/// `7*(len/8)` with `n = len/8`, and `8*(len/8) <= len`), and each recursion
-/// takes sub-sections at `+4*(n/8)` and `+7*(n/8)` of length `n/8`, all inside
-/// `[a, a + 8*(n/8)) ⊆ [a, a + n)`.
-fn median3_rec<V: NumericVector, O: SortOrder>(
-    keys: &[V::Element],
-    mut a: usize,
-    mut b: usize,
-    mut c: usize,
-    n: usize,
-    depth: u32,
-) -> usize
-where
-    V::Element: PartialOrd,
-{
-    debug_assert!(a + n <= keys.len() && b + n <= keys.len() && c + n <= keys.len());
-
-    if depth > 0 && n * 8 >= PSEUDO_MEDIAN_REC_THRESHOLD {
-        let n8 = n / 8;
-        a = median3_rec::<V, O>(keys, a, a + n8 * 4, a + n8 * 7, n8, depth - 1);
-        b = median3_rec::<V, O>(keys, b, b + n8 * 4, b + n8 * 7, n8, depth - 1);
-        c = median3_rec::<V, O>(keys, c, c + n8 * 4, c + n8 * 7, n8, depth - 1);
-    }
-    median3_idx::<V, O>(keys, a, b, c)
 }
 
 /// Index of the median of three positions. Two comparisons in the common case;

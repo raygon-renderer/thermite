@@ -12,6 +12,8 @@
 use thermite::prelude::*;
 use thermite::sort::SortOrder;
 
+use crate::layout::{ordered_pair_fits, quad_window_fits};
+
 /// Whether one key is ordered, i.e. not NaN, by the same rule as `V::cmp_eq`.
 ///
 /// A composite element's `PartialOrd` also looks at its derivatives, which the vector
@@ -57,8 +59,8 @@ where
     // Each block checks the `n` adjacent pairs starting at `i` by comparing the
     // window at `i` against the window at `i + 1`, so advancing by `n` covers
     // every pair with no gaps.
-    while i + n < len {
-        // SAFETY: the guard keeps both windows inside `keys`.
+    while ordered_pair_fits(i, n, len) {
+        // SAFETY: `ordered_pair_fits` proves both `i + n <= len` and `i + 1 + n <= len`.
         let (a, b) = unsafe { (V::load_unaligned(ptr.add(i)), V::load_unaligned(ptr.add(i + 1))) };
         let ok = if const { O::IS_ASCENDING } {
             a.cmp_le(b)
@@ -110,8 +112,8 @@ pub fn has_unordered<V: NumericVector>(keys: &[V::Element]) -> bool {
     let ptr = keys.as_ptr();
     let mut i = 0usize;
 
-    while i + 4 * n <= len {
-        // SAFETY: the guard keeps all four windows inside `keys`.
+    while quad_window_fits(i, n, len) {
+        // SAFETY: `quad_window_fits` proves all four windows fit in `keys`.
         let ordered = unsafe {
             let a = V::load_unaligned(ptr.add(i));
             let b = V::load_unaligned(ptr.add(i + n));
@@ -162,8 +164,8 @@ where
     let ptr = keys.as_ptr();
     let mut i = 0usize;
 
-    while i + n < len {
-        // SAFETY: the guard keeps both windows inside `keys`.
+    while ordered_pair_fits(i, n, len) {
+        // SAFETY: `ordered_pair_fits` proves both `i + n <= len` and `i + 1 + n <= len`.
         let (a, b) = unsafe { (V::load_unaligned(ptr.add(i)), V::load_unaligned(ptr.add(i + 1))) };
         let ok = if const { O::IS_ASCENDING } {
             a.cmp_gt(b)
