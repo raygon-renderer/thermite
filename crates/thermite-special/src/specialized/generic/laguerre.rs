@@ -247,7 +247,8 @@ where
         g * prod.sqrt()
     };
 
-    let g = x.is_zero().select(V::ZERO, g);
+    let zero_out = x.is_zero() | (x.cmp_eq(V::INFINITY) & a.is_finite() & a.cmp_ge(V::ZERO));
+    let g = zero_out.select(V::ZERO, g);
     if const { ALL_LARGE } {
         g
     } else {
@@ -278,7 +279,7 @@ where
     let (f, g0) = seed::<P, E, V, INT_ALPHA>(x, alpha, alpha_int);
 
     if const { N == 0 } {
-        return g0 * f;
+        return super::hermite::decayed::<P, V>(f, g0);
     }
 
     let a = weight::<E, V, INT_ALPHA>(alpha, alpha_int);
@@ -322,7 +323,7 @@ where
     let (f, g0) = seed::<P, E, V, INT_ALPHA>(x, alpha, alpha_int);
 
     if n == 0 {
-        return g0 * f;
+        return super::hermite::decayed::<P, V>(f, g0);
     }
 
     let a = weight::<E, V, INT_ALPHA>(alpha, alpha_int);
@@ -378,7 +379,7 @@ where
     let (f, g0) = seed::<P, E, V, INT_ALPHA>(x, alpha, alpha_int);
 
     if n == 1 {
-        return (f * V::splat(coeffs[0])) * g0;
+        return super::hermite::decayed::<P, V>(f * V::splat(coeffs[0]), g0);
     }
 
     let a1 = weight::<E, V, INT_ALPHA>(alpha, alpha_int) + V::ONE;
@@ -405,7 +406,10 @@ where
     let alpha_0 = (a1 - x) * d0;
     let ratio_1 = s0 * d1;
 
-    alpha_0.mul_adde(y1, y2.nmul_adde(ratio_1, f * V::splat(coeffs[0]))) * g0
+    super::hermite::decayed::<P, V>(
+        alpha_0.mul_adde(y1, y2.nmul_adde(ratio_1, f * V::splat(coeffs[0]))),
+        g0,
+    )
 }
 
 /// Clenshaw summation of a Laguerre-function series, `$\sum_{k=0}^{N-1} c_k l_k^{(\alpha)}(x)$`.
@@ -443,7 +447,7 @@ where
 
     // S = c_0 l_0
     if const { N == 1 } {
-        return (f * V::splat(coeffs[0])) * g0;
+        return super::hermite::decayed::<P, V>(f * V::splat(coeffs[0]), g0);
     }
 
     let a1 = weight::<E, V, INT_ALPHA>(alpha, alpha_int) + V::ONE;
@@ -476,5 +480,8 @@ where
     let alpha_0 = (a1 - x) * d0;
     let ratio_1 = s0 * d1;
 
-    alpha_0.mul_adde(y1, y2.nmul_adde(ratio_1, f * V::splat(coeffs[0]))) * g0
+    super::hermite::decayed::<P, V>(
+        alpha_0.mul_adde(y1, y2.nmul_adde(ratio_1, f * V::splat(coeffs[0]))),
+        g0,
+    )
 }

@@ -597,3 +597,23 @@ fn complement_pair_on_composites() {
         assert!(d <= 1e-30, "dd complement round trip at {k:e}: {d:e}");
     }
 }
+
+#[test]
+fn inv_langevin_1m_tiny_t_does_not_divide_zero_by_zero() {
+    for &t in &[1e-100_f64, 1e-200, f64::MIN_POSITIVE, 1e-80] {
+        let got = f64x4::splat(t).inv_langevin_1m_p::<Precision>().extract::<0>();
+        let want = 1.0 / t;
+        assert!(
+            got.is_finite() && rel_eps(got, want, f64::EPSILON) <= 2.0,
+            "f64 inv_langevin_1m({t:e}) = {got:e}, want {want:e}"
+        );
+    }
+    for &t in &[1e-25_f32, 1e-35, f32::MIN_POSITIVE] {
+        let got = f32x8::splat(t).inv_langevin_1m_p::<Precision>().extract::<0>();
+        let want = 1.0_f32 / t;
+        assert!(
+            got.is_finite() && rel_eps(got as f64, want as f64, f32::EPSILON as f64) <= 2.0,
+            "f32 inv_langevin_1m({t:e}) = {got:e}, want {want:e}"
+        );
+    }
+}

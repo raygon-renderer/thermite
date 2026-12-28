@@ -496,8 +496,11 @@ where
         let x = x.abs();
         let y = y.abs();
 
-        let max = x.max(y);
-        let min = x.min(y);
+        // Compare-swap rather than min/max: on x86, min/max return the second operand on NaN,
+        // so [NaN, 1.0] would drop NaN from both max and min and return sqrt(2).
+        let x_ge_y = x.cmp_ge(y);
+        let max = x_ge_y.select(x, y);
+        let min = x_ge_y.select(y, x);
 
         // guard the all-zero input: max == 0 would make min/max = 0/0 = NaN.
         // Dividing by 1 instead yields t = 0, so the norm is 0 (and the

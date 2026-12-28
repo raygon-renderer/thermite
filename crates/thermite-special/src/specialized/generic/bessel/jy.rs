@@ -817,7 +817,7 @@ where
     }
 
     let res = n.cmp_le(V::ZERO).select(y0, saturate_y(x, cur));
-    (exceeded & cur.is_finite()).select(V::NAN, res)
+    ((exceeded & cur.is_finite()) | n.is_nan()).select(V::NAN, res)
 }
 
 /// `J_n(x)` with a **per-lane** order.
@@ -915,5 +915,5 @@ where
     value = (!use_fwd & underflow).select(V::ZERO, value);
 
     let odd_order = (n * V::HALF).fract().cmp_gt(V::ZERO);
-    value.neg_c(odd_order & x.is_negative())
+    n.is_nan().select(V::NAN, value.neg_c(odd_order & x.is_negative()))
 }

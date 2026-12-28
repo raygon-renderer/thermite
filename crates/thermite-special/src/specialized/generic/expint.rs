@@ -410,7 +410,8 @@ where
 
     if n == 0 {
         let mut result = x_ex;
-        let mut prev = x_ex * (V::ONE + x.approx_reciprocal_p::<P>());
+        // Exact division rather than approx_reciprocal_p: hardware rcp(+inf) Newton gives 0*inf = NaN.
+        let mut prev = x_ex * (V::ONE + V::ONE / x);
 
         if const { P::POLICY.check_overflow } {
             let x_is_zero = x.is_zero();
@@ -536,8 +537,8 @@ where
 
     if const { N == 0 } {
         let mut result = x_ex;
-        // E_{-1}(x) = e^-x (1 + 1/x) / x
-        let mut prev = x_ex * (V::ONE + x.approx_reciprocal_p::<P>());
+        // E_{-1}(x) = e^-x (1 + 1/x) / x; exact division avoids rcp(+inf) Newton NaN.
+        let mut prev = x_ex * (V::ONE + V::ONE / x);
 
         if const { P::POLICY.check_overflow } {
             let x_is_zero = x.is_zero();

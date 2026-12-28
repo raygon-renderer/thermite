@@ -473,6 +473,31 @@ where
     unscale_i_pair::<P, E, V>(a, a, ax, far_threshold).0
 }
 
+/// `(a e^{-x}, b e^{-x})` for two scaled `K` values, halving the exponential past
+/// `far_threshold` so `e^{-x}` does not underflow before a large `a` or `b` can scale it
+/// back into range.
+#[inline(always)]
+pub(super) fn unscale_k_pair<P, E, V>(a: V, b: V, ax: V, far_threshold: E) -> (V, V)
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
+    P: Policy,
+{
+    let far = ax.cmp_ge(V::splat(far_threshold));
+    unscale_i_pair_masked::<P, V>(a, b, -ax, far)
+}
+
+/// [`unscale_k_pair`] for one value.
+#[inline(always)]
+pub(super) fn unscale_k<P, E, V>(a: V, ax: V, far_threshold: E) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
+    P: Policy,
+{
+    unscale_k_pair::<P, E, V>(a, a, ax, far_threshold).0
+}
+
 /// `$K_0(x)$`, or `$e^{x} K_0(x)$` when `SCALED`.
 ///
 /// Two regions, splitting at `x = 1`:
@@ -996,7 +1021,7 @@ where
     // Parity is per-lane: even orders are even in `x`, odd orders odd. `I_nu` is positive on
     // the positive axis at every order, so the sign is a straight per-lane negate.
     let odd_order = (n * V::HALF).fract().cmp_gt(V::ZERO);
-    value.neg_c(odd_order & x.is_negative())
+    n.is_nan().select(V::NAN, value.neg_c(odd_order & x.is_negative()))
 }
 
 /// `K_n(x)` with a per-lane order, or `e^{x} K_n(x)` when `SCALED`.
@@ -1082,9 +1107,9 @@ where
     }
 
     // Order 0 never entered the loop, so pick it out directly. If a lane exceeded
-    // `max_iterations` without overflowing, the walk is incomplete -> NaN.
+    // `max_iterations` without overflowing, or the order is NaN, return NaN.
     let res = n.cmp_le(V::ZERO).select(k0, cur);
-    (exceeded & cur.is_finite()).select(V::NAN, res)
+    ((exceeded & cur.is_finite()) | n.is_nan()).select(V::NAN, res)
 }
 
 /// Where [`hankel_neighbour_ratio`] is accurate: `|x| >= max(T, nu^2)`.

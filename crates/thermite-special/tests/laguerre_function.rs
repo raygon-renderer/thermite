@@ -633,3 +633,31 @@ fn seed_ulp_report() {
         );
     }
 }
+
+#[test]
+fn functions_and_series_at_infinity_decay_to_zero_and_preserve_nan() {
+    let inf = D::splat(f64::INFINITY);
+    let nan = D::splat(f64::NAN);
+    let c1 = [2.5_f64];
+    let c2 = [2.5_f64, -1.25];
+    let c5 = [1.0_f64, -0.5, 0.25, -0.125, 0.0625];
+
+    for &alpha in &[0.0_f64, 2.5, 12.0] {
+        let a = D::splat(alpha);
+        assert_eq!(inf.laguerre_function_n::<0>(a).extract::<0>(), 0.0, "l_0^({alpha})(+inf)");
+        assert_eq!(inf.laguerre_function(a, 0).extract::<0>(), 0.0, "l_0^({alpha})(+inf) dyn");
+        assert_eq!(inf.laguerre_function_series_n::<1>(a, &c1).extract::<0>(), 0.0);
+        assert_eq!(inf.laguerre_function_series_n::<2>(a, &c2).extract::<0>(), 0.0);
+        assert_eq!(inf.laguerre_function_series_n::<5>(a, &c5).extract::<0>(), 0.0);
+        assert_eq!(inf.laguerre_function_series(a, &c1).extract::<0>(), 0.0);
+        assert_eq!(inf.laguerre_function_series(a, &c2).extract::<0>(), 0.0);
+        assert_eq!(inf.laguerre_function_series(a, &c5).extract::<0>(), 0.0);
+
+        assert!(nan.laguerre_function_n::<0>(a).extract::<0>().is_nan());
+        assert!(nan.laguerre_function_series_n::<5>(a, &c5).extract::<0>().is_nan());
+        assert!(nan.laguerre_function_series(a, &c5).extract::<0>().is_nan());
+    }
+
+    assert!(inf.laguerre_function_n::<0>(nan).extract::<0>().is_nan());
+    assert!(inf.laguerre_function_series_n::<5>(nan, &c5).extract::<0>().is_nan());
+}

@@ -117,6 +117,19 @@ fn edges() {
     // measures 13 ulp. Both are deterministic and inside the kernel's design budget.
     let e = D::ZERO.poisson_pmf(D::splat(2.5)).extract::<0>();
     assert!((e - (-2.5f64).exp()).abs() <= 16.0 * f64::EPSILON * e, "{e}");
+
+    // lambda = +inf: 0.0 mass and -inf log-mass for finite k >= 0 (both k < 9 and k >= 9).
+    let inf = D::splat(f64::INFINITY);
+    for &k in &[0.0_f64, 3.0, 9.0, 100.0] {
+        assert_eq!(D::splat(k).poisson_pmf(inf).extract::<0>(), 0.0, "pmf({k}, +inf)");
+        assert_eq!(
+            D::splat(k).poisson_log_pmf(inf).extract::<0>(),
+            f64::NEG_INFINITY,
+            "log_pmf({k}, +inf)"
+        );
+    }
+    assert!(D::splat(f64::NAN).poisson_pmf(inf).extract::<0>().is_nan());
+    assert!(D::splat(f64::NAN).poisson_log_pmf(inf).extract::<0>().is_nan());
 }
 
 #[test]

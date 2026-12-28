@@ -248,9 +248,10 @@ where
     let m_odd = (m * V::HALF).fract().cmp_gt(V::ZERO);
     let reflected = nu.is_negative();
 
+    let nan_nu = nu.is_nan();
     (
-        reflected.select(y_a.neg_c(!m_odd), j_a),
-        reflected.select(j_a.neg_c(m_odd), y_a),
+        nan_nu.select(V::NAN, reflected.select(y_a.neg_c(!m_odd), j_a)),
+        nan_nu.select(V::NAN, reflected.select(j_a.neg_c(m_odd), y_a)),
     )
 }
 
@@ -328,14 +329,18 @@ where
     let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
 
     // Asymptotic, underflowing, and over-budget lanes start at zero.
+    // Walk down to h = 3/2 and scale by `i_hi` (`I_{+1/2}` / `i_0`) rather than `i_lo`:
+    // `i_lo` overflows to +inf for subnormal `x` where `r_{1/2}` underflows to 0 (`inf*0 = NaN`),
+    // while `i_hi` is finite everywhere and saves the h = 1/2 step.
     let (start, down_exceeded) = super::ik::cap_count::<P, E, V>(x.mul_adde(coeff, a + margin).ceil());
     let mut k = (run_down & !down_exceeded).select(start + V::HALF, V::ZERO);
+    let three_halves = V::ONE + V::HALF;
     let mut r = V::ZERO;
     let mut prod = V::ONE;
     let mut prod_prev = V::ONE;
 
     loop {
-        let active = k.cmp_ge(V::HALF);
+        let active = k.cmp_ge(three_halves);
         if active.none() {
             break;
         }
@@ -350,18 +355,14 @@ where
         k -= V::ONE;
     }
 
-    // `prod` spans `h = 1/2 ..= a`, so it is `I_a / I_{-1/2}`. At `a = 1/2` the direct seed is
-    // better than one continued-fraction step reproducing it, the same reason the integer
-    // entry point selects its order-0 and order-1 closed forms out of the ladder.
+    // `prod` spans `h = 3/2 ..= a`, so it is `I_a / I_{+1/2}`. At `a = 1/2` `prod = 1`
+    // gives `i_hi` directly, and `i_prev` picks `i_lo` (`I_{-1/2}`).
     let down_bad = run_down & down_exceeded;
-    let mut i_a = i_underflow.select(
+    let mut i_a = i_underflow.select(V::ZERO, down_bad.select(V::NAN, i_hi * prod));
+    let mut i_prev = i_underflow.select(
         V::ZERO,
-        down_bad.select(V::NAN, a.cmp_le(V::HALF).select(i_hi, i_lo * prod)),
+        down_bad.select(V::NAN, a.cmp_le(V::HALF).select(i_lo, i_hi * prod_prev)),
     );
-
-    // One order lower. At `a = 1/2` that is `I_{-1/2}`, which is the seed and where
-    // `prod_prev` is the empty product, so the same expression covers it.
-    let mut i_prev = i_underflow.select(V::ZERO, down_bad.select(V::NAN, i_lo * prod_prev));
 
     if use_asym.any() {
         // `far_threshold` is only read on the unscaled path, and this one is scaled.
@@ -482,12 +483,14 @@ where
         }
     };
 
-    if const { SCALED } {
+    let (i_res, k_res) = if const { SCALED } {
         (i_out, k_a)
     } else {
         (
             super::ik::unscale_i::<P, E, V>(i_out, x, far_threshold),
-            k_a * (-x).exp_p::<P>(),
+            super::ik::unscale_k::<P, E, V>(k_a, x, far_threshold),
         )
-    }
+    };
+    let nan_nu = nu.is_nan();
+    (nan_nu.select(V::NAN, i_res), nan_nu.select(V::NAN, k_res))
 }

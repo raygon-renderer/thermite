@@ -67,7 +67,7 @@ use thermite::{
 use thermite::element::FloatElement;
 
 use super::half::{walk_ik, walk_jy};
-use super::ik::unscale_i_pair;
+use super::ik::{unscale_i_pair, unscale_k_pair};
 
 /// `$(j_{n-1},\; j_n,\; y_{n-1},\; y_n)$`, on the whole real line.
 ///
@@ -178,7 +178,8 @@ where
     let half_inv_x = inv_x * V::HALF;
 
     let i_lo = (V::TWO + e2m1) * half_inv_x; // e^{-x} i_{-1}
-    let i_hi = -e2m1 * half_inv_x; //          e^{-x} i_0
+    // For subnormal |x|, 1/|x| overflows to +inf while -expm1(-2|x|)/(2|x|) = 1 - |x|.
+    let i_hi = ax.cmp_lt(V::MIN_POSITIVE).select(V::ONE - ax, -e2m1 * half_inv_x); // e^{-x} i_0
     let k_seed = V::FRAC_PI_2 * inv_x; //      e^{ x} k_0 = e^{x} k_{-1}
 
     // Order zero is the seeds: cheaper and more exact, for the reason given in `sph_jy_impl_n`.
@@ -219,8 +220,8 @@ where
         (i_prev, i_n, k_prev, k_n)
     } else {
         let (i_prev, i_n) = unscale_i_pair::<P, E, V>(i_prev, i_n, ax, far_threshold);
-        let em = (-ax).exp_p::<P>();
-        (i_prev, i_n, k_prev * em, k_n * em)
+        let (k_prev, k_n) = unscale_k_pair::<P, E, V>(k_prev, k_n, ax, far_threshold);
+        (i_prev, i_n, k_prev, k_n)
     }
 }
 
@@ -334,7 +335,7 @@ where
     let half_inv_x = inv_x * V::HALF;
 
     let i_lo = (V::TWO + e2m1) * half_inv_x;
-    let i_hi = -e2m1 * half_inv_x;
+    let i_hi = ax.cmp_lt(V::MIN_POSITIVE).select(V::ONE - ax, -e2m1 * half_inv_x);
     let k_seed = V::FRAC_PI_2 * inv_x;
 
     let (i_prev, i_n, k_prev, k_n) = match n == 0 {
@@ -365,8 +366,8 @@ where
         (i_prev, i_n, k_prev, k_n)
     } else {
         let (i_prev, i_n) = unscale_i_pair::<P, E, V>(i_prev, i_n, ax, far_threshold);
-        let em = (-ax).exp_p::<P>();
-        (i_prev, i_n, k_prev * em, k_n * em)
+        let (k_prev, k_n) = unscale_k_pair::<P, E, V>(k_prev, k_n, ax, far_threshold);
+        (i_prev, i_n, k_prev, k_n)
     }
 }
 

@@ -448,7 +448,8 @@ where
     let n = a.round();
     let u = a - n;
 
-    let valid = C::valid(z);
+    let nu_finite = nu.is_finite();
+    let valid = C::valid(z) & nu_finite;
     let zero = z.is_zero();
     let near = C::near(z) & valid;
     // The fraction is `inf * 0` at infinity, where `K` is 0 in either scaling.
@@ -476,7 +477,7 @@ where
     let mut i = 0usize;
 
     while i < P::POLICY.max_iterations {
-        let live = step.cmp_le(n);
+        let live = step.cmp_le(n) & nu_finite & kc.is_finite();
         if live.none() {
             break;
         }
@@ -548,18 +549,19 @@ where
     let (i_out, k_out) = if const { SCALED } {
         (i_a, k_a)
     } else {
+        let far = C::exp_far(z, R::splat(far_threshold));
         let i_out = if const { NEED_I } {
-            let far = C::exp_far(z, R::splat(far_threshold));
             // Scaled, `I` vanishes at infinity, and the product is `0 * inf`.
             inf.select(C::INFINITY, super::ik::unscale_i_pair_masked::<P, C>(i_a, i_a, z, far).0)
         } else {
             i_a
         };
+        let k_out = super::ik::unscale_i_pair_masked::<P, C>(k_a, k_a, -z, far).0;
 
-        (i_out, k_a * (-z).exp_p::<P>())
+        (i_out, k_out)
     };
 
-    // Off the domain and not at the origin: undefined, as for the integer `K`.
-    let bad = !valid & !zero;
+    // Off the domain and not at the origin, or non-finite order: undefined.
+    let bad = (!valid & !zero) | !nu_finite;
     (bad.select(C::NAN, i_out), bad.select(C::NAN, k_out))
 }

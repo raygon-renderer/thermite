@@ -601,3 +601,33 @@ fn signed_zero_takes_the_one_sided_limit() {
     check::<V>("scalar");
     check::<f64x4>("f64x4");
 }
+
+#[test]
+fn subnormal_x_and_large_x_unscaled_k_stay_accurate() {
+    type Vf = Vector<f32>;
+
+    // Subnormal x overflows 1/|x| to +inf; i_0 must stay 1.0 (not +inf or NaN) and i_1 finite.
+    for &x in &[1e-320_f64, -1e-320, f64::from_bits(1)] {
+        let v = V::splat(x);
+        assert_eq!(v.sph_bessel_n_p::<Precision, I, 0>().extract::<0>(), 1.0);
+        assert_eq!(v.sph_bessel_n_p::<Precision, Scaled<I>, 0>().extract::<0>(), 1.0);
+        assert_eq!(v.sph_bessel_p::<Precision, I>(0).extract::<0>(), 1.0);
+        assert_eq!(v.sph_bessel_p::<Precision, Scaled<I>>(0).extract::<0>(), 1.0);
+        assert!(v.sph_bessel_n_p::<Precision, I, 1>().extract::<0>().is_finite());
+        assert!(v.sph_bessel_p::<Precision, I>(1).extract::<0>().is_finite());
+    }
+    for &x in &[1e-42_f32, -1e-42, f32::from_bits(1)] {
+        let v = Vf::splat(x);
+        assert_eq!(v.sph_bessel_n_p::<Precision, I, 0>().extract::<0>(), 1.0);
+        assert_eq!(v.sph_bessel_p::<Precision, I>(0).extract::<0>(), 1.0);
+    }
+
+    // Unscaled k_n past x = 708 (f64) / 88 (f32) avoids premature exp(-x) underflow.
+    let x = V::splat(750.0);
+    let half_exp = (-375.0_f64).exp();
+    let scaled = x.sph_bessel_p::<Precision, Scaled<K>>(500).extract::<0>();
+    let got = x.sph_bessel_p::<Precision, K>(500).extract::<0>();
+    let want = (scaled * half_exp) * half_exp;
+    assert!(got > 0.0 && got.is_finite(), "k_500(750) = {got}");
+    assert!(rel(got, want) < 1e-12, "k_500(750): got {got}, want {want}");
+}

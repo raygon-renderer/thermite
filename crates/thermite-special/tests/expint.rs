@@ -247,3 +247,27 @@ fn lanes_stay_independent_across_the_seam() {
         );
     }
 }
+
+#[test]
+fn expint_n0_at_infinity_is_zero_including_dual_f32_average() {
+    use thermite::math::policy::policies::{CheckOverflow, HighPerformance};
+    use thermite_dual::Dual;
+
+    // E_0(+inf) = 0 and E_0'(+inf) = -E_{-1}(+inf) = 0 under check_overflow; previously
+    // approx_reciprocal_p(+inf) produced 0*inf = NaN on hardware-rcp f32 Average/Medium.
+    type Vf4 = Vector<<Wide as Simd>::f32x4>;
+    type Df = Dual<Vf4, 1>;
+    type AvgSafe = CheckOverflow<Performance, true>;
+    type MedSafe = CheckOverflow<HighPerformance, true>;
+
+    let inf_f = Df::variable(Vf4::splat(f32::INFINITY), 0);
+    for r in [
+        inf_f.expint_n_p::<AvgSafe, 0>(),
+        inf_f.expint_n_p::<MedSafe, 0>(),
+        inf_f.expint_p::<AvgSafe>(0),
+        inf_f.expint_p::<MedSafe>(0),
+    ] {
+        assert_eq!(r.re.extract::<0>(), 0.0);
+        assert_eq!(r.dual[0].extract::<0>(), 0.0);
+    }
+}

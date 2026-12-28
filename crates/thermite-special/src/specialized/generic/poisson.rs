@@ -318,7 +318,8 @@ where
     let (s, resid) = V::exp_two_sum(base, rest_hi);
     let lo = resid + rest_lo;
     let es = s.exp_p::<P>();
-    es.mul_adde(lo, es)
+    // Guard against `base = -inf` making `resid = NaN` while `es = 0`.
+    es.is_zero().select(V::ZERO, es.mul_adde(lo, es))
 }
 
 /// The Poisson mass `$e^{-\lambda}\lambda^k/k!$` at real `k >= 0`, `lambda >= 0` (`LOG =
@@ -337,14 +338,18 @@ where
     let (rest, rest_lo, large, prod, n) = pmf_parts::<P, E, V, false>(k, lambda);
     let tau_n = n * V::splat(E::TAU);
     let neg_half = V::splat(<E as FloatElement>::ConstRatio::<{ -1 }, 2>::VALUE);
+    let lambda_inf = lambda.cmp_eq(V::INFINITY) & k.is_finite() & k.cmp_ge(V::ZERO);
 
     // Every lane at or past STIRLERR_MIN: rest already carries -lambda, prod is 1, and
-    // lambda = 0 needs no special case (ln(k/0) = inf makes rest -inf). Nothing to pin.
+    // lambda = 0 needs no special case (ln(k/0) = inf makes rest -inf). Pin lambda = +inf
+    // where `-n * ln(k/inf) + (k - inf)` cancels `inf - inf` to NaN.
     if const { !P::POLICY.avoid_branching } && large.all() {
         return if const { LOG } {
-            tau_n.ln_p::<P>().mul_adde(neg_half, rest)
+            let l = tau_n.ln_p::<P>().mul_adde(neg_half, rest);
+            lambda_inf.select(V::NEG_INFINITY, l)
         } else {
-            rest.exp_p::<P>().approx_div_sqrt_p::<P>(tau_n)
+            let p = rest.exp_p::<P>().approx_div_sqrt_p::<P>(tau_n);
+            lambda_inf.select(V::ZERO, p)
         };
     }
 
@@ -360,9 +365,9 @@ where
         let l = tau_n
             .ln_p::<P>()
             .mul_adde(neg_half, ((base + rest) + rest_lo) + prod.ln_p::<P>());
-        lambda_zero.select(k_zero.select(V::ZERO, V::NEG_INFINITY), l)
+        lambda_inf.select(V::NEG_INFINITY, lambda_zero.select(k_zero.select(V::ZERO, V::NEG_INFINITY), l))
     } else {
         let p = (exp_sum::<P, E, V>(base, rest, rest_lo) * prod).approx_div_sqrt_p::<P>(tau_n);
-        lambda_zero.select(k_zero.select(V::ONE, V::ZERO), p)
+        lambda_inf.select(V::ZERO, lambda_zero.select(k_zero.select(V::ONE, V::ZERO), p))
     }
 }

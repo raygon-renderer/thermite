@@ -1700,14 +1700,17 @@ fn huge_and_infinite_runtime_orders_terminate() {
         assert_eq!(one.bessel_p::<Precision, Y>(ord).extract::<0>(), f64::NEG_INFINITY, "Y(1)");
     }
 
-    // Infinite real order terminates cleanly instead of hanging.
-    let inf_ord = BesselOrder::Real(V::splat(f64::INFINITY));
-    let _ = (
-        one.bessel_p::<Precision, I>(inf_ord).extract::<0>(),
-        one.bessel_p::<Precision, J>(inf_ord).extract::<0>(),
-        one.bessel_p::<Precision, K>(inf_ord).extract::<0>(),
-        one.bessel_p::<Precision, Y>(inf_ord).extract::<0>(),
-    );
+    // Non-finite real orders (NaN, +-inf) terminate cleanly and consistently return NaN.
+    for x in [0.0_f64, 1.0, f64::INFINITY] {
+        let xv = V::splat(x);
+        for nu in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let ord = BesselOrder::Real(V::splat(nu));
+            assert!(xv.bessel_p::<Precision, I>(ord).extract::<0>().is_nan(), "I_{nu}({x})");
+            assert!(xv.bessel_p::<Precision, J>(ord).extract::<0>().is_nan(), "J_{nu}({x})");
+            assert!(xv.bessel_p::<Precision, K>(ord).extract::<0>().is_nan(), "K_{nu}({x})");
+            assert!(xv.bessel_p::<Precision, Y>(ord).extract::<0>().is_nan(), "Y_{nu}({x})");
+        }
+    }
 
     // Half-integer huge order: fast underflow for J/I, overflow early-exit for Y/K.
     let big_half = BesselOrder::HalfInteger(S::splat(1_000_000_001));
@@ -1721,4 +1724,47 @@ fn huge_and_infinite_runtime_orders_terminate() {
     let huge_ord = BesselOrder::Integer(S::splat(1_000_000_000));
     assert!(huge.bessel_p::<Precision, J>(huge_ord).extract::<0>().is_nan(), "J_1e9(1e9)");
     assert!(huge.bessel_p::<Precision, Y>(huge_ord).extract::<0>().is_nan(), "Y_1e9(1e9)");
+}
+
+/// Regression: unscaled K past x ~ 708 (f64) / 88 (f32) must not underflow prematurely when
+/// large order makes e^x K_nu(x) huge enough to bring K_nu(x) back into normal range.
+#[test]
+fn unscaled_k_large_x_large_order_avoids_premature_underflow() {
+    use thermite::prelude::*;
+    type S = <V as GenericVector>::Signed;
+    type Sf = <Vf as GenericVector>::Signed;
+
+    // f64: at x = 750, exp(-750) = 0, yet K_{500.5}(750) and K_{500.25}(750) are normal.
+    let x = V::splat(750.0);
+    let half_exp = (-375.0_f64).exp();
+    for ord in [
+        BesselOrder::HalfInteger(S::splat(1001)),
+        BesselOrder::Real(V::splat(500.25)),
+    ] {
+        let scaled = x.bessel_p::<Precision, Scaled<K>>(ord).extract::<0>();
+        let got = x.bessel_p::<Precision, K>(ord).extract::<0>();
+        let want = (scaled * half_exp) * half_exp;
+        assert!(got > 0.0 && got.is_finite(), "f64 K_{ord:?}(750) = {got}");
+        assert!(
+            ((got - want) / want).abs() < 1e-12,
+            "f64 K_{ord:?}(750): got {got}, want {want}"
+        );
+    }
+
+    // f32: at x = 95, exp(-95) ~ 5e-42 (subnormal/0), yet K_{60.5}(95) is normal.
+    let xf = Vf::splat(95.0);
+    let half_exp_f = (-47.5_f32).exp();
+    for ord in [
+        BesselOrder::HalfInteger(Sf::splat(121)),
+        BesselOrder::Real(Vf::splat(60.25)),
+    ] {
+        let scaled = xf.bessel_p::<Precision, Scaled<K>>(ord).extract::<0>();
+        let got = xf.bessel_p::<Precision, K>(ord).extract::<0>();
+        let want = (scaled * half_exp_f) * half_exp_f;
+        assert!(got > 0.0 && got.is_finite(), "f32 K_{ord:?}(95) = {got}");
+        assert!(
+            ((got - want) / want).abs() < 1e-5,
+            "f32 K_{ord:?}(95): got {got}, want {want}"
+        );
+    }
 }

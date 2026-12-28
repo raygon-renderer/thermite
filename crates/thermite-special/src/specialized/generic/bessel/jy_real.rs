@@ -789,10 +789,11 @@ where
     // mask. A NaN term never passes a tolerance test, so such a lane would otherwise hold a
     // series open to `max_iterations`: measured 11.5 ms against 5 us for a packet with one
     // `x = 0` lane. The origin gets its limits below. The rest is NaN.
-    let valid = x.cmp_gt(V::ZERO);
+    let nu_finite = nu.is_finite();
+    let valid = x.cmp_gt(V::ZERO) & nu_finite;
     let zero = x.is_zero();
     let near = x.cmp_le(V::TWO) & valid;
-    let far = x.cmp_ge(gate);
+    let far = x.cmp_ge(gate) & valid;
     let mid = !near & !far & valid;
 
     // ---- x <= 2: the ascending series for J, Temme for Y --------------------------------
@@ -821,7 +822,7 @@ where
     let mut step = V::ONE;
     let mut i = 0usize;
     while i < P::POLICY.max_iterations {
-        let live = below_gate & step.cmp_le(m);
+        let live = below_gate & step.cmp_le(m) & y_cur.is_finite();
         if live.none() {
             break;
         }
@@ -870,9 +871,9 @@ where
     let j = inf.select(V::ZERO, j);
     let y = inf.select(V::ZERO, y);
 
-    // Off the positive axis and not at the origin: complex at non-integer order, so NaN. `Y`
-    // is NaN there at every order.
-    let bad = !valid & !zero;
+    // Off the positive axis and not at the origin, or non-finite order: NaN. `Y` is NaN for
+    // negative `x` at every order.
+    let bad = (!valid & !zero) | !nu_finite;
     (bad.select(V::NAN, j).neg_c(odd), (bad | flip).select(V::NAN, y))
 }
 

@@ -378,6 +378,20 @@ fn slice_hypot_gradient_matches_the_const_form() {
     for k in 0..2 {
         assert!(close(h.dual[k].extract::<0>(), hn.dual[k].extract::<0>(), 1e-15));
     }
+
+    // N = 2 recip-scaled fallback must propagate NaN in either slot (not drop [NaN, 1.0]),
+    // while keeping hypot(+-inf, NaN) = +inf (and inv_hypot = 0.0).
+    let nan = D::constant(V::splat(f64::NAN));
+    let one = D::constant(V::splat(1.0));
+    let inf = D::constant(V::splat(f64::INFINITY));
+    assert!(D::hypot_n([nan, one]).re.extract::<0>().is_nan());
+    assert!(D::hypot_n([one, nan]).re.extract::<0>().is_nan());
+    assert!(D::inv_hypot_n([nan, one]).re.extract::<0>().is_nan());
+    assert!(D::inv_hypot_n([one, nan]).re.extract::<0>().is_nan());
+    assert_eq!(D::hypot_n([inf, nan]).re.extract::<0>(), f64::INFINITY);
+    assert_eq!(D::hypot_n([nan, inf]).re.extract::<0>(), f64::INFINITY);
+    assert_eq!(D::inv_hypot_n([inf, nan]).re.extract::<0>(), 0.0);
+    assert_eq!(D::inv_hypot_n([nan, inf]).re.extract::<0>(), 0.0);
 }
 
 #[test]

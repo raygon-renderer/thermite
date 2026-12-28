@@ -230,6 +230,17 @@ where
         let y = input.abs();
         (input, y, V::ONE - y) // exact for y >= 0.5 (Sterbenz), which is where it matters
     };
+
+    // For tiny t <= 1/64 (x >= 64), 2 e^{-2x} <= 5e-56 so L^{-1}(1 - t) = 1/t identically.
+    // Bypassing refinement there avoids 0/0 = NaN when L'(x) ~ 1/x^2 underflows to 0.
+    let tiny_t = if const { ONE_MINUS } {
+        t.cmp_gt(V::ZERO) & t.cmp_le(V::splat(<E as FloatElement>::ConstRatio::<1, 64>::VALUE))
+    } else {
+        GenericMask::FALSY
+    };
+    if const { ONE_MINUS && !P::POLICY.avoid_branching } && tiny_t.all() {
+        return (V::ONE / t).copysign(y_in);
+    }
     let opy = V::ONE + y;
     // 1/(1-y^2) as the product of the two exact-ish factors, never as 1 - y*y: without
     // FMA that would lose the whole low half near y = 1.
@@ -286,6 +297,10 @@ where
             x -= r / dl;
         }
         i += 1;
+    }
+
+    if const { ONE_MINUS } {
+        x = tiny_t.select(V::ONE / t, x);
     }
 
     // y = 1 (t = 0) is the pole (the seed already gives +inf there, but a step on it is
