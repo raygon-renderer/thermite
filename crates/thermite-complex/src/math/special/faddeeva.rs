@@ -239,12 +239,96 @@ where
     // `D` Dawson's integral, and `2x D(x) = 1 + u + 3u^2 + 15u^3 + ...`, `u = 1/(2x^2)`,
     // so the difference is `u` of the operands and the subtraction loses `2x^2`: at
     // x = 26 that is 1352 ulp of `Re w` in the far wing, where `Re w ~ y Im a_1` is
-    // the Lorentzian tail a Voigt profile is made of (measured). Past
-    // x = 8 the asymptotic series is exact to working precision in 20 terms (the
-    // smallest term sits at k = x^2), so the difference is summed directly there:
-    // `Im a_1 = -(2/sqrt(pi)) sum_{k>=1} (2k-1)!! u^k`. Below 8 the direct form stays,
-    // since its loss is `2x^2 <= 128` ulp of `Re w` and the series would need ~50 terms.
-    let far = x.abs().cmp_ge(V::splat(<E as FloatElement>::from_int(8)));
+    // the Lorentzian tail a Voigt profile is made of.
+    //
+    // - Past |x| = 8, the asymptotic series is exact to working precision in 20 terms
+    //   (smallest term sits at k = x^2): `Im a_1 = -(2/sqrt(pi)) sum_{k>=1} (2k-1)!! u^k`.
+    // - On 3 <= |x| < 8 (above Average precision), the y -> 0 derivative of Algorithm 916's
+    //   Poisson summation at exact binary step a = 1/2 (remainder e^{-4*pi^2} ~ 7.2e-18)
+    //   evaluates `-Im a_1` directly with strictly positive terms and no cancellation:
+    //   `-Im a_1(x) = (x^2/pi - K) e^{-x^2} + (2/pi) sum_{m != 0} e^{-(m/2 - |x|)^2} / m^2`,
+    //   with `K = 2/sqrt(pi) + (4/pi) sum_{n>=1} e^{-n^2/4} / n^2` and `e^{-x^2}` reused
+    //   from `b0.re`.
+    // - Below |x| = 3, `e^{-x^2}` dominates `Re w` and the direct form holds to a few ulp.
+    let ax = x.abs();
+    let eight: V = thermite::const_splat!(int <E>: 8);
+    let far = ax.cmp_ge(eight);
+
+    if const { P::POLICY.precision.gt(PrecisionPolicy::Average) } {
+        let three: V = thermite::const_splat!(int <E>: 3);
+        let mid = ax.cmp_ge(three) & !far;
+
+        if thermite::unlikely(mid.any()) {
+            let four: V = thermite::const_splat!(int <E>: 4);
+            let ax_m = mid.select(ax, four);
+            let n0 = (ax_m + ax_m).round();
+            let dx = ax_m - n0 * V::HALF;
+
+            let e_dx2 = (-(dx * dx)).exp_p::<P>();
+            let ep = dx.exp_p::<P>();
+
+            // Batch-invert `ep` and `n0^2` in one division (`ep` in [0.78, 1.29], `n0^2` in [36, 256]).
+            let n0_sq = n0 * n0;
+            let inv0 = V::ONE / (ep * n0_sq);
+            let em = inv0 * n0_sq;
+            let mut s = inv0 * ep;
+
+            // Paired terms m = n0 +/- k with batch inversion (2 steps per division).
+            // 7 pairs (k <= 14, e^{-49} ~ 5e-22) for f64; 5 pairs (k <= 10, e^{-25} ~ 1.4e-11) for f32.
+            let pairs: thermite::LargeInt = if const { core::mem::size_of::<PE>() <= 4 } { 5 } else { 7 };
+            let e_neg_h: V = thermite::const_splat!(ratio <E>: 2_731_571_253_070_597, 1 << 52); // exp(-1/2)
+            let mut q: V = thermite::const_splat!(ratio <E>: 7_014_813_832_872_459, 1 << 53); // exp(-1/4)
+            let mut ek2 = V::ONE;
+            let mut pk = V::ONE;
+            let mut mk = V::ONE;
+            let mut k = V::ONE;
+
+            let mut p: thermite::LargeInt = 0;
+            while p < pairs {
+                ek2 *= q;
+                q *= e_neg_h;
+                let ek2_1 = ek2;
+                pk *= ep;
+                mk *= em;
+                let mp1 = n0 + k;
+                let mm1 = n0 - k;
+                let dp1 = mp1 * mp1;
+                let mm1_nz = mm1.cmp_ne(V::ZERO);
+                let dm1 = mm1_nz.select(mm1 * mm1, V::ONE);
+                let mks1 = mm1_nz.select(mk, V::ZERO);
+                let num1 = pk.mul_adde(dm1, mks1 * dp1);
+                let den1 = dp1 * dm1;
+                k += V::ONE;
+
+                ek2 *= q;
+                q *= e_neg_h;
+                let ek2_2 = ek2;
+                pk *= ep;
+                mk *= em;
+                let mp2 = n0 + k;
+                let mm2 = n0 - k;
+                let dp2 = mp2 * mp2;
+                let mm2_nz = mm2.cmp_ne(V::ZERO);
+                let dm2 = mm2_nz.select(mm2 * mm2, V::ONE);
+                let mks2 = mm2_nz.select(mk, V::ZERO);
+                let num2 = pk.mul_adde(dm2, mks2 * dp2);
+                let den2 = dp2 * dm2;
+                k += V::ONE;
+
+                let inv_pair = V::ONE / (den1 * den2);
+                let pair_num = (ek2_1 * num1).mul_adde(den2, (ek2_2 * num2) * den1);
+                s = pair_num.mul_adde(inv_pair, s);
+
+                p += 1;
+            }
+
+            // K = 2/sqrt(pi) + (4/pi) * sum_{n>=1} exp(-n^2/4) / n^2
+            let k_const: V = thermite::const_splat!(ratio <E>: 2_537_271_786_276_855, 1 << 50);
+            let c_term = (ax_m * ax_m).mul_adde(V::FRAC_1_PI, -k_const);
+            let mid_im = -(c_term.mul_adde(b0.re, (V::FRAC_2_PI * e_dx2) * s));
+            a1.im = mid.select(mid_im, a1.im);
+        }
+    }
 
     if thermite::unlikely(far.any()) {
         let x2 = x * x;

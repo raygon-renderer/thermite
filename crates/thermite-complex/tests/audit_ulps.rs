@@ -60,6 +60,8 @@ const FADDEEVA: &[(f64, f64, f64, f64)] = &[
     (5.0, 0.001, 2.4080463967103415e-05, 0.11524595667450373),
     (5.0, 0.05, 0.0012038808400454508, 0.1152330726939756),
     (5.0, 0.3, 0.007193662383676472, 0.11478396551148927),
+    (7.25, 1e-09, 1.1055634319034887e-11, 0.07858171044238156),
+    (7.25, 1e-06, 1.1055634319019801e-08, 0.07858171044237999),
     (8.0, 1e-09, 9.030620816181501e-12, 0.07108811174448088),
     (8.0, 1e-06, 9.03062081618135e-09, 0.07108811174447972),
     (8.0, 0.001, 9.030620666703193e-06, 0.07108811058762611),
@@ -88,11 +90,10 @@ const FADDEEVA: &[(f64, f64, f64, f64)] = &[
 /// Contract: normwise a few ulps (< 4) everywhere. The real part is graded against
 /// itself only inside the near-axis strip (`y < REAL_AXIS_Y = 1e-5`), where the kernel
 /// claims it: `Re w = e^{-x^2} + y Im w'(x) + ...`, and both terms are carried
-/// exactly (the square's rounding through the exponential, the `2x Im w - 2/sqrt(pi)`
-/// cancellation through its asymptotic series past x = 8). Below x = 8 the
-/// cancellation loses `2x^2` ulps of `Re w`, so the bound there is `4 + 2x^2`. Past
-/// 8 it is 4. Outside the strip `Re w` is `Re/|w|` of the normwise accuracy and is
-/// not a claim.
+/// without cancellation (the square's rounding through the exponential, `2x Im w - 2/sqrt(pi)`
+/// via the a=1/2 Poisson sum on `3 <= |x| < 8` and its asymptotic series past `x = 8`).
+/// The bound is 6 ulp below `x = 8` and 4 ulp past 8. Outside the strip `Re w` is
+/// `Re/|w|` of the normwise accuracy and is not a claim.
 #[test]
 fn faddeeva_near_axis_in_ulps() {
     let rows = FADDEEVA
@@ -122,7 +123,7 @@ fn faddeeva_near_axis_in_ulps() {
             wr.abs() / wr.hypot(wi)
         );
         if y < 1e-5 {
-            let bound = if x >= 8.0 { 4.0 } else { 4.0 + 2.0 * x * x };
+            let bound = if x >= 8.0 { 4.0 } else { 6.0 };
             failed += (u >= bound) as usize;
         }
     }
