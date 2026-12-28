@@ -204,12 +204,41 @@ fn nan_wins_over_the_zero_guard() {
 
 fn a_subnormal_probability_stays_finite() {
     ctx!();
+    use thermite::math::policy::DefaultPolicy;
+    use thermite::math::policy::policies::{IgnoreDenormals, PreserveDenormals};
+    use thermite::math::{RealMathWithPolicy, TranscendentalMathWithPolicy};
+
     // Each true value is below 1e-305 (or y itself), whether or not the policy flushes x.
     let x = 1e-310;
     assert!(entr(x).abs() < 1e-305, "entr = {:e}", entr(x));
     assert!(xlogy(x, x).abs() < 1e-305, "xlogy = {:e}", xlogy(x, x));
     assert!(rel_entr(x, 1.0).abs() < 1e-305, "rel_entr = {:e}", rel_entr(x, 1.0));
     close("kl_div", kl_div(x, 1.0), 1.0, 1e-15);
+
+    // Exercise both `Ignore` (default on aarch64/wasm) and `Preserve` on every target.
+    let vx = D::splat(x);
+    let vone = D::splat(1.0);
+    assert!(vx.entr_p::<IgnoreDenormals<DefaultPolicy>>().extract::<0>().abs() < 1e-305);
+    assert!(vx.xlogy_p::<IgnoreDenormals<DefaultPolicy>>(vx).extract::<0>().abs() < 1e-305);
+    assert!(vx.rel_entr_p::<IgnoreDenormals<DefaultPolicy>>(vone).extract::<0>().abs() < 1e-305);
+    close(
+        "kl_div (ignore)",
+        vx.kl_div_p::<IgnoreDenormals<DefaultPolicy>>(vone).extract::<0>(),
+        1.0,
+        1e-15,
+    );
+
+    if const { <f64 as thermite::element::FloatElement>::HAS_SUBNORMALS } {
+        assert!(vx.entr_p::<PreserveDenormals<DefaultPolicy>>().extract::<0>().abs() < 1e-305);
+        assert!(vx.xlogy_p::<PreserveDenormals<DefaultPolicy>>(vx).extract::<0>().abs() < 1e-305);
+        assert!(vx.rel_entr_p::<PreserveDenormals<DefaultPolicy>>(vone).extract::<0>().abs() < 1e-305);
+        close(
+            "kl_div (preserve)",
+            vx.kl_div_p::<PreserveDenormals<DefaultPolicy>>(vone).extract::<0>(),
+            1.0,
+            1e-15,
+        );
+    }
 }
 
 fn the_extended_value_conventions_hold() {

@@ -1138,14 +1138,9 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
 
     #[inline(always)]
     fn xlogy<P: Policy>(self, y: Self) -> Self {
-        #[allow(unused_mut)]
-        let mut x = self;
-
-        // `ln` flushes `y`, so `x` is flushed with it, or two subnormals give `x * -inf`.
-        #[cfg(not(target_arch = "spirv"))]
-        if let Some([flushed]) = FlushDenormals::<P>::flush_denormals([x]) {
-            x = flushed;
-        }
+        // `ln` reads subnormals as zero under every policy except `Preserve`, so flush `x`
+        // by the same rule or two subnormals give `x * -inf`.
+        let x = flush_like_ln::<Self, P>(self);
 
         Self::xlog_guarded(x, y, Self::ln::<P>(y))
     }
