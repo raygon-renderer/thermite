@@ -488,6 +488,30 @@ fn group_start(g: usize, c: usize, n: usize) -> usize {
     if (g + 1) * c > n { n - c } else { g * c }
 }
 
+/// Whether `values` complex values and `twiddles` scalars are what an `n1 x n2` split at `lanes`
+/// lanes (`C = lanes / 2` complex per register) indexes: exactly `n1 n2` values, and at least
+/// `ceil(n2 / C) n1 2 lanes` twiddle scalars. `false` when either product overflows.
+#[inline(always)]
+const fn two_pass_fits(n1: usize, n2: usize, lanes: usize, values: usize, twiddles: usize) -> bool {
+    let c = lanes / 2;
+    if c == 0 {
+        return false;
+    }
+    let n = match n1.checked_mul(n2) {
+        Some(n) => n,
+        None => return false,
+    };
+    let per_group = match n1.checked_mul(2 * lanes) {
+        Some(t) => t,
+        None => return false,
+    };
+    let tw = match n2.div_ceil(c).checked_mul(per_group) {
+        Some(t) => t,
+        None => return false,
+    };
+    values == n && twiddles >= tw
+}
+
 /// [`TwoPassSmall`] pass 1 with `R = R1`: `src` (the `N` input values) to `dst` (`N` values of
 /// scratch, `Y[n2][k1]`).
 ///
@@ -511,9 +535,8 @@ pub fn pass1<V: Packed, const R: usize>(
         lanes == tp.lanes
             && R == n1
             && n2 >= c
-            && src.len() == n1 * n2
-            && dst.len() == n1 * n2
-            && tp.tw.len() >= groups * n1 * 2 * lanes
+            && two_pass_fits(n1, n2, lanes, src.len(), tp.tw.len())
+            && dst.len() == src.len()
             && tp.k1.len() >= lanes * table(R).len(),
         "two-pass small buffers do not match the plan"
     );
@@ -579,8 +602,7 @@ pub fn pass2<V: Packed, const R: usize>(
         lanes == tp.lanes
             && R == tp.n2
             && n1 >= c
-            && src.len() == n1 * R
-            && dst.len() == n1 * R
+            && matches!(n1.checked_mul(R), Some(n) if src.len() == n && dst.len() == n)
             && tp.k2.len() >= lanes * table(R).len(),
         "two-pass small buffers do not match the plan"
     );

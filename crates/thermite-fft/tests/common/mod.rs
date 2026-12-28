@@ -15,8 +15,9 @@ use thermite_complex::Complex;
 use thermite_complex::prelude::ComplexVector;
 
 use thermite_fft::internals::algorithm::single::{AosComplex, SingleParts};
+use thermite_fft::internals::plan::{Node, root_of};
 use thermite_fft::internals::scalar_ref::naive_dft;
-use thermite_fft::{AlignedComplex, Direction, FftReal, Node, Planner, RealElement, execute_generic};
+use thermite_fft::{AlignedComplex, Direction, FftReal, Planner, RealElement, execute_generic};
 
 /// Tolerance from the error model, not from taste: RMS relative error for an
 /// accurate-twiddle Stockham grows like `sqrt(log2 N) * eps`. The generous constant
@@ -222,7 +223,7 @@ where
     }
 
     if let Some(in_place) = two_pass {
-        let Node::Stockham { two_pass: Some(tp), .. } = &plan.root else {
+        let Node::Stockham { two_pass: Some(tp), .. } = root_of(&plan) else {
             panic!("N={n}: no forced two-pass plan");
         };
         assert_eq!(tp.in_place_at(n * size_of::<C>()), in_place, "N={n}: in-place form not as forced");

@@ -103,6 +103,32 @@ fn two_level_backends_match_the_oracle() {
     check_two_level_at::<Complex<Vector<<X86V3 as Simd>::f32x16>>>("v3 f32x16 (emulated)", 1 << 10, &mut rng);
 }
 
+/// Two-level plans at a multi-lane `Dual`: the value and the derivative each match the oracle.
+#[cfg(feature = "dual")]
+#[test]
+fn compact_dual_matches_the_oracle() {
+    use thermite_dual::Dual;
+
+    type V = Vector<<X86V3 as Simd>::f64x4>;
+    type C = Complex<Dual<V, 1>>;
+
+    let mut rng = StdRng::seed_from_u64(0xF17_4008);
+    let dual = |v: f64, d: f64| Dual::new(V::splat(v), [V::splat(d)]);
+
+    for n in [8usize, 16, 96, 256] {
+        let plan = compact::<Dual<f64, 1>>().plan(n, Direction::Forward);
+        let (value, deriv) = (random_signal(n, &mut rng), random_signal(n, &mut rng));
+        let mut data: Vec<C> = value.iter().zip(&deriv).map(|(v, d)| Complex::new(dual(v.re, d.re), dual(v.im, d.im))).collect();
+        let mut scratch = data.clone();
+        exec_generic_compact::<C>(&plan, &mut data, &mut scratch);
+
+        let got_v: Vec<_> = data.iter().map(|z| Complex::new(z.re.value().extract::<3>(), z.im.value().extract::<3>())).collect();
+        let got_d: Vec<_> = data.iter().map(|z| Complex::new(z.re.gradient()[0].extract::<3>(), z.im.gradient()[0].extract::<3>())).collect();
+        assert_close(&got_v, &reference(&value, Direction::Forward), tol::<f64>(n), &format!("compact dual value N={n}"));
+        assert_close(&got_d, &reference(&deriv, Direction::Forward), tol::<f64>(n), &format!("compact dual gradient N={n}"));
+    }
+}
+
 /// The compact mode through the public planner option and the real dispatch boundary, f32
 /// and f64, both directions, several groups per call.
 #[test]
@@ -233,7 +259,8 @@ fn compact_single_dispatched_matches_the_oracle() {
     let mut rng = StdRng::seed_from_u64(0xF17_4004);
 
     let mut sizes: Vec<usize> = (6..=17).map(|k| 1usize << k).collect();
-    sizes.extend([960, 1536, 6000, 12288, 10007]);
+    // 2187 and 6561 are smooth but odd: the two-pass split, with its two-level cross table.
+    sizes.extend([960, 1536, 6000, 12288, 10007, 2187, 6561]);
 
     for n in sizes {
         for dir in [Direction::Forward, Direction::Inverse] {

@@ -42,6 +42,12 @@ fn pow_mod(mut b: u64, mut e: u64, m: u64) -> u64 {
     r
 }
 
+/// `a * b mod m` for `a, b <= m <= u32::MAX`, in `u64`: the product can pass a 32-bit `usize`.
+#[inline(always)]
+const fn mul_mod(a: usize, b: usize, m: usize) -> usize {
+    (a as u64 * b as u64 % m as u64) as usize
+}
+
 /// Whether `n` is prime (trial division, plan time only).
 #[must_use]
 pub fn is_prime(n: usize) -> bool {
@@ -149,8 +155,8 @@ impl<E: FftReal> Rader<E> {
         for _ in 0..conv {
             gather.push(gm as u32);
             scatter.push(gi as u32);
-            gm = gm * g % len;
-            gi = gi * g_inv % len;
+            gm = mul_mod(gm, g, len);
+            gi = mul_mod(gi, g_inv, len);
         }
 
         // b_j = w^{g^{-j}}: the twiddle at the scatter index.

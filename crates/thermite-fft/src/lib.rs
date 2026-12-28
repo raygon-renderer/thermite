@@ -269,14 +269,18 @@ use internals::{
     small_planar, small_real, stage_bodies, tuning, twiddles, vector_utils,
 };
 
-pub use algorithm::real::{RealPlan, RealSinglePlan, execute_real_generic, execute_real_generic_p};
+pub use algorithm::real::{
+    RealPlan, RealSinglePlan, execute_real_generic, execute_real_generic_p, try_execute_real_generic, try_execute_real_generic_p,
+};
 pub use algorithm::single::AosComplex;
 pub use algorithm::stockham::RealElement;
 pub use buffers::{ALIGN, AlignedComplex, LaneMajor};
-pub use common::Radix;
+pub use common::{ExecuteError, Radix};
 pub use fixed::{FixedElement, FixedFft, FixedRealElement, FixedRfft, FixedScratch};
-pub use multidim::{NdScratch, PlanNd, RealNdScratch, RealPlanNd, execute_nd_generic, execute_nd_generic_p};
-pub use plan::{Node, Plan, PlanCore, Planner, SinglePlan, execute_generic, execute_generic_p};
+pub use multidim::{
+    NdScratch, PlanNd, RealNdScratch, RealPlanNd, execute_nd_generic, execute_nd_generic_p, try_execute_nd_generic, try_execute_nd_generic_p,
+};
+pub use plan::{Plan, PlanCore, Planner, SinglePlan, execute_generic, execute_generic_p, try_execute_generic, try_execute_generic_p};
 pub use policy::{CompactFft, DefaultFft, FftMathPolicy, FftPolicy, FftPolicyParameters, SizeFft};
 pub use twiddles::TwiddleStorage;
 

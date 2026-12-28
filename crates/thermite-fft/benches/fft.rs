@@ -27,8 +27,9 @@ use thermite_fft::internals::interleaved::{
     CodeletTwiddles, build_twiddles, build_twiddles16, build_twiddles32, build_twiddles64, codelet, codelet16,
     codelet32, codelet64, half_root2, rotation_mask,
 };
+use thermite_fft::internals::plan::{Node, plan_of, root_of, root_of_mut};
 use thermite_fft::internals::twiddles;
-use thermite_fft::{AlignedComplex, CompactFft, Direction, FftPolicy, FftReal, LaneMajor, Node, Plan, Planner};
+use thermite_fft::{AlignedComplex, CompactFft, Direction, FftPolicy, FftReal, LaneMajor, Plan, Planner};
 
 /// A lane-major buffer of `groups` groups for `plan`, transform `t` filled with the test tone
 /// `value(t * len + i)`.
@@ -356,17 +357,16 @@ fn bench_radix(c: &mut Criterion) {
 
         for (label, schedule) in [("radix4", schedule_radix4(n)), ("radix8", schedule_radix8(n))] {
             // Plans built by hand so the two differ only in their schedule.
-            let plan: Plan<f32> = Plan::from_root(
-                Node::Stockham {
-                    len: n,
-                    twiddles: twiddles::build_stockham::<f32>(n, &schedule, Direction::Forward),
-                    schedule: schedule.into_boxed_slice(),
-                    two_level: None,
-                    two_pass: None,
-                    small: None,
-                },
-                Direction::Forward,
-            );
+            let root = Node::Stockham {
+                len: n,
+                twiddles: twiddles::build_stockham::<f32>(n, &schedule, Direction::Forward),
+                schedule: schedule.into_boxed_slice(),
+                two_level: None,
+                two_pass: None,
+                small: None,
+            };
+            // SAFETY: the tables are built for this length and schedule.
+            let plan: Plan<f32> = unsafe { plan_of(root, Direction::Forward) };
 
             let mut data = filled(&plan, plan.make_buffer(1), |i| TComplex::new((i as f32 * 0.1).sin(), (i as f32 * 0.3).cos()));
             let mut scratch = plan.make_scratch();
@@ -622,7 +622,7 @@ fn bench_batched_lanes(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::new(name, pow), &n, |b, _| {
                 b.iter(|| {
                     let (d, s) = (data.as_blocks_mut::<C4>(), scratch.as_blocks_mut::<C4>());
-                    match &plan.root {
+                    match root_of(&plan) {
                         Node::Stockham { two_pass: Some(tp), .. } if on => execute_lane_major::<C4>(tp, d, s, None),
                         // SAFETY: AVX2 + FMA host (this bench's backend).
                         _ => unsafe { flat4(&plan, d, s) },
@@ -659,7 +659,8 @@ fn bench_batched_split(c: &mut Criterion) {
 
         for n2 in [128usize, 256, 512, 1024, 2048] {
             let mut plan = Planner::<f32>::new().plan_forward(n);
-            if let Node::Stockham { two_pass, .. } = &mut plan.root {
+            // SAFETY: the two-pass form is built for this plan's length and direction.
+            if let Node::Stockham { two_pass, .. } = unsafe { root_of_mut(&mut plan) } {
                 let mut tp = LaneMajorTwoPass::with_split(n / n2, n2, Direction::Forward).expect("smooth split");
                 tp.min_bytes = 0;
                 *two_pass = Some(Box::new(tp));
@@ -1308,10 +1309,9 @@ fn bench_non_pow2(c: &mut Criterion) {
             .collect();
         let views: Vec<&[TComplex<f32>]> = signals.iter().map(Vec::as_slice).collect();
 
-        let blue: Plan<f32> = Plan::from_root(
-            Node::Bluestein(Box::new(thermite_fft::internals::algorithm::bluestein::Bluestein::new(n, Direction::Forward))),
-            Direction::Forward,
-        );
+        let root = Node::Bluestein(Box::new(thermite_fft::internals::algorithm::bluestein::Bluestein::new(n, Direction::Forward)));
+        // SAFETY: a node straight from its own constructor.
+        let blue: Plan<f32> = unsafe { plan_of(root, Direction::Forward) };
         let planned = Planner::<f32>::new().plan_forward(n);
 
         for (label, plan) in [("planner", &planned), ("bluestein", &blue)] {
@@ -1631,7 +1631,7 @@ fn twiddle_variants() -> [(&'static str, Option<twiddles::TwoLevelPolicy>); 4] {
 
 /// Complex twiddle entries a plan holds, every table.
 fn plan_twiddle_entries<E: thermite_fft::FftReal, P: thermite_fft::FftPolicy>(plan: &Plan<E, P>) -> usize {
-    match &plan.root {
+    match root_of(plan) {
         Node::Stockham { twiddles, two_level, .. } => twiddles.len() + two_level.as_ref().map_or(0, |t| t.entries()),
         _ => 0,
     }

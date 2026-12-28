@@ -17,8 +17,9 @@ use thermite::simd::Simd;
 use thermite_complex::Complex;
 use thermite_complex::prelude::ComplexVector;
 
+use thermite_fft::internals::plan::{Node, root_of};
 use thermite_fft::internals::tuning::{lane_major_bytes, lane_major_in_place_bytes};
-use thermite_fft::{Direction, FftReal, InputPolicy, Node, Normalization, Planner, RealElement};
+use thermite_fft::{Direction, FftReal, InputPolicy, Normalization, Planner, RealElement};
 
 /// The radix-8 schedule is radix-8-dominant, with a single small fixup, and always
 /// multiplies out to N. (A schedule that silently degraded to all-radix-2 would pass every
@@ -116,7 +117,7 @@ fn dispatched_batch_matches_the_oracle() {
                     .with_normalization(Normalization::Unitary),
                 None => dplan,
             };
-            let want_scratch = match &dplan.root {
+            let want_scratch = match root_of(&dplan) {
                 Node::Stockham { two_pass: Some(tp), .. } => tp.extra_blocks() * lanes,
                 Node::Stockham { two_pass: None, .. } => 0,
                 _ => plan.scratch_len(),

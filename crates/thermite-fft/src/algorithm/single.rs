@@ -735,10 +735,10 @@ fn plan_impl<E: FftReal>(
 fn plan_bluestein<E: FftReal>(len: usize, lanes: usize, dir: Direction, g: &PlanGen<E>) -> Option<SingleBluestein<E>> {
     let mut m = crate::algorithm::bluestein::conv_len(len);
     while !(planar_supported_max(m, lanes, g.max_prime) && m / lanes > lanes) {
-        if m > 8 * len + 8 * lanes * lanes {
+        if m.div_ceil(8) > len + lanes * lanes {
             return None;
         }
-        m *= 2;
+        m = m.checked_mul(2)?;
     }
 
     let bp = crate::algorithm::bluestein::Bluestein::<E>::with_conv_len_with(len, m, dir, g);
@@ -1341,7 +1341,8 @@ mod execute_outlined {
 ///
 /// # Panics
 ///
-/// Panics if the lane count or lengths do not match the plan.
+/// Panics if the lane count or lengths do not match the plan, or the plan cannot run here.
+/// [`try_execute`] returns that as an error instead.
 #[inline(always)]
 pub fn execute<C: AosComplex>(
     parts: &SingleParts<RealElement<C>>,
@@ -1364,7 +1365,7 @@ pub fn execute<C: AosComplex>(
 ///
 /// # Panics
 ///
-/// As [`execute`].
+/// As [`execute`]; [`try_execute_p`] returns it as an error instead.
 #[inline(always)]
 pub fn execute_p<C: AosComplex, P: crate::FftPolicy>(
     parts: &SingleParts<RealElement<C>>,
@@ -1389,6 +1390,97 @@ pub fn execute_p<C: AosComplex, P: crate::FftPolicy>(
             _ => execute_raw_ut::<C, false, false>(parts, p.cast_const(), p, work, scratch, dir, false),
         }
     }
+}
+
+/// The calls [`execute`] accepts (`work` and `scratch` in blocks), as an error.
+#[inline(always)]
+fn check_execute<C: AosComplex>(
+    parts: &SingleParts<RealElement<C>>,
+    len: usize,
+    work: usize,
+    scratch: usize,
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    use crate::ExecuteError;
+
+    if len != parts.len {
+        return Err(ExecuteError::Input { expected: parts.len, found: len });
+    }
+    if parts.lanes != C::LANES {
+        return Err(ExecuteError::Lanes { plan: parts.lanes, found: C::LANES });
+    }
+
+    let needed = parts.scratch_len / C::LANES;
+    if work < needed {
+        return Err(ExecuteError::Buffer { name: "work", needed, found: work });
+    }
+    if scratch < needed {
+        return Err(ExecuteError::Scratch { needed, found: scratch });
+    }
+
+    // A small two-pass plan runs through `SinglePlan`, a codelet-only plan has no planar
+    // tables for the executor to read, and the lane-0 path exists for `f32` and `f64` only.
+    use core::any::TypeId;
+
+    let codelet_only = matches!(parts.kind, SingleKind::Planar)
+        && parts.codelet.is_some()
+        && parts.prologue_tw_re.is_empty()
+        && parts.compact.is_none();
+    let lane0_element = TypeId::of::<RealElement<C>>() == TypeId::of::<f32>() || TypeId::of::<RealElement<C>>() == TypeId::of::<f64>();
+    if codelet_only || matches!(parts.kind, SingleKind::SmallTwoPass(_)) || (matches!(parts.kind, SingleKind::Lane0(_)) && !lane0_element) {
+        return Err(ExecuteError::Unsupported);
+    }
+    Ok(())
+}
+
+/// [`execute`], reporting a wrong plan or buffer instead of panicking.
+///
+/// # Errors
+///
+/// If `aos` is not the planned length, the plan was built for another lane count than `C`'s,
+/// `work` or `scratch` holds fewer than `parts.scratch_len / C::LANES` blocks, or the plan
+/// cannot run through this entry (a small two-pass plan, one only an interleaved codelet
+/// covers, or a lane-0 plan of an element other than `f32` or `f64`). Nothing is written in
+/// that case.
+#[inline(always)]
+pub fn try_execute<C: AosComplex>(
+    parts: &SingleParts<RealElement<C>>,
+    aos: &mut [Complex<RealElement<C>>],
+    work: &mut [C],
+    scratch: &mut [C],
+    dir: Direction,
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_execute::<C>(parts, aos.len(), work.len(), scratch.len())?;
+
+    execute::<C>(parts, aos, work, scratch, dir);
+    Ok(())
+}
+
+/// [`execute_p`], reporting a wrong plan or buffer instead of panicking.
+///
+/// # Errors
+///
+/// As [`try_execute`].
+#[inline(always)]
+pub fn try_execute_p<C: AosComplex, P: crate::FftPolicy>(
+    parts: &SingleParts<RealElement<C>>,
+    aos: &mut [Complex<RealElement<C>>],
+    work: &mut [C],
+    scratch: &mut [C],
+    dir: Direction,
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_execute::<C>(parts, aos.len(), work.len(), scratch.len())?;
+
+    execute_p::<C, P>(parts, aos, work, scratch, dir);
+    Ok(())
 }
 
 /// [`execute`] from `src` to `dst`. Every kind reads `src` and writes `dst` directly except

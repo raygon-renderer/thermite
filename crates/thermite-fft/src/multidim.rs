@@ -35,6 +35,29 @@ use crate::plan::{Node, Plan, PlanCore, Planner, SinglePlan};
 use crate::policy::{DefaultFft, FftPolicy, codegen_switch, denormal_guard};
 use crate::{Direction, FftReal, Normalization};
 
+/// `prod(dims)`, or `None` if it overflows `usize`.
+const fn checked_element_count(dims: &[usize]) -> Option<usize> {
+    let mut total = 1usize;
+    let mut i = 0;
+    while i < dims.len() {
+        total = match total.checked_mul(dims[i]) {
+            Some(t) => t,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(total)
+}
+
+/// `prod(dims)`.
+///
+/// # Panics
+///
+/// Panics if it overflows `usize`.
+fn element_count(dims: &[usize]) -> usize {
+    checked_element_count(dims).expect("the element count of the N-D array overflows usize")
+}
+
 /// A planned N-D complex transform of a row-major array.
 ///
 /// Built by `Planner::plan_nd`. Any positive dimensions: each axis gets whatever plan
@@ -82,6 +105,57 @@ impl<E: FftReal> PlanNdCore<E> {
             Normalization::None => None,
             norm => Some(crate::plan::normalization_scale(norm, self.norm_len)),
         }
+    }
+
+    /// The `(work, scratch, temp)` lengths, in complex values, the axis passes need at
+    /// `lanes` lanes.
+    fn axis_needs(&self, with_rows: bool, lanes: usize) -> (usize, usize, usize) {
+        let rank = self.dims.len();
+        let end = if with_rows { rank } else { rank - 1 };
+
+        let (mut work, mut scratch, mut temp) = (0, 0, 0);
+        let mut stride = 1usize;
+        let mut a = rank;
+        while a > 0 {
+            a -= 1;
+
+            if a < end
+                && let Some(axis) = &self.axes[a]
+            {
+                let len = axis.len();
+                work = work.max(len);
+                scratch = scratch.max(match &axis.root {
+                    Node::Stockham { .. } => len,
+                    _ => len.max(axis.scratch_blocks()),
+                });
+                if !stride.is_multiple_of(lanes) {
+                    temp = temp.max(len * lanes);
+                }
+            }
+
+            stride *= self.dims[a];
+        }
+
+        (work * lanes, scratch * lanes, temp)
+    }
+
+    /// The buffer lengths the axis passes accept, as an error. `work` and `scratch` hold
+    /// `per` complex values per element (`lanes` for block slices, 1 for plain values).
+    #[inline(always)]
+    fn check_axes(&self, with_rows: bool, lanes: usize, per: usize, work: usize, scratch: usize, temp: usize) -> Result<(), crate::ExecuteError> {
+        use crate::ExecuteError;
+
+        let (w, s, t) = self.axis_needs(with_rows, lanes);
+        if work < w / per {
+            return Err(ExecuteError::Buffer { name: "work", needed: w / per, found: work });
+        }
+        if scratch < s / per {
+            return Err(ExecuteError::Buffer { name: "scratch", needed: s / per, found: scratch });
+        }
+        if temp < t {
+            return Err(ExecuteError::Buffer { name: "temp", needed: t, found: temp });
+        }
+        Ok(())
     }
 }
 
@@ -244,6 +318,7 @@ impl<E: FftReal, P: FftPolicy> Planner<E, P> {
     fn build_nd(&self, dims: &[usize], dir: Direction, lanes: usize, rows: Option<SinglePlan<E, P>>, skip_last: bool) -> PlanNd<E, P> {
         assert!(!dims.is_empty(), "an N-D plan needs at least one dimension");
         assert!(dims.iter().all(|&d| d > 0), "every dimension must be at least 1, got {dims:?}");
+        let total = element_count(dims);
 
         let last = dims.len() - 1;
         let axes: Vec<Option<PlanCore<E>>> = dims
@@ -259,7 +334,7 @@ impl<E: FftReal, P: FftPolicy> Planner<E, P> {
                 normalization: Normalization::None,
                 axes: axes.into_boxed_slice(),
                 prefetch_next: true,
-                norm_len: dims.iter().product(),
+                norm_len: total,
             },
             rows,
             lanes,
@@ -275,7 +350,7 @@ impl<E: FftReal, P: FftPolicy> Planner<E, P> {
     ///
     /// # Panics
     ///
-    /// Panics if `dims` is empty or any dimension is zero.
+    /// Panics if `dims` is empty, any dimension is zero, or the element count overflows `usize`.
     #[must_use]
     pub fn plan_nd_generic(&self, dims: &[usize], dir: Direction, lanes: usize) -> PlanNd<E, P> {
         self.build_nd(dims, dir, lanes, None, false)
@@ -401,7 +476,11 @@ pub(crate) fn axis_pass<C: AosComplex, const U: bool, const T: bool>(
 {
     let lanes = C::LANES;
     let len = plan.len();
-    let slab = len * stride;
+    // An overflowing slab fails the `slab > 0` check below.
+    let slab = match len.checked_mul(stride) {
+        Some(slab) => slab,
+        None => 0,
+    };
 
     assert!(
         slab > 0 && data.len().is_multiple_of(slab) && work.len() >= len && scratch.len() >= len,
@@ -498,6 +577,7 @@ pub(crate) fn axis_pass<C: AosComplex, const U: bool, const T: bool>(
 /// # Panics
 ///
 /// Panics if `data` is not exactly the planned size or the buffers are short.
+/// [`try_execute_nd_generic`] returns that as an error instead.
 #[inline(always)]
 pub fn execute_nd_generic<C: AosComplex>(
     plan: &PlanNd<RealElement<C>>,
@@ -517,7 +597,7 @@ pub fn execute_nd_generic<C: AosComplex>(
 ///
 /// # Panics
 ///
-/// As [`execute_nd_generic`].
+/// As [`execute_nd_generic`]; [`try_execute_nd_generic_p`] returns it as an error instead.
 #[inline(always)]
 pub fn execute_nd_generic_p<C: AosComplex, P: FftPolicy>(
     plan: &PlanNd<RealElement<C>, P>,
@@ -538,6 +618,73 @@ pub fn execute_nd_generic_p<C: AosComplex, P: FftPolicy>(
     }
 }
 
+/// The calls [`execute_nd_generic`] accepts, as an error.
+#[inline(always)]
+fn check_nd_generic<C: AosComplex>(
+    core: &PlanNdCore<RealElement<C>>,
+    data: usize,
+    with_rows: bool,
+    work: usize,
+    scratch: usize,
+    temp: usize,
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    if data != core.len() {
+        return Err(crate::ExecuteError::Input { expected: core.len(), found: data });
+    }
+    core.check_axes(with_rows, C::LANES, C::LANES, work, scratch, temp)
+}
+
+/// [`execute_nd_generic`], reporting a wrong buffer instead of panicking.
+///
+/// # Errors
+///
+/// If `data` is not the planned size, or `work` or `scratch` (in blocks) or `temp` (in
+/// complex values) is shorter than the axis passes need, tested in that order. A buffer
+/// is not needed when no pass of its kind runs. Nothing is written in that case.
+#[inline(always)]
+pub fn try_execute_nd_generic<C: AosComplex>(
+    plan: &PlanNd<RealElement<C>>,
+    data: &mut [Complex<RealElement<C>>],
+    with_rows: bool,
+    work: &mut [C],
+    scratch: &mut [C],
+    temp: &mut [Complex<RealElement<C>>],
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_nd_generic::<C>(&plan.core, data.len(), with_rows, work.len(), scratch.len(), temp.len())?;
+
+    execute_nd_generic::<C>(plan, data, with_rows, work, scratch, temp);
+    Ok(())
+}
+
+/// [`execute_nd_generic_p`], reporting a wrong buffer instead of panicking.
+///
+/// # Errors
+///
+/// As [`try_execute_nd_generic`].
+#[inline(always)]
+pub fn try_execute_nd_generic_p<C: AosComplex, P: FftPolicy>(
+    plan: &PlanNd<RealElement<C>, P>,
+    data: &mut [Complex<RealElement<C>>],
+    with_rows: bool,
+    work: &mut [C],
+    scratch: &mut [C],
+    temp: &mut [Complex<RealElement<C>>],
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_nd_generic::<C>(&plan.core, data.len(), with_rows, work.len(), scratch.len(), temp.len())?;
+
+    execute_nd_generic_p::<C, P>(plan, data, with_rows, work, scratch, temp);
+    Ok(())
+}
+
 /// [`execute_nd_generic`] with the codegen choices as parameters (see
 /// [`crate::plan::execute_core`]).
 #[inline(always)]
@@ -554,7 +701,14 @@ pub(crate) fn execute_nd_core<C: AosComplex, const U: bool, const T: bool>(
     assert_eq!(data.len(), plan.len(), "data must hold exactly the planned array");
 
     let rank = plan.dims.len();
-    let scale = plan.scale().map(|s| C::Real::splat(RealElement::<C>::from_f64(s)));
+    let factor = match plan.normalization {
+        Normalization::None => None,
+        norm => Some(crate::plan::element_scale::<RealElement<C>>(norm, plan.norm_len)),
+    };
+    let scale = match factor {
+        Some(s) => Some(C::Real::splat(s)),
+        None => None,
+    };
 
     // Axes run last-to-first, and the lowest-index non-trivial one carries the scale.
     let end = if with_rows { rank } else { rank - 1 };
@@ -584,9 +738,8 @@ pub(crate) fn execute_nd_core<C: AosComplex, const U: bool, const T: bool>(
     }
 
     if final_axis.is_none()
-        && let Some(s) = plan.scale()
+        && let Some(s) = factor
     {
-        let s = RealElement::<C>::from_f64(s);
         for z in data.iter_mut() {
             *z = Complex::new(z.re * s, z.im * s);
         }
@@ -663,6 +816,20 @@ macro_rules! impl_nd {
                     (data, with_rows, work, scratch, temp)
                 )
             }
+
+            /// The scratch lengths [`Self::run_axes`] accepts, as an error: long enough for the
+            /// axis passes, and `work` and `scratch` whole blocks of the backend's lanes.
+            fn check_scratch(&self, with_rows: bool, nd: &NdScratch<$E>) -> Result<(), crate::ExecuteError> {
+                let lanes = Plan::<$E>::lanes();
+                self.core.check_axes(with_rows, lanes, 1, nd.work.len(), nd.scratch.len(), nd.temp.len())?;
+
+                for found in [nd.work.len(), nd.scratch.len()] {
+                    if !found.is_multiple_of(lanes) {
+                        return Err(crate::ExecuteError::Count { unit: lanes, found });
+                    }
+                }
+                Ok(())
+            }
         }
 
         impl<P: FftPolicy> Planner<$E, P> {
@@ -670,7 +837,8 @@ macro_rules! impl_nd {
             ///
             /// # Panics
             ///
-            /// Panics if `dims` is empty or any dimension is zero.
+            /// Panics if `dims` is empty, any dimension is zero, or the element count overflows
+            /// `usize`.
             #[must_use]
             pub fn plan_nd(&self, dims: &[usize], dir: Direction) -> PlanNd<$E, P> {
                 assert!(!dims.is_empty(), "an N-D plan needs at least one dimension");
@@ -699,7 +867,8 @@ macro_rules! impl_nd {
             ///
             /// # Panics
             ///
-            /// Panics if `dims` is empty, any dimension is zero, or the last is odd.
+            /// Panics if `dims` is empty, any dimension is zero, the last is odd, or the element
+            /// count overflows `usize`.
             #[must_use]
             pub fn plan_real_nd(&self, dims: &[usize], dir: Direction) -> RealPlanNd<$E, P> {
                 assert!(!dims.is_empty(), "an N-D plan needs at least one dimension");
@@ -712,7 +881,7 @@ macro_rules! impl_nd {
                 cdims[k] = n / 2 + 1;
 
                 let mut cplx = self.build_nd(&cdims, dir, Plan::<$E>::lanes(), None, true);
-                cplx.core.norm_len = dims.iter().product();
+                cplx.core.norm_len = element_count(dims);
 
                 RealPlanNd {
                     dims: dims.into(),
@@ -739,6 +908,7 @@ macro_rules! impl_nd {
             /// # Panics
             ///
             /// Panics if this is an inverse plan or a buffer has the wrong length.
+            /// [`Self::try_execute_r2c`] returns that as an error instead.
             pub fn execute_r2c(&self, input: &[$E], output: &mut [Complex<$E>], scratch: &mut RealNdScratch<$E>) {
                 assert_eq!(self.direction(), Direction::Forward, "execute_r2c needs a forward plan");
                 assert_eq!(input.len(), self.len(), "input must hold exactly the planned array");
@@ -750,6 +920,41 @@ macro_rules! impl_nd {
                 self.cplx.run_axes(output, false, &mut nd.work, &mut nd.scratch, &mut nd.temp);
             }
 
+            /// [`Self::execute_r2c`], reporting a wrong plan or buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If this is an inverse plan, `input` is not [`Self::len`] values, `output` is
+            /// not [`Self::spectrum_len`] values, a buffer of `scratch.nd` is too short or
+            /// not a whole number of lane blocks, or `scratch.rows` is shorter than the row
+            /// plan needs. Nothing is written in that case.
+            pub fn try_execute_r2c(
+                &self,
+                input: &[$E],
+                output: &mut [Complex<$E>],
+                scratch: &mut RealNdScratch<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                if self.direction() != Direction::Forward {
+                    return Err(ExecuteError::Direction);
+                }
+                if input.len() != self.len() {
+                    return Err(ExecuteError::Input { expected: self.len(), found: input.len() });
+                }
+                if output.len() != self.spectrum_len() {
+                    return Err(ExecuteError::Output { expected: self.spectrum_len(), found: output.len() });
+                }
+                self.cplx.check_scratch(false, &scratch.nd)?;
+
+                // Validates `scratch.rows` before writing anything.
+                self.rows.try_execute_r2c_many(input, output, &mut scratch.rows)?;
+
+                let nd = &mut scratch.nd;
+                self.cplx.run_axes(output, false, &mut nd.work, &mut nd.scratch, &mut nd.temp);
+                Ok(())
+            }
+
             /// Inverse real N-D transform: `input` (the half spectrum) to `output`
             /// (`prod(dims)` reals). **`input` is clobbered** (the complex axes run in place
             /// on it). Unnormalized by default.
@@ -757,6 +962,7 @@ macro_rules! impl_nd {
             /// # Panics
             ///
             /// Panics if this is a forward plan or a buffer has the wrong length.
+            /// [`Self::try_execute_c2r`] returns that as an error instead.
             pub fn execute_c2r(&self, input: &mut [Complex<$E>], output: &mut [$E], scratch: &mut RealNdScratch<$E>) {
                 assert_eq!(self.direction(), Direction::Inverse, "execute_c2r needs an inverse plan");
                 assert_eq!(input.len(), self.spectrum_len(), "input must hold the half spectrum");
@@ -767,6 +973,47 @@ macro_rules! impl_nd {
 
                 self.rows.execute_c2r_many(input, output, &mut scratch.rows);
             }
+
+            /// [`Self::execute_c2r`], reporting a wrong plan or buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If this is a forward plan, `input` is not [`Self::spectrum_len`] values,
+            /// `output` is not [`Self::len`] values, a buffer of `scratch.nd` is too short or
+            /// not a whole number of lane blocks, or `scratch.rows` is shorter than the row
+            /// plan needs. Nothing is written in that case (`input` is only clobbered once
+            /// every check has passed).
+            pub fn try_execute_c2r(
+                &self,
+                input: &mut [Complex<$E>],
+                output: &mut [$E],
+                scratch: &mut RealNdScratch<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                if self.direction() != Direction::Inverse {
+                    return Err(ExecuteError::Direction);
+                }
+                if input.len() != self.spectrum_len() {
+                    return Err(ExecuteError::Input { expected: self.spectrum_len(), found: input.len() });
+                }
+                if output.len() != self.len() {
+                    return Err(ExecuteError::Output { expected: self.len(), found: output.len() });
+                }
+                self.cplx.check_scratch(false, &scratch.nd)?;
+
+                // The row pass runs after the axes, so its scratch is tested before either.
+                let needed = self.rows.c2r_scratch_needed();
+                if scratch.rows.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.rows.len() });
+                }
+
+                let nd = &mut scratch.nd;
+                self.cplx.run_axes(input, false, &mut nd.work, &mut nd.scratch, &mut nd.temp);
+
+                self.rows.execute_c2r_many(input, output, &mut scratch.rows);
+                Ok(())
+            }
         }
 
         impl<P: FftPolicy> PlanNd<$E, P> {
@@ -775,7 +1022,8 @@ macro_rules! impl_nd {
             /// # Panics
             ///
             /// Panics if `data` is not exactly [`Self::len`] values or `scratch` was not
-            /// built by [`Self::make_scratch`] for this plan.
+            /// built by [`Self::make_scratch`] for this plan. [`Self::try_execute`] returns
+            /// that as an error instead.
             pub fn execute(&self, data: &mut [Complex<$E>], scratch: &mut NdScratch<$E>) {
                 assert_eq!(data.len(), self.len(), "data must hold exactly the planned array");
 
@@ -800,6 +1048,50 @@ macro_rules! impl_nd {
                     &mut scratch.scratch,
                     &mut scratch.temp,
                 );
+            }
+
+            /// [`Self::execute`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `data` is not [`Self::len`] values, or a buffer of `scratch` is shorter than
+            /// the row and axis passes need, or `scratch.work` or `scratch.scratch` is not a
+            /// whole number of lane blocks. Nothing is written in that case.
+            pub fn try_execute(&self, data: &mut [Complex<$E>], scratch: &mut NdScratch<$E>) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                if data.len() != self.len() {
+                    return Err(ExecuteError::Input { expected: self.len(), found: data.len() });
+                }
+
+                // Mirror `execute`: which pass handles the last axis, and what it reads.
+                let rows_done = match &self.core.axes[self.core.dims.len() - 1] {
+                    None => true,
+                    Some(row_plan) if self.batched_rows => {
+                        let (work, rest) = row_plan.aos_halves();
+                        if scratch.work.len() < work {
+                            return Err(ExecuteError::Buffer { name: "work", needed: work, found: scratch.work.len() });
+                        }
+                        if scratch.scratch.len() < rest {
+                            return Err(ExecuteError::Buffer { name: "scratch", needed: rest, found: scratch.scratch.len() });
+                        }
+                        true
+                    }
+                    Some(_) => match &self.rows {
+                        Some(rows) => {
+                            let needed = rows.batched_aos_scratch_len();
+                            if scratch.rows.len() < needed {
+                                return Err(ExecuteError::Scratch { needed, found: scratch.rows.len() });
+                            }
+                            true
+                        }
+                        None => false,
+                    },
+                };
+                self.check_scratch(!rows_done, scratch)?;
+
+                self.execute(data, scratch);
+                Ok(())
             }
         }
     };

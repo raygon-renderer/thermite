@@ -484,7 +484,8 @@ where
     match n {
         8 => run_codelet_n::<V, 8>(scalars, tw_r, tw_i, dir),
         16 => run_codelet_n::<V, 16>(scalars, tw_r, tw_i, dir),
-        _ => run_codelet_n::<V, 32>(scalars, tw_r, tw_i, dir),
+        32 => run_codelet_n::<V, 32>(scalars, tw_r, tw_i, dir),
+        _ => panic!("no in-register C=2 codelet of this length"),
     }
 }
 
@@ -548,7 +549,7 @@ pub unsafe fn run_codelet_n_to<V, const N: usize>(
     }
 }
 
-/// Run the two-phase size-`n` codelet (`n` in {64, 128, 256}), which needs `scratch`
+/// Run the two-phase size-`n` codelet (`n` in {64, 128, 256, 512}), which needs `scratch`
 /// (`2 * n` scalars). **Only valid when `V::LANES == 4`.**
 ///
 /// # Panics
@@ -570,7 +571,8 @@ pub fn run_mixed<V>(
         64 => run_mixed_n::<V, 64>(scalars, scratch, tw_r, tw_i, dir),
         128 => run_mixed_n::<V, 128>(scalars, scratch, tw_r, tw_i, dir),
         256 => run_mixed_n::<V, 256>(scalars, scratch, tw_r, tw_i, dir),
-        _ => run_mixed_n::<V, 512>(scalars, scratch, tw_r, tw_i, dir),
+        512 => run_mixed_n::<V, 512>(scalars, scratch, tw_r, tw_i, dir),
+        _ => panic!("no mixed-radix C=2 codelet of this length"),
     }
 }
 

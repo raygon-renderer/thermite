@@ -137,8 +137,8 @@ impl<E: FftReal, P: FftPolicy> RealPlan<E, P> {
 
 impl<E: FftReal> RealPlanCore<E> {
     /// The scale the split pass applies.
-    fn scale(&self) -> f64 {
-        crate::plan::normalization_scale(self.normalization, self.len)
+    fn scale(&self) -> E {
+        crate::plan::element_scale(self.normalization, self.len)
     }
 }
 
@@ -243,6 +243,82 @@ pub fn execute_real_generic_p<C: ComplexVector, P: FftPolicy>(
     }
 }
 
+/// The buffer lengths (in blocks) `execute_real_generic` accepts, as an error.
+#[inline(always)]
+fn check_real_generic<C: ComplexVector>(
+    core: &RealPlanCore<RealElement<C>>,
+    src: usize,
+    dst: usize,
+    scratch: usize,
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    use crate::ExecuteError;
+
+    let h = core.len / 2;
+    let (src_want, dst_want) = match core.direction {
+        Direction::Forward => (h, h + 1),
+        Direction::Inverse => (h + 1, h),
+    };
+    if src != src_want {
+        return Err(ExecuteError::Input { expected: src_want, found: src });
+    }
+    if dst != dst_want {
+        return Err(ExecuteError::Output { expected: dst_want, found: dst });
+    }
+    let needed = core.inner.scratch_blocks().max(h);
+    if scratch < needed {
+        return Err(ExecuteError::Scratch { needed, found: scratch });
+    }
+    Ok(())
+}
+
+/// [`execute_real_generic`], reporting a wrong buffer instead of panicking. Lengths are in
+/// blocks.
+///
+/// # Errors
+///
+/// If `src` or `dst` is not the plan's signal or spectrum length (`N/2` or `N/2 + 1` blocks,
+/// by direction), or `scratch` is shorter than [`RealPlan::scratch_blocks`]. Nothing is
+/// written in that case.
+#[inline(always)]
+pub fn try_execute_real_generic<C: ComplexVector>(
+    plan: &RealPlan<RealElement<C>>,
+    src: &[C],
+    dst: &mut [C],
+    scratch: &mut [C],
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_real_generic::<C>(&plan.core, src.len(), dst.len(), scratch.len())?;
+
+    execute_real_generic::<C>(plan, src, dst, scratch);
+    Ok(())
+}
+
+/// [`execute_real_generic_p`], reporting a wrong buffer instead of panicking.
+///
+/// # Errors
+///
+/// As [`try_execute_real_generic`].
+#[inline(always)]
+pub fn try_execute_real_generic_p<C: ComplexVector, P: FftPolicy>(
+    plan: &RealPlan<RealElement<C>, P>,
+    src: &[C],
+    dst: &mut [C],
+    scratch: &mut [C],
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_real_generic::<C>(&plan.core, src.len(), dst.len(), scratch.len())?;
+
+    execute_real_generic_p::<C, P>(plan, src, dst, scratch);
+    Ok(())
+}
+
 /// [`execute_real_generic`] with the codegen choices as parameters (see
 /// [`crate::plan::execute_core`]).
 #[inline(always)]
@@ -293,8 +369,10 @@ where
     if const { U && size_of::<C>() == 2 * C::LANES * size_of::<RealElement<C>>() }
         && let Some(k) = &plan.small
     {
-        let s = plan.scale();
-        let scale = (s != 1.0).then(|| C::Real::splat(RealElement::<C>::from_f64(s)));
+        let scale = match plan.normalization {
+            Normalization::None => None,
+            _ => Some(C::Real::splat(plan.scale())),
+        };
         let fwd = matches!(plan.direction, Direction::Forward);
         crate::small_real::run_real_planar::<C>(plan.len, fwd, src, dst, k, scale);
         return true;
@@ -324,8 +402,8 @@ where
     execute_core::<C, U, T>(&plan.inner, data, scratch);
 
     let s = plan.scale();
-    let half = C::Real::splat(RealElement::<C>::from_f64(0.5 * s));
-    let full = C::Real::splat(RealElement::<C>::from_f64(s));
+    let half = C::Real::splat(s * RealElement::<C>::from_f64(0.5));
+    let full = C::Real::splat(s);
     let zero = <C::Real as NumericVector>::ZERO;
 
     let z0 = dst[0];
@@ -360,7 +438,7 @@ where
 
     let (z, other) = (dst, scratch);
 
-    let s = C::Real::splat(RealElement::<C>::from_f64(plan.scale()));
+    let s = C::Real::splat(plan.scale());
 
     // Fe = X_k + conj X_{h-k}, Fo = (X_k - conj X_{h-k}) conj(W^k); Z_k = Fe + i Fo.
     // The 1/2s are dropped so the inverse h-point FFT yields N x (unnormalized).
@@ -922,6 +1000,14 @@ macro_rules! impl_real_execute {
                 AlignedComplex::zeroed(self.scratch_len())
             }
 
+            /// Complex values of scratch the c2r entries read: none for a straight-line small size.
+            pub(crate) fn c2r_scratch_needed(&self) -> usize {
+                match &self.small {
+                    Some(SmallReal { run: SmallRealFn::C2r(_), .. }) => 0,
+                    _ => self.scratch_len(),
+                }
+            }
+
             /// The `N/2` complex transform from `src` to `dst` (equal for in place, else
             /// disjoint, `len` values each, one `N/2` signal or several back to back).
             ///
@@ -933,6 +1019,18 @@ macro_rules! impl_real_execute {
                 let need = self.scratch_len();
                 assert!(scratch.len() >= need, "scratch must hold at least {need} complex values");
 
+                // SAFETY: per this function's contract, and the scratch was just checked.
+                unsafe { self.run_inner_raw_unchecked(src, dst, len, scratch) }
+            }
+
+            /// [`Self::run_inner_raw`] without the scratch length test.
+            ///
+            /// # Safety
+            ///
+            /// As [`Self::run_inner_raw`], and `scratch` holds at least [`Self::scratch_len`]
+            /// values.
+            #[inline(always)]
+            unsafe fn run_inner_raw_unchecked(&self, src: *const Complex<$E>, dst: *mut Complex<$E>, len: usize, scratch: &mut AlignedComplex<$E>) {
                 let p = &self.inner;
                 if len == p.len() {
                     // SAFETY: one signal, per this function's contract, and `scratch` holds the
@@ -971,13 +1069,60 @@ macro_rules! impl_real_execute {
             ///
             /// Panics if this is an inverse plan or a buffer has the wrong length.
             pub fn execute_r2c(&self, input: &[$E], output: &mut [Complex<$E>], scratch: &mut AlignedComplex<$E>) {
+                if let Err(e) = self.try_execute_r2c(input, output, scratch) {
+                    crate::common::execute_error(e)
+                }
+            }
+
+            /// [`Self::execute_r2c`], reporting a wrong plan or buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If this is an inverse plan, `input` is not `N` samples, `output` is not
+            /// `N/2 + 1` bins, or `scratch` is shorter than [`Self::scratch_len`]. Nothing
+            /// is written in that case.
+            pub fn try_execute_r2c(
+                &self,
+                input: &[$E],
+                output: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let h = self.len / 2;
+                if !matches!(self.pass, RealPass::Split(_)) {
+                    return Err(ExecuteError::Direction);
+                }
+                if input.len() != self.len {
+                    return Err(ExecuteError::Input { expected: self.len, found: input.len() });
+                }
+                if output.len() != h + 1 {
+                    return Err(ExecuteError::Output { expected: h + 1, found: output.len() });
+                }
+                // The straight-line small sizes never touch the scratch.
+                let needed = self.scratch_len();
+                if !matches!(&self.small, Some(SmallReal { run: SmallRealFn::R2c(_), .. })) && scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                // SAFETY: the direction, both lengths and the scratch were checked above.
+                unsafe { self.execute_r2c_unchecked(input, output, scratch) };
+                Ok(())
+            }
+
+            /// [`Self::execute_r2c`] with nothing checked.
+            ///
+            /// # Safety
+            ///
+            /// This is a forward plan, `input` holds `N` samples, `output` holds `N/2 + 1`
+            /// bins, and `scratch` holds at least [`Self::scratch_len`] values.
+            pub unsafe fn execute_r2c_unchecked(&self, input: &[$E], output: &mut [Complex<$E>], scratch: &mut AlignedComplex<$E>) {
                 let h = self.len / 2;
 
                 let RealPass::Split(split) = self.pass else {
-                    panic!("execute_r2c needs a forward plan");
+                    // SAFETY: a forward plan, per this function's contract.
+                    unsafe { core::hint::unreachable_unchecked() }
                 };
-                assert_eq!(input.len(), self.len, "input must be N = {} samples", self.len);
-                assert_eq!(output.len(), h + 1, "output must be N/2 + 1 = {} bins", h + 1);
 
                 if let Some(SmallReal { run: SmallRealFn::R2c(f), table }) = &self.small {
                     f(input, output, table, self.scale);
@@ -985,10 +1130,10 @@ macro_rules! impl_real_execute {
                 }
 
                 // SAFETY: `Complex<E>` is `#[repr(C)] { re: E, im: E }` with `E`'s alignment, so
-                // `2h` reals are `h` complex values `x_{2n} + i x_{2n+1}`.
-                let z = unsafe { core::slice::from_raw_parts(input.as_ptr().cast::<Complex<$E>>(), h) };
-
-                self.run_inner_to(z, &mut output[..h], scratch);
+                // `2h` reals are `h` complex values `x_{2n} + i x_{2n+1}`. `output` holds
+                // `h + 1` values and does not overlap `input`, and the scratch is long enough,
+                // per this function's contract.
+                unsafe { self.run_inner_raw_unchecked(input.as_ptr().cast::<Complex<$E>>(), output.as_mut_ptr(), h, scratch) };
 
                 split(output, h, &self.tw_re, &self.tw_im, self.scale);
             }
@@ -1018,25 +1163,75 @@ macro_rules! impl_real_execute {
             ///
             /// Panics if this is a forward plan or a buffer has the wrong length.
             pub fn execute_c2r(&self, input: &[Complex<$E>], output: &mut [$E], scratch: &mut AlignedComplex<$E>) {
+                if let Err(e) = self.try_execute_c2r(input, output, scratch) {
+                    crate::common::execute_error(e)
+                }
+            }
+
+            /// [`Self::execute_c2r`], reporting a wrong plan or buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If this is a forward plan, `input` is not `N/2 + 1` bins, `output` is not `N`
+            /// samples, or `scratch` is shorter than [`Self::scratch_len`]. Nothing is
+            /// written in that case.
+            pub fn try_execute_c2r(
+                &self,
+                input: &[Complex<$E>],
+                output: &mut [$E],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let h = self.len / 2;
+                if !matches!(self.pass, RealPass::Merge(_)) {
+                    return Err(ExecuteError::Direction);
+                }
+                if input.len() != h + 1 {
+                    return Err(ExecuteError::Input { expected: h + 1, found: input.len() });
+                }
+                if output.len() != self.len {
+                    return Err(ExecuteError::Output { expected: self.len, found: output.len() });
+                }
+                // The straight-line small sizes never touch the scratch.
+                let needed = self.scratch_len();
+                if !matches!(&self.small, Some(SmallReal { run: SmallRealFn::C2r(_), .. })) && scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                // SAFETY: the direction, both lengths and the scratch were checked above.
+                unsafe { self.execute_c2r_unchecked(input, output, scratch) };
+                Ok(())
+            }
+
+            /// [`Self::execute_c2r`] with nothing checked.
+            ///
+            /// # Safety
+            ///
+            /// This is an inverse plan, `input` holds `N/2 + 1` bins, `output` holds `N`
+            /// samples, and `scratch` holds at least [`Self::scratch_len`] values.
+            pub unsafe fn execute_c2r_unchecked(&self, input: &[Complex<$E>], output: &mut [$E], scratch: &mut AlignedComplex<$E>) {
                 let h = self.len / 2;
 
                 let RealPass::Merge(merge) = self.pass else {
-                    panic!("execute_c2r needs an inverse plan");
+                    // SAFETY: an inverse plan, per this function's contract.
+                    unsafe { core::hint::unreachable_unchecked() }
                 };
-                assert_eq!(input.len(), h + 1, "input must be N/2 + 1 = {} bins", h + 1);
-                assert_eq!(output.len(), self.len, "output must be N = {} samples", self.len);
 
                 if let Some(SmallReal { run: SmallRealFn::C2r(f), table }) = &self.small {
                     f(input, output, table, self.scale);
                     return;
                 }
 
-                // SAFETY: as in `execute_r2c`, mutably.
+                // SAFETY: as in `execute_r2c_unchecked`, mutably.
                 let z = unsafe { core::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<Complex<$E>>(), h) };
 
                 merge(input, z, h, &self.tw_re, &self.tw_im, self.scale);
 
-                self.run_inner(z, scratch);
+                let p = z.as_mut_ptr();
+                // SAFETY: in place over `z`, with the scratch long enough per this function's
+                // contract.
+                unsafe { self.run_inner_raw_unchecked(p.cast_const(), p, h, scratch) };
             }
 
             /// [`Self::execute_r2c`] on `k` signals back to back: `input` is `k * N` samples,
@@ -1089,6 +1284,43 @@ macro_rules! impl_real_execute {
                     split(out, h, &self.tw_re, &self.tw_im, self.scale);
                     t0 += b;
                 }
+            }
+
+            /// [`Self::execute_r2c_many`], reporting a wrong plan or buffer instead of
+            /// panicking.
+            ///
+            /// # Errors
+            ///
+            /// If this is an inverse plan, `input` is empty or not a whole number of `N`-sample
+            /// signals, `output` is not that many `N/2 + 1`-bin spectra, or `scratch` is
+            /// shorter than [`Self::scratch_len`]. Nothing is written in that case.
+            pub fn try_execute_r2c_many(
+                &self,
+                input: &[$E],
+                output: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let (n, h) = (self.len, self.len / 2);
+                if !matches!(self.pass, RealPass::Split(_)) {
+                    return Err(ExecuteError::Direction);
+                }
+                let k = input.len() / n;
+                if k == 0 || input.len() != k * n {
+                    return Err(ExecuteError::Count { unit: n, found: input.len() });
+                }
+                if output.len() != k * (h + 1) {
+                    return Err(ExecuteError::Count { unit: h + 1, found: output.len() });
+                }
+                // The straight-line small sizes never touch the scratch.
+                let needed = self.scratch_len();
+                if !matches!(&self.small, Some(SmallReal { run: SmallRealFn::R2c(_), .. })) && scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                self.execute_r2c_many(input, output, scratch);
+                Ok(())
             }
 
             /// Rows per block of the `_many` transforms: about
@@ -1144,6 +1376,44 @@ macro_rules! impl_real_execute {
                     self.run_inner(zb, scratch);
                     t0 += b;
                 }
+            }
+
+            /// [`Self::execute_c2r_many`], reporting a wrong plan or buffer instead of
+            /// panicking.
+            ///
+            /// # Errors
+            ///
+            /// If this is a forward plan, `output` is empty or not a whole number of
+            /// `N`-sample signals, `input` is not that many `N/2 + 1`-bin spectra, or
+            /// `scratch` is shorter than [`Self::scratch_len`]. Nothing is written in that
+            /// case.
+            pub fn try_execute_c2r_many(
+                &self,
+                input: &[Complex<$E>],
+                output: &mut [$E],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let (n, h) = (self.len, self.len / 2);
+                if !matches!(self.pass, RealPass::Merge(_)) {
+                    return Err(ExecuteError::Direction);
+                }
+                let k = output.len() / n;
+                if k == 0 || output.len() != k * n {
+                    return Err(ExecuteError::Count { unit: n, found: output.len() });
+                }
+                if input.len() != k * (h + 1) {
+                    return Err(ExecuteError::Count { unit: h + 1, found: input.len() });
+                }
+                // The straight-line small sizes never touch the scratch.
+                let needed = self.scratch_len();
+                if !matches!(&self.small, Some(SmallReal { run: SmallRealFn::C2r(_), .. })) && scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                self.execute_c2r_many(input, output, scratch);
+                Ok(())
             }
         }
 
@@ -1246,6 +1516,47 @@ macro_rules! impl_real_execute {
 
                 let core = &self.core;
                 codegen_switch!(P, core.run_default(src, dst, scratch), [core.run_any], (src, dst, scratch));
+            }
+
+            /// [`Self::execute_batched`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `src` or `dst` is not laid out for this plan and machine
+            /// ([`ExecuteError::Layout`](crate::ExecuteError::Layout)) or is not exactly one
+            /// group ([`ExecuteError::Count`](crate::ExecuteError::Count)), `src` first, or
+            /// `scratch` is shorter than [`Self::scratch_len`]. Nothing is written in that
+            /// case.
+            pub fn try_execute_batched(
+                &self,
+                src: &LaneMajor<$E>,
+                dst: &mut LaneMajor<$E>,
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let (sig, spec) = (self.len() / 2, self.bins());
+                let (src_bins, dst_bins) = match self.direction() {
+                    Direction::Forward => (sig, spec),
+                    Direction::Inverse => (spec, sig),
+                };
+                let lanes = Plan::<$E>::lanes();
+
+                for (buf, bins) in [(src, src_bins), (&*dst, dst_bins)] {
+                    if buf.bins() != bins || buf.lanes() != lanes {
+                        return Err(ExecuteError::Layout { bins, lanes, found_bins: buf.bins(), found_lanes: buf.lanes() });
+                    }
+                    if buf.groups() != 1 {
+                        return Err(ExecuteError::Count { unit: bins * lanes, found: buf.len() });
+                    }
+                }
+                let needed = self.scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                self.execute_batched(src, dst, scratch);
+                Ok(())
             }
         }
     };

@@ -118,6 +118,68 @@ pub(crate) fn fft_error(expected_len: usize, actual_len: usize, expected_scratch
     unreachable!("validate() rejected buffers that every assert above accepts - the two have drifted apart")
 }
 
+/// Why a `try_execute*` call refused to run. The matching `execute*` panics with this
+/// as its message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExecuteError {
+    /// A forward call on an inverse plan, or the reverse.
+    Direction,
+    /// The input holds `found` values where the plan takes `expected`.
+    Input { expected: usize, found: usize },
+    /// The output holds `found` values where the plan writes `expected`.
+    Output { expected: usize, found: usize },
+    /// The scratch holds `found` values and the plan needs at least `needed`.
+    Scratch { needed: usize, found: usize },
+    /// A batched buffer holds `found` values, which is not a whole, nonzero number of
+    /// `unit`-value transforms (or not the same number as the other buffer).
+    Count { unit: usize, found: usize },
+    /// A lane-major buffer is laid out for `found_bins` bins at `found_lanes` lanes, and
+    /// the plan on this machine takes `bins` at `lanes` (its `make_buffer`).
+    Layout { bins: usize, lanes: usize, found_bins: usize, found_lanes: usize },
+    /// The buffer called `name` holds `found` elements and the call needs at least `needed`.
+    Buffer { name: &'static str, needed: usize, found: usize },
+    /// The plan was built for `plan` lanes and the call runs at `found`.
+    Lanes { plan: usize, found: usize },
+    /// The plan cannot run this call at all, whatever the buffers.
+    Unsupported,
+}
+
+impl core::fmt::Display for ExecuteError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Direction => f.write_str("the plan runs the other direction"),
+            Self::Input { expected, found } => write!(f, "input must hold {expected} values, it holds {found}"),
+            Self::Output { expected, found } => write!(f, "output must hold {expected} values, it holds {found}"),
+            Self::Scratch { needed, found } => {
+                write!(f, "scratch must hold at least {needed} complex values, it holds {found}")
+            }
+            Self::Count { unit, found } => {
+                write!(f, "buffer must hold a whole number of {unit}-value transforms, it holds {found}")
+            }
+            Self::Layout { bins, lanes, found_bins, found_lanes } => write!(
+                f,
+                "lane-major buffer must be laid out for {bins} bins at {lanes} lanes, it has {found_bins} bins at {found_lanes} lanes"
+            ),
+            Self::Buffer { name, needed, found } => {
+                write!(f, "{name} must hold at least {needed} elements, it holds {found}")
+            }
+            Self::Lanes { plan, found } => write!(f, "the plan was built for {plan} lanes but is running on {found}"),
+            Self::Unsupported => f.write_str("the plan cannot run this call"),
+        }
+    }
+}
+
+impl core::error::Error for ExecuteError {}
+
+/// The panic path of an `execute*` whose `try_execute*` refused. Never inlined, so the
+/// formatting stays out of every monomorphized execute body.
+#[cold]
+#[inline(never)]
+pub(crate) fn execute_error(e: ExecuteError) -> ! {
+    panic!("{e}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

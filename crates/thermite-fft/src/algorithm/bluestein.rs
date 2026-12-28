@@ -37,18 +37,25 @@ use crate::{Direction, FftReal, twiddles};
 
 /// The convolution length for a length-`len` Bluestein transform: the cheapest
 /// `2^a * {1, 3, 5, 9}` that is at least `2 * len - 1`.
+///
+/// # Panics
+///
+/// Panics if no such length fits in `usize`.
 #[must_use]
 pub fn conv_len(len: usize) -> usize {
-    let need = (2 * len).saturating_sub(1).max(1);
+    // `2 * len - 1`, without the overflow of `2 * len` at the top of the range.
+    let need = match len {
+        0 => 1,
+        _ => len.checked_add(len - 1).expect("the Bluestein convolution length overflows usize"),
+    };
 
     let mut best = (usize::MAX, u128::MAX);
 
     // (odd cofactor, extra cost per point in tenths of one radix-2 level)
     for (c, extra) in [(1usize, 0u128), (3, 6), (5, 12), (9, 12)] {
-        let mut m = c;
-        while m < need {
-            m *= 2;
-        }
+        let Some(m) = double_until(c, need) else {
+            continue;
+        };
 
         let cost = m as u128 * (10 * u128::from(m.ilog2()) + extra);
         if cost < best.1 {
@@ -56,7 +63,20 @@ pub fn conv_len(len: usize) -> usize {
         }
     }
 
+    assert!(best.1 != u128::MAX, "the Bluestein convolution length overflows usize");
     best.0
+}
+
+/// The least `c * 2^a >= need`, or `None` if it overflows `usize`. Requires `c > 0`.
+const fn double_until(c: usize, need: usize) -> Option<usize> {
+    let mut m = c;
+    while m < need {
+        m = match m.checked_mul(2) {
+            Some(next) => next,
+            None => return None,
+        };
+    }
+    Some(m)
 }
 
 /// Plan-time data for one Bluestein transform.
@@ -105,7 +125,7 @@ impl<E: FftReal> Bluestein<E> {
     /// [`Bluestein::with_conv_len`] with the twiddles generated under `g`'s policy.
     pub(crate) fn with_conv_len_with(len: usize, m: usize, dir: Direction, g: &PlanGen<E>) -> Self {
         assert!(len > 0, "Bluestein needs a non-empty transform");
-        assert!(m >= 2 * len - 1, "convolution length {m} is short for N={len}");
+        assert!(m >= len && m - len >= len - 1, "convolution length {m} is short for N={len}");
 
         let schedule = schedule_mixed_max(m, g.max_prime).expect("Bluestein convolution lengths are smooth");
         let twiddles = twiddles::build_stockham_with::<E>(m, &schedule, Direction::Forward, g);

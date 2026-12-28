@@ -342,6 +342,20 @@ mod compensated_tests {
         );
     }
 
+    /// The normalization factor carries its low word: `s N = 1` and `s^2 N = 1` far below `f64`
+    /// rounding.
+    #[test]
+    fn normalization_keeps_the_low_word() {
+        use crate::Normalization;
+        use crate::plan::element_scale;
+
+        let (one, n) = (Compensated::new(1.0f64), Compensated::new(1000.0f64));
+        let u: Compensated<f64> = element_scale(Normalization::Unitary, 1000);
+        let s: Compensated<f64> = element_scale(Normalization::Symmetric, 1000);
+        assert!((u * n - one).value().abs() < 1e-29, "1/N");
+        assert!((s * s * n - one).value().abs() < 1e-29, "1/sqrt(N)");
+    }
+
     /// Mixed-radix and Bluestein plans keep double-double accuracy: the roundtrip
     /// `ifft(fft(x)) == N * x` holds far below f64 precision. The inputs are short dyadic
     /// fractions, so `N * x` is exact in `f64` and the target carries no error of its own.

@@ -114,7 +114,9 @@ Limitations
   guess for other machines, not a measurement.
 - AVX-512 is tested under Intel SDE only, never on real hardware.
 - `CompactFft` plans never take the large-`N` two-pass forms, and Bluestein and
-  Rader inner tables stay flat under it.
+  Rader inner tables stay flat under it. Single transforms of lengths the planar
+  path cannot split (such as 3^12) do take the two-pass form, with a two-level
+  table of about `N / LANES` entries.
 - The scalar fallback for lengths no vector path covers copies the input first
   in the out-of-place entries.
 

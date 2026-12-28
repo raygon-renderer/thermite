@@ -32,7 +32,7 @@
 
 use alloc::boxed::Box;
 use core::marker::PhantomData;
-use core::ops::{Deref, DerefMut};
+use core::ops::Deref;
 
 use thermite::prelude::*;
 use thermite::simd::{NativeSimd, Simd};
@@ -137,15 +137,40 @@ pub struct Plan<E: FftReal, P: FftPolicy = DefaultFft> {
 /// real and N-D plans) are stored as cores and run under their owner's policy.
 #[derive(Debug)]
 pub struct PlanCore<E: FftReal> {
-    /// The algorithm tree.
-    pub root: Node<E>,
+    /// The algorithm tree. Private to the crate: the executors index without bounds checks by
+    /// its lengths and tables.
+    pub(crate) root: Node<E>,
     /// Forward or inverse. Baked into the twiddles' sign.
-    pub direction: Direction,
+    pub(crate) direction: Direction,
     /// Scaling applied after the transform.
-    pub normalization: Normalization,
+    pub(crate) normalization: Normalization,
     /// What [`Plan::execute_batched_to_destroying`] may do with its input. Sets
     /// [`PlanCore::destroying_scratch_blocks`].
-    pub input: InputPolicy,
+    pub(crate) input: InputPolicy,
+}
+
+/// `plan`'s algorithm tree, for this crate's tests and benches.
+pub const fn root_of<E: FftReal>(plan: &PlanCore<E>) -> &Node<E> {
+    &plan.root
+}
+
+/// The mutable form of [`root_of`].
+///
+/// # Safety
+///
+/// The tree must stay one the planner could have built: every length and table is trusted.
+pub unsafe fn root_of_mut<E: FftReal, P: FftPolicy>(plan: &mut Plan<E, P>) -> &mut Node<E> {
+    &mut plan.core.root
+}
+
+/// A preserving, unnormalized plan of a hand-built `root`, for this crate's tests and benches.
+///
+/// # Safety
+///
+/// As [`root_of_mut`].
+#[must_use]
+pub const unsafe fn plan_of<E: FftReal, P: FftPolicy>(root: Node<E>, direction: Direction) -> Plan<E, P> {
+    Plan::from_root(root, direction)
 }
 
 impl<E: FftReal, P: FftPolicy> Deref for Plan<E, P> {
@@ -157,17 +182,9 @@ impl<E: FftReal, P: FftPolicy> Deref for Plan<E, P> {
     }
 }
 
-impl<E: FftReal, P: FftPolicy> DerefMut for Plan<E, P> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut PlanCore<E> {
-        &mut self.core
-    }
-}
-
 impl<E: FftReal, P: FftPolicy> Plan<E, P> {
-    /// A preserving, unnormalized plan of a hand-built `root`.
-    #[must_use]
-    pub const fn from_root(root: Node<E>, direction: Direction) -> Self {
+    /// A preserving, unnormalized plan of `root`.
+    pub(crate) const fn from_root(root: Node<E>, direction: Direction) -> Self {
         Self::from_core(PlanCore::from_root(root, direction))
     }
 
@@ -240,8 +257,7 @@ impl<E: FftReal, P: FftPolicy> Plan<E, P> {
 
 impl<E: FftReal> PlanCore<E> {
     /// A preserving, unnormalized plan of `root`.
-    #[must_use]
-    pub const fn from_root(root: Node<E>, direction: Direction) -> Self {
+    pub(crate) const fn from_root(root: Node<E>, direction: Direction) -> Self {
         Self {
             root,
             direction,
@@ -608,11 +624,20 @@ impl<E: FftReal, P: FftPolicy> Planner<E, P> {
     #[must_use]
     pub fn plan(&self, len: usize, direction: Direction) -> Plan<E, P> {
         let mut p = self.plan_preserving(len, direction);
-        p.input = self.input;
+        p.core.input = self.input;
+
+        // The cross-twiddle table is `N` entries, so compact plans stay flat.
+        let g = Self::plan_gen();
+        if !g.compact
+            && let Node::Stockham { two_pass, .. } = &mut p.core.root
+        {
+            *two_pass = crate::algorithm::twopass::LaneMajorTwoPass::for_plan_with(len, direction, &g).map(Box::new);
+        }
         p
     }
 
-    /// [`Self::plan`] with [`InputPolicy::Preserve`], for the inner plans of other kinds.
+    /// [`Self::plan`] with [`InputPolicy::Preserve`] and no batched two-pass form, for the inner
+    /// plans of other kinds.
     pub(crate) fn plan_preserving(&self, len: usize, direction: Direction) -> Plan<E, P> {
         let g = Self::plan_gen();
         let policy = g.compact.then_some(twiddles::TwoLevelPolicy::All);
@@ -643,13 +668,14 @@ impl<E: FftReal, P: FftPolicy> Planner<E, P> {
             "two-level plans run under a policy with compact twiddles (e.g. CompactFft)"
         );
         let mut p = Plan::from_root(node_with(len, direction, Some(policy), &Self::plan_gen()), direction);
-        p.input = self.input;
+        p.core.input = self.input;
         p
     }
 }
 
 /// A plan tree for `len` under `g`'s policy, with two-level twiddles for the stages `policy`
-/// selects. Not generic over the policy, so it compiles once per element type.
+/// selects. Not generic over the policy, so it compiles once per element type. It carries no
+/// batched two-pass form: only [`Plan::execute_batched`] runs one, so [`Planner::plan`] adds it.
 pub(crate) fn node_with<E: FftReal>(
     len: usize,
     direction: Direction,
@@ -665,12 +691,6 @@ pub(crate) fn node_with<E: FftReal>(
                 Some(policy) => twiddles::build_two_level_with::<E>(len, &schedule, direction, policy, g),
             };
 
-            // The cross-twiddle table is `N` entries, so compact plans stay flat.
-            let two_pass = match policy {
-                None => crate::algorithm::twopass::LaneMajorTwoPass::for_plan_with(len, direction, g).map(Box::new),
-                Some(_) => None,
-            };
-
             let small = (g.unroll && policy.is_none() && crate::small_planar::planar_covers(len))
                 .then(|| crate::small_planar::build_planar_table::<E>(len, direction));
 
@@ -679,7 +699,7 @@ pub(crate) fn node_with<E: FftReal>(
                 schedule: schedule.into_boxed_slice(),
                 twiddles,
                 two_level: two_level.map(Box::new),
-                two_pass,
+                two_pass: None,
                 small,
             }
         }
@@ -734,6 +754,83 @@ where
     }
 }
 
+/// The buffer lengths (in blocks) `execute_core` accepts, as an error. `unrolled` is the `U` the
+/// call runs with.
+#[inline(always)]
+fn check_generic<C: ComplexVector>(
+    plan: &PlanCore<RealElement<C>>,
+    data: usize,
+    scratch: usize,
+    unrolled: bool,
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    use crate::ExecuteError;
+
+    let len = plan.len();
+    // The straight-line body never touches the scratch.
+    let small = unrolled
+        && size_of::<C>() == 2 * C::LANES * size_of::<RealElement<C>>()
+        && matches!(&plan.root, Node::Stockham { small: Some(_), .. });
+
+    if data != len {
+        return Err(ExecuteError::Input { expected: len, found: data });
+    }
+
+    let needed = match &plan.root {
+        _ if small => 0,
+        Node::Stockham { .. } => len,
+        _ => plan.scratch_blocks(),
+    };
+    if scratch < needed {
+        return Err(ExecuteError::Scratch { needed, found: scratch });
+    }
+    Ok(())
+}
+
+/// [`execute_generic`], reporting a wrong buffer instead of panicking.
+///
+/// # Errors
+///
+/// If `data` is not `plan.len()` blocks, or `scratch` is shorter than the plan needs
+/// ([`Plan::scratch_blocks`], or `plan.len()` for a Stockham plan; none for a small
+/// straight-line plan). Nothing is written in that case.
+#[inline(always)]
+pub fn try_execute_generic<C: ComplexVector>(
+    plan: &Plan<RealElement<C>>,
+    data: &mut [C],
+    scratch: &mut [C],
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_generic::<C>(plan, data.len(), scratch.len(), true)?;
+
+    execute_generic::<C>(plan, data, scratch);
+    Ok(())
+}
+
+/// [`execute_generic_p`], reporting a wrong buffer instead of panicking.
+///
+/// # Errors
+///
+/// As [`try_execute_generic`].
+#[inline(always)]
+pub fn try_execute_generic_p<C: ComplexVector, P: FftPolicy>(
+    plan: &Plan<RealElement<C>, P>,
+    data: &mut [C],
+    scratch: &mut [C],
+) -> Result<(), crate::ExecuteError>
+where
+    RealElement<C>: FftReal,
+{
+    check_generic::<C>(plan, data.len(), scratch.len(), crate::policy::unrolled::<P>())?;
+
+    execute_generic_p::<C, P>(plan, data, scratch);
+    Ok(())
+}
+
 /// [`execute_generic`] with the codegen choices as parameters: `U` runs the generated
 /// straight-line bodies where they apply, `T` the two-level twiddle chains.
 #[inline(always)]
@@ -746,7 +843,10 @@ pub(crate) fn execute_core<C: ComplexVector, const U: bool, const T: bool>(
 {
     // A _real_ scale, through `Mul<Self::Real>`: two multiplies per value, not the four of a
     // complex multiply.
-    let scale = plan.scale().map(|s| C::Real::splat(RealElement::<C>::from_f64(s)));
+    let scale = match plan.normalization {
+        Normalization::None => None,
+        norm => Some(C::Real::splat(element_scale::<RealElement<C>>(norm, plan.len()))),
+    };
 
     // Small lengths: one straight-line body, no stage driver. Plain `Complex<V>` blocks only:
     // composite elements (`Dual`, `Compensated`) keep the stages rather than a second copy of
@@ -754,7 +854,8 @@ pub(crate) fn execute_core<C: ComplexVector, const U: bool, const T: bool>(
     if const { U && size_of::<C>() == 2 * C::LANES * size_of::<RealElement<C>>() }
         && let Node::Stockham { len, small: Some(k), .. } = &plan.root
     {
-        crate::small_planar::run_planar::<C>(*len, &mut data[..*len], k, scale);
+        assert!(data.len() == *len, "FFT data must be exactly the plan's length in blocks");
+        crate::small_planar::run_planar::<C>(*len, data, k, scale);
         return;
     }
 
@@ -1537,7 +1638,7 @@ macro_rules! impl_execute {
                 output: &mut LaneMajor<$E>,
                 scratch: &mut AlignedComplex<$E>,
             ) {
-                assert_eq!(output.len(), input.len(), "output must match the input length");
+                assert_same_layout(input, output);
                 let need = self.check_batched(input, scratch, false);
                 let (input, output) = (input.raw(), output.raw_mut());
 
@@ -1556,11 +1657,12 @@ macro_rules! impl_execute {
                 scratch: &mut AlignedComplex<$E>,
             ) {
                 let destroy = self.input == InputPolicy::Destroy;
-                assert_eq!(output.len(), input.len(), "output must match the input length");
+                assert_same_layout(input, output);
                 let need = self.check_batched(input, scratch, destroy);
                 let (input, output) = (input.raw_mut(), output.raw_mut());
+                let (src, len) = (input.as_mut_ptr().cast_const(), input.len());
 
-                thermite::dispatch_dyn!(for<S> $run::<S, U, T, D>(self, input.as_ptr(), output.as_mut_ptr(), input.len(), &mut scratch[..need], destroy))
+                thermite::dispatch_dyn!(for<S> $run::<S, U, T, D>(self, src, output.as_mut_ptr(), len, &mut scratch[..need], destroy))
             }
 
             fn aos_default(&self, data: &mut [Complex<$E>], work: &mut [Complex<$E>], scratch: &mut [Complex<$E>]) {
@@ -1614,6 +1716,38 @@ macro_rules! impl_execute {
                     fft_error(required, data.len(), need, scratch.len());
                 }
                 need
+            }
+
+            /// [`Self::check_batched`] as an error: the same tests in the same order.
+            pub(crate) fn try_check_batched(&self, data: &LaneMajor<$E>, scratch_len: usize, destroy: bool) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let lanes = Plan::<$E>::lanes();
+                let required = self.len() * lanes;
+                let needed = lanes * if destroy { self.destroying_scratch_blocks() } else { self.scratch_blocks() };
+
+                self.try_check_layout(data)?;
+                if data.len() < required || !data.len().is_multiple_of(required) {
+                    return Err(ExecuteError::Count { unit: required, found: data.len() });
+                }
+                if scratch_len < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch_len });
+                }
+                Ok(())
+            }
+
+            /// An error unless `data` is laid out for this plan and machine.
+            fn try_check_layout(&self, data: &LaneMajor<$E>) -> Result<(), crate::ExecuteError> {
+                let lanes = Plan::<$E>::lanes();
+                if data.lanes() != lanes || data.bins() != self.len() {
+                    return Err(crate::ExecuteError::Layout {
+                        bins: self.len(),
+                        lanes,
+                        found_bins: data.bins(),
+                        found_lanes: data.lanes(),
+                    });
+                }
+                Ok(())
             }
 
             /// The AoS batch's two working buffers, `(one group, scratch_blocks per lane)`.
@@ -1711,7 +1845,7 @@ macro_rules! impl_execute {
             ///
             /// # Panics
             ///
-            /// As [`Self::execute_batched`], and if `output.len() != input.len()`.
+            /// As [`Self::execute_batched`], and unless `output` is laid out like `input`.
             #[inline(always)]
             pub fn execute_batched_to(&self, input: &LaneMajor<$E>, output: &mut LaneMajor<$E>, scratch: &mut AlignedComplex<$E>) {
                 let core = &self.core;
@@ -1744,6 +1878,64 @@ macro_rules! impl_execute {
                 )
             }
 
+            /// [`Self::execute_batched`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `data` is not laid out for this plan and machine, holds no whole group,
+            /// or `scratch` is shorter than [`Self::scratch_len`]. Nothing is written in
+            /// that case.
+            pub fn try_execute_batched(&self, data: &mut LaneMajor<$E>, scratch: &mut AlignedComplex<$E>) -> Result<(), crate::ExecuteError> {
+                self.core.try_check_batched(data, scratch.len(), false)?;
+                self.execute_batched(data, scratch);
+                Ok(())
+            }
+
+            /// [`Self::execute_batched_to`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `output.len() != input.len()`, or `output` is not laid out for this plan and
+            /// machine, or as [`Self::try_execute_batched`] for `input`. Nothing is written in
+            /// that case.
+            pub fn try_execute_batched_to(
+                &self,
+                input: &LaneMajor<$E>,
+                output: &mut LaneMajor<$E>,
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                if output.len() != input.len() {
+                    return Err(crate::ExecuteError::Output { expected: input.len(), found: output.len() });
+                }
+                self.core.try_check_batched(input, scratch.len(), false)?;
+                self.core.try_check_layout(output)?;
+                self.execute_batched_to(input, output, scratch);
+                Ok(())
+            }
+
+            /// [`Self::execute_batched_to_destroying`], reporting a wrong buffer instead of
+            /// panicking.
+            ///
+            /// # Errors
+            ///
+            /// As [`Self::try_execute_batched_to`], with `scratch` measured against
+            /// [`Self::destroying_scratch_len`] on an [`InputPolicy::Destroy`] plan. Nothing
+            /// is written in that case.
+            pub fn try_execute_batched_to_destroying(
+                &self,
+                input: &mut LaneMajor<$E>,
+                output: &mut LaneMajor<$E>,
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                if output.len() != input.len() {
+                    return Err(crate::ExecuteError::Output { expected: input.len(), found: output.len() });
+                }
+                self.core.try_check_batched(input, scratch.len(), self.core.input == InputPolicy::Destroy)?;
+                self.core.try_check_layout(output)?;
+                self.execute_batched_to_destroying(input, output, scratch);
+                Ok(())
+            }
+
             /// Run `data.len() / len()` transforms of ordinary back-to-back AoS signals, in
             /// place: signal `t` is `data[t * len() .. (t + 1) * len()]`. Any count works.
             /// [`Planner::lanes`] run at once, the layout change fused into the first and
@@ -1760,6 +1952,33 @@ macro_rules! impl_execute {
                 self.core.batched_aos::<P>(data, work, scratch)
             }
 
+            /// [`Self::execute_batched_aos`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `scratch` is shorter than [`Self::batched_aos_scratch_len`], or `data` is
+            /// empty or not a whole number of `len()`-value signals. Nothing is written in
+            /// that case.
+            pub fn try_execute_batched_aos(
+                &self,
+                data: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let needed = self.batched_aos_scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+                let unit = self.core.len();
+                if data.is_empty() || !data.len().is_multiple_of(unit) {
+                    return Err(ExecuteError::Count { unit, found: data.len() });
+                }
+
+                self.execute_batched_aos(data, scratch);
+                Ok(())
+            }
+
             /// [`Self::execute_batched_aos`] out of place: `input` is left untouched and
             /// `output` (same length) receives the spectra.
             ///
@@ -1770,6 +1989,37 @@ macro_rules! impl_execute {
             pub fn execute_batched_aos_to(&self, input: &[Complex<$E>], output: &mut [Complex<$E>], scratch: &mut AlignedComplex<$E>) {
                 let (work, scratch) = self.aos_split(scratch);
                 self.core.batched_aos_to::<P>(input, output, work, scratch)
+            }
+
+            /// [`Self::execute_batched_aos_to`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `output` is not as long as `input`, `scratch` is shorter than
+            /// [`Self::batched_aos_scratch_len`], or `input` is empty or not a whole number of
+            /// `len()`-value signals. Nothing is written in that case.
+            pub fn try_execute_batched_aos_to(
+                &self,
+                input: &[Complex<$E>],
+                output: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                if output.len() != input.len() {
+                    return Err(ExecuteError::Output { expected: input.len(), found: output.len() });
+                }
+                let needed = self.batched_aos_scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+                let unit = self.core.len();
+                if input.is_empty() || !input.len().is_multiple_of(unit) {
+                    return Err(ExecuteError::Count { unit, found: input.len() });
+                }
+
+                self.execute_batched_aos_to(input, output, scratch);
+                Ok(())
             }
 
             /// The AoS batch's `(work, scratch)` out of one scratch buffer.
@@ -1897,6 +2147,32 @@ macro_rules! impl_execute {
                 let p = aos.as_mut_ptr();
                 // SAFETY: `aos` holds `len()` values, in place.
                 unsafe { self.run_to(p.cast_const(), p, scratch, false) };
+            }
+
+            /// [`Self::execute`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `aos` does not hold exactly `len()` values, or `scratch` is shorter than
+            /// [`Self::scratch_len`]. Nothing is written in that case.
+            pub fn try_execute(
+                &self,
+                aos: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let n = self.parts.len;
+                if aos.len() != n {
+                    return Err(ExecuteError::Input { expected: n, found: aos.len() });
+                }
+                let needed = self.scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                self.execute(aos, scratch);
+                Ok(())
             }
 
             /// One transform from `src` to `dst`, normalized. Every kind reads `src` and writes
@@ -2057,6 +2333,33 @@ macro_rules! impl_execute {
                 unsafe { self.run_many_to(p.cast_const(), p, data.len(), work, scratch) };
             }
 
+            /// [`Self::execute_batched_aos`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `scratch` is shorter than [`Self::batched_aos_scratch_len`], or `data` is
+            /// empty or not a whole number of `len()`-value signals. Nothing is written in
+            /// that case.
+            pub fn try_execute_batched_aos(
+                &self,
+                data: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let needed = self.batched_aos_scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+                let unit = self.parts.len;
+                if data.is_empty() || !data.len().is_multiple_of(unit) {
+                    return Err(ExecuteError::Count { unit, found: data.len() });
+                }
+
+                self.execute_batched_aos(data, scratch);
+                Ok(())
+            }
+
             /// [`Self::execute_batched_aos`] out of place: `input` is left untouched and
             /// `output` (same length) receives the spectra. Every path reads `input` directly
             /// except the lane-0 one, which copies first.
@@ -2069,6 +2372,37 @@ macro_rules! impl_execute {
                 let (work, scratch) = self.aos_split(scratch);
                 // SAFETY: two distinct borrows of equal length.
                 unsafe { self.run_many_to(input.as_ptr(), output.as_mut_ptr(), input.len(), work, scratch) };
+            }
+
+            /// [`Self::execute_batched_aos_to`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `output` is not as long as `input`, `scratch` is shorter than
+            /// [`Self::batched_aos_scratch_len`], or `input` is empty or not a whole number of
+            /// `len()`-value signals. Nothing is written in that case.
+            pub fn try_execute_batched_aos_to(
+                &self,
+                input: &[Complex<$E>],
+                output: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                if output.len() != input.len() {
+                    return Err(ExecuteError::Output { expected: input.len(), found: output.len() });
+                }
+                let needed = self.batched_aos_scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+                let unit = self.parts.len;
+                if input.is_empty() || !input.len().is_multiple_of(unit) {
+                    return Err(ExecuteError::Count { unit, found: input.len() });
+                }
+
+                self.execute_batched_aos_to(input, output, scratch);
+                Ok(())
             }
 
             /// The AoS batch's `(work, scratch)` out of one scratch buffer.
@@ -2151,9 +2485,15 @@ macro_rules! impl_execute {
                         SingleKind::Planar => self.run_single(src, dst, count, work, scratch, false),
                         SingleKind::SmallTwoPass(tp) => {
                             let (p1, p2) = self.two.expect("a small two-pass plan has its entries");
-                            for (x, y) in input().chunks_exact(n).zip(out().chunks_exact_mut(n)) {
-                                p1(tp, x, work);
-                                p2(tp, work, y);
+                            let mut t = 0;
+                            while t < count {
+                                // SAFETY: signal `t` is inside both buffers. The two may be the same
+                                // memory, so the shared view ends before the mutable one starts.
+                                unsafe {
+                                    p1(tp, &*core::ptr::slice_from_raw_parts(src.add(t * n), n), work);
+                                    p2(tp, work, &mut *core::ptr::slice_from_raw_parts_mut(dst.add(t * n), n));
+                                }
+                                t += 1;
                             }
                         }
                         _ => {
@@ -2190,6 +2530,36 @@ macro_rules! impl_execute {
                 unsafe { self.run_to(input.as_ptr(), output.as_mut_ptr(), scratch, false) };
             }
 
+            /// [`Self::execute_to`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `input` or `output` does not hold exactly `len()` values, or `scratch` is
+            /// shorter than [`Self::scratch_len`]. Nothing is written in that case.
+            pub fn try_execute_to(
+                &self,
+                input: &[Complex<$E>],
+                output: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let n = self.parts.len;
+                if input.len() != n {
+                    return Err(ExecuteError::Input { expected: n, found: input.len() });
+                }
+                if output.len() != n {
+                    return Err(ExecuteError::Output { expected: n, found: output.len() });
+                }
+                let needed = self.scratch_len();
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                self.execute_to(input, output, scratch);
+                Ok(())
+            }
+
             /// [`Self::execute_to`] that may use `input` as scratch, leaving it holding anything,
             /// when this plan is [`InputPolicy::Destroy`]: `scratch` then needs only
             /// [`Self::destroying_scratch_len`], which for the large two-pass kind is only its
@@ -2208,7 +2578,38 @@ macro_rules! impl_execute {
                 }
 
                 // SAFETY: two distinct borrows of `len()` values, and `input` is writable.
-                unsafe { self.run_to(input.as_ptr(), output.as_mut_ptr(), scratch, destroy) };
+                unsafe { self.run_to(input.as_mut_ptr().cast_const(), output.as_mut_ptr(), scratch, destroy) };
+            }
+
+            /// [`Self::execute_to_destroying`], reporting a wrong buffer instead of panicking.
+            ///
+            /// # Errors
+            ///
+            /// If `input` or `output` does not hold exactly `len()` values, or `scratch` is
+            /// shorter than [`Self::destroying_scratch_len`] (for an [`InputPolicy::Destroy`]
+            /// plan, else [`Self::scratch_len`]). Nothing is written in that case.
+            pub fn try_execute_to_destroying(
+                &self,
+                input: &mut [Complex<$E>],
+                output: &mut [Complex<$E>],
+                scratch: &mut AlignedComplex<$E>,
+            ) -> Result<(), crate::ExecuteError> {
+                use crate::ExecuteError;
+
+                let n = self.parts.len;
+                if input.len() != n {
+                    return Err(ExecuteError::Input { expected: n, found: input.len() });
+                }
+                if output.len() != n {
+                    return Err(ExecuteError::Output { expected: n, found: output.len() });
+                }
+                let needed = if self.input == InputPolicy::Destroy { self.destroying_scratch_len() } else { self.scratch_len() };
+                if scratch.len() < needed {
+                    return Err(ExecuteError::Scratch { needed, found: scratch.len() });
+                }
+
+                self.execute_to_destroying(input, output, scratch);
+                Ok(())
             }
 
             /// The normalization pass, out of line so the unnormalized path stays lean.
@@ -2367,6 +2768,25 @@ pub(crate) fn normalization_scale(norm: Normalization, n: usize) -> f64 {
     }
 }
 
+/// [`normalization_scale`] at `E`'s own precision: an element wider than `f64` gets every word of
+/// `1/n` or `1/sqrt(n)`, not a widened `f64`.
+#[inline(always)]
+pub(crate) fn element_scale<E: FftReal>(norm: Normalization, n: usize) -> E {
+    let s = E::from_f64(normalization_scale(norm, n));
+
+    if const { <E as FftReal>::EPSILON >= f64::EPSILON } {
+        return s;
+    }
+
+    let n = E::from_f64(n as f64);
+    match norm {
+        Normalization::None => E::ONE,
+        Normalization::Unitary => E::ONE / n,
+        // One Newton step on the `f64` root doubles its correct digits.
+        Normalization::Symmetric => s + s * (E::ONE - n * s * s) * E::from_f64(0.5),
+    }
+}
+
 /// Panics unless both buffers start on an [`ALIGN`](crate::buffers::ALIGN) boundary.
 #[track_caller]
 fn assert_aligned<E>(a: &[Complex<E>], b: &[Complex<E>]) {
@@ -2374,6 +2794,20 @@ fn assert_aligned<E>(a: &[Complex<E>], b: &[Complex<E>]) {
         crate::buffers::is_aligned(a) && crate::buffers::is_aligned(b),
         "FFT buffers must be {}-byte aligned; allocate them with AlignedComplex",
         crate::buffers::ALIGN
+    );
+}
+
+/// Panics unless `output` has `input`'s length, bins and lanes.
+#[track_caller]
+fn assert_same_layout<E: FftReal>(input: &LaneMajor<E>, output: &LaneMajor<E>) {
+    assert_eq!(output.len(), input.len(), "output must match the input length");
+    assert!(
+        output.bins() == input.bins() && output.lanes() == input.lanes(),
+        "output must be laid out like the input: {} bins x {} lanes, got {} x {}",
+        input.bins(),
+        input.lanes(),
+        output.bins(),
+        output.lanes()
     );
 }
 

@@ -85,6 +85,13 @@ const fn group_start(g: usize, lanes: usize, n: usize) -> usize {
     if s + lanes > n { n - lanes } else { s }
 }
 
+/// Whether every pass-B store offset `group_start(t, lanes, n2) + n2 * k1` is a multiple of
+/// `lanes`.
+#[inline(always)]
+const fn rows_aligned(n2: usize, lanes: usize) -> bool {
+    n2.is_multiple_of(lanes)
+}
+
 /// Plan-time data for one two-pass transform.
 #[derive(Debug)]
 pub struct TwoPass<E: FftReal> {
@@ -143,18 +150,19 @@ impl<E: FftReal> TwoPass<E> {
         let groups = n1.div_ceil(lanes);
 
         // Flat: one row per (group, k2). Two-level: one row per k2, plus the coarse factors.
-        let rows = if large { n2 } else { groups * n2 };
+        let two_level = large || pg.compact;
+        let rows = if two_level { n2 } else { groups * n2 };
         let mut cross_re = Vec::with_capacity(rows * lanes);
         let mut cross_im = Vec::with_capacity(rows * lanes);
-        let mut coarse = Vec::with_capacity(if large { groups * n2 } else { 0 });
+        let mut coarse = Vec::with_capacity(if two_level { groups * n2 } else { 0 });
         for g in 0..groups {
             let n1_0 = group_start(g, lanes, n1);
             for k2 in 0..n2 {
-                if large {
+                if two_level {
                     coarse.push(pg.twiddle(n1_0 * k2 % len, len, dir));
                 }
-                if !large || g == 0 {
-                    let base = if large { 0 } else { n1_0 };
+                if !two_level || g == 0 {
+                    let base = if two_level { 0 } else { n1_0 };
                     for l in 0..lanes {
                         let w = pg.twiddle((base + l) * k2 % len, len, dir);
                         cross_re.push(w.re);
@@ -250,7 +258,8 @@ impl<E: FftReal> TwoPass<E> {
 struct StridedAos<C: AosComplex> {
     out: *mut Complex<RealElement<C>>,
     stride: usize,
-    /// Non-temporal stores. Requires `out` aligned to the component vector.
+    /// Non-temporal stores. Requires `out` aligned to the component vector and `stride` a
+    /// multiple of LANES.
     nt: bool,
 }
 
@@ -382,11 +391,13 @@ pub(crate) unsafe fn execute<C: AosComplex, const U: bool>(
     let ib = src.cast_mut().cast::<C>();
     let g_blocks = n1 / lanes;
 
-    // The streaming AoS store needs vector-aligned rows: an aligned base suffices, since
-    // every tile and row offset is a multiple of LANES values. Destroying, pass A writes
-    // lines it has just read, so it stores normally (streaming there measured slower).
+    // The streaming AoS store needs every row vector-aligned. Tile `t` stores row `k1` at
+    // `group_start(t) + N2 k1` values, a multiple of LANES for every `t` and `k1` only when
+    // LANES divides N2, so that and an aligned base are both required. Pass A stores whole
+    // blocks into a block slice, aligned for any split. Destroying, it writes lines it has just
+    // read, so it stores normally (streaming there measured slower).
     let nt_a = tp.nt && !destroy;
-    let nt_b = tp.nt && (aos_ptr as usize).is_multiple_of(align_of::<C>());
+    let nt_b = tp.nt && rows_aligned(n2, lanes) && (aos_ptr as usize).is_multiple_of(align_of::<C>());
 
     // Pass A: `wc` strips gathered row by row, then transformed, twiddled and transposed
     // one at a time. One `stockham_body` and one tile call site for every width.
@@ -950,7 +961,8 @@ pub fn execute_lane_major_destroying<C: ComplexVector>(
     RealElement<C>: FftReal,
 {
     assert!(src.len() == tp.len && dst.len() == tp.len, "lane-major two-pass buffers do not match the plan");
-    execute_lane_major_raw::<C, true>(tp, src.as_ptr(), dst.as_mut_ptr(), scratch, true, scale);
+    // Pass A writes into `src`, so its pointer comes from the mutable borrow.
+    execute_lane_major_raw::<C, true>(tp, src.as_mut_ptr().cast_const(), dst.as_mut_ptr(), scratch, true, scale);
 }
 
 /// Pass B of the in-place form. Memory is `N / W` slots of `W = strips` blocks. After pass A,

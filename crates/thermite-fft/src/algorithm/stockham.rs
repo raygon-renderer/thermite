@@ -37,6 +37,7 @@
 //! The driver is identical either way.
 
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use thermite::prelude::*;
 use thermite_complex::Complex;
@@ -808,7 +809,9 @@ struct TileTw<C: ComplexVector> {
     /// `V_k` as an unrounded pair: coarse `hi` lanes, and `lo + hi * d`.
     steps_h: [C; 7],
     steps_l: [C; 7],
-    tile: [C; 7],
+    /// Row `k`'s tile as elements, not as a vector: `LANES` real parts from the first slot, then
+    /// `LANES` imaginary parts from the second.
+    tile: [MaybeUninit<[C::Real; 2]>; 7],
 }
 
 impl<C: ComplexVector> TileTw<C> {
@@ -821,29 +824,39 @@ impl<C: ComplexVector> TileTw<C> {
 
         let mut k = 1;
         while k <= rows {
-            let (mut cr, mut ci, mut lr, mut li, mut fr, mut fi) = (zero, zero, zero, zero, zero, zero);
+            // Element arrays in vector-sized storage: a composite vector (`Dual`, `Compensated`)
+            // is not `LANES` contiguous elements, so its own load does the layout.
+            let mut parts = [MaybeUninit::<C::Real>::uninit(); 6];
+            let e = parts.as_mut_ptr();
             let mut l = 0;
             while l < C::LANES {
                 // Reduced: with fewer than `LANES` columns, the lanes past `m` are never read but
                 // must still index the tables.
                 let j = (l * k * stride) % len;
-                // SAFETY: `j < N`, and a real vector is `LANES` contiguous elements.
+                // SAFETY: `j < N`, and a real vector's storage holds at least `LANES` elements.
                 unsafe {
                     let c = *t.cp.add(j >> t.bits);
                     let c_lo = *t.lp.add(j >> t.bits);
                     let f = *t.fp.add(j & t.mask);
-                    (&raw mut cr).cast::<RealElement<C>>().add(l).write(c.re);
-                    (&raw mut ci).cast::<RealElement<C>>().add(l).write(c.im);
-                    (&raw mut lr).cast::<RealElement<C>>().add(l).write(c_lo.re);
-                    (&raw mut li).cast::<RealElement<C>>().add(l).write(c_lo.im);
-                    (&raw mut fr).cast::<RealElement<C>>().add(l).write(f.re);
-                    (&raw mut fi).cast::<RealElement<C>>().add(l).write(f.im);
+                    e.cast::<RealElement<C>>().add(l).write(c.re);
+                    e.add(1).cast::<RealElement<C>>().add(l).write(c.im);
+                    e.add(2).cast::<RealElement<C>>().add(l).write(c_lo.re);
+                    e.add(3).cast::<RealElement<C>>().add(l).write(c_lo.im);
+                    e.add(4).cast::<RealElement<C>>().add(l).write(f.re);
+                    e.add(5).cast::<RealElement<C>>().add(l).write(f.im);
                 }
                 l += 1;
             }
-            let h = C::from_parts(cr, ci);
+            // SAFETY: each pair of slots holds `LANES` written elements per slot.
+            let (h, lo, fine) = unsafe {
+                (
+                    load_parts::<C>(e.cast_const()),
+                    load_parts::<C>(e.add(2).cast_const()),
+                    load_parts::<C>(e.add(4).cast_const()),
+                )
+            };
             steps_h[k - 1] = h;
-            steps_l[k - 1] = delta_corr(h, C::from_parts(lr, li), C::from_parts(fr, fi));
+            steps_l[k - 1] = delta_corr(h, lo, fine);
             k += 1;
         }
 
@@ -853,8 +866,24 @@ impl<C: ComplexVector> TileTw<C> {
             rows,
             steps_h,
             steps_l,
-            tile: [z; 7],
+            tile: [MaybeUninit::uninit(); 7],
         }
+    }
+}
+
+/// Two slots of `LANES` elements each, real then imaginary, as one block.
+///
+/// # Safety
+///
+/// `slots` and `slots + 1` each start with `LANES` initialized elements.
+#[inline(always)]
+unsafe fn load_parts<C: ComplexVector>(slots: *const MaybeUninit<C::Real>) -> C {
+    // SAFETY: per the contract.
+    unsafe {
+        C::from_parts(
+            C::Real::load_unaligned(slots.cast()),
+            C::Real::load_unaligned(slots.add(1).cast()),
+        )
     }
 }
 
@@ -871,7 +900,13 @@ impl<C: ComplexVector> TileTw<C> {
             while k <= self.rows {
                 // SAFETY: `p * k < n`.
                 let (h, l) = unsafe { self.t.at_pair::<C>(p * k * self.stride) };
-                self.tile[k - 1] = pair_mul(h, l, self.steps_h[k - 1], self.steps_l[k - 1]);
+                let w = pair_mul(h, l, self.steps_h[k - 1], self.steps_l[k - 1]);
+                let slot = self.tile[k - 1].as_mut_ptr().cast::<C::Real>();
+                // SAFETY: each half of the slot is one real vector, room for `LANES` elements.
+                unsafe {
+                    w.re().store_unaligned(slot.cast());
+                    w.im().store_unaligned(slot.add(1).cast());
+                }
                 k += 1;
             }
         }
@@ -883,10 +918,12 @@ impl<C: ComplexVector> TileTw<C> {
     #[inline(always)]
     unsafe fn w(&self, p: usize, k: usize) -> C {
         let l = p % C::LANES;
-        // SAFETY: a complex vector is `LANES` reals then `LANES` imaginaries.
+        // SAFETY: `begin` stored `LANES` elements at the start of each half of the slot.
         unsafe {
-            let base = (&raw const self.tile[k - 1]).cast::<RealElement<C>>();
-            C::from_parts(C::Real::splat(*base.add(l)), C::Real::splat(*base.add(C::LANES + l)))
+            let slot = self.tile[k - 1].as_ptr().cast::<C::Real>();
+            let re = *slot.cast::<RealElement<C>>().add(l);
+            let im = *slot.add(1).cast::<RealElement<C>>().add(l);
+            C::from_parts(C::Real::splat(re), C::Real::splat(im))
         }
     }
 }
