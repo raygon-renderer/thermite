@@ -10,14 +10,16 @@
 //! So this is the closest thing to core-type *control* the platform offers, and
 //! it is the counterpart to the read-only [`Topology`] counts.
 //!
-//! `pthread` lives in libSystem, which every Apple target links
-//! unconditionally, so none of this needs `std` or a `libc` dependency.
+//! `pthread` lives in libSystem, so none of this needs `std` or a `libc`
+//! dependency. A `no_std` crate graph does not link libSystem on its own, hence
+//! the explicit `#[link]` below.
 //!
 //! [`current_core_type`]: super::current_core_type
 //! [`Topology`]: super::Topology
 
 use core::ffi::{c_int, c_void};
 
+#[link(name = "System")]
 unsafe extern "C" {
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) -> c_int;
     fn pthread_get_qos_class_np(thread: *mut c_void, qos_class: *mut u32, relative_priority: *mut c_int) -> c_int;
@@ -109,7 +111,7 @@ impl core::error::Error for QosError {}
 /// has opted out of QoS (`EPERM`).
 ///
 /// ```no_run
-/// use thermite::cpu::apple::{QosClass, set_thread_qos};
+/// use thermite_cpu::apple::{QosClass, set_thread_qos};
 ///
 /// // Confine a background rebuild to the efficiency cores.
 /// set_thread_qos(QosClass::Background, 0).unwrap();

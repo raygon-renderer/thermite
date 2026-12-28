@@ -33,12 +33,12 @@ Global functions, or a caller-held vtable:
 #include "thermite.h"
 
 void        thermite_init(void);                              // best backend, default policy
-void        thermite_init_with_policy(ThermitePrecisionPolicy);
-void        thermite_init_vtable(Thermite *vtable, ThermitePrecisionPolicy);
+void        thermite_init_with_policy(int32_t policy);        // a ThermitePrecisionPolicy value
+void        thermite_init_vtable(Thermite *vtable, int32_t policy);
 const char *thermite_backend_name(void);                      // "<ISA>/<policy>", e.g. "X86V3/HighPerformance"
 ThermiteDenormalResult thermite_disable_denormals(void);
 ThermiteDenormalResult thermite_enable_denormals(void);
-// Policy enum: DefaultPolicy = 0, HighPerformance = -1, HighPrecision = 1
+// Policy values: ThermitePrecisionPolicy_DefaultPolicy = 0, _HighPerformance = -1, _HighPrecision = 1
 ```
 
 `Thermite` = vtable of function pointers + `name` and `alignment`.
@@ -61,7 +61,7 @@ Usage (from `crates/thermite-ffi/examples/bench.c`):
 
 ```c
 Thermite *vtable = malloc(sizeof(Thermite));
-thermite_init_vtable(vtable, HighPerformance);
+thermite_init_vtable(vtable, ThermitePrecisionPolicy_HighPerformance);
 printf("backend: %s\n", vtable->name);
 vtable->sin_cosf_vv(len, in, sin_out, cos_out);  // one input, two outputs
 vtable->sinf_v(len, data, data);                 // in place
@@ -76,8 +76,8 @@ Or after `thermite_init()`, free functions: `thermite_sinf_v(len, in, out)`,
 
 Roughly the whole real-math surface, each op in f32 + f64 forms. Base names:
 
-- **Arithmetic / rounding**: add, sub, mul, div, rem, min, max, abs, signum,
-  round, floor, ceil, trunc, fract, next_up, next_down,
+- **Arithmetic / rounding**: add, sub, mul, div, rem (fast), fmod (exact),
+  min, max, abs, signum, round, floor, ceil, trunc, fract, next_up, next_down,
   mul_add/mul_sub/nmul_add/nmul_sub.
 - **Core/transcendental**: inverse_sqrt, approx_reciprocal, sin, cos, tan, sin_cos
   (2 out), sin_cos_pi (2 out), sinh, cosh, tanh, sinh_cosh (2 out), asin, acos,

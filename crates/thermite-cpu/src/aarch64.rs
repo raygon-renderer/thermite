@@ -142,21 +142,44 @@ mod apple {
         })
     }
 
+    /// False-sharing padding: the register's granule, but never less than one line.
+    fn padding_granule(reported: Option<u32>, line: u32) -> u32 {
+        match reported {
+            Some(granule) if granule > line => granule,
+            _ => line,
+        }
+    }
+
     pub fn fill(info: &mut CpuInfo) {
         // Prefer `hw.cachelinesize` over CTR_EL0: on Apple silicon the register
         // reports 64 while the actual line -- and what every Apple tool, and
         // `hw.cachelinesize`, reports -- is 128.
         if let Some(line) = sysctl(b"hw.cachelinesize\0").and_then(|v| u32::try_from(v).ok()) {
             info.line_size = Some(line);
-            info.writeback_granule.get_or_insert(line);
+            info.writeback_granule = Some(padding_granule(info.writeback_granule, line));
         }
         let line = info.line_size;
 
-        // The flat keys describe the performance cores on a hybrid part; the
-        // `perflevel1.*` equivalents describe the efficiency cores.
-        info.l1d = cache(sysctl(b"hw.l1dcachesize\0"), line, CacheKind::Data);
-        info.l1i = cache(sysctl(b"hw.l1icachesize\0"), line, CacheKind::Instruction);
-        info.l2 = cache(sysctl(b"hw.l2cachesize\0"), line, CacheKind::Unified);
+        // `perflevel0` is the performance cluster. The flat keys can describe the
+        // efficiency cores on a hybrid part, so they are only the fallback for
+        // systems without the per-level keys.
+        let size_of_level = |level: &[u8], flat: &[u8]| sysctl(level).or_else(|| sysctl(flat));
+
+        info.l1d = cache(
+            size_of_level(b"hw.perflevel0.l1dcachesize\0", b"hw.l1dcachesize\0"),
+            line,
+            CacheKind::Data,
+        );
+        info.l1i = cache(
+            size_of_level(b"hw.perflevel0.l1icachesize\0", b"hw.l1icachesize\0"),
+            line,
+            CacheKind::Instruction,
+        );
+        info.l2 = cache(
+            size_of_level(b"hw.perflevel0.l2cachesize\0", b"hw.l2cachesize\0"),
+            line,
+            CacheKind::Unified,
+        );
         // Absent on Apple silicon: the M-series system level cache is not a CPU
         // cache and is deliberately not reported as an L3.
         info.l3 = cache(sysctl(b"hw.l3cachesize\0"), line, CacheKind::Unified);
@@ -210,19 +233,45 @@ mod linux {
         digits.parse::<u32>().ok()?.checked_mul(scale)
     }
 
-    /// Count CPUs in a `0-3,8` style mask list.
-    fn count_cpu_list(text: &str) -> u16 {
-        text.split(',')
-            .filter_map(|part| match part.split_once('-') {
-                Some((lo, hi)) => Some(hi.parse::<u16>().ok()? - lo.parse::<u16>().ok()? + 1),
-                None => part.parse::<u16>().ok().map(|_| 1),
-            })
-            .sum()
+    /// The inclusive `(lo, hi)` ranges of a `0-3,8` style list. Unparsable parts are skipped.
+    fn cpu_ranges(text: &str) -> impl Iterator<Item = (u16, u16)> {
+        text.split(',').filter_map(|part| {
+            let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+            Some((lo.trim().parse::<u16>().ok()?, hi.trim().parse::<u16>().ok()?))
+        })
+    }
+
+    /// Number of ids in `lo..=hi`: zero for a reversed range, saturating at `u16::MAX`.
+    fn range_len(lo: u16, hi: u16) -> u16 {
+        match hi.checked_sub(lo) {
+            Some(span) => span.saturating_add(1),
+            None => 0,
+        }
+    }
+
+    /// Count CPUs in a `0-3,8` style mask list. `None` if it names none.
+    fn count_cpu_list(text: &str) -> Option<u16> {
+        let count = cpu_ranges(text).fold(0u16, |n, (lo, hi)| n.saturating_add(range_len(lo, hi)));
+        (count > 0).then_some(count)
+    }
+
+    /// The CPU this thread is running on, from field 39 of its `stat` line.
+    ///
+    /// The second field is the thread name in parentheses and may contain spaces,
+    /// so counting starts after the last `)`, at field 3.
+    fn current_cpu() -> Option<u16> {
+        let stat = read("/proc/thread-self/stat")?;
+        let (_, fields) = stat.rsplit_once(')')?;
+        fields.split_whitespace().nth(36)?.parse().ok()
     }
 
     pub fn fill(info: &mut CpuInfo) {
+        // Cache geometry differs between clusters, so describe the core that is
+        // running detection, as `cpuid` does on x86. A caller picks it by pinning.
+        let cpu = current_cpu().unwrap_or(0);
+
         for index in 0..10 {
-            let dir = std::format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
+            let dir = std::format!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}");
             let Some(level) = read(&std::format!("{dir}/level")).and_then(|s| s.parse::<u8>().ok()) else {
                 break; // no more cache levels described
             };
@@ -241,7 +290,7 @@ mod linux {
                 size,
                 line_size: read(&std::format!("{dir}/coherency_line_size")).and_then(|s| s.parse().ok()),
                 associativity: read(&std::format!("{dir}/ways_of_associativity")).and_then(|s| s.parse().ok()),
-                shared_by: read(&std::format!("{dir}/shared_cpu_list")).map(|s| count_cpu_list(&s)),
+                shared_by: read(&std::format!("{dir}/shared_cpu_list")).and_then(|s| count_cpu_list(&s)),
                 kind,
             };
 
@@ -254,12 +303,10 @@ mod linux {
             }
         }
 
-        if let Some(siblings) = read("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list") {
-            let threads = count_cpu_list(&siblings);
-            if threads > 0 {
-                info.topology.threads_per_core = Some(threads);
-            }
-        }
+        info.topology.threads_per_core = read(&std::format!(
+            "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        ))
+        .and_then(|s| count_cpu_list(&s));
 
         let logical = std::thread::available_parallelism()
             .ok()
@@ -269,32 +316,37 @@ mod linux {
         if let (Some(logical), Some(per_core)) = (logical, info.topology.threads_per_core)
             && per_core > 0
         {
-            info.topology.physical_cores = Some(logical / per_core);
+            // Rounded up: an affinity mask can leave fewer CPUs than one core has threads.
+            info.topology.physical_cores = Some(logical.div_ceil(per_core));
         }
 
         // big.LITTLE: the scheduler's per-CPU capacity (1024 = the biggest core
         // on the machine). Differing values are exactly what "hybrid" means here.
-        if let Some(count) = logical {
-            let mut capacities = std::vec::Vec::with_capacity(usize::from(count));
-            for cpu in 0..count {
-                let path = std::format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-                match read(&path).and_then(|s| s.parse::<u32>().ok()) {
-                    Some(capacity) => capacities.push(capacity),
-                    // Not every kernel/arch exports capacities; all or nothing.
-                    None => {
-                        capacities.clear();
-                        break;
+        // Every present CPU is read, not just the ones this process may use.
+        if let Some(present) = read("/sys/devices/system/cpu/present") {
+            let mut capacities = std::vec::Vec::new();
+            'scan: for (lo, hi) in cpu_ranges(&present) {
+                for cpu in lo..=hi {
+                    let path = std::format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+                    match read(&path).and_then(|s| s.parse::<u32>().ok()) {
+                        Some(capacity) => capacities.push(capacity),
+                        // Not every kernel/arch exports capacities; all or nothing.
+                        None => {
+                            capacities.clear();
+                            break 'scan;
+                        }
                     }
                 }
             }
 
-            if let Some(&max) = capacities.iter().max()
-                && capacities.iter().any(|&c| c != max)
-            {
-                let big = capacities.iter().filter(|&&c| c == max).count() as u16;
-                info.hybrid = true;
-                info.topology.performance_cores = Some(big);
-                info.topology.efficiency_cores = Some(count - big);
+            if let Some(&max) = capacities.iter().max() {
+                let big = capacities.iter().filter(|&&c| c == max).count();
+                let little = capacities.len() - big;
+                if little > 0 {
+                    info.hybrid = true;
+                    info.topology.performance_cores = u16::try_from(big).ok();
+                    info.topology.efficiency_cores = u16::try_from(little).ok();
+                }
             }
         }
     }

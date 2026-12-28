@@ -17,6 +17,14 @@ after_includes = """
 [fn]
 prefix = "THERMITE_API"
 
+[export]
+# The policy parameters are plain `int32_t`, so no signature mentions this enum.
+include = ["ThermitePrecisionPolicy"]
+
+[enum]
+# C enum values share one namespace: `ThermiteDenormalResult_Success`, not `Success`.
+prefix_with_name = true
+
 [export.rename]
 VTable = "Thermite"
 Int32 = "int32_t"

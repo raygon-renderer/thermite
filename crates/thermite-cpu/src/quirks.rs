@@ -14,12 +14,18 @@
 //!   path is probably faster here", and picking wrong costs speed, never
 //!   results. Nothing in this crate may branch on a quirk to decide *what* to
 //!   compute.
-//! * **Conservative when unsure.** An unrecognised vendor, family or model
-//!   reports `false` for everything, which selects the portable path. A CPU we
-//!   have never measured is assumed to have the slow implementation.
+//! * **Conservative when unsure, with two exceptions.** An unrecognised vendor
+//!   or an older family reports `false` for everything, which selects the
+//!   portable path. The exceptions assume that a property every measured part
+//!   shares also holds for the unmeasured ones:
+//!   * Every Intel family 6 model reports `fast_vex_masked_store`,
+//!     `fast_compress_store` and `fast_pdep_pext`. That includes Atom, Xeon
+//!     Phi and models newer than the table, none of which were measured. An
+//!     unknown model still reports `false` for the other three.
+//!   * AMD families after Zen 5 report what Zen 5 does.
 //! * **Sourced from measurements, not vendor claims.** Every number in these
 //!   doc comments is from <https://uops.info>, which measures the shipped
-//!   silicon. Where a claim could not be measured, the flag stays `false`.
+//!   silicon.
 //!
 //! # Naming: instructions, not ISAs
 //!
@@ -38,7 +44,7 @@
 //! branch there. A quirk test inside a hot loop costs more than the quirk.
 //!
 //! ```no_run
-//! use thermite::cpu::quirks::Quirks;
+//! use thermite_cpu::quirks::Quirks;
 //!
 //! if Quirks::get().fast_compress_store {
 //!     // compress straight to memory
@@ -52,10 +58,11 @@ use thermite::isa::DetectOnce;
 /// Which microcoded-instruction traps this CPU has. Get one from
 /// [`Quirks::get`].
 ///
-/// Every field is `true` only when the instruction is known-fast on measured
-/// silicon: `false` means either "measured slow" or "never measured", and the
-/// caller should take the portable path either way. See the [module
-/// docs](self) for why this is a model table rather than a probe.
+/// A `true` field means the instruction is fast on this part, or on every
+/// measured part of its line. `false` means either "measured slow" or "never
+/// measured", and the caller should take the portable path either way. See the
+/// [module docs](self) for which parts are assumed rather than measured, and
+/// why this is a model table rather than a probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Quirks {
     /// `vgather*` issues in a handful of uops rather than a microcode sequence.
@@ -407,13 +414,13 @@ mod tests {
         }
     }
 
-    /// An unknown vendor must fall through to the conservative answer rather
-    /// than inheriting whichever table was checked last.
+    /// A model in no list gets the three flags every measured Intel part
+    /// earns, and `false` for the rest.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
-    fn unknown_intel_model_is_conservative() {
-        // A plausible future model in neither list.
+    fn unknown_intel_model_gets_the_shared_flags_only() {
         let unknown = intel_quirks(0xFE);
-        assert!(!unknown.fast_gather && !unknown.fast_scatter);
+        assert!(!unknown.fast_gather && !unknown.fast_scatter && !unknown.fast_conflict_detect);
+        assert!(unknown.fast_vex_masked_store && unknown.fast_compress_store && unknown.fast_pdep_pext);
     }
 }

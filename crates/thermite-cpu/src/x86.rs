@@ -37,6 +37,22 @@ fn family() -> u32 {
     family_model().0
 }
 
+/// Cache size in bytes, or `u32::MAX` if it does not fit.
+fn cache_size(line: u64, partitions: u64, ways: u64, sets: u64) -> u32 {
+    let size = line.saturating_mul(partitions).saturating_mul(ways).saturating_mul(sets);
+    if size > u32::MAX as u64 { u32::MAX } else { size as u32 }
+}
+
+/// Limit a cache's sharer count to the logical processors in the package.
+fn cap_shared_by(cache: &mut Option<CacheInfo>, logical_per_package: u16) {
+    if let Some(cache) = cache
+        && let Some(shared_by) = cache.shared_by
+        && shared_by > logical_per_package
+    {
+        cache.shared_by = Some(logical_per_package);
+    }
+}
+
 /// Walk the deterministic-cache-parameter leaf. Intel uses `4`, AMD uses the
 /// identically-formatted `0x8000001D` (older AMD reported nothing here, which
 /// leaves the levels `None`).
@@ -48,7 +64,8 @@ fn read_caches(info: &mut CpuInfo, leaf: u32) {
             0 => break, // no more caches
             1 => CacheKind::Data,
             2 => CacheKind::Instruction,
-            _ => CacheKind::Unified,
+            3 => CacheKind::Unified,
+            _ => continue, // reserved encoding
         };
 
         let level = ((r.eax >> 5) & 0x7) as u8;
@@ -61,7 +78,7 @@ fn read_caches(info: &mut CpuInfo, leaf: u32) {
         let sets = u64::from(r.ecx) + 1;
 
         let entry = CacheInfo {
-            size: (line * partitions * ways * sets) as u32,
+            size: cache_size(line, partitions, ways, sets),
             line_size: Some(line as u32),
             // 0 encodes fully associative, matching the sysfs convention.
             associativity: Some(if fully_associative { 0 } else { ways as u16 }),
@@ -127,7 +144,12 @@ fn read_topology_amd(max_ext: u32) -> (Option<u16>, Option<u16>) {
 
     if max_ext >= 0x8000_0008 {
         // ECX[7:0] "NC": logical processors in this package, minus one.
-        logical = u16::try_from((cpuid(0x8000_0008, 0).ecx & 0xff) + 1).ok();
+        // Intel has the leaf but reserves this field as zero, so there a zero
+        // means "not reported" rather than one processor.
+        let nc = cpuid(0x8000_0008, 0).ecx & 0xff;
+        if nc != 0 || is_amd_lineage() {
+            logical = u16::try_from(nc + 1).ok();
+        }
     }
 
     // EBX[15:8] is threads-per-core minus one, but only from family 0x17
@@ -200,16 +222,28 @@ pub fn detect() -> CpuInfo {
     }
     if topology.1.is_none() {
         // Not gated on vendor: the leaves are AMD-defined but bounded by
-        // `max_ext`, and a non-AMD CPU that does not implement them
-        // reports nothing rather than garbage.
+        // `max_ext`, and a non-AMD CPU that leaves the fields zero reports
+        // nothing rather than garbage.
         topology = read_topology_amd(max_ext);
     }
     let (threads_per_core, logical_per_package) = topology;
 
     info.topology.threads_per_core = threads_per_core;
 
-    // The OS knows the whole machine (and honours affinity masks / cgroup
-    // limits). `cpuid` only ever describes one package.
+    // Intel defines the sharing field as the number of addressable APIC ids, a
+    // power-of-two upper bound that can exceed the processors that exist.
+    if let Some(logical) = logical_per_package {
+        for cache in [&mut info.l1d, &mut info.l1i, &mut info.l2, &mut info.l3] {
+            cap_shared_by(cache, logical);
+        }
+    }
+
+    if max_basic >= 7 {
+        info.hybrid = (cpuid(7, 0).edx >> 15) & 1 != 0;
+    }
+
+    // The OS sees every package, limited to what this process may use by
+    // affinity masks and cgroup quotas. `cpuid` only ever describes one package.
     #[cfg(feature = "std")]
     {
         info.topology.logical_cores = std::thread::available_parallelism()
@@ -220,16 +254,16 @@ pub fn detect() -> CpuInfo {
         info.topology.logical_cores = logical_per_package;
     }
 
+    // On a hybrid part P and E cores have different thread counts, so this core's
+    // does not divide the machine. Rounded up because an affinity mask can leave
+    // fewer processors than one core has threads.
     if let (Some(logical), Some(per_core)) = (info.topology.logical_cores, threads_per_core)
         && per_core > 0
+        && !info.hybrid
     {
-        info.topology.physical_cores = Some(logical / per_core);
+        info.topology.physical_cores = Some(logical.div_ceil(per_core));
     }
 
-    // --- hybrid ---------------------------------------------------------
-    if max_basic >= 7 {
-        info.hybrid = (cpuid(7, 0).edx >> 15) & 1 != 0;
-    }
     // P/E _counts_ need every core interrogated in turn (each `cpuid` describes
     // only the core it ran on), which means pinning threads. Deliberately left
     // `None` rather than guessed. `current_core_type()` answers for this core.
@@ -249,5 +283,20 @@ pub fn current_core_type() -> CoreType {
         0x20 => CoreType::Efficiency,  // Atom
         0x40 => CoreType::Performance, // Core
         _ => CoreType::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_size;
+
+    #[test]
+    fn cache_size_saturates() {
+        assert_eq!(cache_size(64, 1, 8, 64), 32 * 1024);
+        // One short of, and exactly, 4 GiB.
+        assert_eq!(cache_size(64, 1, 16, (1 << 22) - 1), u32::MAX - 1023);
+        assert_eq!(cache_size(64, 1, 16, 1 << 22), u32::MAX);
+        // Every field at its maximum: 2^64.
+        assert_eq!(cache_size(1 << 12, 1 << 10, 1 << 10, 1 << 32), u32::MAX);
     }
 }

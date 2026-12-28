@@ -98,7 +98,9 @@ pub struct CacheInfo {
     pub line_size: Option<u32>,
     /// Ways of associativity. `Some(0)` encodes fully associative.
     pub associativity: Option<u16>,
-    /// How many logical processors share this cache (1 = private).
+    /// How many logical processors share this cache (1 = private). On Intel this
+    /// is an upper bound: the hardware reports a power of two, which is capped at
+    /// the package's processor count.
     pub shared_by: Option<u16>,
     /// Data / instruction / unified.
     pub kind: CacheKind,
@@ -117,20 +119,25 @@ pub enum CoreType {
     Efficiency,
 }
 
-/// Core counts. `logical`/`physical` are whole-machine where the OS tells us
-/// (`std`), and per-package from `cpuid` otherwise, which differ on a
-/// multi-socket box.
+/// Core counts.
+///
+/// With `std` on x86, Linux and Android, `logical_cores` is what this process may
+/// use (affinity masks and cgroup quotas apply), and `physical_cores` is derived
+/// from it. Without `std`, x86 reports one package. Apple reports the whole
+/// machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Topology {
     /// Logical processors (hardware threads).
     pub logical_cores: Option<u16>,
-    /// Physical cores.
+    /// Physical cores. `None` on a hybrid x86 part, where the thread count per
+    /// core is not uniform.
     pub physical_cores: Option<u16>,
-    /// Hardware threads per physical core (2 = SMT/hyperthreading on).
+    /// Hardware threads per physical core (2 = SMT/hyperthreading on). On a
+    /// hybrid x86 part this describes the core that ran detection.
     pub threads_per_core: Option<u16>,
-    /// Performance ("big") cores, on a hybrid part.
+    /// Performance ("big") cores present in the machine, on a hybrid part.
     pub performance_cores: Option<u16>,
-    /// Efficiency ("little") cores, on a hybrid part.
+    /// Efficiency ("little") cores present in the machine, on a hybrid part.
     pub efficiency_cores: Option<u16>,
 }
 
@@ -320,9 +327,11 @@ mod tests {
         let topo = info.topology();
         if let (Some(l), Some(p)) = (topo.logical_cores, topo.physical_cores) {
             assert!(l >= p, "logical {l} < physical {p}");
+            assert!(p > 0, "zero physical cores reported");
         }
-        if let (Some(p), Some(e), Some(total)) = (topo.performance_cores, topo.efficiency_cores, topo.logical_cores) {
-            assert!(p + e <= total, "P {p} + E {e} exceeds {total} logical");
+        // Not compared with `logical_cores`, which an affinity mask can lower.
+        if let (Some(p), Some(e)) = (topo.performance_cores, topo.efficiency_cores) {
+            assert!(p > 0 && e > 0, "empty cluster on a hybrid part: P {p}, E {e}");
         }
         if let Some(t) = topo.threads_per_core {
             assert!((1..=8).contains(&t), "implausible threads/core {t}");

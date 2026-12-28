@@ -56,7 +56,7 @@ static inline uint32_t xorshift32(uint32_t *state) {
 
 int main() {
     Thermite* vtable = (Thermite*)malloc(sizeof(Thermite));
-    thermite_init_vtable(vtable, HighPerformance);
+    thermite_init_vtable(vtable, ThermitePrecisionPolicy_HighPerformance);
 
     int res = 0; //vtable->disable_denormals();
 
@@ -153,7 +153,7 @@ int main() {
     free(data);
     free(data2);
 
-    if(res == SuccessWasEnabled) {
+    if(res == ThermiteDenormalResult_SuccessWasEnabled) {
         vtable->enable_denormals();
     }
 

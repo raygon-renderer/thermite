@@ -89,7 +89,10 @@ use core::ffi::c_char;
 
 use thermite::{
     element::FloatElement,
-    math::{CoreMathWithPolicy, RealMathWithPolicy, SpatialMathWithPolicy, TranscendentalMathWithPolicy},
+    math::{
+        CoreMathWithPolicy, FloatMathWithPolicy, RealMathWithPolicy, SpatialMathWithPolicy,
+        TranscendentalMathWithPolicy,
+    },
     prelude::{FloatVector, Policy},
     simd::NativeIsa,
 };
@@ -114,6 +117,17 @@ const _: () = {
     impl<T> IntoOutputs<T, 1> for T { #[inline(always)] fn into_outputs(self) -> [T; 1] { [self] } }
     impl<T> IntoOutputs<T, 2> for (T, T) { #[inline(always)] fn into_outputs(self) -> [T; 2] { [self.0, self.1] } }
 };
+
+/// The exact remainder, which does not follow the caller's policy: a faster tier would only be
+/// exact for some quotients, and `rem` is already the fast form.
+pub trait FloatMathWithPolicyFfi: FloatMathWithPolicy {
+    #[inline(always)]
+    fn fmod_v_p<P: Policy>(self, other: Self) -> Self {
+        self.fmod_p::<PreserveDenormals<HighPrecision>>(other)
+    }
+}
+
+impl<V: FloatMathWithPolicy> FloatMathWithPolicyFfi for V {}
 
 /// Forms of RealMath methods with explicit generic parameters,
 /// such as order, dimensions, edges, etc.
@@ -378,7 +392,7 @@ where
 
 use thermite::math::policy::{
     DefaultPolicy,
-    policies::{HighPerformance, Precision as HighPrecision},
+    policies::{HighPerformance, Precision as HighPrecision, PreserveDenormals},
 };
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -388,6 +402,13 @@ pub enum ThermitePrecisionPolicy {
     #[default]
     DefaultPolicy = 0,
     /// Prioritizes performance over accuracy, using the fastest available approximations.
+    ///
+    /// This policy also turns off the domain, overflow and special-value checks. Results are unspecified
+    /// for NaN, infinite or out-of-domain inputs, for inputs whose result would overflow, and for zero in
+    /// functions with a pole or a removable singularity there (logarithms, reciprocals, roots, sinc). The
+    /// same goes for very large magnitudes in functions that level off: tanh past about 1e7 (float) or
+    /// 1e16 (double), and the exponentials below about -1e13 or -1e40, give NaN. Clamp those first. Any
+    /// NaN, infinity or clamping promised by an individual function applies only to the other policies.
     HighPerformance = -1,
     /// Prioritizes accuracy over performance, using the most precise approximations available, or covering
     /// more edge cases at the cost of performance.
@@ -398,8 +419,9 @@ impl ThermitePrecisionPolicy {
     /// Rebuilds a policy from its raw discriminant, mapping anything else,
     /// including a value C invented, onto [`Self::DefaultPolicy`].
     ///
-    /// Every entry point that accepts a policy across the C boundary launders it
-    /// through here first. `VTable::get_static` matches an exhaustive set of enum
+    /// Every entry point takes the policy as a plain `i32` and passes it through here
+    /// first: an enum parameter holding any other value is undefined behaviour before
+    /// the body runs. `VTable::get_static` matches an exhaustive set of enum
     /// variants, which LLVM is entitled to lower as an *unguarded* table lookup
     /// indexed by the discriminant (it does exactly that on AArch64), so an
     /// out-of-range integer would index off the end of that table. Matching on the
@@ -598,12 +620,16 @@ macro_rules! decl_methods {
                 $(#[$meta])*
                 ///
                 /// # Safety
-                /// The caller must ensure that pointers are valid for reads (const ptrs) or writes of `len` `f32` elements.
+                /// The caller must ensure that pointers are aligned to `f32` and valid for reads (const ptrs) or
+                /// writes of `len` `f32` elements. An output may be the same pointer as an input, but must not
+                /// otherwise overlap an input or another output.
                 pub [<$mapping f_ $suffix>]: unsafe extern "C" fn(len: usize, $( $input: *const f32, )+ $( $output: *mut f32, )+ $( $($scalar: [<$ty f>],)+ )?),
                 $(#[$meta])*
                 ///
                 /// # Safety
-                /// The caller must ensure that pointers are valid for reads (const ptrs) or writes of `len` `f64` elements.
+                /// The caller must ensure that pointers are aligned to `f64` and valid for reads (const ptrs) or
+                /// writes of `len` `f64` elements. An output may be the same pointer as an input, but must not
+                /// otherwise overlap an input or another output.
                 pub [<$mapping _ $suffix>]: unsafe extern "C" fn(len: usize, $( $input: *const f64, )+ $( $output: *mut f64, )+ $( $($scalar: $ty,)+ )?),
             )*)+
 
@@ -636,7 +662,9 @@ macro_rules! decl_methods {
             $(#[$meta])*
             ///
             /// # Safety
-            /// The caller must ensure that pointers are valid for reads (const ptrs) or writes of `len` `f32` elements.
+            /// The caller must ensure that pointers are aligned to `f32` and valid for reads (const ptrs) or
+            /// writes of `len` `f32` elements. An output may be the same pointer as an input, but must not
+            /// otherwise overlap an input or another output.
             #[inline(never)] #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<thermite_ $mapping f_ $suffix>](len: usize, $( $input: *const f32, )+ $( $output: *mut f32, )+ $( $($scalar: [<$ty f>],)+ )?)
             { unsafe { (vtable().[<$mapping f_ $suffix>])(len, $( $input, )+ $( $output, )+ $( $($scalar,)+ )? ) }; }
@@ -644,7 +672,9 @@ macro_rules! decl_methods {
             $(#[$meta])*
             ///
             /// # Safety
-            /// The caller must ensure that pointers are valid for reads (const ptrs) or writes of `len` `f64` elements.
+            /// The caller must ensure that pointers are aligned to `f64` and valid for reads (const ptrs) or
+            /// writes of `len` `f64` elements. An output may be the same pointer as an input, but must not
+            /// otherwise overlap an input or another output.
             #[inline(never)] #[unsafe(no_mangle)]
             pub unsafe extern "C" fn [<thermite_ $mapping _ $suffix>](len: usize, $( $input: *const f64, )+ $( $output: *mut f64, )+ $( $($scalar: $ty,)+ )?)
             { unsafe { (vtable().[<$mapping _ $suffix>])(len, $( $input, )+ $( $output, )+ $( $($scalar,)+ )? ) }; }
@@ -716,19 +746,24 @@ impl VTable {
     pub fn get_static(policy: ThermitePrecisionPolicy) -> &'static Self {
         use thermite::isa::InstructionSet;
 
+        // `X86V4` is AVX-512 hardware, which has everything the AVX2 table needs.
         match (policy, InstructionSet::get()) {
             #[cfg(feature = "high_performance")]
             (ThermitePrecisionPolicy::HighPerformance, InstructionSet::X86V2) => vt!(x86v2_high_performance),
             #[cfg(feature = "high_performance")]
-            (ThermitePrecisionPolicy::HighPerformance, InstructionSet::X86V3) => vt!(x86v3_high_performance),
+            (ThermitePrecisionPolicy::HighPerformance, InstructionSet::X86V3 | InstructionSet::X86V4) => {
+                vt!(x86v3_high_performance)
+            }
 
             #[cfg(feature = "high_precision")]
             (ThermitePrecisionPolicy::HighPrecision, InstructionSet::X86V2) => vt!(x86v2_high_precision),
             #[cfg(feature = "high_precision")]
-            (ThermitePrecisionPolicy::HighPrecision, InstructionSet::X86V3) => vt!(x86v3_high_precision),
+            (ThermitePrecisionPolicy::HighPrecision, InstructionSet::X86V3 | InstructionSet::X86V4) => {
+                vt!(x86v3_high_precision)
+            }
 
             (_, InstructionSet::X86V2) => vt!(x86v2_default_policy),
-            (_, InstructionSet::X86V3) => vt!(x86v3_default_policy),
+            (_, InstructionSet::X86V3 | InstructionSet::X86V4) => vt!(x86v3_default_policy),
 
             #[cfg(feature = "high_performance")]
             (ThermitePrecisionPolicy::HighPerformance, _) => vt!(scalar_high_performance),
@@ -768,9 +803,11 @@ impl VTable {
 ///
 /// # Safety
 /// The caller must ensure that `vtable` is a valid pointer to a `VTable` instance.
+///
+/// `policy` is a `ThermitePrecisionPolicy` value. Any other integer selects `DefaultPolicy`.
 #[inline(never)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn thermite_init_vtable(vtable: *mut VTable, policy: ThermitePrecisionPolicy) {
+pub unsafe extern "C" fn thermite_init_vtable(vtable: *mut VTable, policy: i32) {
     // Filled a slot at a time with atomic stores, deliberately, for two reasons.
     //
     // `*vtable = *VTable::get_static(policy)` is a two-kilobyte struct assignment,
@@ -791,7 +828,7 @@ pub unsafe extern "C" fn thermite_init_vtable(vtable: *mut VTable, policy: Therm
     const WORDS: usize = size_of::<VTable>() / size_of::<*mut ()>();
     const { assert!(size_of::<VTable>().is_multiple_of(size_of::<*mut ()>())) };
 
-    let src = VTable::get_static(ThermitePrecisionPolicy::from_raw(policy as i32)) as *const VTable as *const *mut ();
+    let src = VTable::get_static(ThermitePrecisionPolicy::from_raw(policy)) as *const VTable as *const *mut ();
     let dst = vtable.cast::<*mut ()>();
 
     for i in 0..WORDS {
@@ -816,10 +853,12 @@ pub extern "C" fn thermite_init() {
 
 /// Initializes the Thermite FFI with a specific precision policy, allowing the caller to choose between
 /// different performance and accuracy trade-offs.
+///
+/// `policy` is a `ThermitePrecisionPolicy` value. Any other integer selects `DefaultPolicy`.
 #[inline(never)]
 #[unsafe(no_mangle)]
-pub extern "C" fn thermite_init_with_policy(policy: ThermitePrecisionPolicy) {
-    THERMITE_POLICY.store(policy as i32, Ordering::SeqCst);
+pub extern "C" fn thermite_init_with_policy(policy: i32) {
+    THERMITE_POLICY.store(policy, Ordering::SeqCst);
     thermite_init();
 }
 
@@ -856,7 +895,9 @@ decl_methods! {
         (a, b)mul v mul_v(y),
         /// Floating-point division
         (a, b)div v div_v(y),
-        /// Floating-point remainder (modulo/fmod)
+        /// Fast floating-point remainder, computed as a - trunc(a / b) * b. The quotient is
+        /// rounded, so the result loses accuracy as a / b grows, and it is NaN for an infinite b.
+        /// fmod is the exact form.
         (a, b)rem v rem_v(y),
         /// Rounds a floating-point number to the nearest integer
         (x)round v round_v(y),
@@ -880,7 +921,8 @@ decl_methods! {
         (x)[min: Float, max: Float] clamp vs clamp_vs(y),
         /// Computes the absolute value of a floating-point number
         (x)abs v abs_v(y),
-        /// Computes the sign of a floating-point number, returning -1.0 for negative values, 1.0 for positive values, and 0.0 for zero
+        /// Computes the sign of a floating-point number, returning -1.0 or 1.0 according to the sign bit.
+        /// Zero is not special: 0.0 gives 1.0 and -0.0 gives -1.0.
         (x)signum v signum_v(y),
         /// Computes (x * a) + b with only one rounding error, yielding a more accurate
         /// result than a separate multiplication and addition
@@ -894,6 +936,12 @@ decl_methods! {
         /// Computes -(x * a) - b with only one rounding error, yielding a more accurate
         /// result than a separate negated multiplication and subtraction
         (x, a, b)nmul_sub v nmul_sub_v(y)
+    ],
+    MAPPING: FloatMathWithPolicyFfi [
+        /// Exact floating-point remainder, as fmod in C: the result has the sign of a, is a for an
+        /// infinite b, and is NaN for an infinite a or a zero b. It is exact under every policy,
+        /// and slower than rem.
+        (a, b)fmod v fmod_v(y)
     ],
     MAPPING: CoreMathWithPolicy [
         /// Computes the inverse square root, which may vary in accuracy and performance based on the chosen precision policy.
@@ -920,9 +968,9 @@ decl_methods! {
         (x)cos_pi v cos_pi(y),
         /// Computes the tangent of the input multiplied by π, which may be more accurate for certain inputs than multiplying the input by π and then taking the tangent.
         (x)tan_pi v tan_pi(y),
-        /// Computes the sinc function, defined as sin(πx)/(πx) for x != 0 and 1 for x = 0
+        /// Computes the unnormalized sinc function, defined as sin(x)/x for x != 0 and 1 for x = 0
         (x)sinc v sinc(y),
-        /// Computes the sinc function of the input multiplied by π, defined as sin(π^2 x)/(π^2 x) for x != 0 and 1 for x = 0,
+        /// Computes the normalized sinc function, defined as sin(πx)/(πx) for x != 0 and 1 for x = 0,
         /// which may be more accurate for certain inputs than multiplying the input by π and then taking the sinc.
         (x)sinc_pi v sinc_pi(y),
         /// Computes the hyperbolic sine of a floating-point number
@@ -999,7 +1047,8 @@ decl_methods! {
     MAPPING: RealMathWithPolicy [
         /// Wraps an angle in radians to the range [-π, π)
         (x)wrap_angle v wrap_angle(y),
-        /// Computes the absolute difference between two angles
+        /// Computes the smallest signed difference a - b between two angles in radians, wrapped to
+        /// [-π, π). Take the absolute value for a distance.
         (a, b)angle_diff v angle_diff(d),
         /// Converts an angle from radians to degrees
         (x)to_degrees v to_degrees(y),
@@ -1043,7 +1092,8 @@ decl_methods! {
         /// W_0(x) and W_-1(x), where each satisfies w * exp(w) = x.
         ///
         /// W_0 is valid for x >= -1/e and W_-1 for -1/e <= x < 0. Outside those
-        /// domains the respective output is NaN.
+        /// domains the respective output is NaN, except under the HighPerformance policy,
+        /// which leaves it unspecified.
         (x)lambert_w vv lambert_w(w0, wm1)
     ],
     MAPPING: RealSpecialMathWithPolicy [
@@ -1063,11 +1113,13 @@ decl_methods! {
         (x)algebraic_swish_d vv algebraic_swish_d(y, dy)
     ],
     MAPPING: RealMathWithPolicyFfi [
-        /// 3rd-order smoothstep interpolation function
+        /// 3rd-order smoothstep interpolation function. The input is clamped to [0, 1], except
+        /// under the HighPerformance policy.
         (x)smoothstep v smoothstep(y),
         /// Inverse of the 3rd-order smoothstep function
         (y)inverse_smoothstep v inverse_smoothstep(x),
-        /// 5th-order smoothstep interpolation function
+        /// 5th-order smoothstep interpolation function. The input is clamped to [0, 1], except
+        /// under the HighPerformance policy.
         (x)smootherstep v smootherstep(y),
         /// Inverse of the 5th-order smoothstep function
         (y)inverse_smootherstep v inverse_smootherstep(x),
