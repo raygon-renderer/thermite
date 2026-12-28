@@ -29,6 +29,7 @@ use thermite_dsp::node::Node;
 #[derive(Debug, Clone, Copy)]
 pub struct Clip<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Clip<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 1;
@@ -51,6 +52,7 @@ pub struct ClipTo<V> {
     pub hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for ClipTo<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 1;
@@ -68,6 +70,7 @@ impl<V: FloatVector> Node<V> for ClipTo<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Tanh<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Tanh<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 12;
@@ -85,6 +88,7 @@ impl<V: TranscendentalMathWithPolicy> Node<V> for Tanh<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Atan<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Atan<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 12;
@@ -102,6 +106,7 @@ impl<V: TranscendentalMathWithPolicy> Node<V> for Atan<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Softsign<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Softsign<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 3;
@@ -119,6 +124,7 @@ impl<V: FloatVector> Node<V> for Softsign<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Crush<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Crush<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 2;
@@ -136,6 +142,7 @@ impl<V: FloatVector> Node<V> for Crush<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct SoftCrush<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Node<V> for SoftCrush<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 10;
@@ -161,6 +168,7 @@ pub struct Adaptive<V, S> {
     state: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath, S> Adaptive<V, S> {
     /// Adapts over `timescale` seconds.
     #[inline(always)]
@@ -201,6 +209,7 @@ impl<V: FloatVector, S: Node<V>> Node<V> for Adaptive<V, S> {
 #[derive(Debug, Clone, Copy)]
 pub struct Algebraic<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMathWithPolicy> Node<V> for Algebraic<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 3;
@@ -223,6 +232,7 @@ impl<V: RealSpecialMathWithPolicy> Node<V> for Algebraic<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct AlgebraicEven<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMathWithPolicy> Node<V> for AlgebraicEven<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 4;
@@ -255,6 +265,7 @@ pub struct Asymmetric<V, S> {
     inv_neg: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S> Asymmetric<V, S> {
     /// Drives `pos` on positive and `neg` on negative half-waves (both `> 0`).
     #[inline(always)]
@@ -347,6 +358,7 @@ pub struct Driven<V, S> {
     inv_gain: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S> Driven<V, S> {
     /// Drives `inner` by `gain` (`> 0`).
     #[inline(always)]
@@ -410,6 +422,7 @@ pub struct Emphasis<V, S> {
     post: Svf<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath, S> Emphasis<V, S> {
     /// High shelf: frequencies above `cutoff` (Hz) are driven `gain` times harder.
     #[inline(always)]
@@ -470,6 +483,7 @@ impl<V: FloatVector + IntoVector<V>, S: Node<V>> Node<V> for Emphasis<V, S> {
 #[derive(Debug, Clone, Copy)]
 pub struct CubicClip<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for CubicClip<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 3;
@@ -492,6 +506,7 @@ impl<V: FloatVector> Node<V> for CubicClip<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct PadeTanh<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for PadeTanh<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 5;
@@ -523,6 +538,7 @@ impl<V: FloatVector> Node<V> for PadeTanh<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct FastTanh<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for FastTanh<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 9;
@@ -552,6 +568,7 @@ impl<V: FloatVector> Node<V> for FastTanh<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct SineFold<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for SineFold<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 12;
@@ -571,6 +588,7 @@ impl<V: TranscendentalMathWithPolicy> Node<V> for SineFold<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct HardTanh<V, const N: u32>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy, const N: u32> Node<V> for HardTanh<V, N> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 40;
@@ -587,8 +605,8 @@ impl<V: TranscendentalMathWithPolicy, const N: u32> Node<V> for HardTanh<V, N> {
         }
         let inv_n = V::ONE / V::splat(<V::Element as thermite::element::FloatElement>::from_int(N as thermite::LargeInt));
         let t = p.tanh_p::<P>();
-        // t^(1/N), with t = 0 kept at 0.
-        let r = t.cmp_gt(V::ZERO).select((t.ln_p::<P>() * inv_n).exp_p::<P>(), V::ZERO);
+        // t^(1/N). Where |u|^N underflows, tanh(|u|^N) = |u|^N and the root is |u|.
+        let r = t.cmp_gt(V::MIN_POSITIVE).select((t.ln_p::<P>() * inv_n).exp_p::<P>(), a);
         r.copysign(u)
     }
 

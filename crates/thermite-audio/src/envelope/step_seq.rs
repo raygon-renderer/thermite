@@ -33,7 +33,10 @@ pub struct StepSeq<V, const N: usize, G = Rng<V>> {
     pub swing: V,
     /// One-pole glide coefficient per sample (0 = jump).
     pub glide: V,
-    pos: V,
+    /// Whole step pairs into the pattern, apart from the position within the pair
+    /// (`0..2`), so the small per-sample step is not rounded against a large position.
+    pair: V,
+    within: V,
     step: V,
     index: V,
     count_prev: V,
@@ -43,6 +46,7 @@ pub struct StepSeq<V, const N: usize, G = Rng<V>> {
     rng: White<V, G>,
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, const N: usize, G: WordRng<V::Bits>> StepSeq<V, N, G> {
     /// A sequencer at `rate` steps per second over all `N` steps, every step certain.
     #[inline(always)]
@@ -54,7 +58,8 @@ impl<V: RandomVector, const N: usize, G: WordRng<V::Bits>> StepSeq<V, N, G> {
             end: N,
             swing: V::ZERO,
             glide: V::ZERO,
-            pos: V::ZERO,
+            pair: V::ZERO,
+            within: V::ZERO,
             step: rate / sample_rate,
             index: -V::ONE,
             count_prev: -V::ONE,
@@ -105,18 +110,18 @@ impl<V: RandomVector, const N: usize, G: WordRng<V::Bits>> StepSeq<V, N, G> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, const N: usize, G: WordRng<V::Bits>> Node<V> for StepSeq<V, N, G> {
     const LATENCY: usize = 12;
     const FMA_OPS: usize = 2 * N + 12;
 
     #[inline(always)]
     fn tick_p<P: Policy>(&mut self, _: V) -> V {
-        let len = count::<V>(self.end - self.start);
+        let steps = self.end - self.start;
+        let len = count::<V>(steps);
         // Position within a pair of steps decides the step under swing.
-        let pair = (self.pos * V::HALF).floor();
-        let within = self.pos - pair * V::TWO;
-        let second = within.cmp_ge(V::ONE + self.swing);
-        let n = pair.mul_adde(V::TWO, second.select(V::ONE, V::ZERO));
+        let second = self.within.cmp_ge(V::ONE + self.swing);
+        let n = self.pair.mul_adde(V::TWO, second.select(V::ONE, V::ZERO));
         let local = n - (n / len).floor() * len;
         let index = local + count::<V>(self.start);
 
@@ -130,17 +135,21 @@ impl<V: RandomVector, const N: usize, G: WordRng<V::Bits>> Node<V> for StepSeq<V
         self.index = index;
         self.out = self.glide.mul_adde(self.out - self.target, self.target);
 
-        let next = self.pos + self.step;
-        // Wrap the position over the pattern (rounded up to whole pairs) to keep it small.
-        let span = (len * V::HALF).ceil() * V::TWO * len;
-        self.pos = next - (next / span).floor() * span;
+        let next = self.within + self.step;
+        let carry = (next * V::HALF).floor();
+        self.within = next - carry * V::TWO;
+        // The pattern repeats after `steps / 2` pairs, or `steps` pairs for an odd count.
+        let span = count::<V>(if steps % 2 == 0 { steps / 2 } else { steps });
+        let pair = self.pair + carry;
+        self.pair = pair - (pair / span).floor() * span;
         self.out
     }
 
     /// Back to before the first step, the random stream restarted.
     #[inline(always)]
     fn reset(&mut self) {
-        (self.pos, self.index, self.count_prev) = (V::ZERO, -V::ONE, -V::ONE);
+        (self.pair, self.within) = (V::ZERO, V::ZERO);
+        (self.index, self.count_prev) = (-V::ONE, -V::ONE);
         (self.target, self.out, self.gate) = (V::ZERO, V::ZERO, V::ZERO);
         self.rng.reset();
     }

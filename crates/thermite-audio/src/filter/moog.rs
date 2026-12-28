@@ -19,6 +19,7 @@ pub struct Moog<V> {
     ps: [V; 3],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Moog<V> {
     /// A ladder at `cutoff` Hz with resonance `q` (0...1).
     #[inline(always)]
@@ -54,6 +55,7 @@ impl<V: TranscendentalMath> Moog<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Moog<V> {
     /// Clears the state, keeping the coefficients.
     #[inline(always)]
@@ -62,6 +64,7 @@ impl<V: FloatVector> Moog<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Moog<V> {
     // s3 -> x -> s0 -> s1 -> s2 -> s3, the last through tanh.
     const LATENCY: usize = 65;

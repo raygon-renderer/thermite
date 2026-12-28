@@ -50,6 +50,7 @@ pub struct DiodeLadder<V> {
     s: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> DiodeLadder<V> {
     /// A linear ladder at `cutoff` Hz with resonance `k`.
     #[inline(always)]
@@ -89,6 +90,7 @@ impl<V: TranscendentalMath> DiodeLadder<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> DiodeLadder<V> {
     /// Solves `(I - g A) y = s + g b u` with feedback `k` (`k = 0` when `u` is already
     /// the first stage's whole input).
@@ -121,6 +123,7 @@ impl<V: FloatVector> DiodeLadder<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for DiodeLadder<V> {
     const LATENCY: usize = 40;
     const FMA_OPS: usize = 30;

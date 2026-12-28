@@ -30,6 +30,7 @@ pub struct FmOperator<V> {
     y2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FmOperator<V> {
     /// An operator at initial `phase` (cycles) with feedback `feedback`.
     #[inline(always)]
@@ -43,6 +44,7 @@ impl<V: FloatVector> FmOperator<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> FmOperator<V> {
     /// One sample at `hz` Hz with phase modulation `pm` (cycles).
     #[inline(always)]
@@ -63,6 +65,7 @@ impl<V: TranscendentalMathWithPolicy> FmOperator<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for FmOperator<V> {
     // Feedback: y -> sin argument -> y.
     const LATENCY: usize = 30;

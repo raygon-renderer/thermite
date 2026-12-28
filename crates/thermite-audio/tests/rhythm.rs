@@ -5,7 +5,7 @@
 use thermite::math::RealMath;
 use thermite::prelude::*;
 use thermite_dsp::conv::ThermiteFft;
-use thermite_audio::rhythm::{Beat, BeatSource, BeatTracker, TempoParams, Tempogram, TrackerParams};
+use thermite_audio::rhythm::{Beat, BeatSource, BeatTracker, RhythmError, TempoParams, Tempogram, TrackerParams};
 
 const SR: usize = 44_100;
 
@@ -201,6 +201,32 @@ fn silence() {
     assert_eq!(bpm, 0.0);
 }
 
+#[thermite::dispatch(V, outline)]
+fn build_error<V: FloatVector<Element = f32> + RealMath>(params: &TrackerParams<f32>) -> Option<RhythmError> {
+    BeatTracker::<V, _>::try_new(ThermiteFft::<f32>::new(2048), params).err()
+}
+
+/// The tempogram searches to 2 x 240 BPM, which needs `sample_rate / hop * 30 > 480`:
+/// a hop of 512 fails at 8192 Hz and below, and the defaults shorten it there.
+#[test]
+fn try_new_reports_unusable_rates() {
+    let check = |params: &TrackerParams<f32>| {
+        thermite::dispatch_dyn!(for<S> |params: &TrackerParams<f32>| -> Option<RhythmError> { build_error::<f32xN>(params) })
+    };
+    for rate in [0.0, -44_100.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(check(&TrackerParams::new(rate)), Some(RhythmError::Rate), "{rate} Hz");
+    }
+    for rate in [1000.0, 4000.0, 8000.0, 8192.0, 8200.0, 11_025.0, 44_100.0, 192_000.0] {
+        let params = TrackerParams::new(rate);
+        assert!(rate / params.onset.hop as f32 * 30.0 > 480.0, "{rate} Hz: hop {}", params.onset.hop);
+        assert_eq!(params.onset.hop == 512, rate > 8192.0, "{rate} Hz: hop {}", params.onset.hop);
+        assert_eq!(check(&params), None, "{rate} Hz");
+    }
+    let mut params = TrackerParams::new(8192.0);
+    params.onset.hop = 512;
+    assert_eq!(check(&params), Some(RhythmError::TempoTooFast));
+}
+
 /// Key and tuning estimation (`thermite_audio::tonal`) on synthetic chord progressions,
 /// whose key and tuning are known by construction, and the key profiles' algebra.
 #[allow(clippy::needless_range_loop)]
@@ -209,7 +235,7 @@ mod key {
     use thermite::prelude::*;
     use thermite_dsp::conv::ThermiteFft;
     use thermite_audio::tonal::{
-        Key, KeyDetector, KeyEstimate, KeyParams, KeyProfile, KeyScorer, Metric, Mode, TonicEstimate, fft_len,
+        Key, KeyDetector, KeyError, KeyEstimate, KeyParams, KeyProfile, KeyScorer, Metric, Mode, TonicEstimate, fft_len,
     };
 
     use super::SR;
@@ -320,6 +346,8 @@ mod key {
         assert_eq!(fft_len(48_000.0f32), 16384);
         assert_eq!(fft_len(96_000.0f32), 32768);
         assert_eq!(fft_len(22_050.0f32), 8192);
+        assert_eq!(fft_len(f32::INFINITY), 1 << 24);
+        assert_eq!(fft_len(f32::NAN), 2);
     }
 
     /// Index, relative, parallel and transposition identities, and the MIREX weights.
@@ -514,5 +542,27 @@ mod key {
             assert!((a - b).abs() < 1e-3, "scores {a} vs {b}");
         }
         assert!((one.tuning - wide.tuning).abs() < 0.05);
+    }
+
+    #[thermite::dispatch(V, outline)]
+    fn build_error<V: FloatVector<Element = f32> + RealMath>(sample_rate: f32) -> Option<KeyError> {
+        // An infinite rate asks for the longest FFT there is.
+        let n = fft_len(sample_rate).min(4096);
+        KeyDetector::<V, _>::try_new(ThermiteFft::<f32>::new(n), &KeyParams::new(sample_rate, n)).err()
+    }
+
+    /// At 150 Hz the Nyquist rate (75 Hz) is below the lowest band (100 Hz): no bands.
+    #[test]
+    fn try_new_reports_unusable_rates() {
+        let check = |sample_rate: f32| {
+            thermite::dispatch_dyn!(for<S> |sample_rate: f32| -> Option<KeyError> { build_error::<f32xN>(sample_rate) })
+        };
+        for rate in [0.0, -44_100.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(check(rate), Some(KeyError::Rate), "{rate} Hz");
+        }
+        assert_eq!(check(150.0), Some(KeyError::Bands));
+        for rate in [8000.0, 44_100.0] {
+            assert_eq!(check(rate), None, "{rate} Hz");
+        }
     }
 }

@@ -31,6 +31,7 @@ mod tempogram;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use thermite::LargeInt;
 use thermite::math::RealMath;
@@ -79,6 +80,60 @@ fn lane0<V: GenericVector>(v: V) -> V::Element {
     v.extract::<0>()
 }
 
+/// Whether `x` is positive and finite.
+pub(crate) fn positive_finite<E: FloatElement>(x: E) -> bool {
+    x > E::ZERO && x - x == E::ZERO
+}
+
+/// Why a rhythm analyzer rejected its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RhythmError {
+    /// The sample rate or the onset frame rate is not positive and finite.
+    Rate,
+    /// The hop is zero or longer than the analysis window.
+    Hop,
+    /// The onset lag is zero.
+    Lag,
+    /// `f_min` or `bands_per_octave` is not positive, or the filterbank gets fewer than
+    /// one band between `f_min` and `f_max`.
+    Bands,
+    /// The tempo range is empty or not positive, or has no bins per octave.
+    TempoRange,
+    /// `bpm_max` reaches half the onset frame rate.
+    TempoTooFast,
+    /// The tempogram window spans fewer than two frames, or is not finite.
+    TempoWindow,
+    /// The lookahead reaches half the tempogram window.
+    Lookahead,
+    /// The metrical window does not hold twice four beats of the slowest tempo.
+    MetricalWindow,
+    /// The PLP half window spans fewer than two frames.
+    PlpWindow,
+    /// The beat clock's time constant is not positive.
+    PhaseSmoothing,
+}
+
+impl fmt::Display for RhythmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rate => "sample and frame rates must be positive and finite",
+            Self::Hop => "hop must be in 1..=window length",
+            Self::Lag => "lag must be at least one frame",
+            Self::Bands => "no filterbank band between f_min and f_max",
+            Self::TempoRange => "tempo range must be positive and nonempty, with a bin per octave or more",
+            Self::TempoTooFast => "bpm_max must stay below half the onset frame rate",
+            Self::TempoWindow => "tempogram window must span at least two frames",
+            Self::Lookahead => "lookahead must be shorter than half the tempogram window",
+            Self::MetricalWindow => "metrical window must hold twice four beats of the slowest tempo",
+            Self::PlpWindow => "PLP half window must span at least two frames",
+            Self::PhaseSmoothing => "phase smoothing must be positive",
+        })
+    }
+}
+
+impl core::error::Error for RhythmError {}
+
 /// Settings for [`BeatTracker`].
 #[derive(Clone, Copy, Debug)]
 pub struct TrackerParams<E> {
@@ -111,7 +166,8 @@ pub struct TrackerParams<E> {
     pub tempo_smoothing: E,
     /// How much a tempo away from the current one must outscore it to take over.
     pub switch_ratio: E,
-    /// How long it must keep doing so, in seconds.
+    /// How long it must keep doing so, in seconds. 2^17 frames or more (infinity included)
+    /// means never.
     pub switch_time: E,
     /// Smallest PLP peak (in `0..=1`) reported as a beat ([`BeatSource::Plp`]).
     pub min_stability: E,
@@ -143,11 +199,20 @@ impl<E: FloatElement> TrackerParams<E> {
     /// higher score, beats from the beat clock with 1 s phase smoothing (or PLP peaks of
     /// 0.1), lookahead 1. Follows live tempo drift and recovers soon after a break or a
     /// sudden change. [`steady`](Self::steady) trades that for evener beat spacing.
+    ///
+    /// The tempogram searches to twice `bpm_max`, which must stay below half the onset
+    /// frame rate: at sample rates where a hop of 512 is too long for that (8192 Hz and
+    /// below), the hop is halved until it fits.
     #[must_use]
     pub fn new(sample_rate: E) -> Self {
+        let mut onset = OnsetParams::new(sample_rate);
+        let tempo = TempoParams::new();
+        while onset.hop > 1 && !(tempo.bpm_max * int(2) < sample_rate / int(onset.hop as LargeInt) * int(30)) {
+            onset.hop /= 2;
+        }
         Self {
-            onset: OnsetParams::new(sample_rate),
-            tempo: TempoParams::new(),
+            onset,
+            tempo,
             lookahead: 1,
             prior_bpm: int(120),
             prior_octaves: E::ONE,
@@ -264,25 +329,41 @@ impl<V: RealMath, F: FftBackend<V::Element>> BeatTracker<V, F> {
     /// lookahead past the PLP window.
     #[must_use]
     pub fn new(fft: F, params: &TrackerParams<V::Element>) -> Self {
+        match Self::try_new(fft, params) {
+            Ok(tracker) => tracker,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting invalid settings instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// On invalid stage settings (see [`SpectralFlux::try_new`], [`Tempogram::try_new`],
+    /// [`Meter::try_new`]), a lookahead past the PLP window, or a phase smoothing that is
+    /// not positive.
+    pub fn try_new(fft: F, params: &TrackerParams<V::Element>) -> Result<Self, RhythmError> {
         type E<V> = <V as GenericVector>::Element;
         let l = V::LANES;
-        let onset = SpectralFlux::new(fft, &params.onset);
+        let onset = SpectralFlux::try_new(fft, &params.onset)?;
         let hop = onset.hop();
         let fps = params.onset.sample_rate / int(hop as LargeInt);
         // The tempogram runs an octave past the range, so a tempo in the top octave gets
         // its octave-up support like every other. Otherwise the top octave would lose
         // to its half tempo (a fast thrash beat read at half speed).
-        let tempogram = Tempogram::<V, GROUPS>::new(
+        let tempogram = Tempogram::<V, GROUPS>::try_new(
             fps,
             &TempoParams {
                 bpm_max: params.tempo.bpm_max * int(2),
                 ..params.tempo
             },
-        );
+        )?;
         let n = tempogram.half_window();
-        let plp = Plp::new(n);
+        let plp = Plp::try_new(n)?;
         let lookahead = params.lookahead;
-        assert!(lookahead < n, "lookahead must be shorter than half the tempogram window");
+        if lookahead >= n {
+            return Err(RhythmError::Lookahead);
+        }
 
         // Selectable bins: those within the tempo range.
         let mut bins = 0;
@@ -299,12 +380,19 @@ impl<V: RealMath, F: FftBackend<V::Element>> BeatTracker<V, F> {
             *p = lane0(V::splat(-(z * z) * half::<E<V>>()).exp());
         }
         let tempi: Vec<E<V>> = (0..bins).map(|j| tempogram.bpm(int(j as LargeInt))).collect();
-        let meter = Meter::new(fps, params.metrical_window, &tempi, bpo);
+        let meter = Meter::try_new(fps, params.metrical_window, &tempi, bpo)?;
         let alpha = E::<V>::ONE - lane0(V::splat(-E::<V>::ONE / (params.smoothing * fps)).exp());
         let tempo_alpha = E::<V>::ONE - lane0(V::splat(-E::<V>::ONE / (params.tempo_smoothing * fps)).exp());
-        let mut switch_frames = 1;
-        while int::<E<V>>(switch_frames as LargeInt) < params.switch_time * fps {
-            switch_frames += 1;
+        // Rounded up, at least 1.
+        let switch = params.switch_time * fps;
+        let switch_frames = if switch >= int(1 << 17) {
+            usize::MAX
+        } else {
+            let whole = whole_part(switch);
+            if int::<E<V>>(whole as LargeInt) < switch { whole + 1 } else { whole.max(1) }
+        };
+        if !(params.phase_smoothing > E::<V>::ZERO) {
+            return Err(RhythmError::PhaseSmoothing);
         }
 
         let mut tracker = Self {
@@ -352,7 +440,7 @@ impl<V: RealMath, F: FftBackend<V::Element>> BeatTracker<V, F> {
         };
         // No history yet: every tempo gets the floor factor.
         tracker.meter.factors(tracker.metrical, &mut tracker.support);
-        tracker
+        Ok(tracker)
     }
 
     /// The onset stage.

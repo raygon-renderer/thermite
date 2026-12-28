@@ -32,6 +32,7 @@ pub struct CrosstalkParams {
     pub f_hi: f64,
 }
 
+#[thermite::no_panic_all]
 impl Default for CrosstalkParams {
     fn default() -> Self {
         Self {
@@ -52,6 +53,7 @@ pub struct Cx {
     pub im: f64,
 }
 
+#[thermite::no_panic_all]
 impl Cx {
     #[inline(always)]
     fn mul(self, o: Cx) -> Cx {
@@ -77,12 +79,13 @@ impl Cx {
 /// `C[0][1] = C[1][0] = cross`.
 pub type CancellerSpectra = Vec<(Cx, Cx)>;
 
-/// Spectrum of `x` (zero-padded to the transform) as complex bins.
+/// Spectrum of `x` (zero-padded to the transform) as complex bins. The transform must be
+/// twice as long as `x`, so correlations of two responses do not wrap.
 fn spectrum(fft: &mut impl FftBackend<f64>, x: &[f64]) -> Vec<Cx> {
     let n = fft.len();
+    assert!(x.len() <= n / 2, "the FFT must be at least twice as long as the responses");
     let mut t = vec![0.0; n];
-    let m = x.len().min(n);
-    t[..m].copy_from_slice(&x[..m]);
+    t[..x.len()].copy_from_slice(x);
     let (mut re, mut im) = (vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]);
     fft.forward(&t, &mut re, &mut im);
     re.into_iter().zip(im).map(|(re, im)| Cx { re, im }).collect()
@@ -144,6 +147,10 @@ fn smooth_sixth_octave(x: &[f64]) -> Vec<f64> {
 ///   `max_gain_db`. `direct = g`, `cross = -ITF g`.
 ///
 /// Returns the spectra and `tau`.
+///
+/// # Panics
+///
+/// If `fft` is shorter than twice the longest response.
 pub fn crosstalk_spectra(
     fft: &mut impl FftBackend<f64>,
     left: [&[f64]; 2],
@@ -188,6 +195,10 @@ pub fn crosstalk_spectra(
 /// interaural lag of the left speaker's HRIRs, applied only in `f_lo..f_hi` through a
 /// band weight `w` (octave-wide linear fades in log frequency): `direct = 1 - w + w /
 /// (1 - z^2)`, `cross = -w z / (1 - z^2)`. Returns the spectra and `tau`.
+///
+/// # Panics
+///
+/// If `fft` is shorter than twice the longer response.
 pub fn race_spectra(
     fft: &mut impl FftBackend<f64>,
     left: [&[f64]; 2],
@@ -248,6 +259,10 @@ pub fn canceller_firs(fft: &mut impl FftBackend<f64>, spectra: &[(Cx, Cx)]) -> [
 }
 
 /// [`crosstalk_spectra`] as FIRs ([`canceller_firs`]): `[direct, cross]`.
+///
+/// # Panics
+///
+/// As [`crosstalk_spectra`].
 pub fn crosstalk_filters(
     fft: &mut impl FftBackend<f64>,
     left: [&[f64]; 2],
@@ -260,6 +275,10 @@ pub fn crosstalk_filters(
 }
 
 /// [`race_spectra`] as FIRs ([`canceller_firs`]): `[direct, cross]`.
+///
+/// # Panics
+///
+/// As [`race_spectra`].
 pub fn race_filters(
     fft: &mut impl FftBackend<f64>,
     left: [&[f64]; 2],

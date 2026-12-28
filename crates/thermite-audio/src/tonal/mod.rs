@@ -43,13 +43,14 @@ mod profile;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
 use thermite::LargeInt;
 use thermite::math::RealMath;
 use thermite::prelude::*;
 
 use thermite_dsp::conv::FftBackend;
-use crate::rhythm::{apply_window, hann};
+use crate::rhythm::{apply_window, hann, positive_finite};
 use kernels::{REACH, compress, forward_step, magnitudes, median_rows, semitone_bands, tuning_evidence, whiten};
 pub use profile::{Key, KeyProfile, KeyScorer, Metric, Mode};
 use profile::positive;
@@ -67,16 +68,53 @@ fn lane0<V: GenericVector>(v: V) -> V::Element {
 }
 
 /// The FFT length for `sample_rate`: the smallest power of two covering 0.3 s, which
-/// separates semitones down to about 100 Hz (16384 at 44.1 and 48 kHz).
+/// separates semitones down to about 100 Hz (16384 at 44.1 and 48 kHz). At most
+/// `$2^{24}$` (the largest every element type counts to exactly), at least 2 (also
+/// for a rate that is not a number).
 #[must_use]
 pub fn fft_len<E: FloatElement>(sample_rate: E) -> usize {
     let span = sample_rate * const { E::ConstRatio::<3, 10>::VALUE };
     let mut n = 2;
-    while int::<E>(n as LargeInt) < span {
+    while n < (1 << 24) &&int::<E>(n as LargeInt) < span {
         n *= 2;
     }
     n
 }
+
+/// Why a key analyzer rejected its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyError {
+    /// The sample rate is not positive and finite.
+    Rate,
+    /// The hop is zero or longer than the analysis window.
+    Hop,
+    /// The median length is even.
+    Median,
+    /// `f_min` is not positive and below `f_max`, or the semitone bands span no more
+    /// than an octave.
+    Bands,
+    /// No bin lies in the tuning range.
+    TuningRange,
+    /// A mode's profile weights have no positive sum, or (for [`Metric::Correlation`])
+    /// are all equal.
+    Profile,
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rate => "sample rate must be positive and finite",
+            Self::Hop => "hop must be in 1..=window length",
+            Self::Median => "the median length must be odd",
+            Self::Bands => "the bands must span more than an octave",
+            Self::TuningRange => "no bin in the tuning range",
+            Self::Profile => "degenerate key profile",
+        })
+    }
+}
+
+impl core::error::Error for KeyError {}
 
 /// Settings for [`KeyDetector`].
 #[derive(Clone, Copy, Debug)]
@@ -260,11 +298,35 @@ impl<V: RealMath, F: FftBackend<V::Element>> KeyDetector<V, F> {
     /// tuning range has no bin.
     #[must_use]
     pub fn new(fft: F, params: &KeyParams<V::Element>) -> Self {
+        match Self::try_new(fft, params) {
+            Ok(detector) => detector,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting invalid settings instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// If the sample rate is not positive and finite, the hop is zero or longer than the
+    /// window, `median` is even, the bands span less than an octave and a semitone, the
+    /// tuning range has no bin, or the key profile is degenerate.
+    pub fn try_new(fft: F, params: &KeyParams<V::Element>) -> Result<Self, KeyError> {
         type E<V> = <V as GenericVector>::Element;
         let n = fft.len();
         let l = V::LANES;
-        assert!(params.hop > 0 && params.hop <= n, "hop must be in 1..=window length");
-        assert!(params.median % 2 == 1, "the median length must be odd");
+        if !positive_finite(params.sample_rate) {
+            return Err(KeyError::Rate);
+        }
+        if !(params.hop > 0 && params.hop <= n) {
+            return Err(KeyError::Hop);
+        }
+        if params.median % 2 != 1 {
+            return Err(KeyError::Median);
+        }
+        if !(params.f_min > E::<V>::ZERO && params.f_min < params.f_max) {
+            return Err(KeyError::Bands);
+        }
         let bins = n / 2 + 1;
         let df = params.sample_rate / int(n as LargeInt);
         let a4 = int::<E<V>>(440);
@@ -289,7 +351,9 @@ impl<V: RealMath, F: FftBackend<V::Element>> KeyDetector<V, F> {
             s += 1;
         }
         let nb = centers.len();
-        assert!(nb > 2 * REACH, "the bands must span more than an octave");
+        if nb <= 2 * REACH {
+            return Err(KeyError::Bands);
+        }
         // A4 is pitch class 9.
         let pc0 = (first + 9).rem_euclid(12) as usize;
 
@@ -330,7 +394,9 @@ impl<V: RealMath, F: FftBackend<V::Element>> KeyDetector<V, F> {
         while tune_end < bins && int::<E<V>>(tune_end as LargeInt) * df <= params.tuning_max {
             tune_end += 1;
         }
-        assert!(tune_end > tune_lo, "no bin in the tuning range");
+        if tune_end <= tune_lo {
+            return Err(KeyError::TuningRange);
+        }
         let tune_hi = tune_lo + (tune_end - tune_lo).div_ceil(l) * l;
         // The tuning kernel reads `lmag` and `mag` up to a vector past `tune_hi`.
         let mag_len = used.max(tune_hi + 1 + l).max(bins).div_ceil(l) * l;
@@ -359,7 +425,7 @@ impl<V: RealMath, F: FftBackend<V::Element>> KeyDetector<V, F> {
         let stay = lane0(V::splat(-frame / params.dwell).exp());
         let leave = (E::<V>::ONE - stay) / int(23);
 
-        let scorer = KeyScorer::new(&params.profile, params.metric);
+        let scorer = KeyScorer::try_new(&params.profile, params.metric)?;
         let ks = scorer.stride();
         let mut live = vec![E::<V>::ZERO; ks];
         let mut alpha = vec![E::<V>::ZERO; ks];
@@ -368,7 +434,7 @@ impl<V: RealMath, F: FftBackend<V::Element>> KeyDetector<V, F> {
             alpha[j] = E::<V>::ONE / int(Key::COUNT as LargeInt);
         }
 
-        Self {
+        Ok(Self {
             fft,
             hop: params.hop,
             window: hann::<V>(n),
@@ -418,7 +484,7 @@ impl<V: RealMath, F: FftBackend<V::Element>> KeyDetector<V, F> {
             sharpness: params.sharpness,
             frames: 0,
             voiced: 0,
-        }
+        })
     }
 
     /// Analyzes `input`, the stream's next samples.

@@ -20,6 +20,7 @@ pub struct Rez<V> {
     buf1: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Rez<V> {
     /// Resonant lowpass.
     #[inline(always)]
@@ -47,13 +48,23 @@ impl<V: TranscendentalMath> Rez<V> {
     }
 
     /// `f = 2 sin(pi cutoff / sample_rate)`, `fb = q + q / (1 - f)`.
+    ///
+    /// The feedback has a pole at `f = 1` (a cutoff of a sixth of the sample rate), so `f`
+    /// within 1/32 of 1 moves to that distance, a shift of about 3% in cutoff there.
+    /// Above the pole the resonance feedback is negative.
     #[inline(always)]
     pub fn set_cutoff_q(&mut self, sample_rate: V, cutoff: V, q: V) {
-        self.f = (V::PI * cutoff / sample_rate).sin() * V::TWO;
-        self.fb = q + q / (V::ONE - self.f);
+        let nearest: V = thermite::const_splat!(ratio <V::Element>: 1 / 32);
+        let f = (V::PI * cutoff / sample_rate).sin() * V::TWO;
+        let gap = V::ONE - f;
+        let near = gap.abs().cmp_lt(nearest);
+        let gap = near.select(nearest.copysign(gap), gap);
+        self.f = near.select(V::ONE - gap, f);
+        self.fb = q + q / gap;
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Rez<V> {
     /// Clears the state, keeping the coefficients.
     #[inline(always)]
@@ -63,6 +74,7 @@ impl<V: FloatVector> Rez<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Rez<V> {
     // buf0 -> bp -> tanh -> FMA -> add -> FMA.
     const LATENCY: usize = 35;

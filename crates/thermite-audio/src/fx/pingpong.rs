@@ -37,12 +37,14 @@ pub struct PingPong<V> {
     hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> PingPong<V> {
     /// Lines reaching `max_samples` back.
     #[inline(always)]
     pub fn new(max_samples: usize, delay: V, feedback: V, mix: V) -> Self {
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, 3, 4);
         Self {
-            ring: LaneRing::new(max_samples + 3),
+            ring,
             delay,
             feedback,
             damping: V::ZERO,
@@ -55,26 +57,48 @@ impl<V: FloatVectorWithBits> PingPong<V> {
     /// Elements of buffer both lines need.
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        2 * self.ring.len::<V>()
+        self.ring.len::<V>().saturating_mul(2)
     }
 
     /// One stereo sample, the lines in `buf` (at least
     /// [`buffer_len`](Self::buffer_len) elements).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_unchecked_p`](Self::tick_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], l: V, r: V) -> (V, V)
     where
         <V::Bits as GenericVector>::Element: NumCast,
         V::Bits: VectorIndices<V>,
     {
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than both lines");
+        // SAFETY: just checked; no slice reaches a saturated `buffer_len`.
+        unsafe { self.tick_unchecked_p::<P>(buf, l, r) }
+    }
+
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], l: V, r: V) -> (V, V)
+    where
+        <V::Bits as GenericVector>::Element: NumCast,
+        V::Bits: VectorIndices<V>,
+    {
         let len = self.ring.len::<V>();
-        assert!(buf.len() >= 2 * len, "buffer shorter than both lines");
-        let (bl, br) = buf.split_at_mut(len);
+        // SAFETY: `buf` holds `2 * len` elements, per this function's contract.
+        let (bl, br) = unsafe { buf.split_at_mut_unchecked(len) };
         let tap = (self.delay.max(V::TWO).min(self.hi)) - V::ONE;
         let floor = tap.floor();
         let (fl, fr) = (floor.cast::<V::Bits>(), tap - floor);
-        // SAFETY: both halves hold a ring, checked above.
+        // SAFETY: both halves hold a ring.
         let dl = unsafe { self.ring.cubic::<V>(bl, fl, fr) };
-        let dr = unsafe { self.ring.cubic::<V>(&br[..len], fl, fr) };
+        let dr = unsafe { self.ring.cubic::<V>(br, fl, fr) };
         let one_minus = V::ONE - self.damping;
         self.lp[0] = one_minus.mul_adde(dl - self.lp[0], self.lp[0]);
         self.lp[1] = one_minus.mul_adde(dr - self.lp[1], self.lp[1]);
@@ -84,21 +108,26 @@ impl<V: FloatVectorWithBits> PingPong<V> {
         // Both rings share one position: push the right line with a copy so the shared
         // index advances once.
         let mut right = self.ring;
-        self.ring.push::<V>(bl, wl);
-        right.push::<V>(&mut br[..len], wr);
+        // SAFETY: both halves hold a ring, as above.
+        unsafe {
+            self.ring.push_unchecked::<V>(bl, wl);
+            right.push_unchecked::<V>(br, wr);
+        }
         (self.mix.mul_adde(dl - l, l), self.mix.mul_adde(dr - r, r))
     }
 
     /// Clears both lines.
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self, buf: &mut [V::Element]) {
-        let n = 2 * self.ring.len::<V>();
+        let n = self.buffer_len();
         buf[..n].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
         self.lp = [V::ZERO; 2];
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits<Lanes = U1>> PingPong<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -122,6 +151,7 @@ where
     /// If `l` and `r` differ in length or `buf` is shorter than
     /// [`buffer_len`](Self::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream_p<W: FloatVector<Element = V::Element>, P: Policy>(
         &mut self,
         buf: &mut [V::Element],
@@ -133,6 +163,7 @@ where
 
     /// [`process_stream_p`](Self::process_stream_p) under the default policy.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(
         &mut self,
         buf: &mut [V::Element],
@@ -152,6 +183,7 @@ where
 /// `p` points at `rows + pad - 1` writable elements, `rows` is a power of two, and
 /// `n <= W::LANES`.
 #[inline(always)]
+#[thermite::no_panic]
 unsafe fn push_lanes<W: FloatVector>(v: W, p: *mut W::Element, rows: usize, pad: usize, i0: usize, n: usize) {
     let s = (i0 + 1) & (rows - 1);
     if n == W::LANES && s + 1 >= pad && s + n <= rows {
@@ -161,10 +193,13 @@ unsafe fn push_lanes<W: FloatVector>(v: W, p: *mut W::Element, rows: usize, pad:
         v.copy_to_slice(&mut a);
         for j in 0..n {
             let q = (s + j) & (rows - 1);
+            // SAFETY: `j < n <= LANES`, the array's length, and the ring holds both slots,
+            // per this function's contract.
             unsafe {
-                *p.add(q) = a[j];
+                let e = *a.get_unchecked(j);
+                *p.add(q) = e;
                 if q + 1 < pad {
-                    *p.add(rows + q) = a[j];
+                    *p.add(rows + q) = e;
                 }
             }
         }
@@ -183,13 +218,15 @@ fn pingpong_stream<V: FloatVectorWithBits<Lanes = U1>, W: FloatVector<Element = 
 {
     assert_eq!(l.len(), r.len(), "left and right differ in length");
     let len = pp.ring.len::<V>();
-    assert!(buf.len() >= 2 * len, "buffer shorter than both lines");
+    // `buffer_len` saturates instead of wrapping, so passing means `buf` holds `2 * len`.
+    assert!(buf.len() >= pp.buffer_len(), "buffer shorter than both lines");
     let tap = (pp.delay.max(V::TWO).min(pp.hi)) - V::ONE;
     let floor = tap.floor();
     let whole = floor.cast::<V::Bits>().extractv(0).to_usize().unwrap_or(0);
     if whole < W::LANES {
         for i in 0..l.len() {
-            let (yl, yr) = pp.tick_p::<P>(buf, V::splat(l[i]), V::splat(r[i]));
+            // SAFETY: `buf` holds both lines, asserted above.
+            let (yl, yr) = unsafe { pp.tick_unchecked_p::<P>(buf, V::splat(l[i]), V::splat(r[i])) };
             (l[i], r[i]) = (yl.extractv(0), yr.extractv(0));
         }
         return;
@@ -198,14 +235,14 @@ fn pingpong_stream<V: FloatVectorWithBits<Lanes = U1>, W: FloatVector<Element = 
     let one_minus = (V::ONE - pp.damping).extractv(0);
     let scan = AffineScan::<W>::new(-one_minus);
     let (c, f, m) = (W::splat(one_minus), W::splat(pp.feedback.extractv(0)), W::splat(pp.mix.extractv(0)));
-    let rows = pp.ring.rows;
+    let rows = pp.ring.rows();
     let pad = pp.ring.stride::<V>() - rows;
     let (bl, br) = buf.split_at_mut(len);
     let (pl, pr) = (bl.as_mut_ptr(), br.as_mut_ptr());
     let mut i = 0;
     while i < l.len() {
         let n = W::LANES.min(l.len() - i);
-        let i0 = pp.ring.i;
+        let i0 = pp.ring.position();
         // Oldest of lane 0's four samples: 2 before the one `whole` back from the newest.
         let s0 = i0.wrapping_sub(2 + whole) & (rows - 1);
         // SAFETY: every ring position is below `rows` (masked) inside its line's half of
@@ -228,7 +265,7 @@ fn pingpong_stream<V: FloatVectorWithBits<Lanes = U1>, W: FloatVector<Element = 
             pp.lp = [V::splat(last_lane(lp_l, n)), V::splat(last_lane(lp_r, n))];
             push_lanes(f.mul_adde(lp_r, xl), pl, rows, pad, i0, n);
             push_lanes(f.mul_adde(lp_l, xr), pr, rows, pad, i0, n);
-            pp.ring.i = (i0 + n) & (rows - 1);
+            pp.ring.advance(n);
             store_n(m.mul_adde(dl - xl, xl), l.as_mut_ptr().add(i), n);
             store_n(m.mul_adde(dr - xr, xr), r.as_mut_ptr().add(i), n);
         }

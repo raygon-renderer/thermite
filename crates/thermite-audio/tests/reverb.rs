@@ -271,6 +271,22 @@ fn moorer_delays_and_decay() {
     assert!(high < 0.5 * low, "highs decay faster: {high} vs {low}");
 }
 
+/// Above 50 kHz the damping keeps its cutoff in Hz, so the mids ring as long at 96 kHz as at 48.
+#[test]
+fn moorer_keeps_its_tone_at_high_rates() {
+    let mids = |rate: u32| {
+        let fs = f64::from(rate);
+        let mut rev = Owned::<V4, _>::new(moorer::<V4>(rate, V4::splat(1.5)));
+        let h = impulse(&mut rev, (4.0 * fs) as usize);
+        band_t30(&h, fs, 500.0, 2_000.0).expect("mid band decays")
+    };
+
+    // Per pass the damping costs about `g w^2 / (1 - g)^2` at `w = 2 pi f / fs`. For the darkest
+    // comb that is 5.6% more at 96 kHz (`g = 0.55^(50/96)`) than at 48 kHz (`g = 0.5316`).
+    let (at48, at96) = (mids(48_000), mids(96_000));
+    assert!((at96 / at48 - 1.0).abs() < 0.1, "mid band T30: {at48} s at 48 kHz, {at96} s at 96 kHz");
+}
+
 /// A delay ring for the plate transcription: `push` returns the sample `len` pushes ago,
 /// `tap(k)` (after a push) the sample pushed `k` before the latest, `ago(k)` (before a
 /// push) the sample pushed `k` pushes ago.
@@ -689,6 +705,20 @@ fn fdn_matches_reference_transcription() {
     }
 }
 
+#[test]
+fn primes_and_crowded_delay_lengths() {
+    let near: Vec<usize> = [0, 1, 2, 4, 8, 9, 26, 90].map(nearest_prime).to_vec();
+    assert_eq!(near, [2, 2, 2, 3, 7, 7, 23, 89]);
+    assert_eq!([0, 24, 90, 97].map(next_prime), [2, 29, 97, 97]);
+    // Only 21 primes lie in 100..200, so 32 lines must collide and move up.
+    let mut out = [0usize; 32];
+    delay_lengths::<V4>(100, 200, 48_000, 0, &mut out);
+    for (k, &m) in out.iter().enumerate() {
+        assert_eq!(next_prime(m), m, "{m} is not prime");
+        assert!(!out[..k].contains(&m), "{m} repeats");
+    }
+}
+
 /// With infinite decay times the absorption is the identity and the Hadamard is
 /// orthogonal, so after the input stops the energy held in the lines, `sum_i` of
 /// `a_i^2` over the next `m_i` samples, stays constant (to rounding: 1e-12 relative).
@@ -714,6 +744,50 @@ fn fdn_is_lossless_without_absorption() {
     };
     let (e0, e1) = (held(1000), held(11_000));
     assert!((e1 / e0 - 1.0).abs() < 1e-12, "energy {e0} -> {e1}");
+}
+
+/// A comb of `usize::MAX` samples clamps to a `2^(BITS - 2)`-row ring, so its buffer
+/// length saturates rather than wrapping: an empty buffer fails the length check
+/// instead of being trusted by the unchecked reads.
+#[test]
+#[should_panic(expected = "buffer shorter than the comb needs")]
+fn huge_comb_rejects_every_buffer() {
+    let mut comb = LowpassComb::<V4>::new(usize::MAX, V4::splat(0.5), V4::ZERO);
+    let _ = thermite_dsp::node::SliceNode::<V4>::tick_p::<thermite::math::policy::DefaultPolicy>(
+        &mut comb,
+        &mut [],
+        V4::ONE,
+    );
+}
+
+/// 64 lines of `2^24 - 1` samples (the longest f32 holds exactly) ring in 2^25 rows (the
+/// next power of two above the delay plus the 4-row read margin), 2^31 elements: one past
+/// what a signed 32-bit gather index reaches.
+#[test]
+#[should_panic(expected = "below 2^31 elements")]
+fn fdn_rejects_a_buffer_past_32_bit_indices() {
+    let params = FdnParams::<f32>::short();
+    let _ = Fdn::<F8, 8>::with_delays(48_000, &params, &[(1 << 24) - 1; 64]);
+}
+
+/// A 2-line network has only Hadamard rows 0 and 1, so its stereo pair is rows 1 and 0
+/// of the feedback mix: `((a0 - a1) / sqrt(2), (a0 + a1) / sqrt(2))` from the line
+/// outputs `a` of an identical network fed the same input. Each entry is one rounded
+/// sum (the butterfly's `+-1 * a_j` is exact) times the same `1 / sqrt(2)`, so exact.
+#[test]
+fn fdn_two_lines_stereo() {
+    let params = FdnParams::<f64>::short();
+    let delays = [293, 311];
+    let mut lines = OwnedFdn::new(Fdn::<V2, 1>::with_delays(48_000, &params, &delays));
+    let mut stereo = OwnedFdn::new(Fdn::<V2, 1>::with_delays(48_000, &params, &delays));
+    let s = 1.0 / 2f64.sqrt();
+    let mut rng = Rng(47);
+    for t in 0..2000 {
+        let x = if t < 100 { rng.normal() } else { 0.0 };
+        let a = lines.tick(x)[0];
+        let (a0, a1) = (a.extractv(0), a.extractv(1));
+        assert_eq!(stereo.tick_stereo(x), ((a0 - a1) * s, (a0 + a1) * s), "sample {t}");
+    }
 }
 
 /// Equal band decay times: every loop loses exactly `10^(-3 m / (fs T60))` per pass, so
@@ -1894,6 +1968,40 @@ impl FundspFdn {
         fundsp_hadamard(&mut self.fb);
         y
     }
+}
+
+/// A network swapped in at row 0 sizes the buffer (lines of 100 samples ring in
+/// `next_power_of_two(100 + 3) = 128` rows of 32) and ticks.
+#[test]
+fn hadamard_reverb_set_fdn() {
+    use thermite_audio::reverb::hadamard::*;
+    let mut rev = HadamardReverb::<V4, 8>::new(48_000, 12.0, 1.5, 0.3);
+    rev.set_fdn(HadamardFdn::new(&[100; 32], &[[0.25, 0.5, 0.25]; 32], 0));
+    assert_eq!(rev.buffer_len(), 128 * 32);
+    assert_eq!(rev.fdn().rows(), 128);
+    let mut buf = vec![0.0; rev.buffer_len()];
+    let (l, r) = rev.tick(&mut buf, 1.0, -1.0);
+    assert!(l.is_finite() && r.is_finite());
+}
+
+/// The unchecked tick reads the buffer from row 0, so a network based elsewhere is refused.
+#[test]
+#[should_panic(expected = "starts at row 0")]
+fn hadamard_reverb_set_fdn_rejects_an_offset_network() {
+    use thermite_audio::reverb::hadamard::*;
+    let mut rev = HadamardReverb::<V4, 8>::new(48_000, 12.0, 1.5, 0.3);
+    rev.set_fdn(HadamardFdn::new(&[100; 32], &[[0.25, 0.5, 0.25]; 32], 7));
+}
+
+/// The second network must start right after the first's rows.
+#[test]
+#[should_panic(expected = "starts after the first")]
+fn cascade_hadamard_set_networks_rejects_overlap() {
+    use thermite_audio::reverb::hadamard::*;
+    let mut rev = CascadeHadamardReverb::<V4, 4>::new(48_000, 12.0, 1.5);
+    let first = HadamardFdn::new(&[100; 16], &[[0.25, 0.5, 0.25]; 16], 0);
+    let second = HadamardFdn::new(&[100; 16], &[[0.25, 0.5, 0.25]; 16], 0);
+    rev.set_networks(first, second);
 }
 
 /// `HadamardReverb` against fundsp's `reverb_stereo` (`prelude.rs:1732-1762`) transcribed in

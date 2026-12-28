@@ -16,7 +16,7 @@ use thermite_dsp::node::Node;
 /// s^i$`, with `f` swept exponentially between `min_hz` and `max_hz` by the LFO and `s`
 /// the stage spread (1 for the classic identical stages). Its coefficient is the bilinear
 /// map `$g = \frac{\tan(\pi f_b / f_s) - 1}{\tan(\pi f_b / f_s) + 1}$`, which puts the 90
-/// degrees exactly at `f_b`. Coefficients are recomputed every `refresh` samples and
+/// degrees exactly at `f_b` (held to at most `0.49 f_s`). Coefficients are recomputed every `refresh` samples and
 /// ramped linearly in between, so the sweep is smooth and costs `N` tangents per refresh.
 ///
 /// The output is `$(1 - m) x + m a$`, `a` the chain output: `m = 1/2` gives complete
@@ -43,6 +43,7 @@ pub struct Phaser<V, const N: usize> {
     count: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy, const N: usize> Phaser<V, N> {
     /// A phaser sweeping `min_hz...max_hz` at `rate` Hz (LFO starting at `phase` cycles),
     /// recomputing coefficients every `refresh` samples.
@@ -52,6 +53,7 @@ impl<V: TranscendentalMathWithPolicy, const N: usize> Phaser<V, N> {
     /// If `refresh` is 0.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
+    #[may_panic]
     pub fn new(
         sample_rate: V,
         rate: V,
@@ -89,9 +91,11 @@ impl<V: TranscendentalMathWithPolicy, const N: usize> Phaser<V, N> {
     fn targets(&self, l: V) -> [V; N] {
         let u = l.mul_adde(V::HALF, V::HALF);
         let mut f = self.min_hz * ((self.max_hz / self.min_hz).log2_p::<DefaultPolicy>() * u).exp2_p::<DefaultPolicy>();
+        // Past Nyquist the tangent is negative and the allpass unstable.
+        let top = self.sample_rate * thermite::const_splat!(ratio <V::Element>: 49 / 100);
         let mut g = [V::ZERO; N];
         thermite::__unroll_small!(const for i < N {
-            let t = (V::PI * f / self.sample_rate).tan_p::<DefaultPolicy>();
+            let t = (V::PI * f.min(top) / self.sample_rate).tan_p::<DefaultPolicy>();
             g[i] = (t - V::ONE) / (t + V::ONE);
             f *= self.spread;
         });
@@ -105,6 +109,7 @@ impl<V: TranscendentalMathWithPolicy, const N: usize> Phaser<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy, const N: usize> Node<V> for Phaser<V, N> {
     // Feedback around the whole chain: N FMA pairs.
     const LATENCY: usize = 8 * N + 4;

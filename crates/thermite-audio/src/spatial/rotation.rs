@@ -22,21 +22,24 @@ use super::ambisonics::mix;
 
 /// ACN channel of degree `l`, order `a`.
 #[inline(always)]
+#[thermite::no_panic]
 fn ch(l: isize, a: isize) -> usize {
     (l * (l + 1) + a) as usize
 }
 
 /// The recurrence's `P(i, a, b)` at degree `l`, from degree 1 and degree `l - 1` of `m`.
 #[inline(always)]
+#[thermite::no_panic]
 fn p<E: FloatElement, const N: usize>(m: &[[E; N]; N], l: isize, i: isize, a: isize, b: isize) -> E {
-    let row = &m[ch(1, i)];
-    let prev = &m[ch(l - 1, a)];
+    // Every channel here is below `N = (L + 1)^2` (checked in `ShRotation::new`).
+    let at = |r: usize, c: usize| m.get(r).and_then(|row| row.get(c)).copied().unwrap_or(E::ZERO);
+    let (row, prev) = (ch(1, i), ch(l - 1, a));
     if b == l {
-        row[ch(1, 1)] * prev[ch(l - 1, l - 1)] - row[ch(1, -1)] * prev[ch(l - 1, -l + 1)]
+        at(row, ch(1, 1)) * at(prev, ch(l - 1, l - 1)) - at(row, ch(1, -1)) * at(prev, ch(l - 1, -l + 1))
     } else if b == -l {
-        row[ch(1, 1)] * prev[ch(l - 1, -l + 1)] + row[ch(1, -1)] * prev[ch(l - 1, l - 1)]
+        at(row, ch(1, 1)) * at(prev, ch(l - 1, -l + 1)) + at(row, ch(1, -1)) * at(prev, ch(l - 1, l - 1))
     } else {
-        row[ch(1, 0)] * prev[ch(l - 1, b)]
+        at(row, ch(1, 0)) * at(prev, ch(l - 1, b))
     }
 }
 
@@ -64,6 +67,7 @@ pub struct ShRotation<E, const L: usize, const N: usize> {
     terms: [[[Term<E>; 5]; N]; N],
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const L: usize, const N: usize> Default for ShRotation<E, L, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -71,6 +75,7 @@ impl<E: FloatElement, const L: usize, const N: usize> Default for ShRotation<E, 
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const L: usize, const N: usize> ShRotation<E, L, N> {
     /// Precomputes the recurrence coefficients for order `L`. `N` must be `(L + 1)^2`
     /// (checked at compile time).
@@ -150,13 +155,18 @@ impl<E: FloatElement, const L: usize, const N: usize> ShRotation<E, L, N> {
         for l in 2..=L as isize {
             for a in -l..=l {
                 for b in -l..=l {
+                    let (ra, cb) = (ch(l, a), ch(l, b));
                     let mut value = E::ZERO;
-                    for term in &self.terms[ch(l, a)][ch(l, b)] {
-                        if term.c != E::ZERO {
-                            value = term.c.mul_adde(p(&m, l, term.i as isize, term.a as isize, b), value);
+                    if let Some(terms) = self.terms.get(ra).and_then(|r| r.get(cb)) {
+                        for term in terms {
+                            if term.c != E::ZERO {
+                                value = term.c.mul_adde(p(&m, l, term.i as isize, term.a as isize, b), value);
+                            }
                         }
                     }
-                    m[ch(l, a)][ch(l, b)] = value;
+                    if let Some(v) = m.get_mut(ra).and_then(|r| r.get_mut(cb)) {
+                        *v = value;
+                    }
                 }
             }
         }
@@ -165,6 +175,7 @@ impl<E: FloatElement, const L: usize, const N: usize> ShRotation<E, L, N> {
 }
 
 /// [`ShRotation::matrix`] without keeping the coefficient table.
+#[thermite::no_panic]
 pub fn sh_rotation<E: FloatElement, const L: usize, const N: usize>(r: [[E; 3]; 3]) -> [[E; N]; N] {
     ShRotation::<E, L, N>::new().matrix(r)
 }
@@ -174,6 +185,7 @@ pub fn sh_rotation<E: FloatElement, const L: usize, const N: usize>(r: [[E; 3]; 
 /// toward up), then rolled `roll` (toward the left ear going up, i.e. right ear down).
 /// The head's orientation is `H = Rz(yaw) Ry(-pitch) Rx(roll)`. The result is `H^T`, ready
 /// for [`sh_rotation`].
+#[thermite::no_panic]
 pub fn head_rotation<E: FloatElement + ScalarMath>(yaw: E, pitch: E, roll: E) -> [[E; 3]; 3] {
     let (sy, cy) = yaw.scalar_sin_cos();
     let (sp, cp) = pitch.scalar_sin_cos();
@@ -188,6 +200,7 @@ pub fn head_rotation<E: FloatElement + ScalarMath>(yaw: E, pitch: E, roll: E) ->
 
 /// `a b` for 3 x 3 matrices.
 #[inline(always)]
+#[thermite::no_panic]
 fn mul3<E: FloatElement>(a: &[[E; 3]; 3], b: &[[E; 3]; 3]) -> [[E; 3]; 3] {
     let mut c = [[E::ZERO; 3]; 3];
     for i in 0..3 {
@@ -218,6 +231,7 @@ pub struct Rotator<F: FloatVector, const N: usize> {
     target: [[F::Element; N]; N],
 }
 
+#[thermite::no_panic_all]
 impl<F: FloatVector, const N: usize> Default for Rotator<F, N>
 where
     F::Element: FloatElement,
@@ -228,6 +242,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<F: FloatVector, const N: usize> Rotator<F, N>
 where
     F::Element: FloatElement,
@@ -264,6 +279,7 @@ where
     ///
     /// If the lengths differ or are not whole frames.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, input: &[F::Element], output: &mut [F::Element]) {
         rotate::<F, N>(self, input, output);
     }
@@ -272,6 +288,10 @@ where
 #[thermite::dispatch(F)]
 fn rotate<F: FloatVector, const N: usize>(rot: &mut Rotator<F, N>, input: &[F::Element], output: &mut [F::Element]) {
     assert_eq!(input.len(), output.len(), "input and output lengths differ");
+    // An empty block leaves the ramp to the next one.
+    if input.is_empty() {
+        return;
+    }
     let frames = input.len() / N;
     output.fill(F::Element::ZERO);
     if rot.current == rot.target || frames == 0 {
@@ -299,6 +319,7 @@ fn rotate<F: FloatVector, const N: usize>(rot: &mut Rotator<F, N>, input: &[F::E
 
 /// `M^T`: [`Decoder::from_columns`](super::ambisonics::Decoder::from_columns) takes columns.
 #[inline(always)]
+#[thermite::no_panic]
 fn transpose<E: Copy, const N: usize>(m: &[[E; N]; N]) -> [[E; N]; N] {
     let mut t = *m;
     for i in 0..N {

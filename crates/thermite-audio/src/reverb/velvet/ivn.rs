@@ -25,6 +25,7 @@ use super::{decay, velvet};
 use thermite_dsp::conv::{SparseFir, Tap};
 use thermite_dsp::math::{flush, int};
 use thermite_dsp::node::BlockSliceNode;
+use crate::reverb::hadamard_lines::Lines;
 use crate::reverb::{Section, absorption};
 
 /// Branches per channel.
@@ -129,7 +130,9 @@ pub struct Ivn<V: FloatVectorWithBits, T> {
     len: [V::Bits; LOOPS],
     lo: [Section<V>; LOOPS],
     hi: [Section<V>; LOOPS],
-    rows: usize,
+    /// The loop ring, rows of `LOOPS` elements below 2^31 in all; the gathers trust it.
+    ring: Lines,
+    /// Write counter, masked to a row of the ring where used.
     i: usize,
 }
 
@@ -142,7 +145,8 @@ where
     ///
     /// # Panics
     ///
-    /// If `V::LANES` does not divide 8.
+    /// If `V::LANES` does not divide 8, or the longest loop needs a ring of 2^31
+    /// elements or more (32-bit gather indices).
     #[inline(always)]
     pub fn new(params: &IvnParams<V::Element>, sample_rate: u32, fir: SparseFir<V, T, 1, LOOPS>) -> Self {
         let l = V::LANES;
@@ -162,12 +166,17 @@ where
             }
             (lo[k], hi[k]) = absorption(m, fs, params.rt, params.xover);
         }
+        // Below 2^31 elements (proved in `hadamard_lines`), so the gathers' 32-bit
+        // indices and the `as u32` loop lengths above are exact.
+        let Some(ring) = Lines::new(LOOPS, longest.saturating_add(1), 0) else {
+            panic!("the loop ring must stay below 2^31 elements");
+        };
         Self {
             fir,
             len,
             lo,
             hi,
-            rows: (longest + 1).next_power_of_two(),
+            ring,
             i: 0,
         }
     }
@@ -176,7 +185,7 @@ where
     /// output frames.
     #[inline(always)]
     fn lens(&self) -> [usize; 3] {
-        [self.fir.buffer_len(), self.rows * LOOPS, self.fir.block() * LOOPS]
+        [self.fir.buffer_len(), self.ring.end(), self.fir.block().saturating_mul(LOOPS)]
     }
 }
 
@@ -203,7 +212,8 @@ where
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.lens().iter().sum()
+        let [a, b, c] = self.lens();
+        a.saturating_add(b).saturating_add(c)
     }
 
     #[inline(always)]
@@ -246,24 +256,19 @@ fn loops<V, T, P: Policy>(
     V::Bits: VectorIndices<V>,
     V::Element: ToPrimitive,
 {
-    let (l, nv, rows) = (V::LANES, LOOPS / V::LANES, net.rows);
-    // Gather indices are masked rows times 8 plus a lane below 8: inside `rows * 8`.
-    assert!(
-        ring.len() >= rows * LOOPS && rows.is_power_of_two(),
-        "malformed loop ring"
-    );
+    let (l, nv) = (V::LANES, LOOPS / V::LANES);
+    // Gather indices are masked rows times 8 plus a lane below 8: inside the ring's
+    // `end()` elements (below 2^31, proved in `hadamard_lines`).
+    assert!(ring.len() >= net.ring.end(), "malformed loop ring");
     let mut y = [V::ZERO; LOOPS];
     for (u, out) in frames.as_chunks::<LOOPS>().0.iter().zip(output.as_chunks_mut::<2>().0) {
         for k in 0..nv {
-            let row = V::Bits::splat(int(net.i as u32)) - net.len[k];
-            let idx = (row & V::Bits::splat(int((rows - 1) as u32))).mullo(V::Bits::splat(int(LOOPS as u32)))
-                + V::Bits::splat(int((k * l) as u32))
-                + V::Bits::indexed();
-            // SAFETY: indices are below `rows * LOOPS <= ring.len()` (asserted above).
+            let idx = net.ring.indices::<V>(net.i, k, net.len[k]);
+            // SAFETY: indices are below `end() <= ring.len()` (asserted above).
             let delayed = unsafe { <V::Bits as VectorIndices<V>>::gather_ptr(ring.as_ptr(), idx) };
             y[k] = flush::<V, P>(V::from_slice(&u[k * l..][..l]) + net.hi[k].tick::<P>(net.lo[k].tick::<P>(delayed)));
         }
-        let at = net.i * LOOPS;
+        let at = net.ring.row(net.i);
         for k in 0..nv {
             y[k].copy_to_slice(&mut ring[at + k * l..][..l]);
         }
@@ -273,6 +278,6 @@ fn loops<V, T, P: Policy>(
             right = right + y[(BRANCHES + j) / l].extractv((BRANCHES + j) % l);
         }
         (out[0], out[1]) = (left, right);
-        net.i = (net.i + 1) & (rows - 1);
+        net.i = net.i.wrapping_add(1);
     }
 }

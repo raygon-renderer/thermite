@@ -52,6 +52,7 @@ pub struct Lfo<V, G = Rng<V>> {
     phase0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Lfo<V, G> {
     /// An LFO at `rate` Hz from `phase` cycles, random shapes drawn from `rng`.
     #[inline(always)]
@@ -91,6 +92,7 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Lfo<V,
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V> for Lfo<V, G> {
     const LATENCY: usize = 9;
     const FMA_OPS: usize = 30;
@@ -102,12 +104,13 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V
         let wrapped = next.cmp_ge(V::ONE);
         self.phase = next - next.floor();
 
-        // New random value at every cycle start.
         let draw = self.rng.tick_p::<P>(V::ZERO);
+        let (prev, held) = (self.prev, self.held);
         let random = matches!(self.wave, LfoWave::SampleHold | LfoWave::SmoothRandom);
         if random {
-            self.prev = wrapped.select(self.held, self.prev);
-            self.held = wrapped.select(draw, self.held);
+            // The next cycle's values, first heard on the next sample, where it starts.
+            self.prev = wrapped.select(held, prev);
+            self.held = wrapped.select(draw, held);
         }
 
         let w = (self.skew * (p + p).sin_pi_p::<P>()).mul_adde(V::FRAC_1_PI * V::HALF, p);
@@ -120,10 +123,10 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V
             LfoWave::SawUp => w.mul_adde(V::TWO, -V::ONE),
             LfoWave::SawDown => w.nmul_adde(V::TWO, V::ONE),
             LfoWave::Square => w.cmp_lt(self.width).select(V::ONE, -V::ONE),
-            LfoWave::SampleHold => self.held,
+            LfoWave::SampleHold => held,
             LfoWave::SmoothRandom => {
                 let t = (V::ONE - w.cos_pi_p::<P>()) * V::HALF;
-                t.mix(self.prev, self.held)
+                t.mix(prev, held)
             }
         }
     }

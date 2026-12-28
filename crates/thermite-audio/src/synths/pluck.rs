@@ -3,7 +3,7 @@
 //! Each lane is its own string with its own pitch, so the loop lengths differ per lane:
 //! the delay memory is a power-of-two ring of rows in a caller's slice
 //! ([`SliceNode`]) read by a gather. A string starts silent, and `excite` fills its loop
-//! with a pluck (after any buffer reset).
+//! with a pluck.
 //!
 //! - [`Pluck`]: Karplus-Strong with a 3-point damping FIR and an
 //!   allpass tuning filter.
@@ -35,6 +35,7 @@ where
 
 /// The longest lane's loop length.
 #[inline(always)]
+#[thermite::no_panic]
 fn max_len<V: FloatVectorWithBits>(n: V::Bits) -> usize
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -46,17 +47,31 @@ where
     m
 }
 
-/// Element index of lane `i`'s loop sample `k`: a lane of loop length `n` reads its
-/// sample `k` at tick `k`, from row `k - n` (mod rows).
+/// Element index of lane `lane`'s loop sample `k` in a ring of `rows` rows (a power of two)
+/// of `lanes` elements, at row `row`: a lane of loop length `n <= rows` reads its sample
+/// `k` at the `k`-th next tick, from row `row + k - n` (mod rows).
 #[inline(always)]
-fn slot<V: GenericVector>(rows: usize, n: usize, k: usize, i: usize) -> usize {
-    ((rows - n + k) & (rows - 1)) * V::LANES + i
+#[thermite::no_panic]
+fn line_slot(rows: usize, row: usize, lanes: usize, n: usize, k: usize, lane: usize) -> usize {
+    ((row + (rows - n) + k) & (rows - 1)) * lanes + lane
 }
+
+/// [`line_slot`] at `ring`'s current row.
+#[inline(always)]
+#[thermite::no_panic]
+fn slot<V: GenericVector>(ring: &Ring, n: usize, k: usize, i: usize) -> usize {
+    line_slot(ring.rows(), ring.row(), V::LANES, n, k, i)
+}
+
+/// Loop lengths at or past this many samples (0 Hz, and pitches far below hearing) are
+/// replaced by a short line: such a lane has decayed by its first period anyway, and the
+/// ring would hold every lane at that length.
+const MAX_LOOP: thermite::LargeInt = 16_000_000;
 
 /// Writes uniform noise in -1...1 (lane `i` seeded from `seed + i`) through the one-pole
 /// lowpass `lp = (1 - r) noise + r lp` into each lane's line (`r = 0` passes it).
 #[thermite::dispatch(V)]
-fn fill_lines<V: FloatVectorWithBits>(buf: &mut [V::Element], rows: usize, n: V::Bits, seed: u64, r: V)
+fn fill_lines<V: FloatVectorWithBits>(buf: &mut [V::Element], ring: &Ring, n: V::Bits, seed: u64, r: V)
 where
     <V::Bits as GenericVector>::Element: NumCast,
 {
@@ -66,7 +81,7 @@ where
         lp = (V::ONE - r).mul_adde(noise.tick(V::ZERO), r * lp);
         for i in 0..V::LANES {
             if k < lane_len::<V>(n, i) {
-                buf[slot::<V>(rows, lane_len::<V>(n, i), k, i)] = lp.extractv(i);
+                buf[slot::<V>(ring, lane_len::<V>(n, i), k, i)] = lp.extractv(i);
             }
         }
     }
@@ -94,6 +109,7 @@ pub struct Pluck<V: FloatVectorWithBits> {
     y1: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath> Pluck<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -101,18 +117,24 @@ where
     /// A string per lane at `frequency` Hz losing `gain_per_second` (amplitude, e.g.
     /// 0.5) per second, with high-frequency damping in 0...1 (fundsp's `fir3(1 -
     /// damping)`: Nyquist gain `1 - damping`).
+    ///
+    /// A lane tunes correctly up to `sample_rate / 2.2` (higher pitches hold a one-sample
+    /// line). A lane at 0 Hz is an unused voice: a short line that decays at once.
     #[inline(always)]
     pub fn new(sample_rate: V, frequency: V, gain_per_second: V, damping: V) -> Self {
         let epsilon: V = const_splat!(ratio <V::Element>: 1 / 5);
         // The FIR delays one sample, and the line and allpass make up the rest.
+        let frequency = frequency.max(V::MIN_POSITIVE);
         let total = sample_rate / frequency - V::ONE;
-        let line = (total - epsilon).floor();
-        let d = total - line;
+        let total = total.cmp_lt(const_splat!(int <V::Element>: MAX_LOOP)).select(total, V::TWO);
+        let line = (total - epsilon).floor().max(V::ONE);
+        // Positive, so the allpass is stable where the line's minimum takes over.
+        let d = (total - line).max(epsilon * V::HALF);
         let n = line.cast::<V::Bits>();
         let alpha = (V::TWO - damping) * V::HALF;
         let beta = (V::ONE - alpha) * V::HALF;
         Self {
-            ring: Ring::new(max_len::<V>(n) + 1),
+            ring: Ring::new(max_len::<V>(n).saturating_add(1)),
             n,
             gain: (gain_per_second.ln() / frequency).exp(),
             alpha,
@@ -134,45 +156,49 @@ where
     /// Loads lane `lane`'s delay line (`loop_len(lane)` samples, oldest first: the
     /// order the string reads them back) from `samples`.
     #[inline(always)]
+    #[may_panic]
     pub fn set_line(&self, buf: &mut [V::Element], lane: usize, samples: &[V::Element]) {
         let n = self.loop_len(lane);
         assert_eq!(samples.len(), n, "one sample per line slot");
         for k in 0..n {
-            buf[slot::<V>(self.ring.rows, n, k, lane)] = samples[k];
+            buf[slot::<V>(&self.ring, n, k, lane)] = samples[k];
         }
     }
 
     /// Copies lane `lane`'s delay line, as [`set_line`](Self::set_line) takes it.
     #[inline(always)]
+    #[may_panic]
     pub fn read_line(&self, buf: &[V::Element], lane: usize, out: &mut [V::Element]) {
         let n = self.loop_len(lane);
         assert_eq!(out.len(), n, "one sample per line slot");
         for k in 0..n {
-            out[k] = buf[slot::<V>(self.ring.rows, n, k, lane)];
+            out[k] = buf[slot::<V>(&self.ring, n, k, lane)];
         }
     }
 
     /// Fills each lane's line with uniform noise in -1...1 (lane `i` seeded from
-    /// `seed + i`), less its mean. `buf` is this node's buffer, zeroed.
+    /// `seed + i`), less its mean. `buf` is this node's buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn excite(&self, buf: &mut [V::Element], seed: u64) {
-        let rows = self.ring.rows;
-        fill_lines::<V>(buf, rows, self.n, seed, V::ZERO);
+        let ring = &self.ring;
+        fill_lines::<V>(buf, ring, self.n, seed, V::ZERO);
         for i in 0..V::LANES {
             let n = lane_len::<V>(self.n, i);
             let mut sum = V::Element::ZERO;
             for k in 0..n {
-                sum = sum + buf[slot::<V>(rows, n, k, i)];
+                sum = sum + buf[slot::<V>(ring, n, k, i)];
             }
             let mean = sum / V::Element::from_int(n as thermite::LargeInt);
             for k in 0..n {
-                let s = slot::<V>(rows, n, k, i);
+                let s = slot::<V>(ring, n, k, i);
                 buf[s] = buf[s] - mean;
             }
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> SliceNode<V> for Pluck<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -184,30 +210,44 @@ where
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.ring.rows * V::LANES
+        self.ring.buffer_len_for(V::LANES)
+    }
+
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
+    #[inline(always)]
+    #[may_panic]
+    fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        assert!(buf.len() >= self.ring.buffer_len_for(V::LANES), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
     }
 
     #[inline(always)]
-    fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let l = V::LANES;
-        let read = V::gather(buf, self.ring.indices::<V>(self.n, 0));
+        // SAFETY: `Ring::indices` masks every row below `rows`, so each index is below
+        // `rows * LANES`, which `buf` holds per this function's contract.
+        let read: V = unsafe { V::Bits::gather_ptr(buf.as_ptr(), self.ring.indices::<V>(self.n, 0)) };
         let s = read.mul_adde(self.gain, x);
         let s = flush::<V, P>(s);
         let f = self.beta.mul_adde(s + self.v2, self.alpha * self.v1);
         (self.v2, self.v1) = (self.v1, s);
         let y = flush::<V, P>(self.eta.mul_adde(f - self.y1, self.x1));
         (self.x1, self.y1) = (f, y);
-        y.copy_to_slice(&mut buf[self.ring.i * l..][..l]);
-        self.ring.i = (self.ring.i + 1) & (self.ring.rows - 1);
+        // SAFETY: `buf` holds `buffer_len` elements, so the current row lies inside it
+        // (`Ring::row_offset`, proved in thermite-dsp).
+        unsafe { y.store_unaligned(buf.as_mut_ptr().add(self.ring.row_offset(l))) };
+        self.ring.advance();
         y
     }
 
     /// Clears the filter states. With the buffer zeroed the string is silent until
     /// excited again.
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        buf[..self.ring.rows * V::LANES].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        buf[..self.ring.buffer_len_for(V::LANES)].fill(V::Element::ZERO);
+        self.ring.rewind();
         (self.v1, self.v2, self.x1, self.y1) = (V::ZERO, V::ZERO, V::ZERO, V::ZERO);
     }
 }
@@ -229,22 +269,31 @@ pub struct KsString<V: FloatVectorWithBits> {
     y1: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath> KsString<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
 {
     /// A string per lane at `frequency` Hz whose fundamental decays 60 dB in `decay`
     /// seconds.
+    ///
+    /// A lane tunes correctly up to `sample_rate / 1.6` (higher pitches hold a two-sample
+    /// line). A lane at 0 Hz is an unused voice: a short line that decays at once.
     #[inline(always)]
     pub fn new(sample_rate: V, frequency: V, decay: V) -> Self {
         let tenth: V = const_splat!(ratio <V::Element>: 1 / 10);
+        let frequency = frequency.max(V::MIN_POSITIVE);
         let total = sample_rate / frequency + V::HALF;
-        let line = (total - tenth).floor();
-        let d = total - line;
+        let two_half: V = const_splat!(ratio <V::Element>: 5 / 2);
+        let total = total.cmp_lt(const_splat!(int <V::Element>: MAX_LOOP)).select(total, two_half);
+        // At least two samples, which the pick comb needs.
+        let line = (total - tenth).floor().max(V::TWO);
+        // Positive, so the allpass is stable where the line's minimum takes over.
+        let d = (total - line).max(tenth * V::HALF);
         let n = line.cast::<V::Bits>();
         let three: V = const_splat!(int <V::Element>: 3);
         Self {
-            ring: Ring::new(max_len::<V>(n) + 2),
+            ring: Ring::new(max_len::<V>(n).saturating_add(2)),
             n,
             c: (V::ONE - d) / (V::ONE + d),
             rho: (-(three * V::LN_10) / (decay * frequency)).exp(),
@@ -263,22 +312,24 @@ where
     /// Loads lane `lane`'s delay line (`loop_len(lane)` samples, oldest first: the
     /// order the string outputs them) from `samples`.
     #[inline(always)]
+    #[may_panic]
     pub fn set_line(&mut self, buf: &mut [V::Element], lane: usize, samples: &[V::Element]) {
         let n = self.loop_len(lane);
         assert_eq!(samples.len(), n, "one sample per line slot");
         for k in 0..n {
-            buf[slot::<V>(self.ring.rows, n, k, lane)] = samples[k];
+            buf[slot::<V>(&self.ring, n, k, lane)] = samples[k];
         }
         self.y = self.y.insertv(lane, samples[0]);
     }
 
     /// Copies lane `lane`'s delay line, as [`set_line`](Self::set_line) takes it.
     #[inline(always)]
+    #[may_panic]
     pub fn read_line(&self, buf: &[V::Element], lane: usize, out: &mut [V::Element]) {
         let n = self.loop_len(lane);
         assert_eq!(out.len(), n, "one sample per line slot");
         for k in 0..n {
-            out[k] = buf[slot::<V>(self.ring.rows, n, k, lane)];
+            out[k] = buf[slot::<V>(&self.ring, n, k, lane)];
         }
     }
 
@@ -286,26 +337,28 @@ where
     /// one-pole lowpass of `bandwidth` Hz (`r = exp(-pi bandwidth / fs)`), then a
     /// pick-position comb `e[k] -= e[k - p]`, `p = round(pick_position n)` clamped to
     /// `1 ... n - 1` (`pick_position` is the pluck point's fraction of the string,
-    /// ties round to even). `buf` is this node's buffer, zeroed.
+    /// ties round to even). `buf` is this node's buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn excite(&mut self, buf: &mut [V::Element], seed: u64, sample_rate: V, pick_position: V, bandwidth: V) {
-        let rows = self.ring.rows;
-        fill_lines::<V>(buf, rows, self.n, seed, (-V::PI * bandwidth / sample_rate).exp());
+        let ring = &self.ring;
+        fill_lines::<V>(buf, ring, self.n, seed, (-V::PI * bandwidth / sample_rate).exp());
         let pick = (pick_position * self.n.cast::<V>()).round().cast::<V::Bits>();
         let mut y = V::ZERO;
         for i in 0..V::LANES {
             let n = lane_len::<V>(self.n, i);
             let p = lane_len::<V>(pick, i).clamp(1, n - 1);
             for k in (p..n).rev() {
-                let (to, from) = (slot::<V>(rows, n, k, i), slot::<V>(rows, n, k - p, i));
+                let (to, from) = (slot::<V>(ring, n, k, i), slot::<V>(ring, n, k - p, i));
                 buf[to] = buf[to] - buf[from];
             }
-            y = y.insertv(i, buf[slot::<V>(rows, n, 0, i)]);
+            y = y.insertv(i, buf[slot::<V>(ring, n, 0, i)]);
         }
         self.y = y;
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> SliceNode<V> for KsString<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -317,19 +370,32 @@ where
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.ring.rows * V::LANES
+        self.ring.buffer_len_for(V::LANES)
+    }
+
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
+    #[inline(always)]
+    #[may_panic]
+    fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        assert!(buf.len() >= self.ring.buffer_len_for(V::LANES), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
     }
 
     #[inline(always)]
-    fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], _: V) -> V {
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], _: V) -> V {
         let l = V::LANES;
-        let next = V::gather(buf, self.ring.indices::<V>(self.n, 1));
+        // SAFETY: `Ring::indices` masks every row below `rows`, so each index is below
+        // `rows * LANES`, which `buf` holds per this function's contract.
+        let next: V = unsafe { V::Bits::gather_ptr(buf.as_ptr(), self.ring.indices::<V>(self.n, 1)) };
         let y = self.y;
         let avg = (y + next) * V::HALF;
         let ap = flush::<V, P>(self.c.mul_adde(avg - self.y1, self.x1));
         (self.x1, self.y1) = (avg, ap);
-        (self.rho * ap).copy_to_slice(&mut buf[self.ring.i * l..][..l]);
-        self.ring.i = (self.ring.i + 1) & (self.ring.rows - 1);
+        // SAFETY: `buf` holds `buffer_len` elements, so the current row lies inside it
+        // (`Ring::row_offset`, proved in thermite-dsp).
+        unsafe { (self.rho * ap).store_unaligned(buf.as_mut_ptr().add(self.ring.row_offset(l))) };
+        self.ring.advance();
         self.y = next;
         y
     }
@@ -337,9 +403,10 @@ where
     /// Clears the loop state. With the buffer zeroed the string is silent until
     /// excited again.
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        buf[..self.ring.rows * V::LANES].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        buf[..self.ring.buffer_len_for(V::LANES)].fill(V::Element::ZERO);
+        self.ring.rewind();
         (self.y, self.x1, self.y1) = (V::ZERO, V::ZERO, V::ZERO);
     }
 }
@@ -363,6 +430,7 @@ pub struct Strum<E> {
     pub seed: u64,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Strum<E> {
     /// Open G major, low to high (98, 123.47, 146.83, 196, 246.94, 392 Hz), 75 ms apart,
     /// 1.5 s decay, picked at 0.13 of the string with a 3 kHz pluck: the anti-flashbang
@@ -383,6 +451,7 @@ impl<E: FloatElement> Strum<E> {
     /// Samples from the first string's onset to the last string's `decay`, the length
     /// the anti-flashbang cue renders.
     #[inline(always)]
+    #[may_panic]
     pub fn len(&self, sample_rate: u32) -> usize
     where
         E: ToPrimitive,
@@ -412,6 +481,7 @@ where
 
 /// Buffer elements [`render_strum`] needs: the largest lane group's string buffer.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn strum_buffer_len<V>(strum: &Strum<V::Element>, sample_rate: u32) -> usize
 where
     V: FloatVectorWithBits + TranscendentalMath,

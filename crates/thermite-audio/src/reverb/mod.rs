@@ -44,13 +44,16 @@ pub mod analysis;
 pub mod coherence;
 pub mod early;
 pub mod fdn;
+mod fdn_layout;
 #[cfg(feature = "alloc")]
 pub mod fit;
 pub mod freeverb;
 pub mod geq;
 pub mod hadamard;
+mod hadamard_lines;
 pub mod ir;
 pub mod plate;
+mod plate_lines;
 pub mod schroeder;
 pub mod velvet;
 
@@ -63,6 +66,7 @@ pub(crate) struct Section<V> {
     pub(crate) s: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Section<V> {
     /// Passes its input through.
     pub(crate) const IDENTITY: Self = Self {
@@ -98,6 +102,7 @@ impl<V: FloatVector> Section<V> {
 /// high shelf (Nyquist gain `g_hi / g_mid`), each with half its dB change at its
 /// crossover. Exact at DC and Nyquist. Returns the (low, high) sections with zero state.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn absorption<V: TranscendentalMath>(
     m: V,
     fs: V,
@@ -106,20 +111,25 @@ pub(crate) fn absorption<V: TranscendentalMath>(
 ) -> (Section<V>, Section<V>) {
     let three: V = const_splat!(int <V::Element>: 3);
     let per = -(three * V::LN_10) * m / fs;
-    let g_lo = (per / V::splat(rt[0])).exp();
-    let g_mid = (per / V::splat(rt[1])).exp();
-    let g_hi = (per / V::splat(rt[2])).exp();
+    // Gains stop at e^-20 (-174 dB) so the ratios in `shelves` stay finite for any `rt`.
+    let floor: V = const_splat!(int <V::Element>: -20);
+    let g_lo = (per / V::splat(rt[0])).max(floor).exp();
+    let g_mid = (per / V::splat(rt[1])).max(floor).exp();
+    let g_hi = (per / V::splat(rt[2])).max(floor).exp();
     shelves(fs, [g_lo, g_mid, g_hi], xover)
 }
 
 /// Gain `g_mid` times a first-order low shelf to DC gain `g_lo` and a high shelf to
 /// Nyquist gain `g_hi` (linear gains `g`, per lane), each with half its dB change at
-/// its crossover (`xover` Hz). Returns the (low, high) sections with zero state.
+/// its crossover (`xover` Hz, held to at most `0.49 fs`). Returns the (low, high) sections with zero state.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn shelves<V: TranscendentalMath>(fs: V, g: [V; 3], xover: [V::Element; 2]) -> (Section<V>, Section<V>) {
     let [g_lo, g_mid, g_hi] = g;
-    let w_lo = (V::PI * V::splat(xover[0]) / fs).tan();
-    let w_hi = (V::PI * V::splat(xover[1]) / fs).tan();
+    // Past Nyquist the tangent is negative and the shelves are unstable.
+    let top = fs * const_splat!(ratio <V::Element>: 49 / 100);
+    let w_lo = (V::PI * V::splat(xover[0]).min(top) / fs).tan();
+    let w_hi = (V::PI * V::splat(xover[1]).min(top) / fs).tan();
     // Low shelf (s + w sqrt G) / (s + w / sqrt G), times g_mid: DC gain g_lo.
     let r_lo = (g_lo / g_mid).sqrt();
     let mut lo = Section::bilinear(V::ONE, w_lo * r_lo, w_lo / r_lo);
@@ -130,41 +140,13 @@ pub(crate) fn shelves<V: TranscendentalMath>(fs: V, g: [V; 3], xover: [V::Elemen
     (lo, Section::bilinear(big, w_hi * r_hi, w_hi * r_hi))
 }
 
-/// `len` samples at 44.1 kHz scaled to `sample_rate` Hz, rounded (Freeverb's lengths
-/// are for 44.1 kHz, and scaling is common practice, not Jezar's).
-pub const fn scale_44k1(len: usize, sample_rate: u32) -> usize {
-    (len * sample_rate as usize + 22_050) / 44_100
-}
+mod ring;
 
-/// A delay of `len` samples inside a shared buffer: a power-of-two ring of `rows` rows
-/// of `LANES` elements from row `base`. The owner keeps one sample counter `t` for all
-/// its rings. At tick `t` a ring writes row `t mod rows` and reads the row written
-/// `len` ticks earlier, so no ring keeps its own position.
-#[derive(Debug, Clone, Copy)]
-struct Ring {
-    base: usize,
-    len: usize,
-    rows: usize,
-}
+use ring::Ring;
+pub use ring::scale_44k1;
 
+#[thermite::no_panic_all]
 impl Ring {
-    /// A ring of `len` samples (at least 1) starting at row `base`.
-    #[inline(always)]
-    fn new(base: usize, len: usize) -> Self {
-        let len = len.max(1);
-        Self {
-            base,
-            len,
-            rows: len.next_power_of_two(),
-        }
-    }
-
-    /// Element offset of the row for tick `t`.
-    #[inline(always)]
-    fn offset<V: GenericVector>(&self, t: usize) -> usize {
-        (self.base + (t & (self.rows - 1))) * V::LANES
-    }
-
     /// The sample written `len` ticks before tick `t`, without a bounds check.
     ///
     /// # Safety
@@ -172,7 +154,9 @@ impl Ring {
     /// `buf` must hold at least `(base + rows) * LANES` elements.
     #[inline(always)]
     unsafe fn load<V: GenericVector>(&self, buf: &[V::Element], t: usize) -> V {
-        unsafe { V::load_unaligned(buf.as_ptr().add(self.offset::<V>(t.wrapping_sub(self.len)))) }
+        // SAFETY: `buf` holds `(base + rows) * LANES` elements, so that product did not
+        // overflow and the row's elements are inside it (proved in `ring`).
+        unsafe { V::load_unaligned(buf.as_ptr().add(self.offset_for(V::LANES, self.read_row_of(t)))) }
     }
 
     /// Writes tick `t`'s sample, without a bounds check.
@@ -182,7 +166,8 @@ impl Ring {
     /// As [`load`](Self::load).
     #[inline(always)]
     unsafe fn store<V: GenericVector>(&self, buf: &mut [V::Element], t: usize, v: V) {
-        unsafe { v.store_unaligned(buf.as_mut_ptr().add(self.offset::<V>(t))) }
+        // SAFETY: as in `load`.
+        unsafe { v.store_unaligned(buf.as_mut_ptr().add(self.offset_for(V::LANES, self.row_of(t)))) }
     }
 
     /// One stream with time in lanes (the 1-lane layout, one element per row): lane `j`
@@ -194,8 +179,7 @@ impl Ring {
     /// `buf` must hold at least `base + rows` elements.
     #[inline(always)]
     unsafe fn load_stream<W: GenericVector>(&self, buf: &[W::Element], t: usize) -> W {
-        let s = t.wrapping_sub(self.len) & (self.rows - 1);
-        unsafe { crate::stream::ring_load(buf.as_ptr().add(self.base), self.rows, s) }
+        unsafe { crate::stream::ring_load(buf.as_ptr().add(self.base()), self.rows(), self.read_row_of(t)) }
     }
 
     /// Writes lanes `0..n` of `v` as ticks `t..t + n` (the 1-lane layout).
@@ -205,8 +189,7 @@ impl Ring {
     /// As [`load_stream`](Self::load_stream), and `n <= W::LANES`.
     #[inline(always)]
     unsafe fn store_stream<W: GenericVector>(&self, buf: &mut [W::Element], t: usize, v: W, n: usize) {
-        let s = t & (self.rows - 1);
-        unsafe { crate::stream::ring_store(v, buf.as_mut_ptr().add(self.base), self.rows, s, n) }
+        unsafe { crate::stream::ring_store(v, buf.as_mut_ptr().add(self.base()), self.rows(), self.row_of(t), n) }
     }
 }
 
@@ -217,6 +200,7 @@ impl Ring {
 /// for designing artificial reverberators" (AES 90th convention, 1991). Lanes are
 /// independent networks.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn householder<V: FloatVector, const N: usize>(x: [V; N]) -> [V; N] {
     let mut sum = V::ZERO;
     thermite::__unroll_small!(const for i < N {
@@ -234,20 +218,49 @@ pub fn householder<V: FloatVector, const N: usize>(x: [V; N]) -> [V; N] {
 /// Comb feedback for a loop of `len` samples to decay 60 dB in `t60` seconds:
 /// `g = 10^(-3 len / (sample_rate t60))`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn loop_gain<V: TranscendentalMath>(len: usize, sample_rate: V, t60: V) -> V {
     let m = V::splat(<V::Element as FloatElement>::from_int(len as thermite::LargeInt));
     (-(m * const_splat!(int <V::Element>: 3)) / (sample_rate * t60) * V::LN_10).exp()
 }
 
-/// Smallest prime at or above `n` (`n >= 2`).
-pub fn next_prime(n: usize) -> usize {
-    let is_prime = |m: usize| m >= 2 && (2..).take_while(|d| d * d <= m).all(|d| !m.is_multiple_of(d));
-    (n.max(2)..).find(|&m| is_prime(m)).expect("primes are unbounded")
+/// Whether `m` is prime, by trial division.
+fn is_prime(m: usize) -> bool {
+    if m < 2 {
+        return false;
+    }
+    let mut d = 2;
+    // `d <= m / d` is `d * d <= m` without the overflow.
+    while d <= m / d {
+        if m % d == 0 {
+            return false;
+        }
+        d += 1;
+    }
+    true
 }
 
-/// Nearest prime to `n` (ties to the lower).
+/// Smallest prime at or above `n` (2 for `n < 2`). `n` must not exceed the largest prime
+/// a `usize` holds.
+pub fn next_prime(n: usize) -> usize {
+    let mut m = if n < 2 { 2 } else { n };
+    while !is_prime(m) {
+        m += 1;
+    }
+    m
+}
+
+/// Nearest prime to `n` (ties to the lower; 2 for `n < 2`).
+#[thermite::no_panic]
 pub fn nearest_prime(n: usize) -> usize {
+    if n < 2 {
+        return 2;
+    }
     let up = next_prime(n);
-    let down = (2..=n).rev().find(|&m| next_prime(m) == m).unwrap_or(up);
+    let mut down = n;
+    // Ends at 2 at the latest.
+    while !is_prime(down) {
+        down -= 1;
+    }
     if n - down <= up - n { down } else { up }
 }

@@ -8,7 +8,7 @@ use thermite::math::RealMath;
 use thermite::prelude::*;
 
 use super::clock::whole_part;
-use super::{half, int};
+use super::{RhythmError, half, int};
 
 /// Beat multiples whose lag the support averages.
 const BEATS: [usize; 3] = [1, 2, 4];
@@ -63,13 +63,39 @@ impl<V: RealMath> Meter<V> {
     /// If four beats of the slowest tempo do not fit well inside the window.
     #[must_use]
     pub fn new(fps: V::Element, window: V::Element, bpm: &[V::Element], bins_per_octave: usize) -> Self {
+        match Self::try_new(fps, window, bpm, bins_per_octave) {
+            Ok(meter) => meter,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting invalid settings instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// If `bpm` is empty or holds a tempo that is not positive, or four beats of the
+    /// slowest tempo do not fit well inside the window.
+    pub fn try_new(
+        fps: V::Element,
+        window: V::Element,
+        bpm: &[V::Element],
+        bins_per_octave: usize,
+    ) -> Result<Self, RhythmError> {
         type E<V> = <V as GenericVector>::Element;
         let rate = fps * half::<E<V>>();
         let len = whole_part(window * rate);
-        let slowest = bpm.iter().fold(bpm[0], |a, &b| if b < a { b } else { a });
+        let Some(&first) = bpm.first() else {
+            return Err(RhythmError::TempoRange);
+        };
+        let slowest = bpm.iter().fold(first, |a, &b| if b < a { b } else { a });
+        if !(slowest > E::<V>::ZERO) {
+            return Err(RhythmError::TempoRange);
+        }
         let longest = int::<E<V>>(4 * 60) / slowest * rate;
         let lags = whole_part(longest) + 2;
-        assert!(2 * lags <= len, "metrical window must hold twice four beats of the slowest tempo");
+        if 2 * lags > len {
+            return Err(RhythmError::MetricalWindow);
+        }
 
         // Each lag reads the peak of r within 1.5% (about a tempo bin) and one sample
         // either side: the autocorrelation's peaks are narrow next to the bin spacing
@@ -91,12 +117,13 @@ impl<V: RealMath> Meter<V> {
         let padded_lags = lags.div_ceil(l) * l;
         let mut mask = vec![E::<V>::ZERO; span];
         mask[..len].fill(E::<V>::ONE);
-        // Unbiased normalization, `len / (len - l)`.
+        // Unbiased normalization, `len / (len - l)`, 0 for the padding, which may reach
+        // past `len`.
         let mut unbias = vec![E::<V>::ZERO; padded_lags];
-        for (lag, u) in unbias.iter_mut().enumerate() {
+        for (lag, u) in unbias.iter_mut().enumerate().take(lags) {
             *u = int::<E<V>>(len as LargeInt) / int((len - lag) as LargeInt);
         }
-        Self {
+        Ok(Self {
             len,
             history: vec![E::<V>::ZERO; span],
             mask,
@@ -107,7 +134,7 @@ impl<V: RealMath> Meter<V> {
             raw: vec![E::<V>::ZERO; bpm.len()],
             bins_per_octave,
             pending: None,
-        }
+        })
     }
 
     /// Clears the history.
@@ -184,7 +211,7 @@ impl<V: RealMath> Meter<V> {
     }
 }
 
-/// `x = max(x, 1/20)^p` in place, `x` padded to whole vectors.
+/// `x = max(x, 1/20)^p` in place.
 #[thermite::dispatch(V, outline)]
 fn power<V: RealMath>(p: V::Element, x: &mut [V::Element]) {
     let l = V::LANES;
@@ -195,6 +222,17 @@ fn power<V: RealMath>(p: V::Element, x: &mut [V::Element]) {
         let v: V = V::from_slice(&x[i..]).max(floor);
         (p * v.ln()).exp().copy_to_slice(&mut x[i..]);
         i += l;
+    }
+    // A partial last vector, padded with the floor.
+    if i < x.len() {
+        let mut v: V = floor;
+        for j in 0..x.len() - i {
+            v = v.insertv(j, x[i + j]);
+        }
+        let y = (p * v.max(floor).ln()).exp();
+        for j in 0..x.len() - i {
+            x[i + j] = y.extractv(j);
+        }
     }
 }
 

@@ -37,14 +37,28 @@ impl<V, F: FnMut(V) -> V> Control<V> for F {
     }
 }
 
+/// Start time of segment `n` of `span` seconds each. Rounded once however long the run is,
+/// where adding a small step to a growing time would drift and then stop. The count splits
+/// at 2^20 so both halves are exact in every float type.
+#[inline(always)]
+#[thermite::no_panic]
+fn segment_time<V: FloatVector>(n: u64, span: V) -> V {
+    let hi = V::splat(<V::Element as FloatElement>::from_int((n >> 20) as thermite::LargeInt));
+    let lo = V::splat(<V::Element as FloatElement>::from_int((n & 0xF_FFFF) as thermite::LargeInt));
+    let block: V = thermite::const_splat!(int <V::Element>: 1_048_576);
+    (hi * block).mul_adde(span, lo * span)
+}
+
 /// Control-rate envelope or LFO: samples a function of time every `interval` samples
 /// and ramps linearly between the samples. 2 ms is a typical interval.
 ///
 /// Every segment is exactly `interval` samples, so all lanes refresh together.
 pub struct Envelope<V, C> {
     control: C,
-    t: V,
-    sample_duration: V,
+    /// Segments started since time 0.
+    segments: u64,
+    /// Seconds per segment.
+    span: V,
     interval: usize,
     inv_interval: V,
     countdown: usize,
@@ -59,12 +73,13 @@ impl<V: FloatVector, C: Control<V>> Envelope<V, C> {
     pub fn new(sample_rate: V, interval: usize, mut control: C) -> Self {
         let interval = interval.max(1);
         let value = control.value(V::ZERO);
+        let samples = V::splat(<V::Element as FloatElement>::from_int(interval as thermite::LargeInt));
         Self {
             control,
-            t: V::ZERO,
-            sample_duration: V::ONE / sample_rate,
+            segments: 0,
+            span: V::ONE / sample_rate * samples,
             interval,
-            inv_interval: V::ONE / V::splat(<V::Element as FloatElement>::from_int(interval as thermite::LargeInt)),
+            inv_interval: V::ONE / samples,
             countdown: 0,
             value,
             slope: V::ZERO,
@@ -82,18 +97,14 @@ impl<V: FloatVector, C: Control<V>> Node<V> for Envelope<V, C> {
         if self.countdown == 0 {
             // Start the segment exactly at the last sampled value.
             self.value = self.next;
-            let span = self.sample_duration
-                * V::splat(<V::Element as FloatElement>::from_int(
-                    self.interval as thermite::LargeInt,
-                ));
-            self.next = self.control.value(self.t + span);
+            self.segments = self.segments.wrapping_add(1);
+            self.next = self.control.value(segment_time(self.segments, self.span));
             self.slope = (self.next - self.value) * self.inv_interval;
             self.countdown = self.interval;
         }
         let out = self.value;
         self.value = self.value + self.slope;
         self.countdown -= 1;
-        self.t = self.t + self.sample_duration;
         out
     }
 
@@ -102,13 +113,15 @@ impl<V: FloatVector, C: Control<V>> Node<V> for Envelope<V, C> {
     #[inline(always)]
     fn reset(&mut self) {
         let value = self.control.value(V::ZERO);
-        (self.t, self.countdown, self.value, self.slope, self.next) = (V::ZERO, 0, value, V::ZERO, value);
+        (self.segments, self.countdown) = (0, 0);
+        (self.value, self.slope, self.next) = (value, V::ZERO, value);
     }
 }
 
 /// The attack-decay-sustain shape at `time` seconds since the attack: a linear
 /// rise to 1 over `attack`, a linear fall to `sustain` over `decay`, then `sustain`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn ads<V: FloatVector>(attack: V, decay: V, sustain: V, time: V) -> V {
     let d = time - attack;
     let rising = time / attack;
@@ -141,6 +154,7 @@ pub struct Adsr<V> {
     sample_duration: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Adsr<V> {
     /// An envelope at sample rate `sample_rate` Hz with times in seconds, starting
     /// released (output 0) until the gate first rises.
@@ -179,6 +193,7 @@ impl<V: FloatVector> Adsr<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Adsr<V> {
     const LATENCY: usize = 8;
     const FMA_OPS: usize = 10;
@@ -214,12 +229,14 @@ impl<V: FloatVector> Node<V> for Adsr<V> {
 /// `(1 - cos(pi u)) / 2`: the raised-cosine rise from 0 to 1 over `u` in 0...1, and
 /// back down over `u` in 1...2.
 #[inline(always)]
+#[thermite::no_panic]
 fn raised_cosine<V: TranscendentalMathWithPolicy, P: Policy>(u: V) -> V {
     (V::ONE - u.cos_pi_p::<P>()) * V::HALF
 }
 
 /// Seconds to samples.
 #[inline(always)]
+#[thermite::no_panic]
 fn samples<V: FloatVector>(sample_rate: V, seconds: V) -> V {
     sample_rate * seconds
 }
@@ -243,6 +260,7 @@ pub struct CosineShot<V> {
     n: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> CosineShot<V> {
     /// Segment lengths in seconds per lane (each may be 0).
     #[inline(always)]
@@ -270,6 +288,7 @@ impl<V: FloatVector> CosineShot<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for CosineShot<V> {
     // Only the sample counter recurs.
     const LATENCY: usize = 3;
@@ -318,6 +337,7 @@ pub struct ExpDecay<V> {
     n: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> ExpDecay<V> {
     /// An `attack` (seconds, may be 0) then a decay of 60 dB per `t60` seconds.
     #[inline(always)]
@@ -334,6 +354,7 @@ impl<V: TranscendentalMathWithPolicy> ExpDecay<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> ExpDecay<V> {
     /// Restarts the lanes in `m` from the start of the attack.
     #[inline(always)]
@@ -349,6 +370,7 @@ impl<V: FloatVector> ExpDecay<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for ExpDecay<V> {
     // The multiply recurs.
     const LATENCY: usize = 4;

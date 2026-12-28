@@ -31,6 +31,7 @@ pub struct Vocoder<V, const B: usize> {
     pub gain: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath, const B: usize> Vocoder<V, B> {
     /// `B * LANES` bands log-spaced on `lo...hi` Hz (centers), each of quality `q`, with
     /// envelope attack and release time constants `attack` and `release` seconds.
@@ -78,6 +79,7 @@ impl<V: TranscendentalMath, const B: usize> Vocoder<V, B> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + IntoVector<V>, const B: usize> Vocoder<V, B> {
     /// One sample of modulator `m` and carrier `c` per output sample.
     #[inline(always)]

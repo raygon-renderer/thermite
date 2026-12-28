@@ -30,6 +30,7 @@ use thermite_dsp::node::SliceNode;
 /// rate is typically a finite difference of the distance per block. Requires
 /// `range_rate > -speed`: clamp supersonic approaches first.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn doppler_ratio<V: FloatVector>(range_rate: V, speed: V::Element) -> V {
     let c = V::splat(speed);
     c / (c + range_rate)
@@ -39,6 +40,7 @@ pub fn doppler_ratio<V: FloatVector>(range_rate: V, speed: V::Element) -> V {
 /// moved `scale` times faster (games commonly exaggerate Doppler). `scale = 1` is
 /// physical, 0 removes it. Requires `scale range_rate > -speed`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn doppler_ratio_scaled<V: FloatVector>(range_rate: V, speed: V::Element, scale: V::Element) -> V {
     let c = V::splat(speed);
     c / V::splat(scale).mul_adde(range_rate, c)
@@ -84,6 +86,7 @@ pub struct DopplerScale<E> {
     mode: DopplerMode<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> DopplerScale<E> {
     /// Exaggeration by `mode`.
     #[inline(always)]
@@ -211,6 +214,7 @@ pub struct Propagation<V> {
     pub teleport: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Propagation<V> {
     /// A line reaching back up to `max_samples`, every lane at the shortest delay (just
     /// over 1 sample, the cubic's limit), slope limited to `max_slew` samples per sample
@@ -218,12 +222,13 @@ impl<V: FloatVector> Propagation<V> {
     #[inline(always)]
     pub fn new(max_samples: usize, max_slew: V::Element, teleport: V::Element) -> Self {
         let lo: V = thermite::const_splat!(ratio <V::Element>: 100001 / 100000);
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, 3, 4);
         let hi = V::splat(<V::Element as FloatElement>::from_int(
             max_samples as thermite::LargeInt,
         ))
         .max(lo);
         Self {
-            ring: LaneRing::new(max_samples + 3),
+            ring,
             base: V::ONE,
             frac: lo - V::ONE,
             step: V::ZERO,
@@ -290,6 +295,7 @@ impl<V: FloatVector> Propagation<V> {
     ///
     /// If `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn snap_lane(&mut self, lane: usize, delay: V::Element) {
         let (b, f) = self.split(V::splat(delay));
         // The lane's ramp position is `base + j step + frac`. With its step zeroed, the
@@ -359,12 +365,14 @@ impl<V: FloatVector> Propagation<V> {
     ///
     /// If `lane` is out of range or `buf` is shorter than the node's buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn clear_lane(&self, buf: &mut [V::Element], lane: usize) {
         assert!(lane < V::LANES, "lane out of range");
         self.ring.clear_lane::<V>(buf, lane);
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Propagation<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -381,6 +389,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> SliceNode<V> for Propagation<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -397,6 +406,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         // Asserts `buf` holds the ring, which the reads rely on.
         self.ring.push::<V>(buf, x);
@@ -421,8 +431,9 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
     }
 }

@@ -178,7 +178,13 @@ fn ild_interpolation(
             if f <= cutoff {
                 (0, 0, 0.0, 0.0)
             } else if f <= bands[0].2 {
-                (0, 0, (f / cutoff).scalar_ln() / (bands[0].2 / cutoff).scalar_ln(), 0.0)
+                // From a cutoff of 0 the ramp has no start: full weight from bin 1.
+                let ramp = if cutoff > 0.0 {
+                    (f / cutoff).scalar_ln() / (bands[0].2 / cutoff).scalar_ln()
+                } else {
+                    1.0
+                };
+                (0, 0, ramp, 0.0)
             } else if f >= bands[last].2 {
                 (last, last, 1.0, 0.0)
             } else {

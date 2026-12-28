@@ -94,6 +94,7 @@ fn minimum_phase(
 
 /// Lag (samples, fractional) of the largest value of `xc` within `0..max`, refined by a
 /// parabola through the peak and its neighbours.
+#[thermite::no_panic]
 fn peak_lag(xc: &[f64], max: usize) -> f64 {
     let n = xc.len();
     let mut best = 0;
@@ -109,6 +110,7 @@ fn peak_lag(xc: &[f64], max: usize) -> f64 {
 }
 
 /// Solves `[a b c] w = d` (columns `a`, `b`, `c`) by Cramer's rule, `None` if singular.
+#[thermite::no_panic]
 fn solve3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<[f64; 3]> {
     let det3 = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
         a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1])
@@ -120,6 +122,7 @@ fn solve3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<[f64; 3]
     Some([det3(d, b, c) / det, det3(a, d, c) / det, det3(a, b, d) / det])
 }
 
+#[thermite::no_panic_all]
 impl DirectHrtf {
     /// Splits every response of `hrirs` into a minimum-phase filter of `len` taps (faded
     /// out over its last quarter with a half Hann window) and an onset delay per ear:
@@ -133,6 +136,7 @@ impl DirectHrtf {
     /// # Panics
     ///
     /// If the HRIR arrays are not `directions x taps` or the FFT is too short.
+    #[may_panic]
     pub fn new(hrirs: &Hrirs<'_>, len: usize, fft: &mut impl FftBackend<f64>) -> Self {
         let (d_n, taps, n) = (hrirs.directions.len(), hrirs.taps, fft.len());
         assert!(
@@ -201,6 +205,7 @@ impl DirectHrtf {
     /// # Panics
     ///
     /// If `left` or `right` is not `len` long, or the set has fewer than 3 directions.
+    #[may_panic]
     pub fn lookup(&self, dir: [f64; 3], left: &mut [f64], right: &mut [f64]) -> [f64; 2] {
         let (idx, w) = self.weights(dir);
         let len = self.len;
@@ -221,6 +226,7 @@ impl DirectHrtf {
     }
 
     /// Up to 3 directions and weights (summing to 1) for `dir`.
+    #[may_panic]
     fn weights(&self, dir: [f64; 3]) -> ([usize; 3], [f64; 3]) {
         const K: usize = 8;
         assert!(self.directions.len() >= 3, "need at least 3 directions");
@@ -275,20 +281,34 @@ impl DirectHrtf {
     }
 }
 
+/// Samples `i` and `i + 1` of a ring of `count` (at least 1), `i >= count` meaning sample
+/// 0. Both are below `count`.
+#[inline(always)]
+#[thermite::no_panic]
+fn ring_pair(i: usize, count: usize) -> (usize, usize) {
+    let first = if i < count { i } else { 0 };
+    // `first < count`, so the sum is at most `count`.
+    let next = if first + 1 < count { first + 1 } else { 0 };
+    (first, next)
+}
+
 /// `|x|`.
 #[inline(always)]
+#[thermite::no_panic]
 fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }
 
 /// `max(x, 0)`.
 #[inline(always)]
+#[thermite::no_panic]
 fn nonnegative<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { E::ZERO } else { x }
 }
 
 /// `|x|` with the sign of `s`.
 #[inline(always)]
+#[thermite::no_panic]
 fn with_sign<E: FloatElement>(x: E, s: E) -> E {
     if s < E::ZERO { -abs(x) } else { abs(x) }
 }
@@ -300,6 +320,7 @@ fn with_sign<E: FloatElement>(x: E, s: E) -> E {
 /// corners the `z < 0` one. Equal areas of the square map to equal areas of the sphere.
 ///
 /// `(u, v)` in `[0, 1]^2`, returning a unit vector (x, y, z in this crate's frame).
+#[thermite::no_panic]
 pub fn equal_area_square_to_sphere<E: FloatElement + ScalarMath>(u: E, v: E) -> [E; 3] {
     let two = const { E::ConstInt::<2>::VALUE };
     let (u, v) = (two * u - E::ONE, two * v - E::ONE);
@@ -316,6 +337,7 @@ pub fn equal_area_square_to_sphere<E: FloatElement + ScalarMath>(u: E, v: E) -> 
 /// The inverse of [`equal_area_square_to_sphere`] (pbrt-v4's `EqualAreaSphereToSquare`,
 /// with an exact `atan` in place of its polynomial): unit vector to `(u, v)` in
 /// `[0, 1]^2`.
+#[thermite::no_panic]
 pub fn equal_area_sphere_to_square<E: FloatElement + ScalarMath>(d: [E; 3]) -> (E, E) {
     let (x, y, z) = (abs(d[0]), abs(d[1]), abs(d[2]));
     let r = <E as FloatElement>::sqrt(nonnegative(E::ONE - z));
@@ -348,12 +370,14 @@ pub struct HorizonWarp<E> {
     sin_a: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> HorizonWarp<E> {
     /// A warp with `ratio` times the poles' sample density at the horizon.
     ///
     /// # Panics
     ///
     /// If `ratio < 1`.
+    #[may_panic]
     pub fn new(ratio: E) -> Self {
         assert!(ratio >= E::ONE, "ratio must be at least 1");
         let a = (E::ONE / ratio).scalar_acos();
@@ -490,6 +514,7 @@ pub struct DirectGrid {
     max_delay: f64,
 }
 
+#[thermite::no_panic_all]
 impl DirectHrtf {
     /// This set on an octahedral map with `n = round(sqrt(4 pi) / step)` cells per side
     /// (see [`DirectGrid`]): unwarped, each covers a `step x step` solid angle. `ratio`
@@ -504,6 +529,7 @@ impl DirectHrtf {
     /// # Panics
     ///
     /// If `step_degrees` is not in `(0, 90]` or `ratio < 1`.
+    #[may_panic]
     pub fn gridded(&self, step_degrees: f64, ratio: f64) -> DirectGrid {
         assert!(
             step_degrees > 0.0 && step_degrees <= 90.0,
@@ -544,6 +570,7 @@ impl DirectHrtf {
     /// evenly spaced in azimuth within the tolerance and at least 3 long. Directions within
     /// the tolerance of a pole form a one-sample row. `None` for a scattered set (any row
     /// that fails those tests, e.g. a spiral's one direction per elevation).
+    #[may_panic]
     pub fn measured_rows(&self, tolerance_degrees: f64) -> Option<Vec<GridRow>> {
         let deg = 180.0 / core::f64::consts::PI;
         let tol = tolerance_degrees;
@@ -604,6 +631,7 @@ impl DirectHrtf {
     ///
     /// If `rows` is empty, a row has no samples, an elevation is outside `-90..=90`, or two
     /// rows share an elevation.
+    #[may_panic]
     pub fn gridded_rows(&self, rows: &[GridRow]) -> DirectGrid {
         assert!(!rows.is_empty(), "need at least one row");
         let mut rows = rows.to_vec();
@@ -695,6 +723,7 @@ impl DirectHrtf {
     }
 }
 
+#[thermite::no_panic_all]
 impl DirectGrid {
     /// The longest onset delay of the source set, in samples.
     #[inline(always)]
@@ -743,6 +772,7 @@ impl DirectGrid {
     /// # Panics
     ///
     /// If `left` or `right` is not `len` long.
+    #[may_panic]
     pub fn lookup(&self, dir: [f32; 3], left: &mut [f32], right: &mut [f32]) -> [f32; 2] {
         let len = self.len;
         assert!(left.len() == len && right.len() == len, "filters must be len taps");
@@ -776,12 +806,12 @@ impl DirectGrid {
                 let mut corners = [(0, 0.0f32); 4];
                 for (h, (r, w)) in [(k, 1.0 - wy), (k + 1, wy)].into_iter().enumerate() {
                     let c = count[r];
-                    // Continuous sample position along the row, wrapped into `[0, c)`.
+                    // Continuous sample position along the row, wrapped into `[0, c]` (`c`
+                    // itself only by rounding, where it means sample 0).
                     let a = (az - azimuth[r]) * (c as f32 / core::f32::consts::TAU);
                     let a = a - <f32 as FloatElement>::floor(a / c as f32) * c as f32;
                     let fa = <f32 as FloatElement>::floor(a);
-                    let i0 = (fa as usize).min(c - 1);
-                    let i1 = if i0 + 1 == c { 0 } else { i0 + 1 };
+                    let (i0, i1) = ring_pair(fa as usize, c);
                     let wx = a - fa;
                     corners[2 * h] = (start[r] + i0, w * (1.0 - wx));
                     corners[2 * h + 1] = (start[r] + i1, w * wx);
@@ -871,6 +901,7 @@ const FADE_TILE: usize = 4;
 /// `len + tile - 1` of them.
 const SPAN: usize = STEADY_TILE - 1;
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> DirectBank<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -881,6 +912,7 @@ where
     #[inline(always)]
     pub fn new(len: usize, max_delay: usize) -> Self {
         let lo: V = thermite::const_splat!(ratio <V::Element>: 100001 / 100000);
+        let (ring, max_delay) = LaneRing::for_delay(max_delay, 3, 4);
         let hi = V::splat(<V::Element as thermite::element::FloatElement>::from_int(
             max_delay as thermite::LargeInt,
         ))
@@ -888,8 +920,8 @@ where
         let identity = [V::ONE, V::ZERO, V::ZERO];
         Self {
             len,
-            period: len + SPAN,
-            ring: LaneRing::new(max_delay + 3),
+            period: len.saturating_add(SPAN),
+            ring,
             pos: 0,
             delay: [lo; 2],
             target: [lo; 2],
@@ -907,7 +939,10 @@ where
     /// histories, old, new and (for [`Crossfade::Tile`]) blended filters.
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        self.ring.len::<V>() + (2 * 2 * self.period + 3 * 2 * self.len) * V::LANES
+        // Saturating: `process` checks the buffer against this once and then reads its
+        // regions unchecked, so a wrapped length would let a short buffer through.
+        let rows = self.period.saturating_mul(4).saturating_add(self.len.saturating_mul(6));
+        self.ring.len::<V>().saturating_add(rows.saturating_mul(V::LANES))
     }
 
     /// Offsets of the per-ear histories, old filters and new filters in the buffer.
@@ -927,6 +962,7 @@ where
     ///
     /// If `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn set_shelves(&mut self, lane: usize, shelves: [Shelf<V::Element>; 2]) {
         assert!(lane < V::LANES, "lane in range");
         for (ear, s) in shelves.into_iter().enumerate() {
@@ -945,6 +981,7 @@ where
     ///
     /// If a filter is not `len` taps or `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn set(
         &mut self,
         buf: &mut [V::Element],
@@ -980,17 +1017,23 @@ where
     /// If `buf` is shorter than [`buffer_len`](Self::buffer_len) or the frame counts
     /// differ.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, buf: &mut [V::Element], input: &[V::Element], output: &mut [V::Element]) {
         direct_process::<V>(self, buf, input, output);
     }
 
     /// Clears the signal memory (rings, histories and shelf states), keeping filters,
     /// delays and shelves.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self, buf: &mut [V::Element]) {
         let (_, old, _) = self.layout();
         buf[..old].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
         self.pos = 0;
         self.shelf_state = [[V::ZERO; 2]; 2];
     }
@@ -1007,10 +1050,16 @@ fn convolve<V: FloatVector, const T: usize, const F: usize>(
     taps: usize,
 ) -> [[V; T]; F] {
     let l = V::LANES;
-    assert!(window.len() >= (taps + T - 1) * l, "window too short");
+    // Checked: a wrapped length would pass a short slice to the unchecked loads.
+    let window_rows = match taps.checked_add(T - 1) {
+        Some(r) => r.checked_mul(l),
+        None => None,
+    };
+    assert!(matches!(window_rows, Some(n) if window.len() >= n), "window too short");
+    let filter_len = taps.checked_mul(l);
     let mut g = 0;
     while g < F {
-        assert!(filters[g].len() >= taps * l, "filter too short");
+        assert!(matches!(filter_len, Some(n) if filters[g].len() >= n), "filter too short");
         g += 1;
     }
     let w = window.as_ptr();
@@ -1036,6 +1085,7 @@ fn convolve<V: FloatVector, const T: usize, const F: usize>(
 
 /// `mixed = old + t (new - old)`, row by row (`t` per lane).
 #[inline(always)]
+#[thermite::no_panic]
 fn blend<V: FloatVector>(old: &[V::Element], new: &[V::Element], mixed: &mut [V::Element], t: V) {
     let l = V::LANES;
     let rows = mixed.len() / l;
@@ -1063,6 +1113,7 @@ struct Steps<V> {
 /// or 0 for the bank's runtime length.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 fn tile<V: FloatVectorWithBits, const K: usize, const T: usize, const F: usize>(
     bank: &mut DirectBank<V>,
     steps: &Steps<V>,
@@ -1147,6 +1198,7 @@ fn tile<V: FloatVectorWithBits, const K: usize, const T: usize, const F: usize>(
 /// [`FADE_TILE`] frames with two filters per ear if some lane changed filters, else
 /// tiles of [`STEADY_TILE`] with one, and leftover frames one at a time.
 #[inline(always)]
+#[thermite::no_panic]
 fn run<V: FloatVectorWithBits, const K: usize>(
     bank: &mut DirectBank<V>,
     buf: &mut [V::Element],

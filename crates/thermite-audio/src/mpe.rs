@@ -45,6 +45,7 @@ pub struct MpeZone {
     channels: [ChannelExpression; 16],
 }
 
+#[thermite::no_panic_all]
 impl MpeZone {
     /// A lower zone: master channel 0, `members` member channels starting at 1.
     pub fn lower(members: u8) -> Self {
@@ -94,8 +95,12 @@ impl MpeZone {
         self.channels[(channel & 15) as usize].bend_range = semitones;
     }
 
-    /// Resets a member channel's bend, pressure and timbre, as at a new note-on.
-    pub fn note_on(&mut self, channel: u8) {
+    /// Resets a member channel's bend, pressure and timbre to their defaults.
+    ///
+    /// MPE senders set a note's initial bend, pressure and timbre just before its note-on
+    /// message, so call this when a channel is freed (after the note-off), not at the
+    /// note-on, where it would discard them.
+    pub fn reset_channel(&mut self, channel: u8) {
         let c = &mut self.channels[(channel & 15) as usize];
         (c.bend, c.pressure, c.timbre) = (0.0, 0.0, 0.5);
     }
@@ -108,6 +113,6 @@ impl MpeZone {
     /// The pitch (in MIDI key units, fractional) of `key` playing on `channel`: the key
     /// plus the member channel's bend plus the master channel's.
     pub fn pitch(&self, key: u8, channel: u8) -> f32 {
-        key as f32 + self.channel(channel).bend + self.channels[self.master as usize].bend
+        key as f32 + self.channel(channel).bend + self.channel(self.master).bend
     }
 }

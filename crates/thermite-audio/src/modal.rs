@@ -24,6 +24,7 @@ use thermite_dsp::random::{DefaultRng, Rng, SeedLanes, WordRng};
 /// Pole radius `r = 10^(-3 / (t60 fs))` (60 dB of decay in `t60` seconds) and
 /// `theta = 2 pi f / fs` as `(r, cos(theta))`.
 #[inline(always)]
+#[thermite::no_panic]
 fn pole<V: TranscendentalMathWithPolicy>(sample_rate: V, frequency: V, t60: V) -> (V, V) {
     let three: V = thermite::const_splat!(int <V::Element>: 3);
     let r = (-(three * V::LN_10) / (t60 * sample_rate)).exp();
@@ -50,6 +51,7 @@ pub struct ModalBank<V> {
     y0: (V, V),
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> ModalBank<V> {
     /// Silent modes at `frequency` Hz decaying 60 dB in `t60` seconds, with input gain
     /// `gain`.
@@ -100,6 +102,7 @@ impl<V: TranscendentalMathWithPolicy> ModalBank<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> ModalBank<V> {
     /// Silences every mode. [`Node::reset`] instead returns to the construction state,
     /// which for [`ringing`](Self::ringing) modes is ringing.
@@ -109,6 +112,7 @@ impl<V: FloatVector> ModalBank<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for ModalBank<V> {
     // One FMA on y[n-1] per sample. The y[n-2] and input terms are off the chain.
     const LATENCY: usize = 4;
@@ -151,6 +155,7 @@ fn sum_tile<V: FloatVector, P: Policy, const K: usize>(
 /// its end, empty for banks made [`ringing`](ModalBank::ringing)). The banks advance by
 /// `out.len()` samples.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn render_modes<V: FloatVector>(banks: &mut [ModalBank<V>], input: &[V::Element], out: &mut [V::Element]) {
     render_modes_p::<V, DefaultAudioPolicy>(banks, input, out);
 }
@@ -158,6 +163,7 @@ pub fn render_modes<V: FloatVector>(banks: &mut [ModalBank<V>], input: &[V::Elem
 /// [`render_modes`] under policy `P` (its denormal behavior), four banks at a time so
 /// their recursions overlap.
 #[thermite::dispatch(V)]
+#[thermite::no_panic]
 pub fn render_modes_p<V: FloatVector, P: Policy>(
     banks: &mut [ModalBank<V>],
     input: &[V::Element],

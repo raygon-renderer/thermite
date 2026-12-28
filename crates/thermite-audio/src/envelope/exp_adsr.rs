@@ -29,6 +29,9 @@ use thermite_dsp::node::Node;
 pub struct ExpAdsr<V> {
     attack_coef: V,
     attack_base: V,
+    /// Level that ends the attack: 1, or a little less where the last steps would round
+    /// away.
+    attack_top: V,
     decay_coef: V,
     decay_base: V,
     release_coef: V,
@@ -40,6 +43,7 @@ pub struct ExpAdsr<V> {
     gate: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> ExpAdsr<V> {
     /// An envelope with times in seconds, sustain level `sustain` and curvature ratios
     /// `attack_ratio` (attack) and `decay_ratio` (decay and release). Redmon's defaults
@@ -58,7 +62,11 @@ impl<V: TranscendentalMath> ExpAdsr<V> {
         let ac = Self::coef(attack * sample_rate, attack_ratio);
         let dc = Self::coef(decay * sample_rate, decay_ratio);
         let rc = Self::coef(release * sample_rate, decay_ratio);
+        // Near 1 a step is (1 - ac) (1 + ratio - y), and the output stalls once that is
+        // below about half an EPSILON. This stops at twice that.
+        let stall = V::ONE + attack_ratio - <V as FloatVector>::EPSILON / (V::ONE - ac);
         Self {
+            attack_top: stall.max(V::HALF).min(V::ONE),
             attack_coef: ac,
             attack_base: (V::ONE + attack_ratio) * (V::ONE - ac),
             decay_coef: dc,
@@ -79,6 +87,7 @@ impl<V: TranscendentalMath> ExpAdsr<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> ExpAdsr<V> {
     /// The current level per lane.
     #[inline(always)]
@@ -93,6 +102,7 @@ impl<V: FloatVector> ExpAdsr<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for ExpAdsr<V> {
     const LATENCY: usize = 12;
     const FMA_OPS: usize = 10;
@@ -117,7 +127,7 @@ impl<V: FloatVector> Node<V> for ExpAdsr<V> {
         let mut out = attack.select(a, decay.select(d, release.select(r, self.out)));
 
         // End points: attack tops out at 1, decay settles on the sustain, release on 0.
-        let top = attack & out.cmp_ge(V::ONE);
+        let top = attack & out.cmp_ge(self.attack_top);
         out = top.select(V::ONE, out);
         stage = top.select(V::TWO, stage);
         out = (decay & out.cmp_le(self.sustain)).select(self.sustain, out);

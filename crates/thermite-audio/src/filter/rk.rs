@@ -11,6 +11,7 @@ use thermite_dsp::node::Node;
 /// Soft saturator `$S(v) = 3 (w - w^3 / 3)$`, `$w = \text{clamp}(v / 3, -1, 1)$`: unit slope
 /// at 0, flat at `+-2` beyond `|v| = 3`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sat<V: FloatVector>(v: V) -> V {
     let third: V = const_splat!(ratio <V::Element>: 1 / 3);
     let w = (v * third).max(-V::ONE).min(V::ONE);
@@ -38,6 +39,7 @@ pub struct RkLadder<V, const M: usize = 4> {
     y: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath, const M: usize> RkLadder<V, M> {
     /// A ladder at `cutoff` Hz with feedback `r`.
     #[inline(always)]
@@ -58,6 +60,7 @@ impl<V: TranscendentalMath, const M: usize> RkLadder<V, M> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const M: usize> RkLadder<V, M> {
     /// `h dy/dt` at `y` for input `x`.
     #[inline(always)]
@@ -81,6 +84,7 @@ impl<V: FloatVector, const M: usize> RkLadder<V, M> {
 
 /// `a + b c` per element.
 #[inline(always)]
+#[thermite::no_panic]
 fn axpy<V: FloatVector>(a: [V; 4], b: [V; 4], c: V) -> [V; 4] {
     [
         b[0].mul_adde(c, a[0]),
@@ -90,6 +94,7 @@ fn axpy<V: FloatVector>(a: [V; 4], b: [V; 4], c: V) -> [V; 4] {
     ]
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const M: usize> Node<V> for RkLadder<V, M> {
     const LATENCY: usize = 160 * M;
     const FMA_OPS: usize = 120 * M;

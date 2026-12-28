@@ -53,6 +53,7 @@ struct Lines<'a> {
     skip_blank: bool,
 }
 
+#[thermite::no_panic_all]
 impl<'a> Lines<'a> {
     fn new(text: &'a str, skip_blank: bool) -> Self {
         Self {
@@ -74,6 +75,7 @@ impl<'a> Lines<'a> {
     }
 
     /// The first token of the next content line parsed as `T`.
+    #[may_panic]
     fn next_value<T: FromStr>(&mut self, what: &'static str) -> Result<T, TuningError> {
         let line = self.next_line(what)?;
         token(line).parse::<T>().map_err(|_| invalid(what, line))
@@ -88,10 +90,12 @@ fn invalid(what: &'static str, line: &str) -> TuningError {
 }
 
 /// The first whitespace-separated token of a line.
+#[thermite::no_panic]
 fn token(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or("")
 }
 
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: i64) -> E {
     E::from_int(n as thermite::LargeInt)
 }
@@ -113,7 +117,20 @@ fn parse_pitch<E: FloatElement + ScalarMath + FromStr>(line: &str) -> Result<E, 
         return Err(invalid("pitch", line));
     }
     // Cents of n/d: 1200 (log2 n - log2 d), each log exact for powers of two.
-    Ok(int::<E>(1200) * (int::<E>(n).scalar_log2() - int::<E>(d).scalar_log2()))
+    Ok(int::<E>(1200) * (large_int::<E>(n).scalar_log2() - large_int::<E>(d).scalar_log2()))
+}
+
+/// Any `n >= 0` as a float, rounded when `E` cannot hold it: summed from 20-bit digits,
+/// each exact.
+#[thermite::no_panic]
+fn large_int<E: FloatElement>(n: i64) -> E {
+    let mut x = E::ZERO;
+    let mut shift = 60;
+    while shift >= 0 {
+        x = x * int::<E>(1 << 20) + int::<E>((n >> shift) & 0xF_FFFF);
+        shift -= 20;
+    }
+    x
 }
 
 /// A Scala scale: pitches in cents above the implicit unison, the last one the period
@@ -126,6 +143,7 @@ pub struct Scale<E> {
     pub cents: Vec<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath + FromStr> Scale<E> {
     /// Reads a `.scl` file: comment lines start with `!`. The first other line is the
     /// description, the next the number of notes `N`, then `N` pitches, each in cents
@@ -135,6 +153,7 @@ impl<E: FloatElement + ScalarMath + FromStr> Scale<E> {
     /// # Errors
     ///
     /// When a line is missing or unreadable, or `N` is 0.
+    #[may_panic]
     pub fn parse_scl(text: &str) -> Result<Self, TuningError> {
         let mut lines = Lines::new(text, false);
         let description = String::from(lines.next_line("description")?.trim());
@@ -143,7 +162,8 @@ impl<E: FloatElement + ScalarMath + FromStr> Scale<E> {
         if count == 0 {
             return Err(invalid("note count", count_line));
         }
-        let mut cents = Vec::with_capacity(count);
+        // Not reserved from `count`, which the file may claim to be anything.
+        let mut cents = Vec::new();
         for _ in 0..count {
             cents.push(parse_pitch(lines.next_line("pitches")?)?);
         }
@@ -151,6 +171,7 @@ impl<E: FloatElement + ScalarMath + FromStr> Scale<E> {
     }
 
     /// `n`-tone equal temperament of the octave (`n >= 1`).
+    #[may_panic]
     pub fn equal(n: usize) -> Self {
         let mut cents = Vec::with_capacity(n);
         for i in 1..=n {
@@ -163,12 +184,27 @@ impl<E: FloatElement + ScalarMath + FromStr> Scale<E> {
     }
 
     /// Cents of degree `d` (any integer): whole periods plus the degree within one.
+    ///
+    /// # Panics
+    ///
+    /// If [`cents`](Self::cents) is empty.
+    #[may_panic]
     pub fn degree_cents(&self, d: i64) -> E {
         let n = self.cents.len() as i64;
         let (period, r) = (d.div_euclid(n), d.rem_euclid(n));
         let base = if r == 0 { E::ZERO } else { self.cents[r as usize - 1] };
         int::<E>(period) * self.cents[n as usize - 1] + base
     }
+}
+
+/// Largest keyboard map read from a file.
+const MAX_MAP: i64 = 1 << 16;
+
+/// Whether `key` is close enough to the MIDI range that key arithmetic cannot overflow and
+/// its cents are exact in `f32`.
+#[thermite::no_panic]
+fn key_in_range(key: i64) -> bool {
+    key >= -32768 && key <= 32768
 }
 
 /// A Scala keyboard mapping: which scale degree each MIDI key plays, and the anchor.
@@ -191,9 +227,11 @@ pub struct KeyboardMap<E> {
     pub map: Vec<Option<usize>>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath + FromStr> KeyboardMap<E> {
     /// Linear mapping with `middle` playing degree 0 and `reference` sounding at
     /// `reference_hz`: Scala's default is middle 60, reference 69 at 440 Hz.
+    #[may_panic]
     pub fn linear(middle: i64, reference: i64, reference_hz: E) -> Self {
         Self {
             first: 0,
@@ -208,11 +246,14 @@ impl<E: FloatElement + ScalarMath + FromStr> KeyboardMap<E> {
 
     /// Reads a `.kbm` file: map size, first key, last key, middle key, reference key,
     /// reference frequency, octave degree, then one degree per map entry (`x` for an
-    /// unmapped key), each on its own line, `!` comments allowed.
+    /// unmapped key), each on its own line, `!` comments allowed. Entries missing at the
+    /// end of the file are unmapped.
     ///
     /// # Errors
     ///
-    /// When a line is missing or unreadable.
+    /// When a line before the map is missing, a line is unreadable, or the map size,
+    /// middle key or reference key is out of range (above 65536, or 32768 from 0).
+    #[may_panic]
     pub fn parse_kbm(text: &str) -> Result<Self, TuningError> {
         let mut lines = Lines::new(text, true);
         let size = lines.next_value::<i64>("map size")?;
@@ -222,9 +263,19 @@ impl<E: FloatElement + ScalarMath + FromStr> KeyboardMap<E> {
         let reference = lines.next_value::<i64>("reference key")?;
         let reference_hz = lines.next_value::<E>("reference frequency")?;
         let octave_degree = lines.next_value::<i64>("octave degree")?;
+        if size > MAX_MAP {
+            return Err(TuningError::Mapping("map size out of range"));
+        }
+        if !key_in_range(middle) || !key_in_range(reference) {
+            return Err(TuningError::Mapping("middle or reference key out of range"));
+        }
+        let size = size.max(0) as usize;
         let mut map = Vec::new();
-        for _ in 0..size.max(0) {
-            let line = lines.next_line("map entries")?;
+        while map.len() < size {
+            let Ok(line) = lines.next_line("map entries") else {
+                map.resize(size, None);
+                break;
+            };
             let t = token(line);
             if t.eq_ignore_ascii_case("x") {
                 map.push(None);
@@ -245,6 +296,7 @@ impl<E: FloatElement + ScalarMath + FromStr> KeyboardMap<E> {
     }
 
     /// Cents of `key` relative to the middle key's degree 0, or `None` if unmapped.
+    #[may_panic]
     fn key_cents(&self, scale: &Scale<E>, key: i64) -> Result<Option<E>, TuningError> {
         let d = key - self.middle;
         if self.map.is_empty() {
@@ -275,6 +327,7 @@ pub struct Tuning<E> {
     log2: [E; 128],
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath + FromStr> Tuning<E> {
     /// Combines `scale` and `map`: key `k` sounds at `$f_\text{ref} \cdot 2^{(c(k) -
     /// c(\text{ref})) / 1200}$`, `c` the mapped cents. Keys outside `first...last` and
@@ -282,8 +335,22 @@ impl<E: FloatElement + ScalarMath + FromStr> Tuning<E> {
     ///
     /// # Errors
     ///
-    /// When the reference key is unmapped or the map names a degree past the scale.
+    /// When the reference key is unmapped, the map names a degree past the scale, the
+    /// scale is empty, the reference frequency is not positive and finite, or the middle
+    /// or reference key is more than 32768 from 0.
+    #[may_panic]
     pub fn new(scale: &Scale<E>, map: &KeyboardMap<E>) -> Result<Self, TuningError> {
+        if scale.cents.is_empty() {
+            return Err(TuningError::Mapping("the scale has no degrees"));
+        }
+        if !key_in_range(map.middle) || !key_in_range(map.reference) {
+            return Err(TuningError::Mapping("middle or reference key out of range"));
+        }
+        let hz = map.reference_hz;
+        // `hz - hz` is 0 only when finite.
+        if !(hz > E::ZERO && hz - hz == E::ZERO) {
+            return Err(TuningError::Mapping("the reference frequency is not positive and finite"));
+        }
         let ref_cents = map
             .key_cents(scale, map.reference)?
             .ok_or(TuningError::Mapping("the reference key is unmapped"))?;
@@ -302,8 +369,13 @@ impl<E: FloatElement + ScalarMath + FromStr> Tuning<E> {
     }
 
     /// 12-tone equal temperament, A4 (key 69) at `a4` Hz.
+    ///
+    /// # Panics
+    ///
+    /// If `a4` is not positive and finite.
+    #[may_panic]
     pub fn equal(a4: E) -> Self {
-        Self::new(&Scale::equal(12), &KeyboardMap::linear(60, 69, a4)).expect("a linear map is always valid")
+        Self::new(&Scale::equal(12), &KeyboardMap::linear(60, 69, a4)).expect("a linear map is valid for a positive finite pitch")
     }
 
     /// Frequency of `key`, Hz.
@@ -317,6 +389,7 @@ impl<E: FloatElement + ScalarMath + FromStr> Tuning<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElementWithBits> Tuning<E> {
     /// Frequency per lane of a fractional key `note` (0...127, clamped): linear
     /// interpolation of `log2 f` between the neighbouring keys, so a bend of half a key
@@ -331,9 +404,18 @@ impl<E: FloatElementWithBits> Tuning<E> {
         let top = V::splat(int::<E>(127));
         let n = note.max(V::ZERO).min(top);
         let lo = n.floor().min(top - V::ONE);
+        // Whatever `max` / `min` do with a NaN note (by backend: NaN or a clamp), a NaN
+        // here fails both compares and reads key 0.
+        let lo = (lo.cmp_ge(V::ZERO) & lo.cmp_le(top - V::ONE)).select(lo, V::ZERO);
         let i = lo.cast::<V::Bits>();
-        let a = V::gather(&self.log2, i);
-        let b = V::gather(&self.log2[1..], i);
+        let p = self.log2.as_ptr();
+        // SAFETY: every lane of `i` is in 0..=126, so `i` and `i + 1` index the 128 keys.
+        let (a, b) = unsafe {
+            (
+                <V::Bits as VectorIndices<V>>::gather_ptr(p, i),
+                <V::Bits as VectorIndices<V>>::gather_ptr(p.add(1), i),
+            )
+        };
         (n - lo).mix(a, b).exp2_p::<P>()
     }
 

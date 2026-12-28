@@ -64,6 +64,7 @@ pub struct Chorus<V, const T: usize> {
     inv_taps: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> Chorus<V, T> {
     /// A line reaching `max_samples` back, LFO at `rate` Hz with initial phase `phase`
     /// cycles, nominal delay `center` and depth `width` (samples), gains as Dattorro's
@@ -74,6 +75,7 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> Chor
     /// If `T` is 0.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
+    #[may_panic]
     pub fn new(
         sample_rate: V,
         max_samples: usize,
@@ -87,8 +89,9 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> Chor
         feedback: V,
     ) -> Self {
         assert!(T > 0, "at least one tap");
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, 3, 4);
         Self {
-            ring: LaneRing::new(max_samples + 3),
+            ring,
             lfo: Lfo::new(sample_rate, rate, phase, shape),
             center,
             width,
@@ -105,6 +108,7 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> Chor
     /// Dattorro's chorus on `T` taps: 5 ms nominal, `depth_ms` swing, LFO at `rate` Hz,
     /// blend 1, feedforward 0.7071, no feedback.
     #[inline(always)]
+    #[may_panic]
     pub fn standard(sample_rate: V::Element, rate: V::Element, depth_ms: V::Element) -> Self
     where
         V::Element: ToPrimitive,
@@ -132,6 +136,7 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> Chor
     /// Dattorro's flanger: delay sweeping `min_ms...max_ms` at `rate` Hz, blend and
     /// feedforward 0.7071, feedback `feedback` from the modulated tap.
     #[inline(always)]
+    #[may_panic]
     pub fn flanger(
         sample_rate: V::Element,
         rate: V::Element,
@@ -174,18 +179,23 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> Chor
     }
 
     /// Cubic read `d` samples before the sample about to be written (`d >= 2`).
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds the ring (`ring.len()` elements).
     #[inline(always)]
-    fn read(&self, buf: &[V::Element], d: V) -> V
+    unsafe fn read(&self, buf: &[V::Element], d: V) -> V
     where
         <V::Bits as GenericVector>::Element: NumCast,
     {
         let tap = d - V::ONE;
         let floor = tap.floor();
-        // SAFETY: `tick_p` asserted the buffer holds the ring.
+        // SAFETY: per this function's contract.
         unsafe { self.ring.cubic::<V>(buf, floor.cast::<V::Bits>(), tap - floor) }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy, const T: usize> SliceNode<V> for Chorus<V, T>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -200,34 +210,46 @@ where
         self.ring.len::<V>()
     }
 
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let phase = self.lfo.advance();
         let mut wet = V::ZERO;
         let mut first = V::ZERO;
         thermite::__unroll_small!(const for t < T {
             let offset = count::<V>(t) * self.inv_taps;
             let d = self.delay(self.lfo.shape_at::<P>(phase + offset));
-            let y = self.read(buf, d);
+            // SAFETY: `buf` holds the ring, per this function's contract.
+            let y = unsafe { self.read(buf, d) };
             if t == 0 {
                 first = y;
             }
             wet += y;
         });
         let fb = match self.feedback_tap {
-            FeedbackTap::Center => self.read(buf, self.center.max(self.lo).min(self.hi)),
+            // SAFETY: as above.
+            FeedbackTap::Center => unsafe { self.read(buf, self.center.max(self.lo).min(self.hi)) },
             FeedbackTap::Modulated => first,
         };
         let xh = flush::<V, P>(self.feedback.mul_adde(fb, x));
-        self.ring.push::<V>(buf, xh);
+        // SAFETY: as above.
+        unsafe { self.ring.push_unchecked::<V>(buf, xh) };
         self.blend.mul_adde(xh, self.feedforward * self.inv_taps * wet)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
         self.lfo.reset();
     }
 }

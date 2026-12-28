@@ -82,6 +82,7 @@ pub enum DistanceLaw<E> {
     },
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> DistanceLaw<E> {
     /// The gain at distance `r`, one distance per lane, math under policy `P`.
     #[inline(always)]
@@ -106,7 +107,8 @@ impl<E: FloatElement> DistanceLaw<E> {
             }
             Self::Linear { min, max, rolloff } => {
                 let rc = r.max(V::splat(min)).min(V::splat(max));
-                let slope = V::splat(rolloff / (max - min));
+                // An empty range holds the gain at 1.
+                let slope = V::splat(if max > min { rolloff / (max - min) } else { E::ZERO });
                 slope.nmul_adde(rc - V::splat(min), V::ONE).max(V::ZERO)
             }
             Self::Exponential { min, max, rolloff } => {
@@ -141,7 +143,7 @@ pub enum ReverbSend<E> {
         speed: E,
     },
     /// `gain (reference / r)^exponent`: a send falling more slowly than the direct
-    /// sound for `exponent < 1`.
+    /// sound for `exponent < 1`, constant for `r` below `reference / 100`.
     Power {
         /// Send at `reference`.
         gain: E,
@@ -152,6 +154,7 @@ pub enum ReverbSend<E> {
     },
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> ReverbSend<E> {
     /// The send gain at distance `r`, one distance per lane.
     #[inline(always)]
@@ -170,7 +173,10 @@ impl<E: FloatElement> ReverbSend<E> {
                 gain,
                 reference,
                 exponent,
-            } => ((V::splat(reference) / r).ln_p::<P>() * V::splat(exponent)).exp_p::<P>() * V::splat(gain),
+            } => {
+                let near = V::splat(reference * const { E::ConstRatio::<1, 100>::VALUE });
+                ((V::splat(reference) / r.max(near)).ln_p::<P>() * V::splat(exponent)).exp_p::<P>() * V::splat(gain)
+            }
         }
     }
 }
@@ -180,6 +186,7 @@ impl<E: FloatElement> ReverbSend<E> {
 /// `$A = \frac{24 \ln 10 \, V}{c \, T_{60}}$` (Sabine's `$0.161 V / T_{60}$` at
 /// `c = 343`), for room volume `volume` (m^3), decay time
 /// `t60` (s), source directivity factor `q` (1 = omni) and speed of sound `speed`.
+#[thermite::no_panic]
 pub fn critical_distance(volume: f64, t60: f64, q: f64, speed: f64) -> f64 {
     let area = 24.0 * core::f64::consts::LN_10 * volume / (speed * t60);
     (q * area / (16.0 * core::f64::consts::PI)).scalar_sqrt()
@@ -198,6 +205,7 @@ pub fn critical_distance(volume: f64, t60: f64, q: f64, speed: f64) -> f64 {
 ///
 /// It ignores the small drop in heat-capacity ratio with humidity, so humid air reads a
 /// few tenths of a m/s high.
+#[thermite::no_panic]
 pub fn speed_of_sound(temp_c: f64, rh: f64, kpa: f64) -> f64 {
     let t = temp_c + 273.15;
     let e = rh / 100.0 * 0.6112 * (17.67 * temp_c / (temp_c + 243.5)).scalar_exp();
@@ -209,6 +217,7 @@ pub fn speed_of_sound(temp_c: f64, rh: f64, kpa: f64) -> f64 {
 /// sound `speed`. Feeding it (ramped per sample) to a `delay::Tap` gives
 /// time-of-flight and Doppler together.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn delay_samples<V: FloatVector>(r: V, rate: V::Element, speed: V::Element) -> V {
     r * V::splat(rate / speed)
 }
@@ -223,6 +232,7 @@ pub fn delay_samples<V: FloatVector>(r: V, rate: V::Element, speed: V::Element) 
 /// ```math
 /// \alpha = 8.686 f^2 \left[ \frac{1.84 \times 10^{-11}}{p_a} \tau^{1/2} + \tau^{-5/2} \left( \frac{0.01275\, e^{-2239.1 / T}}{f_{rO} + f^2 / f_{rO}} + \frac{0.1068\, e^{-3352 / T}}{f_{rN} + f^2 / f_{rN}} \right) \right].
 /// ```
+#[thermite::no_panic]
 pub fn iso9613_alpha(f: f64, temp_c: f64, rh: f64, kpa: f64) -> f64 {
     let t = temp_c + 273.15;
     let (t0, t01, pr) = (293.15, 273.16, 101.325);
@@ -254,6 +264,7 @@ pub struct AirCoefs<S> {
 }
 
 /// The coefficients in `V`, field by field: per lane where the storage is.
+#[thermite::no_panic_all]
 impl<V, S: IntoVector<V>> IntoVector<AirCoefs<V>> for AirCoefs<S> {
     const IS_VECTOR: bool = S::IS_VECTOR;
 
@@ -266,6 +277,7 @@ impl<V, S: IntoVector<V>> IntoVector<AirCoefs<V>> for AirCoefs<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<F: FloatElement> AirCoefs<F> {
     /// The pass-through section (`p = 0`, `b0 = 1`, `b1 = 0`). See
     /// [`bypass_v`](Self::bypass_v) for vector storage.
@@ -275,6 +287,7 @@ impl<F: FloatElement> AirCoefs<F> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> AirCoefs<V> {
     /// As [`bypass`](AirCoefs::bypass), in vector storage.
     #[inline(always)]
@@ -289,6 +302,7 @@ impl<V: FloatVector> AirCoefs<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl AirCoefs<f64> {
     /// The section with pole `p` and zero `q`, scaled for unity DC: `b0 = (1 - p) / (1 -
     /// q)`, `b1 = -q b0`.
@@ -315,6 +329,7 @@ impl AirCoefs<f64> {
 
 /// One section, `$H = \frac{b_0 + b_1 z^{-1}}{1 - p z^{-1}}$`. The response of an
 /// [`AirFilter`] of `N` sections is that of `[c; N]`.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> for AirCoefs<S> {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {
@@ -330,6 +345,7 @@ const LOSS_CAP: f64 = 60.0;
 const DB_PER_LN: f64 = 10.0 / core::f64::consts::LN_10;
 
 /// Loss in dB (uncapped) of `n` identical sections `c` at `cos w`.
+#[thermite::no_panic]
 fn section_loss_cos(n: usize, c: AirCoefs<f64>, cosw: f64) -> f64 {
     let b1 = 1.0 - c.p - c.b0;
     let num = c.b0 * c.b0 + b1 * b1 + 2.0 * c.b0 * b1 * cosw;
@@ -339,18 +355,21 @@ fn section_loss_cos(n: usize, c: AirCoefs<f64>, cosw: f64) -> f64 {
 
 /// Loss in dB (uncapped) of `n` cascaded identical sections `c` at angular frequency
 /// `w` (radians per sample): `-10 n log10 |H1(e^jw)|^2`.
+#[thermite::no_panic]
 pub fn air_loss(n: usize, c: AirCoefs<f64>, w: f64) -> f64 {
     section_loss_cos(n, c, w.scalar_cos())
 }
 
 type D2 = Dual<f64, 2>;
 
+#[thermite::no_panic]
 fn dual_ln(x: D2) -> D2 {
     x.chain(x.re.scalar_ln(), 1.0 / x.re)
 }
 
 /// `n` sections with pole `p` and zero `q`, at `c = cos w`, in dB:
 /// `n [10 log10(1 + p^2 - 2pc) - 10 log10(1 + q^2 - 2qc) + 20 log10((1 - q) / (1 - p))]`.
+#[thermite::no_panic]
 fn pole_zero_loss(n: f64, p: D2, q: D2, c: f64) -> D2 {
     let lp = dual_ln(D2::ONE + p * p - p * (2.0 * c));
     let lq = dual_ln(D2::ONE + q * q - q * (2.0 * c));
@@ -360,6 +379,7 @@ fn pole_zero_loss(n: f64, p: D2, q: D2, c: f64) -> D2 {
 
 /// The fit's cost `sum r^2`, gradient `J^T r` and Gauss-Newton matrix `J^T J` at
 /// `x = (p, q)`, with the exact Jacobian of the residuals from forward-mode duals.
+#[thermite::no_panic]
 fn fit_eval(n: f64, x: [f64; 2], cosw: &[f64], target: &[f64]) -> (f64, [f64; 2], [[f64; 2]; 2]) {
     let cap = LOSS_CAP;
     let p = D2::variable(x[0], 0);
@@ -397,6 +417,7 @@ fn fit_eval(n: f64, x: [f64; 2], cosw: &[f64], target: &[f64]) -> (f64, [f64; 2]
 /// (forward-mode [`Dual`]) within `p` in `[-0.9999, 0.9999]` and `q` in `[-1, 0.9999]`.
 /// Past roughly 90 m (at 48 kHz) the optimum sits on `q = -1`, a zero at Nyquist, so the
 /// bound is part of the model. The procedure is `python/air/ift.py::lm`.
+#[thermite::no_panic]
 pub fn air_fit(n: usize, cosw: &[f64], target: &[f64], start: (f64, f64)) -> (f64, f64) {
     const LO: [f64; 2] = [-0.9999, -1.0];
     const HI: [f64; 2] = [0.9999, 0.9999];
@@ -497,6 +518,7 @@ pub trait AirElement: FloatElement {
     fn columns<const N: usize>(table: &AirTable<N>) -> (&[Self], &[Self], Self, Self);
 }
 
+#[thermite::no_panic_all]
 impl AirElement for f32 {
     #[inline(always)]
     fn columns<const N: usize>(table: &AirTable<N>) -> (&[Self], &[Self], Self, Self) {
@@ -504,6 +526,7 @@ impl AirElement for f32 {
     }
 }
 
+#[thermite::no_panic_all]
 impl AirElement for f64 {
     #[inline(always)]
     fn columns<const N: usize>(table: &AirTable<N>) -> (&[Self], &[Self], Self, Self) {
@@ -511,6 +534,7 @@ impl AirElement for f64 {
     }
 }
 
+#[thermite::no_panic_all]
 impl<const N: usize> AirTable<N> {
     /// Shortest tabulated distance (m). Below it, the first entry holds.
     pub const MIN_DISTANCE: f64 = 0.25;
@@ -527,6 +551,7 @@ impl<const N: usize> AirTable<N> {
 
     /// The frequencies (Hz) the fit uses at sample rate `rate`: [`FIT_POINTS`](Self::FIT_POINTS)
     /// log-spaced from [`FIT_LOW`](Self::FIT_LOW) to `min(20 kHz, 0.45 rate)`.
+    #[may_panic]
     pub fn fit_frequencies(rate: f64) -> Vec<f64> {
         let top = 20_000f64.min(0.45 * rate);
         let span = (top / Self::FIT_LOW).scalar_ln();
@@ -543,6 +568,7 @@ impl<const N: usize> AirTable<N> {
     }
 
     /// The table for sample rate `rate` and air at `temp_c` (C), `rh` (%), `kpa` (kPa).
+    #[may_panic]
     pub fn new(rate: f64, temp_c: f64, rh: f64, kpa: f64) -> Self {
         const { assert!(N >= 2 && N <= 4, "AirTable supports 2 to 4 sections") };
         let n = Self::ENTRIES;
@@ -614,6 +640,7 @@ impl<const N: usize> AirTable<N> {
     }
 
     /// Entry `i`'s coefficients.
+    #[may_panic]
     pub fn entry(&self, i: usize) -> AirCoefs<f64> {
         AirCoefs {
             p: self.p64[i],
@@ -623,6 +650,7 @@ impl<const N: usize> AirTable<N> {
 
     /// Entry-wise `(1 - t) a + t b` of two tables for the same sample rate (`t` in `[0,
     /// 1]`): a crossfade between weather conditions. See [`blend_from`](Self::blend_from).
+    #[may_panic]
     pub fn blend(a: &Self, b: &Self, t: f64) -> Self {
         let mut out = a.clone();
         out.blend_from(a, b, t);
@@ -633,6 +661,7 @@ impl<const N: usize> AirTable<N> {
     /// on the audio thread while `t` moves from 0 to 1 over a transition (a few blocks
     /// to seconds). `t = 0` gives `a` and `t = 1` gives `b` exactly. Both tables must be
     /// for the same sample rate.
+    #[may_panic]
     pub fn blend_from(&mut self, a: &Self, b: &Self, t: f64) {
         assert!(
             a.rate == b.rate && self.rate == a.rate,
@@ -651,7 +680,12 @@ impl<const N: usize> AirTable<N> {
         let u = ((r.max(1e-9).scalar_ln() - self.ln_min) * self.scale).clamp(0.0, (Self::ENTRIES - 1) as f64);
         let i = (u as usize).min(Self::ENTRIES - 2);
         let t = u - i as f64;
-        let (a, b) = (self.entry(i), self.entry(i + 1));
+        // `new` fills ENTRIES entries and `i + 1 < ENTRIES`.
+        let at = |k: usize| AirCoefs {
+            p: self.p64.get(k).copied().unwrap_or(0.0),
+            b0: self.b064.get(k).copied().unwrap_or(0.0),
+        };
+        let (a, b) = (at(i), at(i + 1));
         AirCoefs {
             p: a.p + t * (b.p - a.p),
             b0: a.b0 + t * (b.b0 - a.b0),
@@ -661,6 +695,7 @@ impl<const N: usize> AirTable<N> {
     /// [`coefs_scalar`](Self::coefs_scalar) for one distance per lane (`f32` or `f64`
     /// lanes): four gathers and two lerps.
     #[inline(always)]
+    #[may_panic]
     pub fn coefs_p<V, P>(&self, r: V) -> AirCoefs<V>
     where
         V: FloatVectorWithBits + TranscendentalMathWithPolicy,
@@ -675,7 +710,11 @@ impl<const N: usize> AirTable<N> {
         let u = ((r.max(tiny).ln_p::<P>() - V::splat(ln_min)) * V::splat(scale))
             .max(V::ZERO)
             .min(V::splat(last));
-        let i = u.floor().min(V::splat(last - V::Element::ONE));
+        let top = V::splat(last - V::Element::ONE);
+        let i = u.floor().min(top);
+        // A NaN distance fails both compares and reads entry 0 (its coefficients come
+        // out NaN through `t`), whatever `max` / `min` do with a NaN.
+        let i = (i.cmp_ge(V::ZERO) & i.cmp_le(top)).select(i, V::ZERO);
         let t = u - i;
         let idx = i.cast::<V::Bits>();
         let (p_lo, p_hi) = (V::gather(pt, idx), V::gather(&pt[1..], idx));
@@ -707,6 +746,7 @@ pub struct AirFilter<V, const N: usize = 3> {
     s: [V; N],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Default for AirFilter<V, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -714,6 +754,7 @@ impl<V: FloatVector, const N: usize> Default for AirFilter<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> AirFilter<V, N> {
     /// A filter at rest with coefficients `c`. `N` must be 2 to 4 (checked at compile
     /// time).
@@ -765,6 +806,7 @@ impl<V: FloatVector, const N: usize> AirFilter<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Node<V> for AirFilter<V, N> {
     // Per section, `p y[-1]` then `b0 x` chain two FMAs on the section's own state.
     const LATENCY: usize = 8;
@@ -820,6 +862,7 @@ pub struct TriBand<V> {
     left: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> TriBand<V> {
     /// Crossovers `low` and `high` (Hz) at sample rate `rate`, unity gains.
     #[inline(always)]
@@ -860,6 +903,7 @@ impl<V: TranscendentalMathWithPolicy> TriBand<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for TriBand<V> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 5;
@@ -889,6 +933,7 @@ impl<V: FloatVector> Node<V> for TriBand<V> {
 /// cardioid, `1` figure-eight, `p` sharpens), for `cos` the cosine between the source's
 /// facing and the direction to the listener.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn directivity_p<V, P>(cos: V, w: V::Element, p: V::Element) -> V
 where
     V: TranscendentalMathWithPolicy,
@@ -928,6 +973,7 @@ where
 /// `$\sum_\ell (2\ell + 1) g_\ell^2$` up to a constant). Without it, the cap is coherent
 /// and loses level as it widens.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn cap_gains<V: FloatVector, const L: usize, const N: usize>(cos_cap: V, energy: bool) -> [V; N]
 where
     V::Element: FloatElement,
@@ -994,6 +1040,7 @@ where
 /// radius the directional channels fade out and W grows as `r -> 0`. The
 /// linear-in-solid-angle shape is not a published law.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn inside_cap<V: FloatVector>(r: V, r_in: V::Element, cos_cap: V) -> V {
     let two_over = V::splat((V::Element::ONE + V::Element::ONE) / r_in);
     let x = r

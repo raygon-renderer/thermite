@@ -11,6 +11,7 @@ use thermite::prelude::*;
 /// h v - h v_l + h \frac{(v_l - v_b)^2}{2 v_l - 2 v_b} & v > v_l \end{cases}
 /// ```
 #[inline(always)]
+#[thermite::no_panic]
 pub fn diode_curve<V: FloatVector>(v: V, vb: V, vl: V, h: V) -> V {
     let inv = V::HALF / (vl - vb);
     let u = (v - vb).max(V::ZERO);
@@ -45,6 +46,7 @@ pub struct DiodeRing<V> {
     pub h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> DiodeRing<V> {
     /// The default curve.
     #[inline(always)]
@@ -70,6 +72,7 @@ impl<V: FloatVector> DiodeRing<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for DiodeRing<V> {
     #[inline(always)]
     fn default() -> Self {

@@ -37,6 +37,7 @@ pub struct FreeverbAllpass<V> {
     t: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FreeverbAllpass<V> {
     /// An allpass of `len` samples and gain `feedback`.
     #[inline(always)]
@@ -64,31 +65,41 @@ impl<V: FloatVector> FreeverbAllpass<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SliceNode<V> for FreeverbAllpass<V> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 1;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        (self.ring.base + self.ring.rows) * V::LANES
+        self.ring.end().saturating_mul(V::LANES)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         assert!(buf.len() >= self.buffer_len(), "buffer shorter than the allpass needs");
-        // SAFETY: the ring is inside `buffer_len`, asserted just above.
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: the ring is inside `buffer_len`, per this function's contract.
         let y = unsafe { self.step::<P>(buf, self.t, x) };
         self.t = self.t.wrapping_add(1);
         y
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        buf[self.ring.base * V::LANES..SliceNode::<V>::buffer_len(self)].fill(V::Element::ZERO);
+        buf[self.ring.base() * V::LANES..SliceNode::<V>::buffer_len(self)].fill(V::Element::ZERO);
         self.t = 0;
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>> FreeverbAllpass<V> {
     /// Ticks `t..t + n` with time in lanes, gain `g` splatted.
     ///
@@ -119,6 +130,7 @@ impl<V: FloatVector<Lanes = U1>> FreeverbAllpass<V> {
     ///
     /// If `buf` is shorter than [`buffer_len`](SliceNode::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream_p<W: FloatVector<Element = V::Element>, P: Policy>(
         &mut self,
         buf: &mut [V::Element],
@@ -129,6 +141,7 @@ impl<V: FloatVector<Lanes = U1>> FreeverbAllpass<V> {
 
     /// [`process_stream_p`](Self::process_stream_p) under the default policy.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(&mut self, buf: &mut [V::Element], io: &mut [V::Element]) {
         allpass_stream::<V, W, crate::policy::DefaultAudioPolicy>(self, buf, io);
     }
@@ -141,7 +154,7 @@ fn allpass_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Elemen
     io: &mut [V::Element],
 ) {
     assert!(buf.len() >= SliceNode::<V>::buffer_len(a), "buffer shorter than the allpass needs");
-    if a.ring.len < W::LANES {
+    if a.ring.len() < W::LANES {
         for e in io.iter_mut() {
             *e = a.tick_p::<P>(buf, V::splat(*e)).extractv(0);
         }
@@ -181,6 +194,7 @@ pub struct FreeverbChannel<V> {
     t: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FreeverbChannel<V> {
     /// The channel with lengths `FREEVERB_* + spread` scaled from 44.1 kHz to
     /// `sample_rate` (spread 0 for left, [`FREEVERB_STEREO_SPREAD`] for right).
@@ -188,8 +202,8 @@ impl<V: FloatVector> FreeverbChannel<V> {
     pub fn new(sample_rate: u32, spread: usize) -> Self {
         let mut base = 0;
         let mut ring = |len: usize| {
-            let r = Ring::new(base, scale_44k1(len + spread, sample_rate));
-            base += r.rows;
+            let r = Ring::new(base, scale_44k1(len.saturating_add(spread), sample_rate));
+            base = r.end();
             r
         };
         let combs = FREEVERB_COMBS.map(|len| LowpassComb::with_ring(ring(len), V::ZERO, V::ZERO));
@@ -215,23 +229,32 @@ impl<V: FloatVector> FreeverbChannel<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SliceNode<V> for FreeverbChannel<V> {
     const LATENCY: usize = 8;
     const FMA_OPS: usize = 40;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.rows * V::LANES
+        self.rows.saturating_mul(V::LANES)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         // Every ring lies inside rows `0..rows`: one check covers all their accesses.
         assert!(buf.len() >= self.buffer_len(), "buffer shorter than the channel needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let t = self.t;
         let mut out = V::ZERO;
         for c in &mut self.combs {
-            // SAFETY: the comb's ring is inside rows `0..rows` (asserted above).
+            // SAFETY: `new` lays every ring inside rows `0..rows`, and `buf` holds them
+            // (this function's contract).
             out += unsafe { c.step::<P>(buf, t, x) };
         }
         for a in &self.allpasses {
@@ -243,6 +266,7 @@ impl<V: FloatVector> SliceNode<V> for FreeverbChannel<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         self.t = 0;
         buf[..self.rows * V::LANES].fill(V::Element::ZERO);
@@ -261,16 +285,17 @@ struct ChannelLanes<W: FloatVector> {
     gains: [W; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>> FreeverbChannel<V> {
     /// The shortest delay, samples.
     #[inline(always)]
     fn shortest(&self) -> usize {
         let mut m = usize::MAX;
         for c in &self.combs {
-            m = m.min(c.ring.len);
+            m = m.min(c.ring.len());
         }
         for a in &self.allpasses {
-            m = m.min(a.ring.len);
+            m = m.min(a.ring.len());
         }
         m
     }
@@ -346,6 +371,7 @@ impl<V: FloatVector<Lanes = U1>> FreeverbChannel<V> {
     ///
     /// If `buf` is shorter than [`buffer_len`](SliceNode::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream_p<W: FloatVector<Element = V::Element>, P: Policy>(
         &mut self,
         buf: &mut [V::Element],
@@ -356,6 +382,7 @@ impl<V: FloatVector<Lanes = U1>> FreeverbChannel<V> {
 
     /// [`process_stream_p`](Self::process_stream_p) under the default policy.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(&mut self, buf: &mut [V::Element], io: &mut [V::Element]) {
         channel_stream::<V, W, crate::policy::DefaultAudioPolicy>(self, buf, io);
     }
@@ -446,6 +473,7 @@ fn freeverb_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Eleme
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>> Freeverb<V> {
     /// One stereo stream through this single reverb with time in lanes: `l` and `r` in
     /// place (equal lengths, any length), `W::LANES` consecutive samples per vector, the
@@ -464,6 +492,7 @@ impl<V: FloatVector<Lanes = U1>> Freeverb<V> {
     /// If `l` and `r` differ in length or `buf` is shorter than
     /// [`buffer_len`](Self::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream_p<W: FloatVector<Element = V::Element>, P: Policy>(
         &mut self,
         buf: &mut [V::Element],
@@ -475,6 +504,7 @@ impl<V: FloatVector<Lanes = U1>> Freeverb<V> {
 
     /// [`process_stream_p`](Self::process_stream_p) under the default policy.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(
         &mut self,
         buf: &mut [V::Element],
@@ -508,6 +538,7 @@ pub struct Freeverb<V> {
     wet2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Freeverb<V> {
     /// Freeverb at `sample_rate` with Jezar's initial settings (room 0.5, damping 0.5,
     /// wet 1/3, dry 0, width 1, no freeze).
@@ -598,17 +629,42 @@ impl<V: FloatVector> Freeverb<V> {
     /// Elements of buffer needed (both channels).
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        SliceNode::<V>::buffer_len(&self.left) + SliceNode::<V>::buffer_len(&self.right)
+        SliceNode::<V>::buffer_len(&self.left).saturating_add(SliceNode::<V>::buffer_len(&self.right))
     }
 
     /// One stereo sample with the reverb's memory in `buf` ([`buffer_len`](Self::buffer_len)
     /// elements, the same buffer every call).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_unchecked_p`](Self::tick_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], l: V, r: V) -> (V, V) {
-        let (bl, br) = buf.split_at_mut(SliceNode::<V>::buffer_len(&self.left));
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the reverb needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, l, r) }
+    }
+
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], l: V, r: V) -> (V, V) {
+        // SAFETY: the left channel's length is part of `buffer_len() <= buf.len()`, and
+        // the right half keeps the rest, at least the right channel's length.
+        let (bl, br) = unsafe { buf.split_at_mut_unchecked(SliceNode::<V>::buffer_len(&self.left)) };
         let input = (l + r) * self.gain;
-        let wl = self.left.tick_p::<P>(bl, input);
-        let wr = self.right.tick_p::<P>(br, input);
+        // SAFETY: as above.
+        let (wl, wr) = unsafe {
+            (
+                self.left.tick_unchecked_p::<P>(bl, input),
+                self.right.tick_unchecked_p::<P>(br, input),
+            )
+        };
         let out_l = wl.mul_adde(self.wet1, wr.mul_adde(self.wet2, l * self.dry));
         let out_r = wr.mul_adde(self.wet1, wl.mul_adde(self.wet2, r * self.dry));
         (out_l, out_r)
@@ -616,12 +672,14 @@ impl<V: FloatVector> Freeverb<V> {
 
     /// [`tick_p`](Self::tick_p) under the default policy.
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, buf: &mut [V::Element], l: V, r: V) -> (V, V) {
         self.tick_p::<crate::policy::DefaultAudioPolicy>(buf, l, r)
     }
 
     /// Clears the signal state in `buf` and in both channels, keeping the tuning.
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self, buf: &mut [V::Element]) {
         let (bl, br) = buf.split_at_mut(SliceNode::<V>::buffer_len(&self.left));
         SliceNode::<V>::reset(&mut self.left, bl);
@@ -638,9 +696,11 @@ pub struct OwnedFreeverb<V: FloatVector> {
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: FloatVector> OwnedFreeverb<V> {
     /// Allocates a zeroed buffer for `reverb`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(reverb: Freeverb<V>) -> Self {
         let buf = alloc::vec![V::Element::ZERO; reverb.buffer_len()];
         Self { reverb, buf }
@@ -648,22 +708,26 @@ impl<V: FloatVector> OwnedFreeverb<V> {
 
     /// One stereo sample: [`Freeverb::tick`] in the owned buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, l: V, r: V) -> (V, V) {
         self.reverb.tick(&mut self.buf, l, r)
     }
 
     /// Clears the reverb's signal state ([`Freeverb::reset`]).
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self) {
         self.reverb.reset(&mut self.buf);
     }
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>> OwnedFreeverb<V> {
     /// One stereo stream with time in lanes: [`Freeverb::process_stream`] in the owned
     /// buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(&mut self, l: &mut [V::Element], r: &mut [V::Element]) {
         self.reverb.process_stream::<W>(&mut self.buf, l, r);
     }

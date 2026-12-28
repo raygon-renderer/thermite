@@ -8,16 +8,18 @@ use thermite::prelude::*;
 use thermite_dsp::node::Node;
 
 /// Band-limited oscillator from Moorer's discrete summation formula ("The Synthesis of
-/// Complex Audio Spectra by Means of Discrete Summation Formulae", 1976): the sum of `n`
-/// partials `r^i sin(f + i d)`, `i = 0..n`,
+/// Complex Audio Spectra by Means of Discrete Summation Formulae", 1976): the sum of the
+/// `n + 1` partials `r^i sin(f + i d)`, `i = 0..=n`,
 ///
 /// ```math
 /// \frac{\sin f - r \sin(f - d) - r^{n+1} \left(\sin(f + (n+1) d) - r \sin(f + n d)\right)}{1 + r^2 - 2 r \cos d}
 /// ```
 ///
-/// with `f = 2 pi phase`, `d = spacing f` and `n = floor(22050 / (hz spacing))` (a fixed
-/// 22050 Hz, the Nyquist frequency at 44.1 kHz). The input is the frequency in Hz per
-/// lane. `spacing` 1 is saw-like, 2 square-like.
+/// with `f = 2 pi phase`, `d = spacing f` and `n = floor((22050 / hz - 1) / spacing)`,
+/// which puts the highest partial, `hz (1 + n spacing)`, at or below 22050 Hz (fixed, the
+/// Nyquist frequency at 44.1 kHz). `n` stays within `0...2^20`, so 0 Hz holds a steady
+/// value. The input is the frequency in Hz per lane. `spacing` 1 is saw-like, 2
+/// square-like.
 ///
 /// Unlike [`Sine`](thermite_dsp::oscillator::Sine), the phase advances before the output.
 /// The three angles `f`, `d` and `f + n d` each take one `sincos`, and the other
@@ -26,12 +28,15 @@ use thermite_dsp::node::Node;
 pub struct Dsf<V> {
     phase: V,
     sample_duration: V,
-    /// Partial spacing in multiples of the frequency.
+    /// Partial spacing in multiples of the frequency. Whole numbers only: the partials'
+    /// angle is a multiple of the wrapped phase, so a fractional spacing jumps (clicks) at
+    /// every period.
     pub spacing: V,
     roughness: V,
     phase0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Dsf<V> {
     /// An oscillator at initial `phase` (cycles) with partial `spacing` and `roughness`
     /// (see [`set_roughness`](Self::set_roughness)).
@@ -63,6 +68,7 @@ impl<V: FloatVector> Dsf<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Dsf<V> {
     // phase -> add, floor, sub.
     const LATENCY: usize = 9;
@@ -74,7 +80,9 @@ impl<V: TranscendentalMathWithPolicy> Node<V> for Dsf<V> {
         let phase = next - next.floor();
         self.phase = phase;
         let nyquist: V = const_splat!(int <V::Element>: 22050);
-        let n = (nyquist / hz / self.spacing).floor();
+        // Partials past 2^20 are inaudible at any roughness (0.9999^(2^20) is e^-105).
+        let most: V = const_splat!(int <V::Element>: 1_048_576);
+        let n = ((nyquist / hz - V::ONE) / self.spacing).floor().max(V::ZERO).min(most);
         let r = self.roughness;
 
         // Angles in half-turns for sincos_pi: f = 2 pi phase, d = spacing f.

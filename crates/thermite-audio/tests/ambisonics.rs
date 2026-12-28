@@ -2196,8 +2196,10 @@ fn binaural_resample_preserves_tone() {
 /// `HrirSet::from_spherical_degrees` uses the SOFA convention (azimuth counterclockwise
 /// from the front, elevation up): 90 deg azimuth is +y (left), 180 is -x, elevation 90
 /// is +z. `resampled_to` resamples every response with the same table `resample`
-/// builds, so each matches a standalone `resample` exactly, and the tap count is
-/// `ceil(taps to / from)`.
+/// builds, so each matches a standalone `resample` times `from / to` exactly, and the tap
+/// count is `ceil(taps to / from)`. A smooth pulse clear of the ends keeps its sum (the
+/// filter's DC gain) to 1e-4: the interpolation kernel's Kaiser window (beta 10) leaves
+/// ripple near -100 dB, 1e-5.
 #[test]
 fn binaural_hrir_set_directions_and_resampling() {
     use thermite_audio::spatial::binaural::HrirSet;
@@ -2221,17 +2223,24 @@ fn binaural_hrir_set_directions_and_resampling() {
     let up = set.resampled_to(48_000.0);
     assert_eq!(up.taps, (64.0f64 * 48_000.0 / 44_100.0).ceil() as usize);
     assert_eq!(up.directions, set.directions);
+    let scaled = |ir: &[f64]| -> Vec<f64> {
+        let gain = 44_100.0 / 48_000.0;
+        resample(ir, 44_100.0, 48_000.0).iter().map(|x| x * gain).collect()
+    };
     for d in 0..angles.len() {
-        assert_eq!(
-            &up.left[d * up.taps..][..up.taps],
-            &resample(&left[d * taps..][..taps], 44_100.0, 48_000.0)[..]
-        );
-        assert_eq!(
-            &up.right[d * up.taps..][..up.taps],
-            &resample(&right[d * taps..][..taps], 44_100.0, 48_000.0)[..]
-        );
+        assert_eq!(&up.left[d * up.taps..][..up.taps], &scaled(&left[d * taps..][..taps])[..]);
+        assert_eq!(&up.right[d * up.taps..][..up.taps], &scaled(&right[d * taps..][..taps])[..]);
     }
     assert_eq!(set.resampled_to(44_100.0), set);
+
+    // A Gaussian of deviation 4 samples: 1e-14 at the ends, 3e-9 at half the band.
+    let pulse: Vec<f64> = (0..taps).map(|i| (-((i as f64 - 32.0) / 4.0).powi(2) / 2.0).exp()).collect();
+    let sum: f64 = pulse.iter().sum();
+    let one = HrirSet::from_spherical_degrees(&angles[..1], pulse.clone(), pulse, taps, 96_000.0);
+    for rate in [48_000.0, 44_100.0, 192_000.0] {
+        let got: f64 = one.resampled_to(rate).left.iter().sum();
+        assert!((got / sum - 1.0).abs() < 1e-4, "{rate} Hz: {got} vs {sum}");
+    }
 }
 
 /// The mirror `y -> -y` flips the sign of exactly the channels `mirror_odd` names, read

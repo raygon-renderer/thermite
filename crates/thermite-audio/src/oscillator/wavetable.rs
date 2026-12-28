@@ -21,6 +21,7 @@ use thermite_dsp::node::Node;
 /// between `a1` and `a2` at `x` in
 /// 0...1, with `a0` and `a3` the neighbors.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn optimal4x44<V: FloatVector>(a0: V, a1: V, a2: V, a3: V, x: V) -> V {
     let z = x - V::HALF;
     let even1 = a2 + a1;
@@ -48,24 +49,76 @@ pub fn optimal4x44<V: FloatVector>(a0: V, a1: V, a2: V, a3: V, x: V) -> V {
 }
 
 /// A borrowed wavetable: all the tables in one slice, with per-table metadata as
-/// lane-gatherable values. Built by [`Wavetable`], or from any slices laid out the same
-/// way.
+/// lane-gatherable values. Built by [`Wavetable`], or from slices laid out the same
+/// way through [`new`](Self::new), which checks the layout once so that
+/// [`read`](Self::read) can gather without bounds checks.
 #[derive(Debug, Clone, Copy)]
 pub struct WavetableRef<'a, E> {
     /// Each table's pitch in Hz, increasing (at least 3 tables).
-    pub pitch: &'a [E],
+    pitch: &'a [E],
     /// `pitch[..=pitch.len() - 3]` padded with infinities to a power of two: the
     /// binary search's domain.
-    pub search: &'a [E],
+    search: &'a [E],
     /// Each table's first element in `data`.
-    pub base: &'a [E],
+    base: &'a [E],
     /// Each table's length (a power of two).
-    pub len: &'a [E],
+    len: &'a [E],
     /// The tables, back to back.
-    pub data: &'a [E],
+    data: &'a [E],
 }
 
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement> WavetableRef<'a, E> {
+    /// Tables from slices laid out as [`Wavetable`] builds them: `pitch` (Hz,
+    /// increasing), `search` (`pitch[..=pitch.len() - 3]` padded with infinities to a
+    /// power of two), and per table its first element `base` and length `len` in `data`.
+    ///
+    /// `None` unless there are at least three tables with one `base` and `len` each,
+    /// `search` is not empty, every `len` is a whole power of two, every table lies
+    /// inside `data`, and every count involved is small enough for `E` to hold exactly.
+    /// The pitches' order is not checked: it decides which table is read, not whether
+    /// the read is in bounds.
+    pub fn new(pitch: &'a [E], search: &'a [E], base: &'a [E], len: &'a [E], data: &'a [E]) -> Option<Self>
+    where
+        E: ToPrimitive,
+    {
+        let tables = pitch.len();
+        let exact = |n: usize| (n as thermite::LargeUInt) < E::MAX_LARGE_UINT;
+        if tables < 3 || base.len() != tables || len.len() != tables {
+            return None;
+        }
+        if search.is_empty() || !exact(search.len()) || !exact(tables) || !exact(data.len()) {
+            return None;
+        }
+        for (&b, &l) in base.iter().zip(len) {
+            let (start, n) = (b.to_usize()?, l.to_usize()?);
+            if !exact(start) || !exact(n) || !n.is_power_of_two() || start.checked_add(n)? > data.len() {
+                return None;
+            }
+            // Whole numbers, so the lane casts in `read` recover them.
+            if E::from_int(start as thermite::LargeInt) != b || E::from_int(n as thermite::LargeInt) != l {
+                return None;
+            }
+        }
+        Some(Self { pitch, search, base, len, data })
+    }
+
+    /// [`new`](Self::new) without the checks.
+    ///
+    /// # Safety
+    ///
+    /// The slices satisfy everything [`new`](Self::new) checks.
+    #[inline(always)]
+    pub const unsafe fn new_unchecked(pitch: &'a [E], search: &'a [E], base: &'a [E], len: &'a [E], data: &'a [E]) -> Self {
+        Self { pitch, search, base, len, data }
+    }
+
+    /// Each table's pitch in Hz.
+    #[inline(always)]
+    pub fn pitch(&self) -> &'a [E] {
+        self.pitch
+    }
+
     /// Number of tables.
     #[inline(always)]
     pub fn tables(&self) -> usize {
@@ -74,6 +127,7 @@ impl<'a, E: FloatElement> WavetableRef<'a, E> {
 
     /// Table `i`'s samples.
     #[inline(always)]
+    #[may_panic]
     pub fn table(&self, i: usize) -> &'a [E]
     where
         E: ToPrimitive,
@@ -84,17 +138,23 @@ impl<'a, E: FloatElement> WavetableRef<'a, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElementWithBits> WavetableRef<'_, E> {
     /// Reads table `t` (per lane) at `phase` in 0...1 with [`optimal4x44`].
+    ///
+    /// # Safety
+    ///
+    /// Every lane of `t` is below [`tables`](Self::tables).
     #[inline(always)]
-    fn at<V>(&self, t: V::Bits, phase: V) -> V
+    unsafe fn at<V>(&self, t: V::Bits, phase: V) -> V
     where
         V: FloatVectorWithBits<Element = E>,
         <V::Bits as GenericVector>::Element: NumCast,
         V::Bits: VectorIndices<V>,
     {
-        let len = V::gather(self.len, t);
-        let base = V::gather(self.base, t).cast::<V::Bits>();
+        let gather = <V::Bits as VectorIndices<V>>::gather_ptr;
+        // SAFETY: `len` and `base` hold one entry per table (`new`), and `t` is a table.
+        let (len, base) = unsafe { (gather(self.len.as_ptr(), t), gather(self.base.as_ptr(), t).cast::<V::Bits>()) };
         let p = len * phase;
         let i1f = p.trunc();
         let w = p - i1f;
@@ -105,14 +165,11 @@ impl<E: FloatElementWithBits> WavetableRef<'_, E> {
         let i1 = i1 & mask;
         let i2 = (i1 + one) & mask;
         let i3 = (i2 + one) & mask;
-        let d = self.data;
-        optimal4x44(
-            V::gather(d, base + i0),
-            V::gather(d, base + i1),
-            V::gather(d, base + i2),
-            V::gather(d, base + i3),
-            w,
-        )
+        let d = self.data.as_ptr();
+        // SAFETY: each index is `base + (i & (len - 1))` with `len` a power of two, so it
+        // lies in `base..base + len`, which `new` checked is inside `data`. The mask holds
+        // whatever `phase` is, including not a number.
+        unsafe { optimal4x44(gather(d, base + i0), gather(d, base + i1), gather(d, base + i2), gather(d, base + i3), w) }
     }
 
     /// The table pair for `frequency` (per lane): the largest `t <= tables - 3` with
@@ -128,7 +185,11 @@ impl<E: FloatElementWithBits> WavetableRef<'_, E> {
         let mut step = self.search.len() / 2;
         while step > 0 {
             let c = t + V::splat(E::from_int(step as thermite::LargeInt));
-            let le = V::gather(self.search, c.cast::<V::Bits>()).cmp_le(frequency);
+            // SAFETY: the steps are the halvings of `search.len()`, whose sum is at most
+            // `search.len() - 1`, and `new` checked that count is exact in `E`, so `c` is
+            // a whole index inside `search`.
+            let probe = unsafe { <V::Bits as VectorIndices<V>>::gather_ptr(self.search.as_ptr(), c.cast::<V::Bits>()) };
+            let le = probe.cmp_le(frequency);
             t = le.select(c, t);
             step /= 2;
         }
@@ -146,13 +207,21 @@ impl<E: FloatElementWithBits> WavetableRef<'_, E> {
         <V::Bits as GenericVector>::Element: NumCast,
         V::Bits: VectorIndices<V>,
     {
-        let t = self.table_index(frequency);
+        // The search's padding is infinite, so only an infinite `frequency` lands on
+        // it. The clamp keeps that lane on the last table pair.
+        let last = V::splat(E::from_int((self.pitch.len() - 3) as thermite::LargeInt));
+        let t = self.table_index(frequency).min(last);
         let ti = t.cast::<V::Bits>();
         let one = V::Bits::splat(thermite_dsp::math::int(1));
-        let p0 = V::gather(self.pitch, ti);
-        let p1 = V::gather(self.pitch, ti + one);
-        let w = ((frequency - p0) / (p1 - p0)).clamp(V::ZERO, V::ONE);
-        (V::ONE - w) * self.at(ti + one, phase) + w * self.at(ti + one + one, phase)
+        // SAFETY: `ti <= tables - 3` by the clamp, and there are at least three tables
+        // (`new`), so `ti`, `ti + 1` and `ti + 2` are all tables.
+        unsafe {
+            let gather = <V::Bits as VectorIndices<V>>::gather_ptr;
+            let p0 = gather(self.pitch.as_ptr(), ti);
+            let p1 = gather(self.pitch.as_ptr(), ti + one);
+            let w = ((frequency - p0) / (p1 - p0)).clamp(V::ZERO, V::ONE);
+            (V::ONE - w) * self.at(ti + one, phase) + w * self.at(ti + one + one, phase)
+        }
     }
 }
 
@@ -186,7 +255,9 @@ impl<E: FloatElementWithBits + ToPrimitive> Wavetable<E> {
     ///
     /// # Panics
     ///
-    /// If fewer than three tables result.
+    /// If `min_pitch` or `tables_per_octave` is not positive, `max_pitch` is not finite,
+    /// fewer than three tables result, or the tables together are too large for `E` to
+    /// index exactly.
     // RULE ZERO: init-time. Its own vector work is one `exp2`, the per-table sums go
     // through `make_wave`, whose twiddle loop is dispatched.
     pub fn new<V>(
@@ -201,6 +272,11 @@ impl<E: FloatElementWithBits + ToPrimitive> Wavetable<E> {
     {
         use alloc::vec::Vec;
         let factor = (V::ONE / V::splat(tables_per_octave)).exp2().extract::<0>();
+        // Every round then raises the pitch, up to a finite end.
+        assert!(
+            min_pitch > E::ZERO && max_pitch - max_pitch == E::ZERO && factor > E::ONE,
+            "pitches and tables per octave must be positive and finite"
+        );
         let (mut pitch, mut base, mut len, mut data) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut p = min_pitch;
         while p <= max_pitch {
@@ -225,6 +301,11 @@ impl<E: FloatElementWithBits + ToPrimitive> Wavetable<E> {
         let searchable = pitch.len() - 2;
         let mut search: Vec<E> = pitch[..searchable].to_vec();
         search.resize(searchable.next_power_of_two(), V::INFINITY.extract::<0>());
+        // `view` relies on this: the same checks `WavetableRef::new` makes.
+        assert!(
+            WavetableRef::new(&pitch, &search, &base, &len, &data).is_some(),
+            "wavetable too large for this element type"
+        );
         Self {
             pitch,
             search,
@@ -237,13 +318,8 @@ impl<E: FloatElementWithBits + ToPrimitive> Wavetable<E> {
     /// The tables as slices.
     #[inline(always)]
     pub fn view(&self) -> WavetableRef<'_, E> {
-        WavetableRef {
-            pitch: &self.pitch,
-            search: &self.search,
-            base: &self.base,
-            len: &self.len,
-            data: &self.data,
-        }
+        // SAFETY: `new` checked exactly this layout, and nothing changes it afterwards.
+        unsafe { WavetableRef::new_unchecked(&self.pitch, &self.search, &self.base, &self.len, &self.data) }
     }
 
     /// Saw: partials `1 / i`, even partials shifted half a cycle.
@@ -280,7 +356,9 @@ impl<E: FloatElementWithBits + ToPrimitive> Wavetable<E> {
     pub fn organ<V:thermite::math::TranscendentalMath<Element = E> + thermite::math::RealMath>() -> Self {
         Self::standard::<V>(soft_phase::<E>, |_, i| {
             let j = i >> i.trailing_zeros();
-            E::ONE / int::<E>(i + j * j * j)
+            // As floats: `j^3` passes the integers `f32` holds exactly.
+            let j = int::<E>(j);
+            E::ONE / (int::<E>(i) + j * j * j)
         })
     }
 
@@ -328,18 +406,21 @@ impl<E: FloatElementWithBits + ToPrimitive> Wavetable<E> {
 
 #[cfg(feature = "alloc")]
 #[inline(always)]
+#[thermite::no_panic]
 fn half<E: FloatElement>() -> E {
     const { E::ConstRatio::<1, 2>::VALUE }
 }
 
 #[cfg(feature = "alloc")]
 #[inline(always)]
+#[thermite::no_panic]
 fn int<E: FloatElement>(i: u32) -> E {
     E::from_int(i as thermite::LargeInt)
 }
 
 /// Phases of the organ and soft saw tables.
 #[cfg(feature = "alloc")]
+#[thermite::no_panic]
 fn soft_phase<E: FloatElement>(i: u32) -> E {
     if i & 3 == 3 || i & 1 == 0 { half::<E>() } else { E::ZERO }
 }
@@ -358,6 +439,10 @@ fn twiddles<V: thermite::math::TranscendentalMath + thermite::math::RealMath>(
     }
 }
 
+/// Samples in the largest table, a power of two.
+#[cfg(feature = "alloc")]
+const MAX_TABLE: usize = 8192;
+
 /// Appends one table at `pitch` Hz, by direct sum.
 #[cfg(feature = "alloc")]
 // RULE ZERO: init-time. The twiddle loop is dispatched (`twiddles`), the rest is a few
@@ -370,8 +455,10 @@ where
 {
     let max_f = const { E::ConstInt::<22_000>::VALUE };
     let fade_f = const { E::ConstInt::<20_000>::VALUE };
-    let harmonics = (max_f / pitch).to_usize().expect("positive pitch");
-    let n = (4 * harmonics).next_power_of_two().clamp(32, 8192);
+    // At most a quarter of the largest table (a pitch under 10.7 Hz), so every table is 4x
+    // oversampled.
+    let harmonics = (max_f / pitch).to_usize().expect("positive pitch").min(MAX_TABLE / 4);
+    let n = (4 * harmonics).next_power_of_two().clamp(32, MAX_TABLE);
     let start = data.len();
     data.resize(start + n, E::ZERO);
     let wave = &mut data[start..];
@@ -412,6 +499,7 @@ pub struct WaveSynth<'a, V: GenericVector> {
     phase0: V,
 }
 
+#[thermite::no_panic_all]
 impl<'a, V: FloatVector> WaveSynth<'a, V> {
     /// An oscillator reading `table` at sample rate `sample_rate` Hz, from initial
     /// `phase` (cycles).
@@ -432,6 +520,7 @@ impl<'a, V: FloatVector> WaveSynth<'a, V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for WaveSynth<'_, V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -468,6 +557,7 @@ pub struct PhaseSynth<'a, V: GenericVector> {
     sample_rate: V,
 }
 
+#[thermite::no_panic_all]
 impl<'a, V: FloatVector> PhaseSynth<'a, V> {
     /// An oscillator reading `table` at sample rate `sample_rate` Hz.
     #[inline(always)]
@@ -487,6 +577,7 @@ impl<'a, V: FloatVector> PhaseSynth<'a, V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for PhaseSynth<'_, V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -526,6 +617,7 @@ pub struct PulseWave<'a, V: GenericVector> {
     pub width: V,
 }
 
+#[thermite::no_panic_all]
 impl<'a, V: FloatVector> PulseWave<'a, V> {
     /// A pulse reading the saw `table` at sample rate `sample_rate` Hz, from initial
     /// `phase` (cycles), with duty cycle `width`.
@@ -545,6 +637,7 @@ impl<'a, V: FloatVector> PulseWave<'a, V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for PulseWave<'_, V>
 where
     <V::Bits as GenericVector>::Element: NumCast,

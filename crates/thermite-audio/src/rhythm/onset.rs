@@ -9,7 +9,7 @@ use thermite::prelude::*;
 
 use thermite_dsp::conv::FftBackend;
 
-use super::{GROUPS, half, int, lane0};
+use super::{GROUPS, RhythmError, half, int, lane0, positive_finite};
 
 /// Settings for [`SpectralFlux`].
 #[derive(Clone, Copy, Debug)]
@@ -118,17 +118,37 @@ impl<V: RealMath, F: FftBackend<V::Element>> SpectralFlux<V, F> {
     /// gets no band between `f_min` and `f_max`.
     #[must_use]
     pub fn new(fft: F, params: &OnsetParams<V::Element>) -> Self {
+        match Self::try_new(fft, params) {
+            Ok(onset) => onset,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting invalid settings instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// If the sample rate is not positive and finite, the hop is zero or longer than the
+    /// window, `lag` is zero, or the filterbank gets no band between `f_min` and `f_max`.
+    pub fn try_new(fft: F, params: &OnsetParams<V::Element>) -> Result<Self, RhythmError> {
         type E<V> = <V as GenericVector>::Element;
         let n = fft.len();
         let l = V::LANES;
-        assert!(params.hop > 0 && params.hop <= n, "hop must be in 1..=window length");
-        assert!(params.lag > 0, "lag must be at least one frame");
+        if !positive_finite(params.sample_rate) {
+            return Err(RhythmError::Rate);
+        }
+        if !(params.hop > 0 && params.hop <= n) {
+            return Err(RhythmError::Hop);
+        }
+        if params.lag == 0 {
+            return Err(RhythmError::Lag);
+        }
 
         let window = hann::<V>(n);
         let bins = n / 2 + 1;
         // Spectra padded past the last band's vector-padded weights.
         let padded = bins.div_ceil(l) * l + l;
-        let (start, offset, weights, centers) = filterbank::<V>(n, bins, params);
+        let (start, offset, weights, centers) = filterbank::<V>(n, bins, params).ok_or(RhythmError::Bands)?;
         let nb = start.len();
         let stride = nb.div_ceil(l) * l + 2;
         // Group g holds the bands centered below splits[g] (and at or above the one
@@ -144,7 +164,7 @@ impl<V: RealMath, F: FftBackend<V::Element>> SpectralFlux<V, F> {
                 .max(groups[g]);
         }
 
-        Self {
+        Ok(Self {
             fft,
             hop: params.hop,
             lag: params.lag,
@@ -165,7 +185,7 @@ impl<V: RealMath, F: FftBackend<V::Element>> SpectralFlux<V, F> {
             history: vec![E::<V>::ZERO; (params.lag + 1) * stride],
             stride,
             frames: 0,
-        }
+        })
     }
 
     /// Window length in samples.
@@ -370,8 +390,11 @@ fn filterbank<V: RealMath>(
     n: usize,
     bins: usize,
     p: &OnsetParams<V::Element>,
-) -> (Vec<usize>, Vec<usize>, Vec<V::Element>, Vec<usize>) {
+) -> Option<(Vec<usize>, Vec<usize>, Vec<V::Element>, Vec<usize>)> {
     type E<V> = <V as GenericVector>::Element;
+    if !(p.f_min > E::<V>::ZERO && p.f_min < p.f_max) || p.bands_per_octave == 0 {
+        return None;
+    }
     let df = p.sample_rate / int(n as LargeInt);
     let nyquist = p.sample_rate * half::<E<V>>();
     let top = if p.f_max < nyquist { p.f_max } else { nyquist };
@@ -394,7 +417,9 @@ fn filterbank<V: RealMath>(
         }
         m += 1;
     }
-    assert!(centers.len() >= 3, "no filterbank band between f_min and f_max");
+    if centers.len() < 3 {
+        return None;
+    }
 
     let (mut start, mut offset, mut weights) = (Vec::new(), vec![0], Vec::new());
     for t in centers.windows(3) {
@@ -421,5 +446,5 @@ fn filterbank<V: RealMath>(
         offset.push(weights.len());
     }
     let centers = centers[1..centers.len() - 1].to_vec();
-    (start, offset, weights, centers)
+    Some((start, offset, weights, centers))
 }

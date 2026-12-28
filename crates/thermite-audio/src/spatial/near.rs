@@ -40,6 +40,7 @@ pub struct Shelf<E> {
     pub p: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Shelf<E> {
     /// Passes samples through unchanged (`b0 = 1`, `b1 = p = 0`).
     pub const IDENTITY: Self = Self {
@@ -185,6 +186,7 @@ pub trait NearElement: FloatElement + ScalarMath {
     fn scales(table: &NearField) -> [Self; 4];
 }
 
+#[thermite::no_panic_all]
 impl NearElement for f32 {
     #[inline(always)]
     fn columns(table: &NearField) -> &[[Self; 3]] {
@@ -197,6 +199,7 @@ impl NearElement for f32 {
     }
 }
 
+#[thermite::no_panic_all]
 impl NearElement for f64 {
     #[inline(always)]
     fn columns(table: &NearField) -> &[[Self; 3]] {
@@ -245,6 +248,7 @@ pub struct NearField {
 /// frequencies `freqs`), `g0` fixed by `g0_db`: alternating golden-section searches
 /// over `ginf` (dB) and `ln fc`, from `ginf` = the mean of the top four targets and `fc`
 /// = 1 kHz.
+#[thermite::no_panic]
 fn fit_shelf(g0_db: f64, freqs: &[f64], target: &[f64], rate: f64) -> [f64; 3] {
     let g0 = 10f64.powf(g0_db / 20.0);
     let cost = |ginf_db: f64, ln_fc: f64| -> f64 {
@@ -287,6 +291,7 @@ fn fit_shelf(g0_db: f64, freqs: &[f64], target: &[f64], rate: f64) -> [f64; 3] {
     [g0_db * to_ln, ginf * to_ln, ln_fc]
 }
 
+#[thermite::no_panic_all]
 impl NearField {
     /// Distance rows of the table.
     pub const ROWS: usize = 24;
@@ -306,6 +311,7 @@ impl NearField {
     /// # Panics
     ///
     /// If `r_min <= head_radius` or `r_ref <= r_min`.
+    #[may_panic]
     pub fn new(rate: f64, head_radius: f64, r_ref: f64, r_min: f64, speed: f64) -> Self {
         assert!(r_min > head_radius && r_ref > r_min, "need head_radius < r_min < r_ref");
         let (rows, angles) = (Self::ROWS, Self::ANGLES);
@@ -392,7 +398,8 @@ impl NearField {
         let fu = if fu > E::ONE { E::ONE } else { fu };
         let fv = v - E::from_int(j as thermite::LargeInt);
         let fv = if fv > E::ONE { E::ONE } else { fv };
-        let at = |a: usize, b: usize| t[a * angles + b];
+        // `new` builds `rows * angles` cells, and `i + 1 < rows`, `j + 1 < angles`.
+        let at = |a: usize, b: usize| t.get(a * angles + b).copied().unwrap_or([E::ZERO; 3]);
         let mut out = [E::ZERO; 3];
         for (c, o) in out.iter_mut().enumerate() {
             let lo = at(i, j)[c] + fv * (at(i, j + 1)[c] - at(i, j)[c]);
@@ -425,6 +432,7 @@ impl NearField {
 /// `kMaxNearFieldEffectGain = 9` in its `constants_and_types.h`;
 /// `ComputeNearFieldEffectGain` in `distance_attenuation.cc`, Apache-2.0).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn resonance_gain<V: FloatVector>(r: V, user: V::Element) -> V {
     let tenth: V = thermite::const_splat!(ratio <V::Element>: 1 / 10);
     let g = V::ONE / r.max(tenth) - V::ONE;
@@ -436,6 +444,7 @@ pub fn resonance_gain<V: FloatVector>(r: V, user: V::Element) -> V {
 /// (`CalculateStereoPanGains`, `stereo_panner.cc`), which for unit direction `dir_y`
 /// (left) is `[(1 + y) / 2, (1 - y) / 2]`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn resonance_pan<V: FloatVector>(dir_y: V) -> [V; 2] {
     [(V::ONE + dir_y) * V::HALF, (V::ONE - dir_y) * V::HALF]
 }
@@ -445,6 +454,7 @@ pub fn resonance_pan<V: FloatVector>(dir_y: V) -> [V; 2] {
 /// `kMeanShelfFilterGroupDelaySamples`, `near_field_processor.cc`). Our HRTF paths have
 /// their own group delays (the direct path's onsets, the bus decoder's filters), so this
 /// is only a starting value.
+#[thermite::no_panic]
 pub fn resonance_delay(rate: f64) -> usize {
     ((0.000_666_67 * rate) as usize).saturating_sub(1)
 }
@@ -475,6 +485,7 @@ pub struct NearPath<V> {
     gain_to: [V; 2],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> NearPath<V>
 where
     V::Element: ScalarMath,
@@ -520,6 +531,7 @@ where
     ///
     /// If the frame counts differ.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, input: &[V::Element], output: &mut [V::Element]) {
         near_path_process::<V>(self, input, output);
     }
@@ -527,6 +539,7 @@ where
 
 /// One one-pole section `y = b (x + x[-1]) + p y[-1]`, where `s` is `[x[-1], y[-1]]`.
 #[inline(always)]
+#[thermite::no_panic]
 fn one_pole<V: FloatVector>(b: V, p: V, s: &mut [V; 2], x: V) -> V {
     let y = b.mul_adde(x + s[0], p * s[1]);
     *s = [x, flush::<V, DefaultAudioPolicy>(y)];

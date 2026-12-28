@@ -7,7 +7,7 @@ use thermite::LargeInt;
 use thermite::math::RealMath;
 use thermite::prelude::*;
 
-use super::{half, int, lane0};
+use super::{RhythmError, half, int, lane0, positive_finite};
 
 /// Settings for [`Tempogram`].
 #[derive(Clone, Copy, Debug)]
@@ -97,25 +97,45 @@ impl<V: RealMath, const C: usize> Tempogram<V, C> {
     /// `bpm_max` reaches the onset function's Nyquist rate.
     #[must_use]
     pub fn new(fps: V::Element, params: &TempoParams<V::Element>) -> Self {
+        match Self::try_new(fps, params) {
+            Ok(tempogram) => tempogram,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting invalid settings instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// If `fps` is not positive and finite, the tempo range is empty, `bins_per_octave` is
+    /// 0, the window is shorter than two frames, or `bpm_max` reaches the onset function's
+    /// Nyquist rate.
+    pub fn try_new(fps: V::Element, params: &TempoParams<V::Element>) -> Result<Self, RhythmError> {
         type E<V> = <V as GenericVector>::Element;
         let l = V::LANES;
-        assert!(C > 0, "a tempogram needs at least one onset function");
-        assert!(
-            params.bpm_min > E::<V>::ZERO && params.bpm_min < params.bpm_max,
-            "tempo range must be positive and nonempty"
-        );
-        assert!(
-            params.bpm_max < fps * int(30),
-            "bpm_max must stay below half the onset frame rate"
-        );
+        const { assert!(C > 0, "a tempogram needs at least one onset function") };
+        if !positive_finite(fps) {
+            return Err(RhythmError::Rate);
+        }
+        if !(params.bpm_min > E::<V>::ZERO && params.bpm_min < params.bpm_max) || params.bins_per_octave == 0 {
+            return Err(RhythmError::TempoRange);
+        }
+        if !(params.bpm_max < fps * int(30)) {
+            return Err(RhythmError::TempoTooFast);
+        }
 
         // N = half the window in frames, rounded down.
         let half_frames = params.window * fps * half::<E<V>>();
+        if !positive_finite(half_frames) {
+            return Err(RhythmError::TempoWindow);
+        }
         let mut n = 1usize;
         while int::<E<V>>((n + 1) as LargeInt) <= half_frames {
             n += 1;
         }
-        assert!(n >= 2, "tempogram window must span at least two frames");
+        if n < 2 {
+            return Err(RhythmError::TempoWindow);
+        }
         let len = n + 1;
         let unit = if l > 1 { l } else { 2 };
         let stride = len.div_ceil(unit) * unit;
@@ -146,7 +166,7 @@ impl<V: RealMath, const C: usize> Tempogram<V, C> {
             *t = lane0(V::splat(f + f).cos_pi()) * int(2);
         }
 
-        Self {
+        Ok(Self {
             fps,
             bpm_min: params.bpm_min,
             bins_per_octave: bpo,
@@ -159,7 +179,7 @@ impl<V: RealMath, const C: usize> Tempogram<V, C> {
             twice_cos,
             mag: vec![E::<V>::ZERO; C * padded],
             spread: [E::<V>::ZERO; C],
-        }
+        })
     }
 
     /// Onset frames per second.

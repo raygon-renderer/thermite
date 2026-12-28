@@ -97,7 +97,8 @@ use crate::reverb::geq::{
     Biquad, CURVE_POINTS, active_bands, curve_frequencies, octave_absorption, octave_t30, power_db, section_power,
 };
 pub use crate::reverb::geq::{OCTAVE_BANDS, octave_centers};
-use crate::reverb::{Section, absorption, nearest_prime};
+use crate::reverb::fdn_layout::FdnLayout;
+use crate::reverb::{Section, absorption, nearest_prime, next_prime};
 
 /// Samples between modulation updates. At the presets' depth and rate a delay moves
 /// about 0.03 samples per update.
@@ -114,6 +115,7 @@ pub struct Hadamard<V: GenericVector> {
     sign: [V; MAX_STAGES],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Hadamard<V>
 where
     <V::Unsigned as GenericVector>::Element: NumCast,
@@ -145,6 +147,7 @@ where
     ///
     /// If `K` is not a power of two.
     #[inline(always)]
+    #[may_panic]
     pub fn apply<const K: usize>(&self, x: &mut [V; K]) {
         assert!(K.is_power_of_two(), "Hadamard size must be a power of two");
         let mut h = 1;
@@ -172,6 +175,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Hadamard<V>
 where
     <V::Unsigned as GenericVector>::Element: NumCast,
@@ -227,6 +231,7 @@ pub const MAX_DIFFUSION: usize = 4;
 pub const MAX_LOOP_ALLPASS: usize = 4;
 
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> FdnParams<E> {
     /// A short, dry space: band decay times 0.1 / 0.3 / 0.35 s (crossovers 500 Hz and 4
     /// kHz) on short lines (6 to 18 ms: dense echoes within a few ms), unmodulated, no
@@ -281,6 +286,7 @@ impl<E: FloatElement> FdnParams<E> {
 /// Largest number of pair sums `m_i + m_j` (`i <= j`) inside any `window` samples: the
 /// size of the biggest bunch of second-pass echoes. Arithmetic-looking delay sets score
 /// high and buzz at `fs / spacing`.
+#[thermite::no_panic]
 pub fn cluster_score(delays: &[usize], window: usize) -> usize {
     let n = delays.len();
     let mut best = 0;
@@ -304,7 +310,7 @@ pub fn cluster_score(delays: &[usize], window: usize) -> usize {
 
 /// Fills `out` with distinct prime delay lengths between `min` and `max` samples:
 /// geometric spacing, each jittered by up to a quarter step (seeded), snapped to the
-/// nearest unused prime. Distinct primes are mutually prime, so no two lines share a
+/// nearest prime, or the next larger unused one if that is taken. Distinct primes are mutually prime, so no two lines share a
 /// period. Of seeds `seed .. seed + 32`, keeps the set with the lowest
 /// [`cluster_score`] over 1 ms windows at `sample_rate`.
 #[inline(always)]
@@ -329,7 +335,8 @@ where
             let m = (e(min) * ((e(k) + jitter) * log_step).exp()).round().extract::<0>();
             let mut p = nearest_prime(m.to_usize().expect("finite length").max(2));
             while trial[..k].contains(&p) {
-                p = nearest_prime(p + 2);
+                // Strictly larger every round, so the search ends.
+                p = next_prime(p + 1);
             }
             trial[k] = p;
         }
@@ -347,6 +354,7 @@ where
 ///
 /// Every lane of `idx` must be below `buf.len()`.
 #[inline(always)]
+#[thermite::no_panic]
 unsafe fn read<V: FloatVectorWithBits>(buf: &[V::Element], idx: V::Bits) -> V
 where
     V::Bits: VectorIndices<V>,
@@ -356,8 +364,8 @@ where
 
 /// A feedback delay network of `K * V::LANES` lines, one per lane. See the module docs.
 pub struct Fdn<V: FloatVectorWithBits, const K: usize> {
-    rows: usize,
-    i: usize,
+    /// The buffer's rings and write rows; the unchecked stores and gathers trust it.
+    layout: FdnLayout,
     /// Nominal delay per line, in samples, as floats and as indices.
     m: [V; K],
     mi: [V::Bits; K],
@@ -387,17 +395,11 @@ pub struct Fdn<V: FloatVectorWithBits, const K: usize> {
     /// each a ring of `diff_rows` rows after the network's, and `di` its write row.
     diff_delay: [[V::Bits; K]; MAX_DIFFUSION],
     diff_sign: [[V; K]; MAX_DIFFUSION],
-    diff_stages: usize,
-    diff_rows: usize,
-    di: usize,
     /// Loop length the absorption is designed for: the line delay plus its allpasses.
     m_loop: [V; K],
     /// In-loop allpasses: per-stage section delays (rows), `ap_stages` used, each a ring
     /// of `ap_rows` rows after the diffuser's, and `ai` its write row.
     ap_delay: [[V::Bits; K]; MAX_LOOP_ALLPASS],
-    ap_stages: usize,
-    ap_rows: usize,
-    ai: usize,
     /// Mid-band loss of each section's delay (absorbent allpass).
     ap_att: [[V; K]; MAX_LOOP_ALLPASS],
     /// Current coefficient `g` and `sqrt(1 - g^2)` per line, then base, modulation depth and
@@ -421,6 +423,7 @@ pub struct Fdn<V: FloatVectorWithBits, const K: usize> {
     slow_countdown: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath, const K: usize> Fdn<V, K>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -432,6 +435,7 @@ where
     /// A network at `sample_rate` with delay lengths from [`delay_lengths`] over
     /// `params.delay`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(sample_rate: u32, params: &FdnParams<V::Element>) -> Self
     where
         V::Element: ToPrimitive,
@@ -455,9 +459,10 @@ where
     ///
     /// # Panics
     ///
-    /// If `delays` has the wrong length, `K` is not a power of two, or a delay is too
-    /// short for the modulation.
+    /// If `delays` has the wrong length, `K` is not a power of two, a delay is too
+    /// short for the modulation, or the buffer would reach 2^31 elements.
     #[inline(always)]
+    #[may_panic]
     pub fn with_delays(sample_rate: u32, params: &FdnParams<V::Element>, delays: &[usize]) -> Self
     where
         V::Element: ToPrimitive,
@@ -465,10 +470,10 @@ where
         let (l, n) = (V::LANES, Self::LINES);
         assert_eq!(delays.len(), n, "one delay per line");
         assert!(K.is_power_of_two(), "the line count must be a power of two");
-        let depth = params.depth.to_usize().unwrap_or(0) + 1;
+        let depth = params.depth.to_usize().unwrap_or(0).saturating_add(1);
         let max = delays.iter().copied().max().expect("at least one line");
         assert!(
-            delays.iter().all(|&m| m > depth + 2),
+            delays.iter().all(|&m| m > depth.saturating_add(2)),
             "delays must exceed the modulation depth"
         );
 
@@ -568,9 +573,15 @@ where
         }
         let ap_g0 = V::splat(params.loop_allpass_gain);
 
+        // Ring sizes, checked: the unchecked tick relies on `buffer_len` not wrapping,
+        // and gather indices are 32 bits (read as signed on x86), so every element index
+        // stays below 2^31 (proved in `fdn_layout`).
+        let Some(layout) = FdnLayout::new(n, max, depth, longest, stages, ap_longest, ap_stages) else {
+            panic!("the network's buffer must stay below 2^31 elements");
+        };
+
         let mut net = Self {
-            rows: (max + depth + 3).next_power_of_two(),
-            i: 0,
+            layout,
             mi: m.map(|v| v.cast::<V::Bits>()),
             m,
             lo: [Section::IDENTITY; K],
@@ -590,14 +601,8 @@ where
             geq_bands: 0,
             diff_delay,
             diff_sign,
-            diff_stages: stages,
-            diff_rows: (longest + 1).next_power_of_two(),
-            di: 0,
             m_loop,
             ap_delay,
-            ap_stages,
-            ap_rows: (ap_longest + 1).next_power_of_two(),
-            ai: 0,
             ap_att: [[V::ONE; K]; MAX_LOOP_ALLPASS],
             ap_g: [ap_g0; K],
             ap_s: [(V::ONE - ap_g0 * ap_g0).sqrt(); K],
@@ -646,8 +651,9 @@ where
         let per = -(three * V::LN_10) / (fs * V::splat(t_mid));
         for k in 0..K {
             self.jit_log[k] = per * self.m_loop[k];
-            for s in 0..self.ap_stages {
-                self.ap_att[s][k] = (per * self.ap_delay[s][k].cast::<V>()).exp();
+            // `with_delays` bounds `ap_stages` by MAX_LOOP_ALLPASS.
+            for (att, delay) in self.ap_att.iter_mut().zip(&self.ap_delay).take(self.layout.ap_stages()) {
+                att[k] = (per * delay[k].cast::<V>()).exp();
             }
             let back = (-(per * (self.m_loop[k] - self.m[k]))).exp();
             (self.lo[k].b0, self.lo[k].b1) = (self.lo[k].b0 * back, self.lo[k].b1 * back);
@@ -659,6 +665,7 @@ where
     /// DC, Nyquist and the median, ten peak filters per line correct each band. Bands at
     /// or above `0.4 fs` are not equalized. Filter states keep running.
     #[inline(always)]
+    #[may_panic]
     pub fn set_octave_decay(&mut self, sample_rate: u32, rt: [V::Element; OCTAVE_BANDS]) {
         for k in 0..K {
             let (mut lo, mut hi, mut bands) = octave_absorption(self.m_loop[k], sample_rate, &rt);
@@ -688,6 +695,7 @@ where
     /// targets converge. Bands from [`active_bands`] up keep their
     /// target.
     #[inline(always)]
+    #[may_panic]
     pub fn set_octave_t30(&mut self, sample_rate: u32, t30: [V::Element; OCTAVE_BANDS])
     where
         V::Element: ScalarMath,
@@ -699,6 +707,7 @@ where
     /// j` in lane `j` of vector `k`): the absorption filter's magnitude. A line of `m`
     /// samples decays 60 dB in `-60 m / (fs dB)` seconds at that frequency.
     #[inline(always)]
+    #[may_panic]
     pub fn loop_response_db(&self, sample_rate: u32, frequency: V::Element) -> [V; K] {
         let fs = V::splat(V::Element::from_int(sample_rate as thermite::LargeInt));
         let w = V::TWO * V::PI * V::splat(frequency) / fs;
@@ -708,7 +717,7 @@ where
             for b in 0..self.geq_bands {
                 p *= self.geq[k][b].power(w);
             }
-            for s in 0..self.ap_stages {
+            for s in 0..self.layout.ap_stages() {
                 p *= self.ap_att[s][k] * self.ap_att[s][k];
             }
             out[k] = power_db(p);
@@ -725,16 +734,14 @@ where
     /// Elements of buffer the network needs (lines, diffuser and in-loop allpasses).
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        (self.rows + self.diff_stages * self.diff_rows + self.ap_stages * self.ap_rows) * Self::LINES
+        self.layout.buffer_len()
     }
 
     /// Clears the filter, modulation, diffuser and allpass state. The caller zeroes the
     /// buffer.
     #[inline(always)]
     pub fn reset(&mut self) {
-        self.i = 0;
-        self.di = 0;
-        self.ai = 0;
+        self.layout.rewind();
         self.countdown = 0;
         self.slow_countdown = 0;
         self.phase = self.phase0;
@@ -767,7 +774,7 @@ where
     /// samples and recomputes its coefficients and jitter gain.
     #[inline(always)]
     fn update_slow(&mut self, k: usize) {
-        if self.ap_stages > 0 && self.ap_depth.extract::<0>() != V::Element::ZERO {
+        if self.layout.ap_stages() > 0 && self.ap_depth.extract::<0>() != V::Element::ZERO {
             let lfo = Self::lfo(&mut self.ap_phase[k], self.ap_step[k]);
             let bound: V = const_splat!(ratio <V::Element>: 19 / 20);
             let g = self.ap_depth.mul_adde(lfo, self.ap_g0).max(-bound).min(bound);
@@ -786,19 +793,20 @@ where
     /// Whether the allpass coefficients or the decay jitter move.
     #[inline(always)]
     fn slow_modulated(&self) -> bool {
-        (self.ap_stages > 0 && self.ap_depth.extract::<0>() != V::Element::ZERO)
+        (self.layout.ap_stages() > 0 && self.ap_depth.extract::<0>() != V::Element::ZERO)
             || self.jit_depth.extract::<0>() != V::Element::ZERO
     }
 
     /// Element indices of in-loop allpass stage `s`'s delay output for the lanes of
-    /// vector `k`.
+    /// vector `k`, whose section delays are `delay` (`ap_delay[s][k]`).
     #[inline(always)]
-    fn ap_indices(&self, s: usize, k: usize) -> V::Bits {
+    fn ap_indices(&self, s: usize, delay: V::Bits, k: usize) -> V::Bits {
         let n = Self::LINES;
-        let base = (self.rows + self.diff_stages * self.diff_rows + s * self.ap_rows) * n + k * V::LANES;
-        let row = (V::Bits::splat(int(self.ai as u32)) - self.ap_delay[s][k])
-            & V::Bits::splat(int((self.ap_rows - 1) as u32));
-        row.mullo(V::Bits::splat(int(n as u32))) + V::Bits::splat(int(base as u32)) + V::Bits::indexed()
+        // `k * LANES < n`, so `base` is below the buffer length: exact as `u32`.
+        let base = self.layout.index_u32(self.layout.ap_base(s) + k * V::LANES);
+        let (ai, mask) = self.layout.allpasses_u32();
+        let row = (V::Bits::splat(int(ai)) - delay) & V::Bits::splat(int(mask));
+        row.mullo(V::Bits::splat(int(n as u32))) + V::Bits::splat(int(base)) + V::Bits::indexed()
     }
 
     /// Advances vector `k`'s LFOs by `MOD_BLOCK` samples and recomputes its modulated
@@ -825,24 +833,27 @@ where
     #[inline(always)]
     fn indices(&self, k: usize, delay: V::Bits, offset: i32) -> V::Bits {
         let n = Self::LINES;
-        let row = V::Bits::splat(int(self.i as u32)) - delay + V::Bits::splat(int(offset as u32));
-        (row & V::Bits::splat(int((self.rows - 1) as u32))).mullo(V::Bits::splat(int(n as u32)))
+        let (i, mask) = self.layout.lines_u32();
+        let row = V::Bits::splat(int(i)) - delay + V::Bits::splat(int(offset as u32));
+        (row & V::Bits::splat(int(mask))).mullo(V::Bits::splat(int(n as u32)))
             + V::Bits::splat(int((k * V::LANES) as u32))
             + V::Bits::indexed()
     }
 
     /// Element indices of diffuser stage `s`'s sample `delay` rows before row `di`, for
-    /// the lanes of vector `k`.
+    /// the lanes of vector `k` (`delay` is `diff_delay[s][k]`).
     #[inline(always)]
-    fn diff_indices(&self, s: usize, k: usize) -> V::Bits {
+    fn diff_indices(&self, s: usize, delay: V::Bits, k: usize) -> V::Bits {
         let n = Self::LINES;
-        let base = (self.rows + s * self.diff_rows) * n + k * V::LANES;
-        let row = (V::Bits::splat(int(self.di as u32)) - self.diff_delay[s][k])
-            & V::Bits::splat(int((self.diff_rows - 1) as u32));
-        row.mullo(V::Bits::splat(int(n as u32))) + V::Bits::splat(int(base as u32)) + V::Bits::indexed()
+        // `k * LANES < n`, so `base` is below the buffer length: exact as `u32`.
+        let base = self.layout.index_u32(self.layout.diff_base(s) + k * V::LANES);
+        let (di, mask) = self.layout.diffuser_u32();
+        let row = (V::Bits::splat(int(di)) - delay) & V::Bits::splat(int(mask));
+        row.mullo(V::Bits::splat(int(n as u32))) + V::Bits::splat(int(base)) + V::Bits::indexed()
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath, const K: usize> Fdn<V, K>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -852,12 +863,33 @@ where
     /// One sample: `x` in, the `LINES` absorbed line outputs out (line `k * LANES + j`
     /// in lane `j` of vector `k`), with the network's memory in `buf`
     /// ([`buffer_len`](Self::buffer_len) elements, the same buffer every call).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_unchecked_p`](Self::tick_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V::Element) -> [V; K] {
-        if self.modulated() {
-            self.step::<P, true>(buf, x).0
-        } else {
-            self.step::<P, false>(buf, x).0
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the network needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V::Element) -> [V; K] {
+        // SAFETY: the caller's contract is `step_unchecked`'s.
+        unsafe {
+            if self.modulated() {
+                self.step_unchecked::<P, true>(buf, x).0
+            } else {
+                self.step_unchecked::<P, false>(buf, x).0
+            }
         }
     }
 
@@ -869,14 +901,31 @@ where
 
     /// One sample with the modulation path fixed at compile time.
     #[inline(always)]
+    #[may_panic]
     fn step<P: Policy, const MODULATED: bool>(&mut self, buf: &mut [V::Element], x: V::Element) -> ([V; K], [V; K]) {
-        let (l, n) = (V::LANES, Self::LINES);
-        // Every gather index is a masked row times `n` plus a lane below `n`, so in
-        // range of `rows * n` elements. One check here instead of one per gather.
-        assert!(buf.len() >= self.rows * n, "buffer shorter than the network needs");
-        if self.ap_stages > 0 {
-            assert!(buf.len() >= self.buffer_len(), "buffer shorter than the network needs");
-        }
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the network needs");
+        // SAFETY: just checked.
+        unsafe { self.step_unchecked::<P, MODULATED>(buf, x) }
+    }
+
+    /// [`step`](Self::step) with no bounds checks on `buf`.
+    ///
+    /// Every buffer access is a whole row of one of the rings `buffer_len` lays end to end:
+    /// the lines (`rows` rows of `n` from 0), then `diff_stages` diffuser rings of
+    /// `diff_rows`, then `ap_stages` allpass rings of `ap_rows`. Ring rows are masked by
+    /// the ring's power-of-two size (`i`, `di`, `ai` on every advance, the gather rows in
+    /// `indices`, `diff_indices`, `ap_indices`), and lanes are `k * LANES + j < n`.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    unsafe fn step_unchecked<P: Policy, const MODULATED: bool>(
+        &mut self,
+        buf: &mut [V::Element],
+        x: V::Element,
+    ) -> ([V; K], [V; K]) {
+        let l = V::LANES;
         if self.slow_modulated() {
             if self.slow_countdown == 0 {
                 for k in 0..K {
@@ -892,8 +941,6 @@ where
         // row is gathered. Taps are at least 3 rows back (`with_delays`), so the rows kept
         // were written before they were read.
         let fresh = self.countdown == 0;
-        // SAFETY: `ai` is always masked to `0..ap_rows`.
-        unsafe { core::hint::assert_unchecked(self.ap_stages == 0 || self.ai < self.ap_rows) };
         for k in 0..K {
             let b: &[V::Element] = buf;
             let s = if MODULATED {
@@ -901,7 +948,7 @@ where
                     self.update_taps(k);
                 }
                 let (d, w) = (self.taps[k], self.weights[k]);
-                // SAFETY (all reads): indices stay below `rows * n <= buf.len()`.
+                // SAFETY (all reads): masked line rows, below `rows * n <= buffer_len()`.
                 unsafe {
                     let r1 = read(b, self.indices(k, d, 1));
                     let [r0, rm1, rm2] = if fresh {
@@ -920,6 +967,7 @@ where
                     w[3].mul_adde(rm2, s)
                 }
             } else {
+                // SAFETY: as above.
                 unsafe { read(b, self.indices(k, self.mi[k], 0)) }
             };
             // In-loop allpasses, orthogonal form: y = g s + c w, u = c s - g w. Each
@@ -927,22 +975,27 @@ where
             // writing as it goes never overwrites a row still to be read.
             let mut s = s;
             let (g, c) = (self.ap_g[k], self.ap_s[k]);
-            for st in 0..self.ap_stages {
-                // SAFETY: masked ring rows inside `buffer_len() <= buf.len()` (checked above).
-                let w = unsafe { read::<V>(buf, self.ap_indices(st, k)) } * self.ap_att[st][k];
+            // `with_delays` bounds `ap_stages` by MAX_LOOP_ALLPASS, so `take` ends the loop.
+            let stages = self.ap_delay.iter().zip(&self.ap_att).take(self.layout.ap_stages());
+            for (st, (delay, att)) in stages.enumerate() {
+                // SAFETY: masked rows of stage `st < ap_stages`'s ring, inside `buffer_len()`.
+                let w = unsafe { read::<V>(buf, self.ap_indices(st, delay[k], k)) } * att[k];
                 let u = g.nmul_adde(w, c * s);
                 s = g.mul_adde(s, c * w);
-                let row = (self.rows + self.diff_stages * self.diff_rows + st * self.ap_rows + self.ai) * n;
-                flush::<V, P>(u).copy_to_slice(&mut buf[row + k * l..][..l]);
+                let row = self.layout.ap_row(st);
+                // SAFETY: stage `st`'s write row holds `n` elements inside `buffer_len()`
+                // (proved in `fdn_layout`), and lanes `k * l .. + l` are below `n`.
+                unsafe { flush::<V, P>(u).store_unaligned(buf.as_mut_ptr().add(row + k * l)) };
             }
             let mut y = self.hi[k].tick::<P>(self.lo[k].tick::<P>(s));
-            for b in 0..self.geq_bands {
-                y = self.geq[k][b].tick::<P>(y);
+            // `geq_bands` is `active_bands(..) <= OCTAVE_BANDS`, so `take` ends the loop.
+            for band in self.geq[k].iter_mut().take(self.geq_bands) {
+                y = band.tick::<P>(y);
             }
             a[k] = y * self.jit[k];
         }
-        if self.ap_stages > 0 {
-            self.ai = (self.ai + 1) & (self.ap_rows - 1);
+        if self.layout.ap_stages() > 0 {
+            self.layout.advance_allpasses();
         }
         if MODULATED {
             self.countdown = if self.countdown == 0 {
@@ -954,93 +1007,148 @@ where
         let mut q = a;
         self.hadamard.apply(&mut q);
         let xv = V::splat(x);
-        if self.diff_stages == 0 {
-            // SAFETY: `i` is always masked to `0..rows`.
-            unsafe { core::hint::assert_unchecked(self.i < self.rows) };
-            let row = &mut buf[self.i * n..][..n];
+        if self.layout.diff_stages() == 0 {
+            // SAFETY (all stores): the lines' write row holds `n` elements inside
+            // `buffer_len()` (proved in `fdn_layout`).
+            let row = unsafe { buf.as_mut_ptr().add(self.layout.line_row()) };
             for k in 0..K {
                 q[k] *= self.scale;
-                flush::<V, P>(self.input[k].mul_adde(xv, q[k])).copy_to_slice(&mut row[k * l..][..l]);
+                unsafe { flush::<V, P>(self.input[k].mul_adde(xv, q[k])).store_unaligned(row.add(k * l)) };
             }
         } else {
             let mut u = [V::ZERO; K];
             for k in 0..K {
                 u[k] = self.input[k] * xv;
             }
-            let u = self.diffuse::<P>(buf, u);
-            unsafe { core::hint::assert_unchecked(self.i < self.rows) };
-            let row = &mut buf[self.i * n..][..n];
+            // SAFETY: the caller's contract is `diffuse`'s.
+            let u = unsafe { self.diffuse::<P>(buf, u) };
+            // SAFETY (all stores): as above.
+            let row = unsafe { buf.as_mut_ptr().add(self.layout.line_row()) };
             for k in 0..K {
                 q[k] *= self.scale;
-                flush::<V, P>(q[k] + u[k]).copy_to_slice(&mut row[k * l..][..l]);
+                unsafe { flush::<V, P>(q[k] + u[k]).store_unaligned(row.add(k * l)) };
             }
         }
-        self.i = (self.i + 1) & (self.rows - 1);
+        self.layout.advance_lines();
         (a, q)
     }
 
     /// The feedforward diffuser (Signalsmith's "Let's write a reverb" diffuser on lanes):
     /// per stage, write the line inputs, read each line its own delay back, flip its sign,
     /// mix by the normalized Hadamard. Orthogonal, so the input energy is kept.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
     #[inline(always)]
-    fn diffuse<P: Policy>(&mut self, buf: &mut [V::Element], mut u: [V; K]) -> [V; K] {
-        let (l, n) = (V::LANES, Self::LINES);
-        // Indices are masked rows of the diffuser rings, inside `buffer_len`.
-        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the network needs");
-        unsafe { core::hint::assert_unchecked(self.di < self.diff_rows) };
-        for s in 0..self.diff_stages {
-            let row = (self.rows + s * self.diff_rows + self.di) * n;
-            let dst = &mut buf[row..][..n];
+    unsafe fn diffuse<P: Policy>(&mut self, buf: &mut [V::Element], mut u: [V; K]) -> [V; K] {
+        let l = V::LANES;
+        // `with_delays` bounds `diff_stages` by MAX_DIFFUSION, so `take` ends the loop.
+        let stages = self.diff_delay.iter().zip(&self.diff_sign).take(self.layout.diff_stages());
+        for (s, (delay, sign)) in stages.enumerate() {
+            // SAFETY (all stores): stage `s`'s write row holds `n` elements inside
+            // `buffer_len()` (proved in `fdn_layout`), and lanes `k * l .. + l` are below `n`.
+            let dst = unsafe { buf.as_mut_ptr().add(self.layout.diff_row(s)) };
             for k in 0..K {
-                flush::<V, P>(u[k]).copy_to_slice(&mut dst[k * l..][..l]);
+                unsafe { flush::<V, P>(u[k]).store_unaligned(dst.add(k * l)) };
             }
             let b: &[V::Element] = buf;
             for k in 0..K {
-                // SAFETY: indices stay below `buffer_len() <= buf.len()`.
-                u[k] = unsafe { read::<V>(b, self.diff_indices(s, k)) } * self.diff_sign[s][k];
+                // SAFETY: masked rows of stage `s`'s ring, inside `buffer_len()`.
+                u[k] = unsafe { read::<V>(b, self.diff_indices(s, delay[k], k)) } * sign[k];
             }
             self.hadamard.apply(&mut u);
             for v in &mut u {
                 *v *= self.scale;
             }
         }
-        self.di = (self.di + 1) & (self.diff_rows - 1);
+        self.layout.advance_diffuser();
         u
     }
 
     /// [`tick_p`](Self::tick_p) under [`DefaultAudioPolicy`].
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, buf: &mut [V::Element], x: V::Element) -> [V; K] {
         self.tick_p::<DefaultAudioPolicy>(buf, x)
     }
 
     /// One sample, stereo: two decorrelated mixes of the lines (Hadamard rows 1 and 2,
-    /// scaled `1 / sqrt(N)`), under policy `P` (its denormal behavior).
+    /// scaled `1 / sqrt(N)`), under policy `P` (its denormal behavior). A 2-line network
+    /// has only rows 0 and 1 and gives rows 1 and 0; a 1-line network gives row 0 twice.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_stereo_unchecked_p`](Self::tick_stereo_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_stereo_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V::Element) -> (V::Element, V::Element) {
-        if self.modulated() {
-            self.step_stereo::<P, true>(buf, x)
-        } else {
-            self.step_stereo::<P, false>(buf, x)
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the network needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_stereo_unchecked_p::<P>(buf, x) }
+    }
+
+    /// [`tick_stereo_p`](Self::tick_stereo_p) with no bounds checks on `buf`: nothing in
+    /// it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_stereo_unchecked_p<P: Policy>(
+        &mut self,
+        buf: &mut [V::Element],
+        x: V::Element,
+    ) -> (V::Element, V::Element) {
+        // SAFETY: the caller's contract is `step_stereo_unchecked`'s.
+        unsafe {
+            if self.modulated() {
+                self.step_stereo_unchecked::<P, true>(buf, x)
+            } else {
+                self.step_stereo_unchecked::<P, false>(buf, x)
+            }
         }
     }
 
     /// [`tick_stereo_p`](Self::tick_stereo_p) under [`DefaultAudioPolicy`].
     #[inline(always)]
+    #[may_panic]
     pub fn tick_stereo(&mut self, buf: &mut [V::Element], x: V::Element) -> (V::Element, V::Element) {
         self.tick_stereo_p::<DefaultAudioPolicy>(buf, x)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn step_stereo<P: Policy, const MODULATED: bool>(
         &mut self,
         buf: &mut [V::Element],
         x: V::Element,
     ) -> (V::Element, V::Element) {
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the network needs");
+        // SAFETY: just checked.
+        unsafe { self.step_stereo_unchecked::<P, MODULATED>(buf, x) }
+    }
+
+    /// [`step_stereo`](Self::step_stereo) with no bounds checks on `buf`.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    unsafe fn step_stereo_unchecked<P: Policy, const MODULATED: bool>(
+        &mut self,
+        buf: &mut [V::Element],
+        x: V::Element,
+    ) -> (V::Element, V::Element) {
         // Entries 1 and 2 of the feedback mix `H a / sqrt(N)` are the stereo rows.
-        let (_, q) = self.step::<P, MODULATED>(buf, x);
-        let l = V::LANES;
-        (q[1 / l].extractv(1 % l), q[2 / l].extractv(2 % l))
+        // SAFETY: the caller's contract is `step_unchecked`'s.
+        let (_, q) = unsafe { self.step_unchecked::<P, MODULATED>(buf, x) };
+        // Rows are taken modulo the line count, which `with_delays` makes a power of two
+        // (1 or 2 lines would have no row 2). All constants, so no check remains.
+        let (l, n) = (V::LANES, Self::LINES.max(1));
+        let (r1, r2) = (1 % n, 2 % n);
+        (q[r1 / l].extractv(r1 % l), q[r2 / l].extractv(r2 % l))
     }
 }
 
@@ -1288,6 +1396,7 @@ pub struct OwnedFdn<V: FloatVectorWithBits, const K: usize> {
     buf: alloc::vec::Vec<V::Element>,
 }
 
+#[thermite::no_panic_all]
 #[cfg(feature = "alloc")]
 impl<V: FloatVectorWithBits + TranscendentalMath, const K: usize> OwnedFdn<V, K>
 where
@@ -1297,6 +1406,7 @@ where
 {
     /// Allocates a zeroed buffer for `net`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(net: Fdn<V, K>) -> Self {
         let buf = alloc::vec![V::Element::ZERO; net.buffer_len()];
         Self { net, buf }
@@ -1304,24 +1414,28 @@ where
 
     /// One sample: [`Fdn::tick`] in the owned buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, x: V::Element) -> [V; K] {
         self.net.tick(&mut self.buf, x)
     }
 
     /// One stereo sample: [`Fdn::tick_stereo`] in the owned buffer.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_stereo(&mut self, x: V::Element) -> (V::Element, V::Element) {
         self.net.tick_stereo(&mut self.buf, x)
     }
 
     /// See [`process_stereo`].
     #[inline(always)]
+    #[may_panic]
     pub fn process_stereo(&mut self, input: &[V::Element], output: &mut [V::Element]) {
         process_stereo::<V, K>(&mut self.net, &mut self.buf, input, output);
     }
 
     /// See [`process_stereo_coherent`].
     #[inline(always)]
+    #[may_panic]
     pub fn process_stereo_coherent(
         &mut self,
         mix: &mut CoherenceMix<V>,
@@ -1333,6 +1447,7 @@ where
 
     /// See [`process_lines`].
     #[inline(always)]
+    #[may_panic]
     pub fn process_lines(&mut self, input: &[V::Element], output: &mut [V::Element]) {
         process_lines::<V, K>(&mut self.net, &mut self.buf, input, output);
     }

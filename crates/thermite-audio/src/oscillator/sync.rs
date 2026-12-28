@@ -32,6 +32,7 @@ pub struct SyncSaw<V> {
     master0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SyncSaw<V> {
     /// A slave at `phase` and a master at `master_phase` (both in cycles), the master at
     /// `master_hz` Hz.
@@ -49,6 +50,7 @@ impl<V: FloatVector> SyncSaw<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for SyncSaw<V> {
     // Both phases recur through an add, a compare and a blend.
     const LATENCY: usize = 12;

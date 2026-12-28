@@ -110,19 +110,24 @@ impl HrirSet {
         }
     }
 
-    /// The set resampled to `rate` as [`thermite_dsp::resample::resample`] does, one
-    /// [`Resampler`] table for
-    /// every response (unchanged if already at `rate`).
+    /// The set resampled to `rate` (unchanged if already at `rate`): each response as
+    /// [`thermite_dsp::resample::resample`] gives it, one [`Resampler`] table for all,
+    /// times `sample_rate / rate`. A filter's gain is the sum of its samples, so the scale
+    /// keeps the loudness when the number of samples changes.
     pub fn resampled_to(&self, rate: f64) -> Self {
         if rate == self.sample_rate {
             return self.clone();
         }
         let r = Resampler::new(self.taps, self.sample_rate, rate, 32, 10.0);
         let taps = r.len_out();
+        let gain = self.sample_rate / rate;
         let ear = |irs: &[f64]| -> Vec<f64> {
             let mut out = vec![0.0; irs.len() / self.taps * taps];
             for (ir, o) in irs.chunks_exact(self.taps).zip(out.chunks_exact_mut(taps)) {
                 r.process(ir, o);
+            }
+            for o in &mut out {
+                *o *= gain;
             }
             out
         };

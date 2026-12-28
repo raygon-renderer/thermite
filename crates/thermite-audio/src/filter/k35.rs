@@ -10,6 +10,7 @@ use thermite_dsp::node::Node;
 /// Topology-preserving one-pole state update: returns the lowpass output of `x` and
 /// advances `z`.
 #[inline(always)]
+#[thermite::no_panic]
 fn tpt_lp<V: FloatVector>(z: &mut V, x: V, big_g: V) -> V {
     let v = (x - *z) * big_g;
     let lp = v + *z;
@@ -49,6 +50,7 @@ pub struct K35<V> {
     z: [V; 3],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> K35<V> {
     /// The lowpass at `cutoff` Hz with feedback `k`.
     #[inline(always)]
@@ -88,6 +90,7 @@ impl<V: TranscendentalMath> K35<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> K35<V> {
     /// Re-solves the loop after `k` changed.
     #[inline(always)]
@@ -113,6 +116,7 @@ impl<V: FloatVector> K35<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for K35<V> {
     const LATENCY: usize = 24;
     const FMA_OPS: usize = 16;

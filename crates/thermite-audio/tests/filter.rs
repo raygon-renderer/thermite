@@ -270,6 +270,19 @@ mod va_filters {
         }
     }
 
+    /// Changing the drive leaves the tuning alone: the filter is then the one built with it.
+    #[test]
+    fn huovilainen_set_drive_keeps_the_cutoff() {
+        let ladder = |drive| Huovilainen::<V4>::new(V4::splat(FS), V4::splat(1000.0), V4::splat(0.6), V4::splat(drive));
+        let (mut set, mut built) = (ladder(1.0), ladder(4.0));
+        set.set_drive(V4::splat(4.0));
+        assert_eq!(set.drive().extractv(0), 4.0);
+        for n in 0..500 {
+            let x = V4::splat(if n < 10 { 0.5 } else { 0.0 });
+            assert_eq!(set.tick(x).extractv(0), built.tick(x).extractv(0), "sample {n}");
+        }
+    }
+
     #[test]
     fn rk_ladder_dc_and_low_frequency_response() {
         let (fc, r) = (1000.0, 2.0);

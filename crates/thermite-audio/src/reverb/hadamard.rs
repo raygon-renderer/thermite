@@ -21,6 +21,7 @@ use thermite::math::policy::Policy;
 use thermite::prelude::*;
 
 use super::fdn::Hadamard;
+use super::hadamard_lines::Lines;
 use thermite_dsp::math::{flush, int};
 use thermite_dsp::node::Node;
 use thermite_dsp::noise::{Spline, ValueNoise};
@@ -47,33 +48,20 @@ pub const REVERB2_ALLPASS: [usize; 45] = [
     523, 557, 571, 601, 631, 653, 677, 709, 733, 757, 787, 809, 827, 857, 877, 911, 929, 953, 977, 1009,
 ];
 
-/// A ring of rows of `N` elements (one per line) in a shared buffer, written by a
-/// counter the owner keeps.
-#[derive(Debug, Clone, Copy)]
-struct Lines {
-    /// First row.
-    base: usize,
-    /// Rows, a power of two.
-    rows: usize,
-}
-
+#[thermite::no_panic_all]
 impl Lines {
     /// Element indices of lane `j` of vector `k`'s lines, `delay` rows before row `i`.
+    /// The counter `i` wraps freely: rows divide 2^32, so its low 32 bits mask the same.
     #[inline(always)]
-    fn indices<V: FloatVectorWithBits>(&self, n: usize, i: usize, k: usize, delay: V::Bits) -> V::Bits
+    pub(super) fn indices<V: FloatVectorWithBits>(&self, i: usize, k: usize, delay: V::Bits) -> V::Bits
     where
         <V::Bits as GenericVector>::Element: NumCast,
     {
-        let row = (V::Bits::splat(int(i as u32)) - delay) & V::Bits::splat(int((self.rows - 1) as u32));
-        (row + V::Bits::splat(int(self.base as u32))).mullo(V::Bits::splat(int(n as u32)))
+        let (base, mask, n) = self.u32s();
+        let row = (V::Bits::splat(int(i as u32)) - delay) & V::Bits::splat(int(mask));
+        (row + V::Bits::splat(int(base))).mullo(V::Bits::splat(int(n)))
             + V::Bits::splat(int((k * V::LANES) as u32))
             + V::Bits::indexed()
-    }
-
-    /// Element offset of row `i`.
-    #[inline(always)]
-    fn row(&self, n: usize, i: usize) -> usize {
-        (self.base + (i & (self.rows - 1))) * n
     }
 }
 
@@ -83,6 +71,7 @@ impl Lines {
 ///
 /// Every lane of `idx` must be below `buf.len()`.
 #[inline(always)]
+#[thermite::no_panic]
 unsafe fn gather<V: FloatVectorWithBits>(buf: &[V::Element], idx: V::Bits) -> V
 where
     V::Bits: VectorIndices<V>,
@@ -108,6 +97,7 @@ struct StereoMix<V, const K: usize> {
     out_r: [V; K],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + thermite::math::RealMath, const K: usize> StereoMix<V, K> {
     /// Line `i` takes input `i % 2`, and the output is the sum over lines of
     /// `pan(lerp(-1, 1, smooth9(i / (N - 1))))` times `gain`.
@@ -183,6 +173,7 @@ pub struct HadamardFdn<V: FloatVectorWithBits, const K: usize> {
     scale: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath + thermite::math::RealMath, const K: usize> HadamardFdn<V, K>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -197,8 +188,10 @@ where
     ///
     /// # Panics
     ///
-    /// If the counts are wrong or `LINES` is not a power of two.
+    /// If the counts are wrong, `LINES` is not a power of two, or the buffer would
+    /// reach 2^31 elements.
     #[inline(always)]
+    #[may_panic]
     pub fn new(delays: &[usize], weights: &[[V::Element; 3]], base: usize) -> Self {
         let (l, n) = (V::LANES, Self::LINES);
         assert!(
@@ -217,12 +210,16 @@ where
                 }
             }
         }
+        // Gather indices are 32 bits (read as signed on x86), and `step` trusts its length
+        // check not to wrap: every element index stays below 2^31 (proved in
+        // `hadamard_lines`).
+        // Rows for the delay and the FIR's two older taps, plus the row being written.
+        let Some(lines) = Lines::new(n, max.saturating_add(3), base) else {
+            panic!("the network's buffer must stay below 2^31 elements");
+        };
         let scale = V::ONE / V::splat(V::Element::from_int(n as thermite::LargeInt)).sqrt();
         Self {
-            lines: Lines {
-                base,
-                rows: (max + 3).next_power_of_two(),
-            },
+            lines,
             i: 0,
             delay,
             weights: w,
@@ -237,21 +234,36 @@ where
     /// Rows of buffer the network uses after its base row.
     #[inline(always)]
     pub fn rows(&self) -> usize {
-        self.lines.rows
+        self.lines.rows()
     }
 
-    /// One sample: line inputs `x` in, line outputs `y` out.
+    /// The first buffer row the network uses.
     #[inline(always)]
-    fn step<P: Policy>(&mut self, buf: &mut [V::Element], x: &[V; K]) -> [V; K] {
-        let (l, n) = (V::LANES, Self::LINES);
-        assert!(
-            buf.len() >= (self.lines.base + self.lines.rows) * n,
-            "buffer shorter than the network needs"
-        );
-        let start = self.lines.row(n, self.i);
-        let row = &mut buf[start..][..n];
+    pub fn base(&self) -> usize {
+        self.lines.base()
+    }
+
+    /// Elements of buffer up to the network's last row, `(base + rows) * LINES`, below
+    /// 2^31.
+    #[inline(always)]
+    pub fn end(&self) -> usize {
+        self.lines.end()
+    }
+
+    /// One sample: line inputs `x` in, line outputs `y` out, with no bounds checks on
+    /// `buf` (the owning reverb checks its whole buffer once).
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least `(base + rows) * LINES` elements (below 2^31, `new`).
+    #[inline(always)]
+    unsafe fn step_unchecked<P: Policy>(&mut self, buf: &mut [V::Element], x: &[V; K]) -> [V; K] {
+        let l = V::LANES;
+        // SAFETY: the row counter `i` falls on holds `n` elements ending by `end()`
+        // (proved in `hadamard_lines`), inside `buf` (contract).
+        let row = unsafe { buf.as_mut_ptr().add(self.lines.row(self.i)) };
         for k in 0..K {
-            flush::<V, P>(x[k] + self.fb[k]).copy_to_slice(&mut row[k * l..][..l]);
+            unsafe { flush::<V, P>(x[k] + self.fb[k]).store_unaligned(row.add(k * l)) };
         }
         let b: &[V::Element] = buf;
         let one = V::Bits::splat(int(1));
@@ -263,13 +275,13 @@ where
         for k in 0..K {
             let d = self.delay[k];
             let w = self.weights[k];
-            // SAFETY: indices are masked rows inside the asserted buffer.
+            // SAFETY: indices are masked rows of this network, inside `buf` (contract).
             y[k] = unsafe {
-                let g0 = gather::<V>(b, self.lines.indices::<V>(n, self.i, k, d));
+                let g0 = gather::<V>(b, self.lines.indices::<V>(self.i, k, d));
                 let [g1, g2] = if fresh {
                     [
-                        gather::<V>(b, self.lines.indices::<V>(n, self.i, k, d + one)),
-                        gather::<V>(b, self.lines.indices::<V>(n, self.i, k, d + one + one)),
+                        gather::<V>(b, self.lines.indices::<V>(self.i, k, d + one)),
+                        gather::<V>(b, self.lines.indices::<V>(self.i, k, d + one + one)),
                     ]
                 } else {
                     self.window[k]
@@ -305,11 +317,13 @@ where
 /// along an S curve and scaled by 1/16.
 #[derive(Debug, Clone, Copy)]
 pub struct HadamardReverb<V: FloatVectorWithBits, const K: usize> {
-    /// The 32-line network.
-    pub fdn: HadamardFdn<V, K>,
+    /// The 32-line network, its rows from row 0. Private: the unchecked tick trusts
+    /// that layout.
+    fdn: HadamardFdn<V, K>,
     mix: StereoMix<V, K>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath + thermite::math::RealMath, const K: usize> HadamardReverb<V, K>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -324,6 +338,7 @@ where
     ///
     /// If `K * LANES != 32`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(sample_rate: u32, room_size: V::Element, time: V::Element, damping: V::Element) -> Self {
         assert_eq!(K * V::LANES, 32, "reverb_stereo has 32 lines");
         let ten = const { <V::Element as FloatElement>::ConstInt::<10>::VALUE };
@@ -349,24 +364,74 @@ where
     /// Elements of buffer needed.
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        self.fdn.rows() * 32
+        // The network starts at row 0 (`new`, `set_fdn`).
+        self.fdn.end()
+    }
+
+    /// The 32-line network.
+    #[inline(always)]
+    pub fn fdn(&self) -> &HadamardFdn<V, K> {
+        &self.fdn
+    }
+
+    /// Replaces the network (custom delays or FIRs). Its state carries over as built;
+    /// [`buffer_len`](Self::buffer_len) follows the new network's rows.
+    ///
+    /// # Panics
+    ///
+    /// If `fdn` does not start at buffer row 0.
+    #[inline(always)]
+    #[may_panic]
+    pub fn set_fdn(&mut self, fdn: HadamardFdn<V, K>) {
+        assert_eq!(fdn.base(), 0, "the reverb's network starts at row 0");
+        self.fdn = fdn;
     }
 
     /// One stereo sample under policy `P` (its denormal behavior).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_unchecked_p`](Self::tick_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(
         &mut self,
         buf: &mut [V::Element],
         l: V::Element,
         r: V::Element,
     ) -> (V::Element, V::Element) {
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the reverb needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, l, r) }
+    }
+
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(
+        &mut self,
+        buf: &mut [V::Element],
+        l: V::Element,
+        r: V::Element,
+    ) -> (V::Element, V::Element) {
         let x = self.mix.split(l, r);
-        let y = self.fdn.step::<P>(buf, &x);
+        // SAFETY: the network starts at row 0 (`new`, `set_fdn`) and has 32 lines, so
+        // its `(base + rows) LINES` is `buffer_len()`.
+        let y = unsafe { self.fdn.step_unchecked::<P>(buf, &x) };
         self.mix.join(&y)
     }
 
     /// [`tick_p`](Self::tick_p) under the default policy.
+    ///
+    /// # Panics
+    ///
+    /// As [`tick_p`](Self::tick_p).
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, buf: &mut [V::Element], l: V::Element, r: V::Element) -> (V::Element, V::Element) {
         self.tick_p::<crate::policy::DefaultAudioPolicy>(buf, l, r)
     }
@@ -387,14 +452,17 @@ where
 /// times 1/4.
 #[derive(Debug, Clone, Copy)]
 pub struct CascadeHadamardReverb<V: FloatVectorWithBits, const K: usize> {
-    /// The network taking the stereo input.
-    pub first: HadamardFdn<V, K>,
-    /// The network fed by `first`, panned to the output.
-    pub second: HadamardFdn<V, K>,
+    /// The network taking the stereo input, its rows from row 0. Private, as
+    /// `second`: the unchecked tick trusts the layout.
+    first: HadamardFdn<V, K>,
+    /// The network fed by `first`, panned to the output, its rows right after
+    /// `first`'s.
+    second: HadamardFdn<V, K>,
     join: StereoMix<V, K>,
     mix: StereoMix<V, K>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMath + thermite::math::RealMath, const K: usize> CascadeHadamardReverb<V, K>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -409,6 +477,7 @@ where
     ///
     /// If `K * LANES != 16`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(sample_rate: u32, room_size: V::Element, time: V::Element) -> Self {
         assert_eq!(K * V::LANES, 16, "reverb4_stereo has two networks of 16 lines");
         let fifteen = const { <V::Element as FloatElement>::ConstInt::<15>::VALUE };
@@ -441,27 +510,86 @@ where
     /// Elements of buffer needed (both networks).
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        (self.first.rows() + self.second.rows()) * 16
+        // `second` starts right after `first` (`new`, `set_networks`).
+        self.second.end()
+    }
+
+    /// The network taking the stereo input.
+    #[inline(always)]
+    pub fn first(&self) -> &HadamardFdn<V, K> {
+        &self.first
+    }
+
+    /// The network fed by [`first`](Self::first), panned to the output.
+    #[inline(always)]
+    pub fn second(&self) -> &HadamardFdn<V, K> {
+        &self.second
+    }
+
+    /// Replaces both networks (custom delays or FIRs). Their state carries over as
+    /// built; [`buffer_len`](Self::buffer_len) follows their rows.
+    ///
+    /// # Panics
+    ///
+    /// If `first` does not start at buffer row 0, or `second` does not start right
+    /// after `first`'s rows.
+    #[inline(always)]
+    #[may_panic]
+    pub fn set_networks(&mut self, first: HadamardFdn<V, K>, second: HadamardFdn<V, K>) {
+        assert_eq!(first.base(), 0, "the first network starts at row 0");
+        assert_eq!(second.base(), first.rows(), "the second network starts after the first");
+        (self.first, self.second) = (first, second);
     }
 
     /// One stereo sample under policy `P` (its denormal behavior).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_unchecked_p`](Self::tick_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(
         &mut self,
         buf: &mut [V::Element],
         l: V::Element,
         r: V::Element,
     ) -> (V::Element, V::Element) {
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than the reverb needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, l, r) }
+    }
+
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(
+        &mut self,
+        buf: &mut [V::Element],
+        l: V::Element,
+        r: V::Element,
+    ) -> (V::Element, V::Element) {
         let x = self.join.split(l, r);
-        let y = self.first.step::<P>(buf, &x);
+        // SAFETY (both steps): 16-line networks at rows 0 and `first.rows()` (`new`,
+        // `set_networks`), so each one's `(base + rows) LINES` is at most
+        // `buffer_len()`.
+        let y = unsafe { self.first.step_unchecked::<P>(buf, &x) };
         let (l, r) = self.join.join(&y);
         let x = self.join.split(l, r);
-        let y = self.second.step::<P>(buf, &x);
+        let y = unsafe { self.second.step_unchecked::<P>(buf, &x) };
         self.mix.join(&y)
     }
 
     /// [`tick_p`](Self::tick_p) under the default policy.
+    ///
+    /// # Panics
+    ///
+    /// As [`tick_p`](Self::tick_p).
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, buf: &mut [V::Element], l: V::Element, r: V::Element) -> (V::Element, V::Element) {
         self.tick_p::<crate::policy::DefaultAudioPolicy>(buf, l, r)
     }
@@ -483,6 +611,7 @@ struct ScalarAllpass {
     len: usize,
 }
 
+#[thermite::no_panic_all]
 impl ScalarAllpass {
     /// One sample at tick `t`, the stored state flushed as `P` says (on lane 0 of `V`).
     #[inline(always)]
@@ -494,9 +623,15 @@ impl ScalarAllpass {
         x: V::Element,
     ) -> V::Element {
         let mask = self.rows - 1;
-        let z = buf[self.base + (t.wrapping_sub(self.len) & mask)];
+        // In bounds: the only caller asserts `buf.len() >= buffer_len()`.
+        let z = buf
+            .get(self.base + (t.wrapping_sub(self.len) & mask))
+            .copied()
+            .unwrap_or(V::Element::ZERO);
         let v = flush::<V, P>(V::splat(x - c * z)).extract::<0>();
-        buf[self.base + (t & mask)] = v;
+        if let Some(s) = buf.get_mut(self.base + (t & mask)) {
+            *s = v;
+        }
         c * v + z
     }
 }
@@ -562,7 +697,8 @@ where
     ///
     /// # Panics
     ///
-    /// If `K * LANES != 32`.
+    /// If `K * LANES != 32`, or the sample rate is so high the buffer would reach 2^31
+    /// elements.
     // RULE ZERO: runs once at construction (one `exp`, per-lane inserts, closures that
     // only size buffers). Move into a dispatched helper if it grows.
     pub fn new(
@@ -611,26 +747,37 @@ where
                 max_nest = max_nest.max(nest);
             }
         }
-        let taps = Lines {
-            base: 0,
-            rows: (max_tap + 2).next_power_of_two(),
+        // Saturating sizes (a ring of `len + 1` rows at least): an absurd sample rate gives
+        // an absurd buffer, which the check below rejects instead of wrapping.
+        let ring = |len: usize| {
+            len.checked_add(1)
+                .and_then(usize::checked_next_power_of_two)
+                .unwrap_or(usize::MAX)
         };
-        let nest = Lines {
-            base: taps.rows,
-            rows: (max_nest + 1).next_power_of_two(),
+        // The tap and allpass rings, each below 2^31 elements (proved in `hadamard_lines`);
+        // the check below bounds the whole buffer.
+        let too_big = "the reverb's buffer must stay below 2^31 elements";
+        let Some(taps) = Lines::new(n, max_tap.saturating_add(2), 0) else {
+            panic!("{too_big}");
         };
-        let mut base = (taps.rows + nest.rows) * n;
+        let Some(nest) = Lines::new(n, max_nest.saturating_add(1), taps.rows()) else {
+            panic!("{too_big}");
+        };
+        let mut base = nest.end();
         let mut pre = |d: usize| {
-            let len = samples(V::Element::from_ratio(d as i64, 44_100), sample_rate) + 1;
+            let len = samples(V::Element::from_ratio(d as i64, 44_100), sample_rate).saturating_add(1);
             let a = ScalarAllpass {
                 base,
-                rows: (len + 1).next_power_of_two(),
+                rows: ring(len),
                 len,
             };
-            base += a.rows;
+            base = base.saturating_add(a.rows);
             a
         };
         let pre = [pre(224), pre(340), pre(247), pre(366)];
+        // Gather indices are 32 bits (read as signed on x86), and `tick_p` trusts its
+        // length check: every element index stays below 2^31.
+        assert!(base <= i32::MAX as usize, "{too_big}");
 
         let lfo = core::array::from_fn(|k| {
             let seeds: [u64; 64] = core::array::from_fn(|j| (k * l + j) as u64);
@@ -718,7 +865,7 @@ where
         l: V::Element,
         r: V::Element,
     ) -> (V::Element, V::Element) {
-        let (lanes, n) = (V::LANES, K * V::LANES);
+        let lanes = V::LANES;
         assert!(buf.len() >= self.buffer_len(), "buffer shorter than the reverb needs");
         let t = self.t;
         let c = const { <V::Element as FloatElement>::ConstRatio::<618, 1000>::VALUE };
@@ -730,7 +877,10 @@ where
 
         if self.countdown == 0 {
             let span = self.sample_duration * V::splat(V::Element::from_int(self.interval as thermite::LargeInt));
-            let now = self.sample_duration * V::splat(V::Element::from_int(t as thermite::LargeInt));
+            // Refreshes fall on multiples of `interval`. Their count wraps at 2^24 (over 40
+            // hours), so it is exact in every float type.
+            let count = (t / self.interval) & 0xFF_FFFF;
+            let now = span * V::splat(V::Element::from_int(count as thermite::LargeInt));
             let inv = V::ONE / V::splat(V::Element::from_int(self.interval as thermite::LargeInt));
             for k in 0..K {
                 self.lfo_value[k] = self.lfo_next[k];
@@ -742,7 +892,7 @@ where
         self.countdown -= 1;
 
         // Filter and write each line's input to the tap ring.
-        let start = self.taps.row(n, t);
+        let start = self.taps.row(t);
         for k in 0..K {
             let f = self.filters[k].tick_p::<P>(x[k] + self.fb[k]) * self.a;
             flush::<V, P>(f).copy_to_slice(&mut buf[start + k * lanes..][..lanes]);
@@ -757,15 +907,15 @@ where
             let b: &[V::Element] = buf;
             // SAFETY: masked rows of the tap and allpass rings, inside the asserted buffer.
             let (s, z) = unsafe {
-                let s0 = gather::<V>(b, self.taps.indices::<V>(n, t, k, d));
-                let s1 = gather::<V>(b, self.taps.indices::<V>(n, t, k, d + one));
+                let s0 = gather::<V>(b, self.taps.indices::<V>(t, k, d));
+                let s1 = gather::<V>(b, self.taps.indices::<V>(t, k, d + one));
                 (
                     (tap - floor).mix(s0, s1),
-                    gather::<V>(b, self.nest.indices::<V>(n, t, k, self.allpass[k])),
+                    gather::<V>(b, self.nest.indices::<V>(t, k, self.allpass[k])),
                 )
             };
             let v = flush::<V, P>(self.coeff.nmul_adde(z, s));
-            v.copy_to_slice(&mut buf[self.nest.row(n, t) + k * lanes..][..lanes]);
+            v.copy_to_slice(&mut buf[self.nest.row(t) + k * lanes..][..lanes]);
             y[k] = self.coeff.mul_adde(v, z);
         }
         let mut q = y;
@@ -791,6 +941,7 @@ trait ElementOps: Sized {
     fn ceil_e(self) -> Self;
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> ElementOps for E {
     #[inline(always)]
     fn max_e(self, o: Self) -> Self {

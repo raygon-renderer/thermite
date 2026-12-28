@@ -18,6 +18,7 @@ use crate::spatial::ambisonics::Encoder;
 
 /// Uniform in [0, 1) from draw `k` of stream `seed`, `salt` picking the value.
 #[inline(always)]
+#[thermite::no_panic]
 fn uniform<E: FloatElement>(seed: u64, k: usize, salt: u64) -> E {
     let h = hash1(
         seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
@@ -55,6 +56,7 @@ fn merge<E: FloatElement>(taps: &mut [Tap<E>], other: &mut [Tap<E>], n: usize) -
 
 /// Scales `taps` to unit energy (sum of squared gains 1). Silent lists stay silent.
 #[inline(always)]
+#[thermite::no_panic]
 fn normalize<E: FloatElement>(taps: &mut [Tap<E>]) {
     let mut e = E::ZERO;
     for t in taps.iter() {
@@ -152,6 +154,7 @@ const MOORER_TAPS: [(u32, i64); 19] = [
 /// Moorer's early-reflection taps (Table 3) at `sample_rate` into `out` (returns the
 /// count, 18, or 19 with `direct`): times rounded to samples, the paper's gains.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn moorer_taps<E: FloatElement>(sample_rate: u32, direct: bool, out: &mut [Tap<E>]) -> usize {
     let mut n = 0;
     for &(tenth_ms, milli) in &MOORER_TAPS[if direct { 0 } else { 1 }..] {
@@ -172,6 +175,7 @@ pub fn moorer_taps<E: FloatElement>(sample_rate: u32, direct: bool, out: &mut [T
 /// z up), or, with `max_elevation` below 1, with `z` limited to `-max_elevation ...
 /// max_elevation` (scatterers around a listener rather than above).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn random_directions<V: TranscendentalMath>(seed: u64, max_elevation: V::Element, out: &mut [[V::Element; 3]]) {
     for (k, d) in out.iter_mut().enumerate() {
         // Uniform z and azimuth give a uniform direction (Archimedes).

@@ -43,6 +43,7 @@ pub use wavetable::*;
 /// `2z - z^2 - 1` at `z = t / dt` for `t < dt`, `2z + z^2 + 1` at `z = (t - 1) / dt`
 /// for `t > 1 - dt`, else 0.
 #[inline(always)]
+#[thermite::no_panic]
 fn polyblep<V: FloatVector>(t: V, dt: V, inv_dt: V) -> V {
     let zl = t * inv_dt;
     let zh = (t - V::ONE) * inv_dt;
@@ -55,6 +56,7 @@ fn polyblep<V: FloatVector>(t: V, dt: V, inv_dt: V) -> V {
 #[derive(Debug, Clone, Copy)]
 pub struct PolySaw<V>(Phase<V>);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PolySaw<V> {
     /// A sawtooth at initial `phase` (in cycles).
     #[inline(always)]
@@ -63,6 +65,7 @@ impl<V: FloatVector> PolySaw<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for PolySaw<V> {
     const LATENCY: usize = 9;
     const FMA_OPS: usize = 8;
@@ -88,6 +91,7 @@ pub struct PolyPulse<V> {
     pub width: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PolyPulse<V> {
     /// A pulse at initial `phase` (in cycles) with duty cycle `width`.
     #[inline(always)]
@@ -105,6 +109,7 @@ impl<V: FloatVector> PolyPulse<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for PolyPulse<V> {
     const LATENCY: usize = 9;
     const FMA_OPS: usize = 14;

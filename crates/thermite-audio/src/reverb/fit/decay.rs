@@ -353,7 +353,8 @@ pub fn onset(h: &[f64]) -> Option<usize> {
     h.iter().position(|v| v * v >= 0.01 * peak)
 }
 
-/// Fits decays and a noise floor to the energy decay of `h` (module docs). `None` if
+/// Fits decays and a noise floor to the energy decay of `h` (module docs), leaving out
+/// exact zeros at its end. `None` if
 /// the response is silent, too short (under 8 samples past the onset), or holds no
 /// usable decay: every candidate had a decay falling less than 10 dB over the response
 /// (indistinguishable from the noise floor) or starting less than 10 dB above it.
@@ -363,7 +364,12 @@ pub fn fit_decay(h: &[f64], sample_rate: f64, options: &DecayFitOptions) -> Opti
         None => onset(h)?,
     };
     let h = &h[onset.min(h.len())..];
-    let len = h.len();
+    // Trailing digital silence has no energy to take a logarithm of.
+    let mut len = h.len();
+    while len > 0 && h[len - 1] * h[len - 1] == 0.0 {
+        len -= 1;
+    }
+    let h = &h[..len];
     if len < 8 {
         return None;
     }

@@ -45,6 +45,7 @@ struct Allpass {
     ring: Ring,
 }
 
+#[thermite::no_panic_all]
 impl Allpass {
     /// One sample at tick `t` with coefficient `c`.
     ///
@@ -133,7 +134,7 @@ impl<V: TranscendentalMath, F: Node<V> + Clone> AllpassLoop<V, F> {
         let mut base = 0;
         let mut ring = |len: usize| {
             let r = Ring::new(base, len);
-            base += r.rows;
+            base = r.end();
             r
         };
         // An allpass around a `(d - 1) / 44100 s` delay, one more sample held.
@@ -144,11 +145,7 @@ impl<V: TranscendentalMath, F: Node<V> + Clone> AllpassLoop<V, F> {
         let blocks: [Block<F>; 8] = core::array::from_fn(|i| Block {
             left: core::array::from_fn(|j| allpass(ALLPASS_LOOP_LEFT[i + j * 8])),
             right: core::array::from_fn(|j| allpass(ALLPASS_LOOP_RIGHT[i + j * 8])),
-            delay: Ring {
-                base: 0,
-                len: 0,
-                rows: 0,
-            },
+            delay: Ring::new(0, 0),
             filter: [filter.clone(), filter.clone()],
         });
         let mut blocks = blocks;
@@ -174,7 +171,7 @@ impl<V: FloatVector, F: Node<V>> AllpassLoop<V, F> {
     /// Elements of buffer needed.
     #[inline(always)]
     pub fn buffer_len(&self) -> usize {
-        self.rows * V::LANES
+        self.rows.saturating_mul(V::LANES)
     }
 
     /// The per-block loop gain `a`.
@@ -289,12 +286,12 @@ impl<V: FloatVector<Lanes = U1>, F: Node<V>> AllpassLoop<V, F> {
     fn shortest(&self) -> usize {
         let mut m = usize::MAX;
         for ap in &self.pre {
-            m = m.min(ap.ring.len);
+            m = m.min(ap.ring.len());
         }
         for b in &self.blocks {
-            m = m.min(b.delay.len);
+            m = m.min(b.delay.len());
             for ap in b.left.iter().chain(b.right.iter()) {
-                m = m.min(ap.ring.len);
+                m = m.min(ap.ring.len());
             }
         }
         m

@@ -44,6 +44,7 @@ pub(crate) struct Lfo<V> {
     shape: LfoShape,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Lfo<V> {
     #[inline(always)]
     pub(crate) fn new(sample_rate: V, rate: V, phase: V, shape: LfoShape) -> Self {
@@ -75,6 +76,7 @@ impl<V: FloatVector> Lfo<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Lfo<V> {
     /// The shape at `phase` cycles (any value, it wraps).
     #[inline(always)]
@@ -90,6 +92,7 @@ impl<V: TranscendentalMathWithPolicy> Lfo<V> {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn const_three_quarters<V: FloatVector>() -> V {
     thermite::const_splat!(ratio <V::Element>: 3 / 4)
 }

@@ -163,7 +163,9 @@ fn scale<V: FloatVector>(taps: &mut [Tap<V::Element>], i: usize, n: usize, g: V)
 pub fn decay<V: TranscendentalMath>(taps: &mut [Tap<V::Element>], sample_rate: u32, rt: V::Element) {
     let fs = V::splat(V::Element::from_int(sample_rate as thermite::LargeInt));
     let three: V = const_splat!(int <V::Element>: 3);
-    let rate = -(three * V::LN_10) / (V::splat(rt) * fs);
+    // The limit keeps `rate * delay` finite for an `rt` of 0 (only delay 0 is heard).
+    let limit: V = const_splat!(int <V::Element>: -1000);
+    let rate = (-(three * V::LN_10) / (V::splat(rt) * fs)).max(limit);
     let mut i = 0;
     while i < taps.len() {
         let n = V::LANES.min(taps.len() - i);
@@ -173,7 +175,7 @@ pub fn decay<V: TranscendentalMath>(taps: &mut [Tap<V::Element>], sample_rate: u
 }
 
 /// Onset ramp: silent before `predelay` seconds, then `1 - exp(-(t -
-/// predelay) / onset)`.
+/// predelay) / onset)` (a step just after the predelay if `onset` is 0).
 #[inline(always)]
 pub fn onset<V: TranscendentalMath>(
     taps: &mut [Tap<V::Element>],
@@ -182,7 +184,12 @@ pub fn onset<V: TranscendentalMath>(
     onset: V::Element,
 ) {
     let fs = V::splat(V::Element::from_int(sample_rate as thermite::LargeInt));
-    let (pre, inv) = (V::splat(predelay) * fs, V::ONE / (V::splat(onset) * fs));
+    // Finite for an onset of 0, so 0 * inv is 0.
+    let steepest: V = const_splat!(int <V::Element>: 1_000_000);
+    let (pre, inv) = (
+        V::splat(predelay) * fs,
+        (V::ONE / (V::splat(onset) * fs)).min(steepest),
+    );
     let mut i = 0;
     while i < taps.len() {
         let n = V::LANES.min(taps.len() - i);

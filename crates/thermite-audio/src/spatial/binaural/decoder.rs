@@ -47,13 +47,24 @@ pub struct DecoderFilters<E> {
     data: Vec<E>,
 }
 
+/// Whether `len` is exactly `2 * channels * taps`, false if that overflows.
+fn holds_filters(len: usize, channels: usize, taps: usize) -> bool {
+    match channels.checked_mul(2) {
+        Some(rows) => match rows.checked_mul(taps) {
+            Some(total) => len == total,
+            None => false,
+        },
+        None => false,
+    }
+}
+
 impl<E: Copy> DecoderFilters<E> {
     /// Filters from their parts, as saved: `data` is `[ear][channel][tap]` (left ear
     /// first). `None` unless `data` holds exactly `2 x channels x taps` samples of
     /// nonzero counts and the sample rate is positive. Head-centred, see
     /// [`with_bilateral`](Self::with_bilateral).
     pub fn from_parts(channels: usize, taps: usize, sample_rate: f64, data: Vec<E>) -> Option<Self> {
-        let ok = channels > 0 && taps > 0 && sample_rate > 0.0 && data.len() == 2 * channels * taps;
+        let ok = channels > 0 && taps > 0 && sample_rate > 0.0 && holds_filters(data.len(), channels, taps);
         ok.then_some(Self { channels, len: taps, sample_rate, bilateral: false, data })
     }
 

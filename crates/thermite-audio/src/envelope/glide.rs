@@ -25,6 +25,7 @@ pub struct Portamento<V> {
     pub curve: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Portamento<V> {
     /// Glides of `time` seconds (per lane, `> 0`), starting at `pitch`.
     #[inline(always)]
@@ -64,6 +65,7 @@ impl<V: FloatVector> Portamento<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Portamento<V> {
     const LATENCY: usize = 6;
     const FMA_OPS: usize = 6;

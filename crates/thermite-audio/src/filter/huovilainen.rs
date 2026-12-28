@@ -28,21 +28,25 @@ use thermite_dsp::node::Node;
 /// 1 self-oscillates.
 #[derive(Debug, Clone, Copy)]
 pub struct Huovilainen<V> {
+    /// `1 - e^(..)`, the step before the division by the drive.
+    gain: V,
+    /// `gain / drive`.
     tune: V,
     res_quad: V,
-    /// Drive `theta`: input scale into the stage nonlinearities.
-    pub drive: V,
+    drive: V,
     stage: [V; 4],
     w: [V; 3],
     d4: V,
     d5: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Huovilainen<V> {
     /// A ladder at `cutoff` Hz, resonance `r` (0...1) and drive `drive` (`> 0`).
     #[inline(always)]
     pub fn new(sample_rate: V, cutoff: V, r: V, drive: V) -> Self {
         let mut f = Self {
+            gain: V::ZERO,
             tune: V::ZERO,
             res_quad: V::ZERO,
             drive,
@@ -67,8 +71,22 @@ impl<V: TranscendentalMath> Huovilainen<V> {
             .mul_adde(const_splat!(ratio <V::Element>: -39364 / 10000), const_splat!(ratio <V::Element>: 18409 / 10000))
             .mul_adde(fc, const_splat!(ratio <V::Element>: 9968 / 10000));
         // f = fc / 2: the core runs at twice the rate.
-        self.tune = -(-(V::PI * fc * fcr)).exp_m1() / self.drive;
+        self.gain = -(-(V::PI * fc * fcr)).exp_m1();
+        self.tune = self.gain / self.drive;
         self.res_quad = (V::TWO + V::TWO) * r * acr;
+    }
+
+    /// The drive `theta`: the input scale into the stage nonlinearities.
+    #[inline(always)]
+    pub fn drive(&self) -> V {
+        self.drive
+    }
+
+    /// Sets the drive (`> 0`), keeping the cutoff, the resonance and the state.
+    #[inline(always)]
+    pub fn set_drive(&mut self, drive: V) {
+        self.drive = drive;
+        self.tune = self.gain / drive;
     }
 
     /// The small-signal DC gain `1 / (1 + 4 r a)`.
@@ -78,6 +96,7 @@ impl<V: TranscendentalMath> Huovilainen<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Huovilainen<V> {
     /// Clears the state.
     #[inline(always)]
@@ -86,6 +105,7 @@ impl<V: FloatVector> Huovilainen<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Huovilainen<V> {
     // Two passes of a four-stage chain, each stage through a tanh.
     const LATENCY: usize = 200;

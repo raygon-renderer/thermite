@@ -51,7 +51,9 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const W: usize, const C: usize
     #[inline(always)]
     fn lens(&self) -> [usize; 4] {
         let b = self.fir.block();
-        [self.fir.buffer_len(), self.max_width() - 1 + b, W * b, W * b]
+        // Saturating: an absurd layout asks for a buffer no slice holds.
+        let planar = W.saturating_mul(b);
+        [self.fir.buffer_len(), (self.max_width() - 1).saturating_add(b), planar, planar]
     }
 }
 
@@ -75,7 +77,8 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const W: usize, const C: usize
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.lens().iter().sum()
+        let [a, b, c, d] = self.lens();
+        a.saturating_add(b).saturating_add(c).saturating_add(d)
     }
 
     #[inline(always)]
@@ -116,7 +119,12 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const W: usize, const C: usize
 fn box_sum<V: FloatVector>(hist: &[V::Element], w: usize, wmax: usize, y: &mut [V::Element]) {
     let l = V::LANES;
     assert!(w >= 1 && w <= wmax && y.len().is_multiple_of(l), "malformed box layout");
-    assert!(hist.len() >= wmax - 1 + y.len(), "history too short");
+    // Checked: with `u32` widths on a 32-bit target the sum can wrap and pass a short
+    // history to the unchecked loads.
+    assert!(
+        matches!((wmax - 1).checked_add(y.len()), Some(n) if hist.len() >= n),
+        "history too short"
+    );
     for n in (0..y.len()).step_by(l) {
         let mut acc = V::ZERO;
         for i in 0..w {

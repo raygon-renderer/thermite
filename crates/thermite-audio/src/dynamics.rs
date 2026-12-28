@@ -7,6 +7,9 @@ use thermite::math::policy::Policy;
 use thermite::prelude::*;
 
 use crate::stream::{last_lane, load_n, store_n};
+use limiter_index::LimiterIndex;
+
+mod limiter_index;
 use thermite_dsp::follow::AFollow;
 use thermite_dsp::scan::AffineScan;
 use thermite::math::RealMath;
@@ -23,6 +26,7 @@ pub struct Declick<V> {
     sample_duration: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Declick<V> {
     /// A fade-in of `duration` seconds, starting now.
     #[inline(always)]
@@ -42,6 +46,7 @@ impl<V: FloatVector> Declick<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Node<V> for Declick<V> {
     // t -> compare, add, blend.
     const LATENCY: usize = 5;
@@ -69,6 +74,7 @@ impl<V: RealMath> Node<V> for Declick<V> {
 /// time constant at one second, 48 kHz). Users of `1 - c` update in increment form,
 /// `s += (1 - c)(x - s)`, so the steady state is exactly `x` however `c` rounds.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn smoothing_pair<V: TranscendentalMath>(sample_rate: V, timescale: V) -> (V, V) {
     let rc = -(-(V::LN_2 / (timescale * sample_rate))).exp_m1();
     (V::ONE - rc, rc)
@@ -81,6 +87,7 @@ pub struct PeakMeter<V> {
     state: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> PeakMeter<V> {
     /// A meter whose held peak decays by half every `timescale` seconds, at sample rate
     /// `sample_rate` Hz.
@@ -100,6 +107,7 @@ impl<V: TranscendentalMath> PeakMeter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PeakMeter<V> {
     /// Current level.
     #[inline(always)]
@@ -108,6 +116,7 @@ impl<V: FloatVector> PeakMeter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for PeakMeter<V> {
     // state -> mul -> max.
     const LATENCY: usize = 4;
@@ -133,6 +142,7 @@ pub struct RmsMeter<V> {
     state: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> RmsMeter<V> {
     /// A meter whose mean square settles with a half-life of `timescale` seconds, at
     /// sample rate `sample_rate` Hz.
@@ -152,6 +162,7 @@ impl<V: TranscendentalMath> RmsMeter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> RmsMeter<V> {
     /// Current level.
     #[inline(always)]
@@ -160,6 +171,7 @@ impl<V: FloatVector> RmsMeter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for RmsMeter<V> {
     // state -> sub -> FMA.
     const LATENCY: usize = 7;
@@ -177,6 +189,7 @@ impl<V: FloatVector> Node<V> for RmsMeter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>> RmsMeter<V> {
     /// One stream through this single meter with time in lanes: `io` in place (signal in,
     /// level out, any length), `W::LANES` consecutive samples per vector. Calls and ticks
@@ -200,6 +213,7 @@ impl<V: FloatVector<Lanes = U1>> RmsMeter<V> {
 }
 
 #[thermite::dispatch(W, outline)]
+#[thermite::no_panic]
 fn rms_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, P: Policy>(
     m: &mut RmsMeter<V>,
     io: &mut [V::Element],
@@ -226,7 +240,7 @@ fn rms_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, 
 /// (linked: every lane gets the same gain, from the loudest).
 ///
 /// The input is delayed by the look-ahead of `L` samples while a segment tree tracks
-/// the peak of the window. An attack/release follower (at 0.4 times the attack and
+/// the peak of the window, from the sample going out to the newest (`L + 1` samples). An attack/release follower (at 0.4 times the attack and
 /// release times) chases `max(1, 1.1 peak)` and the delayed frame is
 /// divided by it. The 10% headroom and the follower converging within the look-ahead
 /// keep peaks down, with no hard clip. Silent while the first `L` samples fill.
@@ -234,24 +248,22 @@ fn rms_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, 
 /// Memory: `L` frames plus the tree, in a caller's buffer ([`SliceNode`]).
 pub struct Limiter<V> {
     follower: AFollow<V>,
-    length: usize,
-    leaf_offset: usize,
-    index: usize,
+    /// Frame cursor and tree layout; the unchecked accesses trust it.
+    window: LimiterIndex,
     filled: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Limiter<V> {
-    /// A limiter looking `lookahead` samples ahead (at least 1, typically
-    /// `round(attack_time * sample_rate)`), with attack and release times in seconds.
+    /// A limiter looking `lookahead` samples ahead (at least 1, at most `2^(BITS - 2)`,
+    /// typically `round(attack_time * sample_rate)`), with attack and release times in
+    /// seconds.
     #[inline(always)]
     pub fn new(sample_rate: V, lookahead: usize, attack_time: V, release_time: V) -> Self {
         let scale: V = thermite::const_splat!(ratio <V::Element>: 4 / 10);
-        let length = lookahead.max(1);
         Self {
             follower: AFollow::new(sample_rate, attack_time * scale, release_time * scale),
-            length,
-            leaf_offset: length.next_power_of_two(),
-            index: 0,
+            window: LimiterIndex::new(lookahead),
             filled: 0,
         }
     }
@@ -260,6 +272,7 @@ impl<V: TranscendentalMath> Limiter<V> {
     /// ahead the attack time ([`seconds_to_samples`]`(attack_time, sample_rate)`, at
     /// least 1).
     #[inline(always)]
+    #[may_panic]
     pub fn from_attack(sample_rate: V::Element, attack_time: V::Element, release_time: V::Element) -> Self
     where
         V::Element: ToPrimitive,
@@ -274,77 +287,99 @@ impl<V: TranscendentalMath> Limiter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Limiter<V> {
-    /// Elements in the segment tree: node 1 is the root, leaves start at `leaf_offset`.
+    /// Sets the current frame's leaf and updates its ancestors, then returns the window
+    /// peak at the root.
+    ///
+    /// # Safety
+    ///
+    /// `tree` points at `window.tree_len()` elements. Every node touched is then inside
+    /// the tree: the walk starts at `leaf` and moves only through `sibling` and
+    /// `parent`, which keep a node inside it (proved in `limiter_index`).
     #[inline(always)]
-    fn tree_len(&self) -> usize {
-        self.leaf_offset + self.length + (self.length & 1)
-    }
-
-    /// Sets leaf `index` and updates its ancestors, then returns the window peak at the
-    /// root.
-    #[inline(always)]
-    fn set_peak(tree: &mut [V::Element], leaf_offset: usize, index: usize, value: V::Element) -> V::Element {
-        let mut i = leaf_offset + index;
-        tree[i] = value;
-        while i > 1 {
-            let (a, b) = (tree[i], tree[i ^ 1]);
-            i >>= 1;
-            tree[i] = if b > a { b } else { a };
+    unsafe fn set_peak(tree: *mut V::Element, window: &LimiterIndex, value: V::Element) -> V::Element {
+        let mut i = window.leaf();
+        // SAFETY: per this function's contract.
+        unsafe {
+            *tree.add(i) = value;
+            while i > 1 {
+                let (a, b) = (*tree.add(i), *tree.add(window.sibling(i)));
+                i = window.parent(i);
+                *tree.add(i) = if b > a { b } else { a };
+            }
+            *tree.add(1)
         }
-        tree[1]
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SliceNode<V> for Limiter<V> {
     const LATENCY: usize = 40;
     const FMA_OPS: usize = 12;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.length * V::LANES + self.tree_len()
+        self.window.buffer_len_for(V::LANES)
+    }
+
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
+    #[inline(always)]
+    #[may_panic]
+    fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        assert!(
+            buf.len() >= SliceNode::<V>::buffer_len(self),
+            "buffer shorter than the frames and tree"
+        );
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
     }
 
     #[inline(always)]
-    fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let l = V::LANES;
-        let tree_len = self.tree_len();
-        let (frames, tree) = buf.split_at_mut(self.length * l);
-        let peak = Self::set_peak(
-            &mut tree[..tree_len],
-            self.leaf_offset,
-            self.index,
-            x.abs().max_element(),
-        );
-        let slot = &mut frames[self.index * l..][..l];
+        let p = buf.as_mut_ptr();
+        // SAFETY: `buf` holds `buffer_len` elements, which therefore did not saturate (no
+        // buffer holds `usize::MAX` of them): the frames, then `tree_len` tree elements
+        // from `tree_offset` (proved in `limiter_index`).
+        let (held, peak) = unsafe {
+            let tree = p.add(self.window.tree_offset(l));
+            // The new leaf replaces the sample going out, so the root is read first.
+            let held = *tree.add(1);
+            (held, Self::set_peak(tree, &self.window, x.abs().max_element()))
+        };
+        // SAFETY: as above, the current frame is inside the frames.
+        let slot = unsafe { p.add(self.window.frame_offset(l)) };
 
-        let out = if self.filled < self.length {
-            x.copy_to_slice(slot);
+        let length = self.window.length();
+        let out = if self.filled < length {
+            // SAFETY: `slot` is a whole frame of `buf`.
+            unsafe { x.store_unaligned(slot) };
             self.filled += 1;
-            if self.filled == self.length {
+            if self.filled == length {
                 // Full: start following from the window's peak.
                 self.follower.set_value(V::splat(peak));
             }
             V::ZERO
         } else {
-            let delayed = V::from_slice(slot);
-            x.copy_to_slice(slot);
+            // SAFETY: `slot` is a whole frame of `buf`.
+            let delayed = unsafe { V::load_unaligned(slot) };
+            unsafe { x.store_unaligned(slot) };
+            let peak = if held > peak { held } else { peak };
             let headroom: V = thermite::const_splat!(ratio <V::Element>: 11 / 10);
             let limit = self.follower.tick_p::<P>((V::splat(peak) * headroom).max(V::ONE));
             delayed / limit
         };
-        self.index += 1;
-        if self.index >= self.length {
-            self.index = 0;
-        }
+        self.window.advance();
         out
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..SliceNode::<V>::buffer_len(self)].fill(V::Element::ZERO);
         self.follower.reset();
-        self.index = 0;
+        self.window.rewind();
         self.filled = 0;
     }
 }
@@ -414,6 +449,7 @@ pub struct Compressor<V> {
     link: Link,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Compressor<V> {
     /// A compressor at `sample_rate` Hz: `threshold` and `knee` width in dB, `ratio`
     /// (`>= 1`), attack and release time constants in seconds, no make-up gain.
@@ -456,6 +492,7 @@ impl<V: TranscendentalMath> Compressor<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Compressor<V> {
     /// Changes the threshold (dB), ratio and knee width (dB), keeping the state.
     #[inline(always)]
@@ -493,6 +530,7 @@ impl<V: FloatVector> Compressor<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Compressor<V> {
     /// One sample of `x`, compressed by the level of a separate key (side-chain)
     /// signal: filter the key to make the detector frequency dependent (a high-pass
@@ -518,6 +556,7 @@ impl<V: TranscendentalMathWithPolicy> Compressor<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Compressor<V> {
     // reduction -> blend -> FMA. The feedback topology adds a log and an exp.
     const LATENCY: usize = 40;

@@ -51,12 +51,14 @@ pub enum Steal {
     Quietest,
 }
 
+#[thermite::no_panic_all]
 impl VoicePool {
     /// An empty pool of `groups` groups of `lanes` lanes.
     ///
     /// # Panics
     ///
     /// If `lanes` is 0 or more than 64.
+    #[may_panic]
     pub fn new(groups: usize, lanes: usize) -> Self {
         assert!((1..=64).contains(&lanes), "1 to 64 lanes");
         Self {
@@ -78,8 +80,11 @@ impl VoicePool {
     #[inline(always)]
     fn stamp(&mut self, slot: Slot) {
         self.clock += 1;
+        // Callers pass occupied slots, all below `capacity() == stamps.len()`.
         let i = self.index(slot);
-        self.stamps[i] = self.clock;
+        if let Some(s) = self.stamps.get_mut(i) {
+            *s = self.clock;
+        }
     }
 
     /// Takes the lowest free slot or, when full, steals a live voice by `policy`. The
@@ -90,6 +95,7 @@ impl VoicePool {
     /// # Panics
     ///
     /// For [`Steal::Quietest`], if `levels` is shorter than the capacity.
+    #[may_panic]
     pub fn spawn_or_steal<T: PartialOrd + Copy>(&mut self, policy: Steal, levels: &[T]) -> Option<(Slot, bool)> {
         if let Some(slot) = self.spawn() {
             return Some((slot, false));
@@ -151,12 +157,14 @@ impl VoicePool {
 
     /// Live lanes of `group`, as bits.
     #[inline(always)]
+    #[may_panic]
     pub fn occupied(&self, group: usize) -> u64 {
         self.occupied[group]
     }
 
     /// Whether `slot` holds a live voice.
     #[inline(always)]
+    #[may_panic]
     pub fn is_live(&self, slot: Slot) -> bool {
         self.occupied[slot.group] >> slot.lane & 1 == 1
     }
@@ -181,6 +189,7 @@ impl VoicePool {
 
     /// Frees the lanes of `group` set in `bits` (e.g. a finished-envelope mask's
     /// `native_bitmask`). Lanes already free are ignored.
+    #[may_panic]
     pub fn retire(&mut self, group: usize, bits: u64) {
         let gone = self.occupied[group] & bits;
         self.occupied[group] &= !gone;
@@ -189,6 +198,7 @@ impl VoicePool {
 
     /// Frees one slot.
     #[inline(always)]
+    #[may_panic]
     pub fn retire_slot(&mut self, slot: Slot) {
         self.retire(slot.group, 1 << slot.lane);
     }
@@ -198,6 +208,7 @@ impl VoicePool {
     /// `(from, to)` to `moves`, in order. Apply them to every state array with
     /// [`move_lane`]. Afterwards the live voices occupy exactly the first `len()`
     /// slots in (group, lane) order.
+    #[may_panic]
     pub fn compact(&mut self, moves: &mut Vec<(Slot, Slot)>) {
         let lanes = self.lanes;
         let full = self.full();

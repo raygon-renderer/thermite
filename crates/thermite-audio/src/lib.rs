@@ -116,6 +116,7 @@ pub mod rhythm;
 pub mod shape;
 pub mod spatial;
 mod stream;
+mod stream_ring;
 #[cfg(feature = "alloc")]
 pub mod tonal;
 pub mod synths;

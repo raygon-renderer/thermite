@@ -23,6 +23,7 @@ pub struct Rossler<V> {
     x0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Rossler<V> {
     /// An oscillator starting at `(x, 1, 1)`.
     #[inline(always)]
@@ -43,6 +44,7 @@ impl<V: FloatVector> Rossler<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Rossler<V> {
     // z -> (x - 10) z + 0.2 -> FMA into z.
     const LATENCY: usize = 12;
@@ -81,6 +83,7 @@ pub struct Lorenz<V> {
     x0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Lorenz<V> {
     /// An oscillator starting at `(x, 1, 1)`.
     #[inline(always)]
@@ -101,6 +104,7 @@ impl<V: FloatVector> Lorenz<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Lorenz<V> {
     // x, y, z feed each other through two multiplies and an FMA.
     const LATENCY: usize = 12;

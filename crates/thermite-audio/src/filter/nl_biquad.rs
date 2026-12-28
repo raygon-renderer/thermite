@@ -37,6 +37,7 @@ pub struct NlBiquad<V, S> {
     z2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S> NlBiquad<V, S> {
     /// A section at rest.
     #[inline(always)]

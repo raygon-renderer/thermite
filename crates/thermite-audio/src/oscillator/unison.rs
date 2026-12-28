@@ -30,6 +30,7 @@ pub struct Unison<V, O, const U: usize> {
     norm: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy, O, const U: usize> Unison<V, O, U> {
     /// A stack of `voices` detuned by `spread` cents (outermost voice) and panned across
     /// `width` (0 = mono, 1 = hard left to hard right).

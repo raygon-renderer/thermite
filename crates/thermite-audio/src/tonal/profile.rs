@@ -8,6 +8,7 @@ use core::fmt;
 use thermite::LargeInt;
 use thermite::prelude::*;
 
+use super::KeyError;
 use super::kernels::score_keys;
 
 /// Pitch-class names, C first.
@@ -335,15 +336,33 @@ impl<V: FloatVector> KeyScorer<V> {
     /// [`Metric::Correlation`]) are all equal.
     #[must_use]
     pub fn new(profile: &KeyProfile<V::Element>, metric: Metric) -> Self {
+        match Self::try_new(profile, metric) {
+            Ok(scorer) => scorer,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting a degenerate profile instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::Profile`] if either mode's weights do not have a positive sum, or
+    /// (for [`Metric::Correlation`]) are all equal.
+    pub fn try_new(profile: &KeyProfile<V::Element>, metric: Metric) -> Result<Self, KeyError> {
         type E<V> = <V as GenericVector>::Element;
         let stride = Key::COUNT.div_ceil(V::LANES) * V::LANES;
-        assert!(stride <= MAX_STRIDE, "vector too wide for the key scorer");
+        const {
+            assert!(
+                Key::COUNT.div_ceil(V::LANES) * V::LANES <= MAX_STRIDE,
+                "vector too wide for the key scorer"
+            )
+        };
         let mut rows = vec![E::<V>::ZERO; 12 * stride];
         let mut bias = vec![E::<V>::ZERO; stride];
         for (m, mode) in [Mode::Major, Mode::Minor].into_iter().enumerate() {
-            let p = normalized::<V>(profile.mode(mode), metric);
-            assert!(p.is_some(), "degenerate key profile");
-            let (mut p, b) = p.unwrap_or(([E::<V>::ZERO; 12], E::<V>::ZERO));
+            let Some((mut p, b)) = normalized::<V>(profile.mode(mode), metric) else {
+                return Err(KeyError::Profile);
+            };
             if metric == Metric::Euclidean {
                 // `-|c - p|^2 = 2 c.p - |p|^2 - |c|^2`: rows hold `2 p`, the bias `-|p|^2`.
                 for v in &mut p {
@@ -358,7 +377,7 @@ impl<V: FloatVector> KeyScorer<V> {
                 }
             }
         }
-        Self { rows, bias, stride, metric }
+        Ok(Self { rows, bias, stride, metric })
     }
 
     /// The metric.

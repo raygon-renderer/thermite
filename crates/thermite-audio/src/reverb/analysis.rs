@@ -14,6 +14,7 @@ use thermite::prelude::*;
 const ERFC_INV_SQRT2: f64 = 0.317_310_507_862_914_1;
 
 /// Total energy, `sum h^2`.
+#[thermite::no_panic]
 pub fn energy(h: &[f64]) -> f64 {
     h.iter().map(|v| v * v).sum()
 }
@@ -41,6 +42,7 @@ pub fn edc_db(h: &[f64]) -> Vec<f64> {
 /// Decay time to -60 dB from a least-squares line through the EDC between `start_db` and
 /// `end_db` (both negative, `start_db > end_db`), or `None` if the EDC never reaches
 /// `end_db` or the fit has no slope.
+#[thermite::no_panic]
 pub fn decay_time(edc_db: &[f64], sample_rate: f64, start_db: f64, end_db: f64) -> Option<f64> {
     let first = edc_db.iter().position(|&d| d <= start_db)?;
     let last = edc_db.iter().position(|&d| d <= end_db)?;
@@ -84,6 +86,7 @@ struct Section {
     a: [f64; 2],
 }
 
+#[thermite::no_panic_all]
 impl Section {
     /// Butterworth (Q = 1/sqrt 2) lowpass or highpass at `f` Hz, bilinear with prewarp.
     fn butterworth(sample_rate: f64, f: f64, high: bool) -> Self {
@@ -147,6 +150,7 @@ pub fn band_sharp(h: &[f64], sample_rate: f64, lo: f64, hi: f64, sections: usize
 }
 
 /// Power response at `f` Hz of the [`band_sharp`] filter.
+#[thermite::no_panic]
 pub fn band_power(sample_rate: f64, lo: f64, hi: f64, sections: usize, f: f64) -> f64 {
     let w = core::f64::consts::TAU * f / sample_rate;
     let mut p = 1.0;
@@ -257,6 +261,7 @@ pub fn echo_density(h: &[f64], sample_rate: f64, window_seconds: f64) -> Vec<f64
 
 /// Interchannel coherence: the largest normalized cross-correlation between `a` and `b`
 /// within `max_lag_seconds` either way (1 for identical, about 0 for independent).
+#[thermite::no_panic]
 pub fn coherence(a: &[f64], b: &[f64], sample_rate: f64, max_lag_seconds: f64) -> f64 {
     let max_lag = (max_lag_seconds * sample_rate) as isize;
     let norm = (energy(a) * energy(b)).scalar_sqrt();

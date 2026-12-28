@@ -30,9 +30,10 @@ impl<V, F: FnMut(V, V) -> V> ControlIn<V> for F {
 /// so all lanes refresh together.
 pub struct EnvelopeIn<V, C> {
     control: C,
-    t: V,
-    sample_duration: V,
+    /// Segments started since time 0.
+    segments: u64,
     interval: usize,
+    /// Seconds per segment.
     span: V,
     inv_interval: V,
     countdown: usize,
@@ -48,13 +49,11 @@ impl<V: FloatVector, C: ControlIn<V>> EnvelopeIn<V, C> {
     pub fn new(sample_rate: V, interval: usize, control: C) -> Self {
         let interval = interval.max(1);
         let samples = V::splat(<V::Element as FloatElement>::from_int(interval as thermite::LargeInt));
-        let sample_duration = V::ONE / sample_rate;
         Self {
             control,
-            t: V::ZERO,
-            sample_duration,
+            segments: 0,
             interval,
-            span: sample_duration * samples,
+            span: V::ONE / sample_rate * samples,
             inv_interval: V::ONE / samples,
             countdown: 0,
             started: false,
@@ -67,7 +66,7 @@ impl<V: FloatVector, C: ControlIn<V>> EnvelopeIn<V, C> {
     /// Restarts at time 0. The next input sets the first value again.
     #[inline(always)]
     pub fn reset(&mut self) {
-        self.t = V::ZERO;
+        self.segments = 0;
         self.countdown = 0;
         self.started = false;
     }
@@ -83,17 +82,17 @@ impl<V: FloatVector, C: ControlIn<V>> Node<V> for EnvelopeIn<V, C> {
             self.value = if self.started {
                 self.next
             } else {
-                self.control.value(self.t, x)
+                self.control.value(V::ZERO, x)
             };
             self.started = true;
-            self.next = self.control.value(self.t + self.span, x);
+            self.segments = self.segments.wrapping_add(1);
+            self.next = self.control.value(super::segment_time(self.segments, self.span), x);
             self.slope = (self.next - self.value) * self.inv_interval;
             self.countdown = self.interval;
         }
         let out = self.value;
         self.value += self.slope;
         self.countdown -= 1;
-        self.t += self.sample_duration;
         out
     }
 

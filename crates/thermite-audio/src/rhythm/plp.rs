@@ -8,7 +8,7 @@ use thermite::LargeInt;
 use thermite::math::RealMath;
 use thermite::prelude::*;
 
-use super::{half, int, lane0};
+use super::{RhythmError, half, int, lane0};
 
 /// The real-time PLP function of Meier, Chiu and Muller (TISMIR 2024, eq. 9), after
 /// Grosche and Muller's offline PLP (IEEE TASLP 19(6), 2011): each frame overlap-adds
@@ -46,8 +46,22 @@ impl<V: RealMath> Plp<V> {
     /// If `n` is less than 2.
     #[must_use]
     pub fn new(n: usize) -> Self {
+        match Self::try_new(n) {
+            Ok(plp) => plp,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// [`Self::new`], reporting an invalid window instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// If `n` is less than 2.
+    pub fn try_new(n: usize) -> Result<Self, RhythmError> {
         type E<V> = <V as GenericVector>::Element;
-        assert!(n >= 2, "PLP half window must span at least two frames");
+        if n < 2 {
+            return Err(RhythmError::PlpWindow);
+        }
         let len = 2 * n + 1;
         let padded = len.div_ceil(V::LANES) * V::LANES + V::LANES;
         let mut window = vec![E::<V>::ZERO; padded];
@@ -60,12 +74,12 @@ impl<V: RealMath> Plp<V> {
             window[i] = (E::<V>::ONE + c) * half::<E<V>>() * norm;
             offsets[i] = t;
         }
-        Self {
+        Ok(Self {
             n,
             values: vec![E::<V>::ZERO; padded],
             window,
             offsets,
-        }
+        })
     }
 
     /// `N`, the half window in frames.

@@ -58,6 +58,7 @@ pub enum MotionMode {
     Hold,
 }
 
+#[thermite::no_panic_all]
 impl MotionMode {
     /// Lane code, as stored in [`Smoother`].
     #[inline(always)]
@@ -88,7 +89,9 @@ pub struct MotionConfig<E> {
     pub rate: E,
     /// Expected time between snapshots: [`Hold`](MotionMode::Hold)'s ramp.
     pub interval: E,
-    /// How far [`Interpolate`](MotionMode::Interpolate) renders behind.
+    /// How far [`Interpolate`](MotionMode::Interpolate) renders behind. At most `K - 1`
+    /// times the interval for a [`Smoother`] of `K` snapshots: further back than its oldest
+    /// snapshot it holds that position, which steps at every update.
     pub lag: E,
     /// [`Extrapolate`](MotionMode::Extrapolate)'s blend time onto a corrected path.
     pub correction: E,
@@ -99,6 +102,7 @@ pub struct MotionConfig<E> {
     pub factor: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> MotionConfig<E> {
     /// Updates at `update_hz` with sample rate `rate`: interval, lag and correction one
     /// update interval each, `slack` 1 unit (a metre for metre positions), `factor` 1 (a
@@ -135,6 +139,7 @@ pub struct MotionBlock<V: GenericVector> {
     pub teleport: V::Mask,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> MotionBlock<V> {
     /// The share of the way from the current value to the value at `target` that a stage
     /// covers in this block of `frames`: `frames / ramp`, 1 where the ramp ends here.
@@ -194,6 +199,7 @@ pub struct Smoother<V, const K: usize = 4> {
     factor: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const K: usize> Smoother<V, K> {
     /// Every lane empty (no snapshot yet) in mode `mode`.
     ///
@@ -201,6 +207,7 @@ impl<V: FloatVector, const K: usize> Smoother<V, K> {
     ///
     /// If `K < 2`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(cfg: MotionConfig<V::Element>, mode: MotionMode) -> Self {
         assert!(K >= 2, "the ring needs two snapshots");
         let z = [V::ZERO; 3];
@@ -260,7 +267,12 @@ impl<V: FloatVector, const K: usize> Smoother<V, K> {
     }
 
     /// Lane `lane`'s mode.
+    ///
+    /// # Panics
+    ///
+    /// If `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn mode(&self, lane: usize) -> MotionMode {
         let c = self.mode.extractv(lane);
         if c == MotionMode::Interpolate.code() {
@@ -273,13 +285,23 @@ impl<V: FloatVector, const K: usize> Smoother<V, K> {
     }
 
     /// Sets lane `lane`'s mode, which applies from the next update.
+    ///
+    /// # Panics
+    ///
+    /// If `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn set_mode(&mut self, lane: usize, mode: MotionMode) {
         self.mode = self.mode.insertv(lane, mode.code());
     }
 
     /// Forgets lane `lane`'s snapshots: its next snapshot starts a new voice.
+    ///
+    /// # Panics
+    ///
+    /// If `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn reset_lane(&mut self, lane: usize) {
         let z = V::Element::ZERO;
         self.count = self.count.insertv(lane, z);
@@ -295,6 +317,7 @@ impl<V: FloatVector, const K: usize> Smoother<V, K> {
     ///
     /// If `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn push(&mut self, lane: usize, s: Snapshot<V::Element>) -> bool {
         assert!(lane < V::LANES, "lane out of range");
         let (zero, one) = (V::Element::ZERO, V::Element::ONE);
@@ -533,7 +556,13 @@ impl<V: FloatVector, const K: usize> Smoother<V, K> {
             let pos = interp_m.select(interp[c], hold_m.select(hold[c], ext[c]));
             position[c] = pos;
             target[c] = hold_m.select(self.p[0][c], pos);
-            let moved = teleport.select(vel0[c], (pos - self.last[c]) * inv_n);
+            // An empty block has no velocity of its own.
+            let moved = if frames == 0 {
+                self.last_v[c]
+            } else {
+                (pos - self.last[c]) * inv_n
+            };
+            let moved = teleport.select(vel0[c], moved);
             self.last_v[c] = ext_m.select(ext_v[c], moved);
             self.last[c] = pos;
         }
@@ -564,6 +593,7 @@ impl<V: FloatVector, const K: usize> Smoother<V, K> {
 
 /// Lane `lane` of a 3-vector.
 #[inline(always)]
+#[thermite::no_panic]
 fn lane3<V: FloatVector>(v: &[V; 3], lane: usize) -> [V::Element; 3] {
     let mut o = [V::Element::ZERO; 3];
     for c in 0..3 {

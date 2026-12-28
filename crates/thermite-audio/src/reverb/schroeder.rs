@@ -45,6 +45,7 @@ pub struct LowpassComb<V> {
     t: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> LowpassComb<V> {
     /// A comb of `len` samples.
     #[inline(always)]
@@ -87,6 +88,7 @@ pub(super) struct CombLanes<W: FloatVector> {
     feedback: W,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>> LowpassComb<V> {
     /// The comb's constants with time in lanes.
     #[inline(always)]
@@ -148,32 +150,61 @@ impl<V: FloatVector<Lanes = U1>> LowpassComb<V> {
     /// # Panics
     ///
     /// If `buf` is shorter than [`buffer_len`](SliceNode::buffer_len).
+    /// [`process_stream_unchecked_p`](Self::process_stream_unchecked_p) is the form with
+    /// no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream_p<W: FloatVector<Element = V::Element>, P: Policy>(
         &mut self,
         buf: &mut [V::Element],
         io: &mut [V::Element],
     ) {
-        comb_stream::<V, W, P>(self, buf, io);
+        assert!(buf.len() >= SliceNode::<V>::buffer_len(self), "buffer shorter than the comb needs");
+        // SAFETY: just checked.
+        unsafe { self.process_stream_unchecked_p::<W, P>(buf, io) }
+    }
+
+    /// [`process_stream_p`](Self::process_stream_p) with no bounds checks on `buf`:
+    /// nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](SliceNode::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn process_stream_unchecked_p<W: FloatVector<Element = V::Element>, P: Policy>(
+        &mut self,
+        buf: &mut [V::Element],
+        io: &mut [V::Element],
+    ) {
+        // SAFETY: the caller's contract is `comb_stream`'s.
+        unsafe { comb_stream::<V, W, P>(self, buf, io) }
     }
 
     /// [`process_stream_p`](Self::process_stream_p) under the default policy.
+    ///
+    /// # Panics
+    ///
+    /// As [`process_stream_p`](Self::process_stream_p).
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(&mut self, buf: &mut [V::Element], io: &mut [V::Element]) {
-        comb_stream::<V, W, crate::policy::DefaultAudioPolicy>(self, buf, io);
+        self.process_stream_p::<W, crate::policy::DefaultAudioPolicy>(buf, io);
     }
 }
 
+/// # Safety
+///
+/// `buf` holds at least [`buffer_len`](SliceNode::buffer_len) elements.
 #[thermite::dispatch(W, outline)]
-fn comb_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, P: Policy>(
+unsafe fn comb_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, P: Policy>(
     c: &mut LowpassComb<V>,
     buf: &mut [V::Element],
     io: &mut [V::Element],
 ) {
-    assert!(buf.len() >= SliceNode::<V>::buffer_len(c), "buffer shorter than the comb needs");
-    if c.ring.len < W::LANES {
+    if c.ring.len() < W::LANES {
         for e in io.iter_mut() {
-            *e = c.tick_p::<P>(buf, V::splat(*e)).extractv(0);
+            // SAFETY: the caller's contract is `tick_unchecked_p`'s.
+            *e = unsafe { c.tick_unchecked_p::<P>(buf, V::splat(*e)) }.extractv(0);
         }
         return;
     }
@@ -181,8 +212,8 @@ fn comb_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>,
     let mut i = 0;
     while i < io.len() {
         let n = W::LANES.min(io.len() - i);
-        // SAFETY: `i + n <= io.len()`, and the ring is inside `buf` (asserted) and at least
-        // `W::LANES` long.
+        // SAFETY: `i + n <= io.len()`, and the ring is inside `buf` (the caller's contract)
+        // and at least `W::LANES` long.
         unsafe {
             let x = load_n::<W>(io.as_ptr().add(i), n);
             let y = c.step_lanes::<W, P>(&k, buf, c.t, x, n);
@@ -193,27 +224,36 @@ fn comb_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>,
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SliceNode<V> for LowpassComb<V> {
     const LATENCY: usize = 8;
     const FMA_OPS: usize = 4;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        (self.ring.base + self.ring.rows) * V::LANES
+        self.ring.end().saturating_mul(V::LANES)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         assert!(buf.len() >= self.buffer_len(), "buffer shorter than the comb needs");
-        // SAFETY: the ring is inside `buffer_len`, asserted just above.
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: the ring is inside `buffer_len`, per this function's contract.
         let y = unsafe { self.step::<P>(buf, self.t, x) };
         self.t = self.t.wrapping_add(1);
         y
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        buf[self.ring.base * V::LANES..SliceNode::<V>::buffer_len(self)].fill(V::Element::ZERO);
+        buf[self.ring.base() * V::LANES..SliceNode::<V>::buffer_len(self)].fill(V::Element::ZERO);
         self.t = 0;
         self.store = V::ZERO;
     }
@@ -234,6 +274,7 @@ pub struct Schroeder<V, const C: usize, const A: usize> {
     t: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath, const C: usize, const A: usize> Schroeder<V, C, A> {
     /// Combs of `comb_lengths` samples decaying in `t60` seconds, allpasses of
     /// `allpass_lengths` samples with gains `allpass_gains`.
@@ -250,13 +291,13 @@ impl<V: TranscendentalMath, const C: usize, const A: usize> Schroeder<V, C, A> {
         for k in 0..C {
             let len = comb_lengths[k];
             let ring = Ring::new(base, len);
-            base += ring.rows;
+            base = ring.end();
             combs[k] = LowpassComb::with_ring(ring, loop_gain(len, sample_rate, t60), V::ZERO);
         }
         let mut allpasses = [(Ring::new(0, 1), V::ZERO); A];
         for k in 0..A {
             let ring = Ring::new(base, allpass_lengths[k]);
-            base += ring.rows;
+            base = ring.end();
             allpasses[k] = (ring, allpass_gains[k]);
         }
         Self {
@@ -268,13 +309,14 @@ impl<V: TranscendentalMath, const C: usize, const A: usize> Schroeder<V, C, A> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V, const C: usize, const A: usize> Schroeder<V, C, A> {
     /// Comb delays in samples.
     #[inline(always)]
     pub fn comb_lengths(&self) -> [usize; C] {
         let mut out = [0; C];
         for k in 0..C {
-            out[k] = self.combs[k].ring.len;
+            out[k] = self.combs[k].ring.len();
         }
         out
     }
@@ -284,29 +326,38 @@ impl<V, const C: usize, const A: usize> Schroeder<V, C, A> {
     pub fn allpass_lengths(&self) -> [usize; A] {
         let mut out = [0; A];
         for k in 0..A {
-            out[k] = self.allpasses[k].0.len;
+            out[k] = self.allpasses[k].0.len();
         }
         out
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const A: usize> SliceNode<V> for Schroeder<V, C, A> {
     const LATENCY: usize = 8;
     const FMA_OPS: usize = 4 * C + 2 * A;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.rows * V::LANES
+        self.rows.saturating_mul(V::LANES)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         // Every ring lies inside rows `0..rows`: one check covers all their accesses.
         assert!(buf.len() >= self.buffer_len(), "buffer shorter than the reverb needs");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let t = self.t;
         let mut out = V::ZERO;
         for c in &mut self.combs {
-            // SAFETY: the comb's ring is inside rows `0..rows` (asserted above).
+            // SAFETY: `new` lays every ring inside rows `0..rows`, and `buf` holds them
+            // (this function's contract).
             out += unsafe { c.step::<P>(buf, t, x) };
         }
         // Allpass: z is the delay line's output, and the line stores v.
@@ -322,6 +373,7 @@ impl<V: FloatVector, const C: usize, const A: usize> SliceNode<V> for Schroeder<
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.rows * V::LANES].fill(V::Element::ZERO);
         for c in &mut self.combs {
@@ -331,6 +383,7 @@ impl<V: FloatVector, const C: usize, const A: usize> SliceNode<V> for Schroeder<
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Lanes = U1>, const C: usize, const A: usize> Schroeder<V, C, A> {
     /// One stream through this single reverb with time in lanes: `io` in place, any
     /// length, `W::LANES` consecutive samples per vector, the memory in `buf` (the same
@@ -344,41 +397,70 @@ impl<V: FloatVector<Lanes = U1>, const C: usize, const A: usize> Schroeder<V, C,
     /// # Panics
     ///
     /// If `buf` is shorter than [`buffer_len`](SliceNode::buffer_len).
+    /// [`process_stream_unchecked_p`](Self::process_stream_unchecked_p) is the form with
+    /// no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream_p<W: FloatVector<Element = V::Element>, P: Policy>(
         &mut self,
         buf: &mut [V::Element],
         io: &mut [V::Element],
     ) {
-        schroeder_stream::<V, W, P, C, A>(self, buf, io);
+        assert!(buf.len() >= SliceNode::<V>::buffer_len(self), "buffer shorter than the reverb needs");
+        // SAFETY: just checked.
+        unsafe { self.process_stream_unchecked_p::<W, P>(buf, io) }
+    }
+
+    /// [`process_stream_p`](Self::process_stream_p) with no bounds checks on `buf`:
+    /// nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](SliceNode::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn process_stream_unchecked_p<W: FloatVector<Element = V::Element>, P: Policy>(
+        &mut self,
+        buf: &mut [V::Element],
+        io: &mut [V::Element],
+    ) {
+        // SAFETY: the caller's contract is `schroeder_stream`'s.
+        unsafe { schroeder_stream::<V, W, P, C, A>(self, buf, io) }
     }
 
     /// [`process_stream_p`](Self::process_stream_p) under the default policy.
+    ///
+    /// # Panics
+    ///
+    /// As [`process_stream_p`](Self::process_stream_p).
     #[inline(always)]
+    #[may_panic]
     pub fn process_stream<W: FloatVector<Element = V::Element>>(&mut self, buf: &mut [V::Element], io: &mut [V::Element]) {
-        schroeder_stream::<V, W, crate::policy::DefaultAudioPolicy, C, A>(self, buf, io);
+        self.process_stream_p::<W, crate::policy::DefaultAudioPolicy>(buf, io);
     }
 }
 
+/// # Safety
+///
+/// `buf` holds at least [`buffer_len`](SliceNode::buffer_len) elements (`rows`, one lane).
 #[thermite::dispatch(W, outline)]
-fn schroeder_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, P: Policy, const C: usize, const A: usize>(
+unsafe fn schroeder_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Element>, P: Policy, const C: usize, const A: usize>(
     r: &mut Schroeder<V, C, A>,
     buf: &mut [V::Element],
     io: &mut [V::Element],
 ) {
-    assert!(buf.len() >= r.rows, "buffer shorter than the reverb needs");
     let mut shortest = usize::MAX;
     for c in &r.combs {
-        shortest = shortest.min(c.ring.len);
+        shortest = shortest.min(c.ring.len());
     }
     for (ring, _) in &r.allpasses {
-        shortest = shortest.min(ring.len);
+        shortest = shortest.min(ring.len());
     }
     // Setup once per call, outside the sample loop. Combs with equal damping share a scan.
     let seed = (C > 0).then(|| r.combs[0].lanes::<W>());
     let (Some(seed), true) = (seed, shortest >= W::LANES) else {
         for e in io.iter_mut() {
-            *e = r.tick_p::<P>(buf, V::splat(*e)).extractv(0);
+            // SAFETY: the caller's contract is `tick_unchecked_p`'s.
+            *e = unsafe { r.tick_unchecked_p::<P>(buf, V::splat(*e)) }.extractv(0);
         }
         return;
     };
@@ -392,7 +474,7 @@ fn schroeder_stream<V: FloatVector<Lanes = U1>, W: FloatVector<Element = V::Elem
         let n = W::LANES.min(io.len() - i);
         let t = r.t;
         // SAFETY: `i + n <= io.len()`, and every ring is inside rows `0..rows` of `buf`
-        // (asserted) and at least `W::LANES` long.
+        // (the caller's contract) and at least `W::LANES` long.
         unsafe {
             let x = load_n::<W>(io.as_ptr().add(i), n);
             let mut out = W::ZERO;
@@ -426,13 +508,15 @@ const MOORER_COMBS: [(usize, i64, i64); 6] = [
 ];
 
 /// Moorer's reverberator, late part: six lowpass combs (Table 2 delays rounded to the
-/// nearest prime at `sample_rate`, damping `g1` interpolated between the paper's 25 and
-/// 50 kHz columns) summed, then one allpass of 6 ms with gain 0.7.
+/// nearest prime at `sample_rate`, damping `g1` on the line through the paper's 25 and
+/// 50 kHz columns) summed, then one allpass of 6 ms with gain 0.7. Above 50 kHz the damping
+/// keeps the cutoff frequency of the 50 kHz column.
 ///
 /// This is the proportional variant: comb `i` feeds back `g_i = 10^(-3 m_i / (fs
 /// t60))` so its DC loop gain gives every comb the same decay time. The paper instead
 /// shares one `g` across the combs.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn moorer<V: TranscendentalMath>(sample_rate: u32, t60: V) -> Schroeder<V, 6, 1> {
     let fs = sample_rate as usize;
     let fsv = V::splat(<V::Element as FloatElement>::from_int(
@@ -441,14 +525,21 @@ pub fn moorer<V: TranscendentalMath>(sample_rate: u32, t60: V) -> Schroeder<V, 6
     let lengths = MOORER_COMBS.map(|(tenth_ms, _, _)| nearest_prime((tenth_ms * fs + 5_000) / 10_000));
     let ap = nearest_prime((6 * fs + 500) / 1000);
     let mut s = Schroeder::new(fsv, t60, lengths, [ap], [const_splat!(ratio <V::Element>: 7 / 10)]);
-    // g1 at fs: linear in fs between the 25 kHz and 50 kHz columns (extrapolated outside).
+    // Keeps the loop's DC gain at g: feedback (1 - g1) / (1 - g1) = feedback.
     for (c, &(_, g25, g50)) in s.combs.iter_mut().zip(MOORER_COMBS.iter()) {
-        let num = g25 * 25_000 * 1000 + (g50 - g25) * (sample_rate as i64 - 25_000) * 1000;
-        c.damp = V::splat(<V::Element as FloatElement>::from_ratio(
-            num as thermite::LargeInt,
-            25_000 * 1_000_000,
-        ));
-        // Keep the loop's DC gain at g: feedback (1 - g1) / (1 - g1) = feedback.
+        c.damp = if sample_rate <= 50_000 {
+            // Linear in fs through the 25 kHz and 50 kHz columns.
+            let num = g25 * 25_000 * 1000 + (g50 - g25) * (sample_rate as i64 - 25_000) * 1000;
+            V::splat(<V::Element as FloatElement>::from_ratio(
+                num as thermite::LargeInt,
+                25_000 * 1_000_000,
+            ))
+        } else {
+            // A pole `g` decays by `g^fs` a second, so this keeps the 50 kHz column's cutoff.
+            let g50 = V::splat(<V::Element as FloatElement>::from_ratio(g50 as thermite::LargeInt, 1000));
+            let fs50: V = const_splat!(int <V::Element>: 50_000);
+            g50.powf(fs50 / fsv)
+        };
     }
     s
 }

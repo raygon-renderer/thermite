@@ -42,7 +42,7 @@ pub struct BeatClock<E> {
 }
 
 impl<E: FloatElement> BeatClock<E> {
-    /// A clock with loop time constant `tau` frames (at full weight) that relocks after
+    /// A clock with loop time constant `tau > 0` frames (at full weight) that relocks after
     /// `relock` frames of more than a quarter beat of phase error.
     #[must_use]
     pub fn new(tau: E, relock: usize) -> Self {
@@ -78,8 +78,10 @@ impl<E: FloatElement> BeatClock<E> {
         self.freq
     }
 
-    /// Forgets the lock.
+    /// Forgets the lock, phase and tempo.
     pub fn reset(&mut self) {
+        self.phase = E::ZERO;
+        self.freq = E::ZERO;
         self.locked = false;
         self.slipping = 0;
     }
@@ -142,23 +144,20 @@ impl<E: FloatElement> BeatClock<E> {
         let a = self.phase + self.freq * (ahead - half::<E>());
         let b = a + self.freq;
         let k = whole_part(b);
-        if whole_part(a) == k {
+        // `whole_part` is 0 for a negative `a` too, whose crossing at 0 is a beat.
+        if !(a < E::ZERO) && whole_part(a) == k {
             return None;
         }
         Some(ahead + half::<E>() - (b - int(k as LargeInt)) / self.freq)
     }
 }
 
-/// `x` wrapped to `0..1`.
+/// `x` wrapped to `0..1` (0 if it is not finite).
 #[inline(always)]
-fn wrap_unit<E: FloatElement>(mut x: E) -> E {
-    while x >= E::ONE {
-        x = x - E::ONE;
-    }
-    while x < E::ZERO {
-        x = x + E::ONE;
-    }
-    x
+fn wrap_unit<E: FloatElement>(x: E) -> E {
+    let y = x - <E as FloatElement>::floor(x);
+    // Not below 1 for NaN, or a tiny negative `x` that rounds up.
+    if y < E::ONE { y } else { E::ZERO }
 }
 
 /// `x` wrapped to `(-1/2, 1/2]`.

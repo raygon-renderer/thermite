@@ -40,6 +40,7 @@ const GRID: usize = 64;
 /// correlation coefficients in reverberant sound fields", JASA 27(6), 1955). A free-field
 /// model: a head between the ears lowers the coherence faster than this at the true ear
 /// spacing.
+#[thermite::no_panic]
 pub fn diffuse_coherence<E: FloatElement + ScalarMath>(frequency: E, distance: E, speed_of_sound: E) -> E {
     let kd = const { E::ConstInt::<2>::VALUE } * E::PI * frequency * distance / speed_of_sound;
     if kd == E::ZERO { E::ONE } else { kd.scalar_sin() / kd }
@@ -60,12 +61,13 @@ pub struct CoherenceDesign<E> {
 
 /// `tan(pi f / fs)`.
 #[inline(always)]
+#[thermite::no_panic]
 fn warp<E: FloatElement + ScalarMath>(f: E, fs: E) -> E {
     (E::PI * f / fs).scalar_tan()
 }
 
 /// `target` (pairs of Hz and coherence, ascending in Hz) at `f`: linear in log frequency
-/// between points, held beyond the ends.
+/// between points (linear in frequency from a point at 0 Hz), held beyond the ends.
 #[inline(always)]
 fn interpolate<E: FloatElement + ScalarMath>(target: &[(E, E)], f: E) -> E {
     let last = target.len() - 1;
@@ -78,10 +80,15 @@ fn interpolate<E: FloatElement + ScalarMath>(target: &[(E, E)], f: E) -> E {
     let j = target.iter().position(|&(g, _)| g > f).expect("inside the table") - 1;
     let (f0, c0) = target[j];
     let (f1, c1) = target[j + 1];
-    let t = (f / f0).scalar_ln() / (f1 / f0).scalar_ln();
+    let t = if f0 > E::ZERO {
+        (f / f0).scalar_ln() / (f1 / f0).scalar_ln()
+    } else {
+        (f - f0) / (f1 - f0)
+    };
     c0 + (c1 - c0) * t
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> CoherenceDesign<E> {
     /// Zero coefficients (every section a one-sample delay), no error recorded.
     #[inline(always)]
@@ -97,6 +104,7 @@ impl<E: FloatElement + ScalarMath> CoherenceDesign<E> {
     /// Phase difference `theta_P - theta_Q` at warped frequency `t = tan(w / 2)`, from the
     /// chains' `ln p` parameters (`P` first, then `Q`), and its derivative per parameter.
     #[inline(always)]
+    #[may_panic]
     fn phase(u: &[E], n: usize, t: E, grad: &mut [E]) -> E {
         let two = const { E::ConstInt::<2>::VALUE };
         let mut d = E::ZERO;
@@ -111,7 +119,8 @@ impl<E: FloatElement + ScalarMath> CoherenceDesign<E> {
 
     /// Fits `sections` first-order sections per chain (1 to [`MAX_SECTIONS`]) so the
     /// coherence `cos(theta_P - theta_Q)` follows `target` (pairs of Hz and coherence in
-    /// -1...1, ascending in Hz, interpolated linearly in log frequency), by
+    /// -1...1, ascending in Hz, interpolated linearly in log frequency, or in frequency
+    /// from a point at 0 Hz), by
     /// Levenberg-Marquardt on the coherence error at 64 log-spaced frequencies from 20 Hz
     /// to `min(20 kHz, 0.45 fs)`, from eight starts (section corners interleaved between
     /// chains, spread geometrically over ranges around where the target first falls below
@@ -120,6 +129,7 @@ impl<E: FloatElement + ScalarMath> CoherenceDesign<E> {
     /// # Panics
     ///
     /// If `target` is empty or `sections` is out of range.
+    #[may_panic]
     pub fn fit(sample_rate: u32, target: &[(E, E)], sections: usize) -> Self {
         assert!(!target.is_empty(), "at least one target point");
         assert!(
@@ -199,6 +209,7 @@ impl<E: FloatElement + ScalarMath> CoherenceDesign<E> {
 
     /// Levenberg-Marquardt from `u` (the `ln p` of `P` then `Q`) on the summed squared
     /// coherence error at warped frequencies `t`.
+    #[may_panic]
     fn refine(mut u: [E; 2 * MAX_SECTIONS], n: usize, t: &[E; GRID], want: &[E; GRID]) -> [E; 2 * MAX_SECTIONS] {
         let np = 2 * n;
         let cost = |u: &[E]| -> E {
@@ -259,6 +270,7 @@ impl<E: FloatElement + ScalarMath> CoherenceDesign<E> {
     }
 
     /// The realized coherence `cos(theta_P - theta_Q)` at `frequency` Hz.
+    #[may_panic]
     pub fn coherence(&self, sample_rate: u32, frequency: E) -> E {
         let fs = E::from_int(sample_rate as thermite::LargeInt);
         let t = warp(frequency, fs);
@@ -322,12 +334,14 @@ pub struct CoherenceMix<V: FloatVector> {
     sections: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> CoherenceMix<V> {
     /// Vectors holding the four branches.
     const GROUPS: usize = 4_usize.div_ceil(V::LANES);
 
     /// A mix running `design`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(design: &CoherenceDesign<V::Element>) -> Self {
         let mut coef = [[V::ZERO; 4]; MAX_SECTIONS];
         let (mut mu, mut mw) = ([V::ZERO; 4], [V::ZERO; 4]);
@@ -367,11 +381,12 @@ impl<V: FloatVector> CoherenceMix<V> {
         for g in 0..Self::GROUPS {
             x[g] = self.mu[g].mul_adde(u, self.mw[g] * w);
         }
-        for s in 0..self.sections {
+        // `new` bounds `sections` by MAX_SECTIONS.
+        for (coef, state) in self.coef.iter().zip(self.state.iter_mut()).take(self.sections) {
             for g in 0..Self::GROUPS {
-                let a = self.coef[s][g];
-                let y = a.mul_adde(x[g], self.state[s][g]);
-                self.state[s][g] = flush::<V, P>(a.nmul_adde(y, x[g]));
+                let a = coef[g];
+                let y = a.mul_adde(x[g], state[g]);
+                state[g] = flush::<V, P>(a.nmul_adde(y, x[g]));
                 x[g] = y;
             }
         }
@@ -403,6 +418,7 @@ impl<V: FloatVector> CoherenceMix<V> {
 
 /// [`CoherenceMix::process_p`]'s body.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn mix_frames<V: FloatVector, P: Policy>(mix: &mut CoherenceMix<V>, frames: &mut [V::Element]) {
     for f in frames.as_chunks_mut::<2>().0 {
         (f[0], f[1]) = mix.tick_p::<P>(f[0], f[1]);

@@ -30,6 +30,7 @@ use thermite_special::{RealSpecialMath, ShTable};
 /// Per-degree SN3D gains `$g_\ell = \sqrt{4\pi / (2\ell + 1)}$`, entry `l` for
 /// `l <= L` (the array is sized `N` because `L + 1` is not a const argument).
 #[inline(always)]
+#[thermite::no_panic]
 fn sn3d_gains<P: FloatVector, const L: usize, const N: usize>() -> [P; N] {
     let four_pi = P::PI * thermite::const_splat!(int <P::Element>: 4);
     let mut g = [P::ZERO; N];
@@ -61,17 +62,21 @@ pub struct Encoder<V: PrimalProjection, const L: usize, const N: usize> {
     table: ShTable<V::Primal, N>,
 }
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMath, const L: usize, const N: usize> Default for Encoder<V, L, N> {
     #[inline(always)]
+    #[may_panic]
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
     /// Builds the gain-folded table. `N` must be `(L + 1)^2` and a multiple of
     /// `V::LANES` (checked at compile time).
     #[inline(always)]
+    #[may_panic]
     pub fn new() -> Self {
         const {
             assert!(N == (L + 1) * (L + 1), "N must be (L + 1)^2");
@@ -112,6 +117,7 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
     ///
     /// If `out.len()` is not a multiple of `N` or holds more than `V::LANES` rows.
     #[inline(always)]
+    #[may_panic]
     pub fn encode(&self, x: V, y: V, z: V, out: &mut [V::Element]) {
         let k = V::LANES;
         let rows = out.len() / N;
@@ -120,7 +126,8 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
         // SN3D directly: the gains are in the table.
         let mut sh = [V::ZERO; N];
         V::spherical_harmonics_with::<L, N>(&self.table, x, y, z, &mut sh);
-        self.store_rows(&sh, rows, out);
+        // SAFETY: just checked.
+        unsafe { self.store_rows(&sh, rows, out) };
     }
 
     /// [`encode`](Self::encode) with per-source, per-degree gains: channel `c` of
@@ -132,6 +139,7 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
     ///
     /// As [`encode`](Self::encode).
     #[inline(always)]
+    #[may_panic]
     pub fn encode_scaled(&self, x: V, y: V, z: V, gains: &[V; N], out: &mut [V::Element]) {
         let rows = out.len() / N;
         assert!(
@@ -147,12 +155,18 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
                 c += 1;
             }
         }
-        self.store_rows(&sh, rows, out);
+        // SAFETY: just checked.
+        unsafe { self.store_rows(&sh, rows, out) };
     }
 
     /// Stores `sh` (channels, lanes = sources) as `rows` weight rows of `out`.
+    ///
+    /// # Safety
+    ///
+    /// `out` holds at least `rows * N` elements and `rows <= V::LANES`.
     #[inline(always)]
-    fn store_rows(&self, sh: &[V; N], rows: usize, out: &mut [V::Element]) {
+    unsafe fn store_rows(&self, sh: &[V; N], rows: usize, out: &mut [V::Element]) {
+        const { assert!(N % V::LANES == 0, "the lane count must divide the channel count") };
         let k = V::LANES;
         // One transpose per `k`-channel block, written out as literal blocks so every
         // index into `sh` folds and it stays in registers. A runtime block loop (which
@@ -161,7 +175,9 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
         macro_rules! blocks {
             ($($b:literal)*) => {$(
                 if const { $b * V::LANES < N } {
-                    self.store_block(sh, $b * V::LANES, rows, out);
+                    // SAFETY: the caller's contract, and `base + LANES <= N` since
+                    // LANES divides N.
+                    unsafe { self.store_block(sh, $b * V::LANES, rows, out) };
                 }
             )*};
         }
@@ -170,8 +186,11 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
         // Narrow vectors at high orders (more than 16 blocks): the rest as a loop.
         if const { 16 * V::LANES < N } {
             let mut base = 16 * k;
-            while base < N {
-                self.store_block(sh, base, rows, out);
+            // `base + k <= N` is `base < N` for multiples of `k`, spelled so the
+            // slice of `sh` needs no check.
+            while base + k <= N {
+                // SAFETY: the caller's contract, and `base + LANES <= N`.
+                unsafe { self.store_block(sh, base, rows, out) };
                 base += k;
             }
         }
@@ -179,18 +198,39 @@ impl<V: RealSpecialMath, const L: usize, const N: usize> Encoder<V, L, N> {
 
     /// Transposes channels `base..base + LANES` of `sh` (lanes = sources) and stores
     /// source `q`'s slice of them into row `q` of `out`.
+    ///
+    /// # Safety
+    ///
+    /// `out` holds at least `rows * N` elements, `rows <= V::LANES` and
+    /// `base + V::LANES <= N`.
     #[inline(always)]
-    fn store_block(&self, sh: &[V; N], base: usize, rows: usize, out: &mut [V::Element]) {
+    unsafe fn store_block(&self, sh: &[V; N], base: usize, rows: usize, out: &mut [V::Element]) {
         let k = V::LANES;
-        let t = V::transpose_lanes(GenericArray::from_slice(&sh[base..base + k]).clone());
+        // The block is written element by element into uninitialized storage:
+        // `GenericArray::from_slice(..).clone()` keeps a length check that does not
+        // fold, and this has no `memcpy` call.
+        let mut block = core::mem::MaybeUninit::<GenericArray<V, V::Lanes>>::uninit();
+        let dst = block.as_mut_ptr().cast::<V>();
+        let mut i = 0;
+        while i < k {
+            // SAFETY: `base + i < base + LANES <= N` per this function's contract, and
+            // `i < LANES` is inside the array.
+            unsafe { dst.add(i).write(*sh.get_unchecked(base + i)) };
+            i += 1;
+        }
+        // SAFETY: all `LANES` elements were written above.
+        let t = V::transpose_lanes(unsafe { block.assume_init() });
+        let out = out.as_mut_ptr();
         if rows == k {
             // Full block: a constant trip count, so `t` is indexed by literals only.
             for q in 0..k {
-                t[q].copy_to_slice(&mut out[q * N + base..][..k]);
+                // SAFETY: `q < rows`, so `q * N + base + k <= rows * N <= out.len()`.
+                unsafe { t[q].store_unaligned(out.add(q * N + base)) };
             }
         } else {
-            for q in 0..rows {
-                t[q].copy_to_slice(&mut out[q * N + base..][..k]);
+            for (q, v) in t.iter().take(rows).enumerate() {
+                // SAFETY: as above.
+                unsafe { v.store_unaligned(out.add(q * N + base)) };
             }
         }
     }
@@ -239,7 +279,7 @@ pub fn encode_block_ramped<F: FloatVector>(
     let g = from.len() / n;
     let frames = bus.len() / n;
     assert_eq!(sources.len(), frames * g, "sources are not T x G");
-    if frames == 0 {
+    if frames == 0 || g == 0 {
         return;
     }
     let steps = frames.div_ceil(RAMP_STEP);
@@ -282,36 +322,49 @@ pub(crate) fn mix<F: FloatVector>(rows: &[F::Element], a: &[F::Element], c: &mut
 
     let mut t = 0;
     while t + 4 <= len {
-        mix_step::<F, 4>(rows, &a[t * k..][..4 * k], &mut c[t * n..][..4 * n]);
+        // SAFETY: the slices are exactly `4 * k` and `4 * n` long.
+        unsafe { mix_step::<F, 4>(rows, &a[t * k..][..4 * k], &mut c[t * n..][..4 * n]) };
         t += 4;
     }
     while t < len {
-        mix_step::<F, 1>(rows, &a[t * k..][..k], &mut c[t * n..][..n]);
+        // SAFETY: the slices are exactly `k` and `n` long.
+        unsafe { mix_step::<F, 1>(rows, &a[t * k..][..k], &mut c[t * n..][..n]) };
         t += 1;
     }
 }
 
 /// `S` samples of [`mix`]: `a` is `S x K`, `c` is `S x LANES`.
+///
+/// # Safety
+///
+/// With `k = rows.len() / F::LANES`, `a` holds at least `S * k` elements and `c` at
+/// least `S * F::LANES`.
 #[inline(always)]
-fn mix_step<F: FloatVector, const S: usize>(rows: &[F::Element], a: &[F::Element], c: &mut [F::Element]) {
+#[thermite::no_panic]
+unsafe fn mix_step<F: FloatVector, const S: usize>(rows: &[F::Element], a: &[F::Element], c: &mut [F::Element]) {
     let n = F::LANES;
     let k = rows.len() / n;
 
-    // One exact-length input row per sample, so `a_rows[s][j]` with `j < K` needs no check.
+    // One exact-length input row per sample: `a_rows[s][j]` is read for `j < k`.
     let mut a_rows: [&[F::Element]; S] = [&[]; S];
     let mut acc = [F::ZERO; S];
     for s in 0..S {
-        a_rows[s] = &a[s * k..][..k];
-        acc[s] = F::from_slice(&c[s * n..][..n]);
+        // SAFETY: `s < S`, so `s * k + k <= a.len()` and `s * n + n <= c.len()`.
+        unsafe {
+            a_rows[s] = a.get_unchecked(s * k..s * k + k);
+            acc[s] = F::load_unaligned(c.as_ptr().add(s * n));
+        }
     }
     for (j, row) in rows.chunks_exact(n).enumerate() {
         let row = F::from_slice(row);
         for s in 0..S {
-            acc[s] = row.mul_adde(F::splat(a_rows[s][j]), acc[s]);
+            // SAFETY: `rows` has `k` whole frames, so `j < k == a_rows[s].len()`.
+            acc[s] = row.mul_adde(F::splat(unsafe { *a_rows[s].get_unchecked(j) }), acc[s]);
         }
     }
     for s in 0..S {
-        acc[s].copy_to_slice(&mut c[s * n..][..n]);
+        // SAFETY: as in the first loop.
+        unsafe { acc[s].store_unaligned(c.as_mut_ptr().add(s * n)) };
     }
 }
 
@@ -326,6 +379,7 @@ pub struct Decoder<F: GenericVector, const N: usize> {
     columns: [[F::Element; N]; N],
 }
 
+#[thermite::no_panic_all]
 impl<F: FloatVector, const N: usize> Decoder<F, N> {
     /// Builds a decoder from up to `N` rows, one per output. Row `r` is a frame whose
     /// lane `c` is that output's coefficient for channel `c`. Missing rows decode to
@@ -335,6 +389,7 @@ impl<F: FloatVector, const N: usize> Decoder<F, N> {
     ///
     /// If more than `N` rows are given.
     #[inline(always)]
+    #[may_panic]
     pub fn from_rows(rows: &[F]) -> Self {
         const { assert!(F::LANES == N, "a frame holds exactly one lane per channel") };
         assert!(rows.len() <= N, "more outputs than lanes");
@@ -386,6 +441,7 @@ pub fn decode_block<F: FloatVector, const N: usize>(
 
 /// Frame with `values[k]` in lane `k` and zero elsewhere.
 #[inline(always)]
+#[thermite::no_panic]
 fn lanes<V: FloatVector>(values: &[V::Element]) -> V {
     let idx = V::indexed();
     let mut out = V::ZERO;
@@ -402,6 +458,7 @@ fn lanes<V: FloatVector>(values: &[V::Element]) -> V {
 /// The polar pattern is `$p + (1 - p) \cos\theta$`: `p = 1` omni, `p = 1/2` cardioid,
 /// `p = 0` figure-eight. Only the four first-order lanes are nonzero.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn virtual_mic<F: FloatVector>(dir: [F::Element; 3], p: F::Element) -> F
 where
     F::Element: FloatElement,
@@ -414,6 +471,7 @@ where
 ///
 /// Multiply a decoder row by this before [`Decoder::from_rows`]. See [`max_re_weight`].
 #[inline(always)]
+#[thermite::no_panic]
 pub fn max_re_frame<F: FloatVector, const L: usize>() -> F
 where
     F::Element: FloatElement,
@@ -459,6 +517,7 @@ pub fn max_re_weight<F: FloatElement>(order: usize, l: usize) -> F {
 /// `$(P_n(x), P_n'(x))$` by Bonnet's recurrence, with
 /// `$P_{k+1}' = P_{k-1}' + (2k + 1) P_k$` for the derivative.
 #[inline(always)]
+#[thermite::no_panic]
 fn legendre<F: FloatElement>(n: usize, x: F) -> (F, F) {
     if n == 0 {
         return (F::ONE, F::ZERO);

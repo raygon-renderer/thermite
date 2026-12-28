@@ -39,6 +39,7 @@ const POINTS: usize = 2 * OCTAVE_BANDS - 1;
 
 /// Octave band centres in Hz, `16000 / 2^(9 - k)`: 31.25, 62.5, ..., 16000 (`aceq.m`).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn octave_centers<E: FloatElement>() -> [E; OCTAVE_BANDS] {
     let mut c = [E::ZERO; OCTAVE_BANDS];
     for (k, v) in c.iter_mut().enumerate() {
@@ -50,6 +51,7 @@ pub fn octave_centers<E: FloatElement>() -> [E; OCTAVE_BANDS] {
 /// Bands whose centre lies below `0.4 fs` (all ten from 40 kHz up). The rest are left
 /// flat.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn active_bands<E: FloatElement>(sample_rate: u32) -> usize {
     let fs = E::from_int(sample_rate as thermite::LargeInt);
     octave_centers::<E>()
@@ -75,6 +77,7 @@ pub(crate) struct Biquad<V> {
     beta: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Biquad<V> {
     pub(crate) const IDENTITY: Self = Self {
         b0: V::ONE,
@@ -115,6 +118,7 @@ pub(crate) fn power_db<V: TranscendentalMath>(power: V) -> V {
     power.ln() * (ten / V::LN_10)
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Biquad<V> {
     /// Orfanidis peak filter (`pareq.m`): centre `w0`, bandwidth `bw` (radians per
     /// sample), peak gain `gain_db` per lane, gain `0.3 gain_db` at the band edges. Unit
@@ -253,9 +257,11 @@ pub(crate) fn octave_absorption<V: TranscendentalMath>(
     ];
     let (lo, hi) = absorption(m, fs, [rt[0], median, rt[a - 1]], xover);
     let sixty = e(-60);
+    let floor_db: V = const_splat!(int <V::Element>: -174);
     let mut target = [V::ZERO; OCTAVE_BANDS];
     for k in 0..a {
-        target[k] = m * V::splat(sixty / (fse * rt[k]));
+        // Held to the gain limit of `absorption`, finite for any `rt`.
+        target[k] = (m * V::splat(sixty / (fse * rt[k]))).max(floor_db);
     }
     let bands = octave_peaks(sample_rate, &target, &lo, &hi);
     (lo, hi, bands)
@@ -313,6 +319,12 @@ fn octave_peaks<V: TranscendentalMath>(
         bw[7] *= b8;
         bw[8] *= b9;
         bw[9] = w0[9] * const_splat!(ratio <V::Element>: 76 / 100);
+    } else {
+        // A top band near Nyquist gets band 10's narrower width: a peak filter is unstable
+        // once its bandwidth reaches pi.
+        let widest = V::PI * const_splat!(ratio <V::Element>: 9 / 10);
+        let narrow = w0[a - 1] * const_splat!(ratio <V::Element>: 76 / 100);
+        bw[a - 1] = bw[a - 1].cmp_gt(widest).select(narrow, bw[a - 1]);
     }
 
     // Interaction matrix at the 19 dB prototype, first solve.
@@ -363,6 +375,7 @@ pub struct OctaveEq<V: FloatVector> {
     active: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> OctaveEq<V> {
     /// The same `gains_db` on every lane.
     ///
@@ -370,6 +383,7 @@ impl<V: TranscendentalMath> OctaveEq<V> {
     ///
     /// If fewer than two bands are active (sample rates under 160 Hz).
     #[inline(always)]
+    #[may_panic]
     pub fn new(sample_rate: u32, gains_db: [V::Element; OCTAVE_BANDS]) -> Self {
         let mut g = [V::ZERO; OCTAVE_BANDS];
         for (v, &d) in g.iter_mut().zip(&gains_db) {
@@ -386,6 +400,7 @@ impl<V: TranscendentalMath> OctaveEq<V> {
     // RULE ZERO: runs once at construction (a median network and three `exp`s, then
     // the filter design), and the `lin` closure is init-time too. Move into a dispatched
     // helper if it grows.
+    #[may_panic]
     pub fn with_lane_gains(sample_rate: u32, gains_db: [V; OCTAVE_BANDS]) -> Self {
         let a = active_bands::<V::Element>(sample_rate);
         assert!(a >= 2, "two or more octave bands below 0.4 fs");
@@ -417,6 +432,7 @@ impl<V: TranscendentalMath> OctaveEq<V> {
 
     /// The response in dB at `frequency` Hz, per lane.
     #[inline(always)]
+    #[may_panic]
     pub fn response_db(&self, sample_rate: u32, frequency: V::Element) -> V {
         let fs = V::Element::from_int(sample_rate as thermite::LargeInt);
         let w = V::splat((V::Element::PI + V::Element::PI) * frequency / fs);
@@ -428,6 +444,7 @@ impl<V: TranscendentalMath> OctaveEq<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Node<V> for OctaveEq<V> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 6 + 5 * OCTAVE_BANDS;
@@ -435,7 +452,8 @@ impl<V: TranscendentalMath> Node<V> for OctaveEq<V> {
     #[inline(always)]
     fn tick_p<P: Policy>(&mut self, x: V) -> V {
         let mut y = self.hi.tick::<P>(self.lo.tick::<P>(x));
-        for b in &mut self.bands[..self.active] {
+        // `active` is at most the band count, so the `take` never cuts short.
+        for b in self.bands.iter_mut().take(self.active) {
             y = b.tick::<P>(y);
         }
         y
@@ -456,6 +474,7 @@ pub const CURVE_POINTS: usize = 384;
 /// The log-spaced frequencies (Hz) where [`octave_t30`] samples a decay curve: from 16
 /// times below the lowest octave's lower edge to Nyquist.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn curve_frequencies<E: FloatElement + ScalarMath>(sample_rate: u32) -> [E; CURVE_POINTS] {
     let lo = octave_centers::<E>()[0] / (E::SQRT_2 * const { E::ConstInt::<16>::VALUE });
     let hi = E::from_int(sample_rate as thermite::LargeInt) * const { E::ConstRatio::<1, 2>::VALUE };

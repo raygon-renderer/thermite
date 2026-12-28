@@ -23,6 +23,9 @@ std = ["thermite/std", "thermite-dsp/std", "alloc"]
 realfft = ["std", "dep:realfft", "thermite-dsp/realfft"]
 # `dsp::conv::LaneUpols` / `ThermiteFft`: thermite-fft's lane-batched real FFT.
 thermite-fft = ["alloc", "thermite-dsp/thermite-fft"]
+# Forwards thermite's `no-panic`: a `#[thermite::no_panic]` function that can still
+# panic fails to link, in an optimized build.
+no-panic = ["thermite/no-panic"]
 
 [dependencies]
 thermite = { workspace = true }

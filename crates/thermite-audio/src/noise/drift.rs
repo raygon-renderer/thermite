@@ -26,6 +26,7 @@ pub struct Drift<V, G = Rng<V>> {
     y: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMath, G: WordRng<V::Bits>> Drift<V, G> {
     /// Drift with bandwidth `rate` Hz (`> 0`), drawn from `rng`.
     #[inline(always)]
@@ -52,6 +53,7 @@ impl<V: RandomVector + TranscendentalMath, G: WordRng<V::Bits>> Drift<V, G> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> Node<V> for Drift<V, G> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 3;

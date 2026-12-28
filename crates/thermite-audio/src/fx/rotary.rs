@@ -24,6 +24,7 @@ pub struct RotorSpeed<V> {
     down: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> RotorSpeed<V> {
     /// A rotor at `hz` with time constants `tau_up` and `tau_down` seconds.
     #[inline(always)]
@@ -37,6 +38,7 @@ impl<V: TranscendentalMathWithPolicy> RotorSpeed<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> RotorSpeed<V> {
     /// One sample of glide. Returns the new speed.
     #[inline(always)]
@@ -55,8 +57,9 @@ impl<V: FloatVector> RotorSpeed<V> {
 /// `theta` reaches a distant listener with delay `$D_0 - \frac{r}{c} \cos\theta$`.
 ///
 /// Two microphones `mic_angle` cycles apart give the stereo pair. The crossover is
-/// Linkwitz-Riley fourth order (two Butterworth sections per band), so the bands sum flat
-/// in magnitude. Defaults follow commonly quoted cabinet figures: 800 Hz crossover, horn
+/// Linkwitz-Riley fourth order (two Butterworth sections per band). The horn path is
+/// delayed (about 1 ms plus the swing) and the bass is not, so the bands do not sum flat:
+/// around the crossover they interfere, and the pattern moves with the horn. Defaults follow commonly quoted cabinet figures: 800 Hz crossover, horn
 /// 0.8 / 6.7 Hz and drum 0.67 / 5.7 Hz (chorale / tremolo), and a horn radius of 15 cm.
 /// The acceleration time constants (horn 0.7 / 0.9 s, drum 3.5 / 4.5 s up / down) are
 /// illustrative, not measured.
@@ -86,10 +89,12 @@ pub struct Rotary<V> {
     sample_rate: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Rotary<V> {
     /// A cabinet at sample rate `sample_rate` (one rate for every lane), rotors at the
     /// slow (chorale) speed, microphones half a turn apart.
     #[inline(always)]
+    #[may_panic]
     pub fn new(sample_rate: V::Element) -> Self
     where
         V::Element: ToPrimitive,
@@ -104,7 +109,7 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Rotary<V> {
             sample_rate,
         );
         let mut r = Self {
-            ring: LaneRing::new(max + 4),
+            ring: LaneRing::new(max.saturating_add(4)),
             lo: [Svf::lowpass_v(fs, xover, q), Svf::lowpass_v(fs, xover, q)],
             hi: [Svf::highpass_v(fs, xover, q), Svf::highpass_v(fs, xover, q)],
             horn: RotorSpeed::new(
@@ -160,8 +165,30 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Rotary<V> {
 
     /// One sample in, `(left, right)` out, the horn's delay line in `buf` (at least
     /// [`buffer_len`](Self::buffer_len) elements).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`tick_unchecked_p`](Self::tick_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> (V, V)
+    where
+        <V::Bits as GenericVector>::Element: NumCast,
+        V::Bits: VectorIndices<V>,
+    {
+        assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> (V, V)
     where
         <V::Bits as GenericVector>::Element: NumCast,
         V::Bits: VectorIndices<V>,
@@ -170,7 +197,8 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Rotary<V> {
         let low = self.lo[1].tick_p::<P>(low);
         let high = self.hi[0].tick_p::<P>(x);
         let high = self.hi[1].tick_p::<P>(high);
-        self.ring.push::<V>(buf, high);
+        // SAFETY: `buf` holds the ring, per this function's contract.
+        unsafe { self.ring.push_unchecked::<V>(buf, high) };
 
         let (h, d) = (self.horn_angle, self.drum_angle);
         let (hl, hr) = (h + h, (h + self.mic_angle) * V::TWO);
@@ -178,8 +206,15 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Rotary<V> {
         let (chl, chr) = (hl.cos_pi_p::<P>(), hr.cos_pi_p::<P>());
         let (cdl, cdr) = (dl.cos_pi_p::<P>(), dr.cos_pi_p::<P>());
 
-        let horn_l = self.read(buf, self.horn_depth.nmul_adde(chl, self.center)) * self.horn_am.mul_adde(chl, V::ONE);
-        let horn_r = self.read(buf, self.horn_depth.nmul_adde(chr, self.center)) * self.horn_am.mul_adde(chr, V::ONE);
+        // SAFETY: `buf` holds the ring, as above.
+        let (tap_l, tap_r) = unsafe {
+            (
+                self.read(buf, self.horn_depth.nmul_adde(chl, self.center)),
+                self.read(buf, self.horn_depth.nmul_adde(chr, self.center)),
+            )
+        };
+        let horn_l = tap_l * self.horn_am.mul_adde(chl, V::ONE);
+        let horn_r = tap_r * self.horn_am.mul_adde(chr, V::ONE);
         let drum_l = low * self.drum_am.mul_adde(cdl, V::ONE);
         let drum_r = low * self.drum_am.mul_adde(cdr, V::ONE);
 
@@ -189,23 +224,28 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Rotary<V> {
     }
 
     /// Cubic read `delay` samples back from the newest sample.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds the ring (`ring.len()` elements).
     #[inline(always)]
-    fn read(&self, buf: &[V::Element], delay: V) -> V
+    unsafe fn read(&self, buf: &[V::Element], delay: V) -> V
     where
         <V::Bits as GenericVector>::Element: NumCast,
         V::Bits: VectorIndices<V>,
     {
         let tap = delay.max(V::ONE);
         let floor = tap.floor();
-        // SAFETY: `push` checked the buffer length.
+        // SAFETY: per this function's contract.
         unsafe { self.ring.cubic::<V>(buf, floor.cast::<V::Bits>(), tap - floor) }
     }
 
     /// Clears the delay line and filters. The rotors keep their speeds and angles.
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
         Node::reset(&mut self.lo[0]);
         Node::reset(&mut self.lo[1]);
         Node::reset(&mut self.hi[0]);
@@ -222,16 +262,20 @@ pub struct OwnedRotary<V: GenericVector> {
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> OwnedRotary<V> {
     /// Allocates the line for `rotary`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(rotary: Rotary<V>) -> Self {
         let buf = alloc::vec![V::Element::ZERO; rotary.buffer_len()];
         Self { rotary, buf }
     }
 
     /// One sample in, `(left, right)` out.
+    // Runs the checked tick: `rotary` is public, so the buffer may no longer fit it.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(&mut self, x: V) -> (V, V)
     where
         <V::Bits as GenericVector>::Element: NumCast,
@@ -242,12 +286,14 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> OwnedRotary<V> {
 
     /// Clears the line and filters.
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self) {
         self.rotary.reset(&mut self.buf);
     }
 }
 
 #[inline(always)]
-fn wrap<V: FloatVector>(a: V) -> V {
+#[thermite::no_panic]
+fn wrap<V:FloatVector>(a: V) -> V {
     a - a.floor()
 }

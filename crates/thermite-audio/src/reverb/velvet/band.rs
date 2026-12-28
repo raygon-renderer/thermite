@@ -43,8 +43,8 @@ pub struct BandSplit<V> {
 }
 
 impl<V: TranscendentalMath> BandSplit<V> {
-    /// Bands split at `xover` Hz (low / mid, mid / high) at `sample_rate` Hz, by
-    /// `crossover`.
+    /// Bands split at `xover` Hz (low / mid, mid / high, held to at most `0.49
+    /// sample_rate`) at `sample_rate` Hz, by `crossover`.
     ///
     /// # Panics
     ///
@@ -53,7 +53,9 @@ impl<V: TranscendentalMath> BandSplit<V> {
     pub fn new(sample_rate: u32, xover: [V::Element; 2], crossover: Crossover) -> Self {
         assert!(V::LANES >= 3, "the band split needs three lanes");
         let fs = V::splat(V::Element::from_int(sample_rate as thermite::LargeInt));
-        let (f1, f2) = (V::splat(xover[0]), V::splat(xover[1]));
+        // The filters are unstable at and past Nyquist.
+        let top = fs * const_splat!(ratio <V::Element>: 49 / 100);
+        let (f1, f2) = (V::splat(xover[0]).min(top), V::splat(xover[1]).min(top));
         let eighth: V = const_splat!(ratio <V::Element>: 1 / 8);
         let three_eighths: V = const_splat!(ratio <V::Element>: 3 / 8);
         let (q1, q2) = (

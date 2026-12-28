@@ -31,6 +31,7 @@ pub struct DiodePairSvf<V> {
     s2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> DiodePairSvf<V> {
     /// A filter at `cutoff` Hz with resonance `res` (0...1) and mode `mode`.
     #[inline(always)]
@@ -51,6 +52,7 @@ impl<V: TranscendentalMath> DiodePairSvf<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> DiodePairSvf<V> {
     /// One sample: `(lowpass, bandpass, highpass)`.
     #[inline(always)]
@@ -79,6 +81,7 @@ impl<V: FloatVector> DiodePairSvf<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for DiodePairSvf<V> {
     const LATENCY: usize = 30;
     const FMA_OPS: usize = 14;
@@ -131,6 +134,7 @@ pub enum PoleMode {
     Phase3Lp1,
 }
 
+#[thermite::no_panic_all]
 impl PoleMode {
     /// The weights of `[y0, y1, y2, y3, y4]`.
     #[inline(always)]
@@ -176,6 +180,7 @@ pub struct PoleMixLadder<V> {
     s: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> PoleMixLadder<V> {
     /// A ladder at `cutoff` Hz, feedback `k`, mixing `mode`.
     #[inline(always)]
@@ -203,6 +208,7 @@ impl<V: TranscendentalMath> PoleMixLadder<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PoleMixLadder<V> {
     /// Sets the output weights from `mode`.
     #[inline(always)]
@@ -222,6 +228,7 @@ impl<V: FloatVector> PoleMixLadder<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for PoleMixLadder<V> {
     const LATENCY: usize = 60;
     const FMA_OPS: usize = 40;

@@ -44,18 +44,20 @@ pub struct NoiseIr<E> {
     pub sample_rate: u32,
     /// Low, mid and high bands' 60 dB decay times in seconds.
     pub rt: [E; 3],
-    /// Low / mid and mid / high crossover frequencies in Hz.
+    /// Low / mid and mid / high crossover frequencies in Hz, held to at most 0.49 of the
+    /// sample rate.
     pub xover: [E; 2],
     /// How the noise is split into bands.
     pub crossover: Crossover,
     /// Silence before the response, in seconds.
     pub predelay: E,
-    /// Fade-in time constant after the predelay, in seconds.
+    /// Fade-in time constant after the predelay, in seconds (0 for a step).
     pub onset: E,
     /// Seed of the noise. Channel `c` depends only on `seed + c`.
     pub seed: u64,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ToPrimitive> NoiseIr<E> {
     /// A short, dry default: decay times 0.1 / 0.3 / 0.35 s, crossovers 500 Hz and 4
     /// kHz, predelay 10 ms, onset 20 ms, [`Crossover::Butterworth`], seed 0.
@@ -77,6 +79,7 @@ impl<E: FloatElement + ToPrimitive> NoiseIr<E> {
     /// `(predelay + floor_db / 60 * max(rt)) * sample_rate`. At 90 dB the
     /// [`three_band`](Self::three_band) response ends at 0.535 s.
     #[inline(always)]
+    #[may_panic]
     pub fn len_to(&self, floor_db: E) -> usize {
         let mut max_rt = self.rt[0];
         for rt in self.rt {
@@ -152,6 +155,7 @@ where
 /// 4th-order Butterworth lowpass (`high = false`) or highpass as two SVF sections with
 /// `Q_k = 1 / (2 cos((2k - 1) pi / 8))`.
 #[inline(always)]
+#[thermite::no_panic]
 fn butter4<V: TranscendentalMath>(fs: V, cutoff: V, high: bool) -> (Svf<V>, Svf<V>) {
     let eighth: V = const_splat!(ratio <V::Element>: 1 / 8);
     let three_eighths: V = const_splat!(ratio <V::Element>: 3 / 8);
@@ -185,13 +189,17 @@ where
     let fs = V::splat(<V::Element as FloatElement>::from_int(
         ir.sample_rate as thermite::LargeInt,
     ));
-    let (f1, f2) = (V::splat(ir.xover[0]), V::splat(ir.xover[1]));
-    // exp(rate t) is 60 dB down at t = rt seconds.
+    // The filters are unstable at and past Nyquist.
+    let top = fs * const_splat!(ratio <V::Element>: 49 / 100);
+    let (f1, f2) = (V::splat(ir.xover[0]).min(top), V::splat(ir.xover[1]).min(top));
+    // exp(rate t) is 60 dB down at t = rt seconds. The limit silences a band with rt = 0
+    // after its first sample and keeps `rate t` finite.
     let ln_1000 = V::LN_10 * const_splat!(int <V::Element>: 3);
+    let limit: V = const_splat!(int <V::Element>: -1000);
     let mut rate = [V::ZERO; 3];
     let mut seeds = [0u64; 3];
     for b in 0..3 {
-        rate[b] = -ln_1000 / (V::splat(ir.rt[b]) * fs);
+        rate[b] = (-ln_1000 / (V::splat(ir.rt[b]) * fs)).max(limit);
         seeds[b] = ir.seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     }
 
@@ -254,7 +262,9 @@ fn finish<V: TranscendentalMathWithPolicy, P: Policy>(
 ) {
     let frames = dst.out.len() / dst.channels;
     let pre = V::splat(ir.predelay) * fs;
-    let inv_onset = V::ONE / (V::splat(ir.onset) * fs);
+    // Finite for an onset of 0, so 0 * inv_onset is 0: a step just after the predelay.
+    let steepest: V = const_splat!(int <V::Element>: 1_000_000);
+    let inv_onset = (V::ONE / (V::splat(ir.onset) * fs)).min(steepest);
     let mut energy = V::ZERO;
     let mut tv = V::ZERO;
     for t in 0..frames {
@@ -289,6 +299,7 @@ const fn degree(acn: usize) -> usize {
 /// So a diffuse ambisonic tail is one independent unit-energy noise IR per channel,
 /// times this gain.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn sn3d_diffuse_gain<V: FloatVector>(acn: usize) -> V {
     let n = V::splat(<V::Element as FloatElement>::from_int(
         (2 * degree(acn) + 1) as thermite::LargeInt,

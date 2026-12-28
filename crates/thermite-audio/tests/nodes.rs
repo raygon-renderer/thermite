@@ -223,8 +223,12 @@ fn shapes_match_fundsp() {
                 // Thermite rounds ties to even, as `round_ties_even`.
                 (xi * hl).round_ties_even() / hl,
                 {
+                    // `y + smooth9(f)` cancels when `y` is -1 and `f` is near 1, so the
+                    // upper half uses `smooth9(f) = 1 - smooth9(1 - f)`: `y + 1` and
+                    // `1 - f` are both exact there.
                     let y = (xi * hl).floor();
-                    (y + smooth9(xi * hl - y)) / hl
+                    let f = xi * hl - y;
+                    if f > 0.5 { ((y + 1.0) - smooth9(1.0 - f)) / hl } else { (y + smooth9(f)) / hl }
                 },
             ];
             for (k, name) in ["clip", "clip_to", "tanh", "atan", "softsign", "crush", "soft_crush"]
@@ -615,7 +619,7 @@ fn limiter_from_attack() {
 }
 
 /// fundsp's `Limiter` tick, transcribed with the window peak as a plain max over the
-/// last `L` amplitudes (not a tree), on a four-channel bus with loud bursts, and a
+/// last `L` amplitudes (not a tree) and the outgoing sample (which fundsp leaves out), on a four-channel bus with loud bursts, and a
 /// constant input `a > 1` settles to `a / (1.1 a)` (fundsp's 10% headroom).
 #[test]
 fn limiter_matches_fundsp() {
@@ -641,6 +645,7 @@ fn limiter_matches_fundsp() {
         let frame: [f64; 4] = core::array::from_fn(|c| burst * x[4 * t + c]);
         let got = lim.tick(V4::from_slice(&frame));
 
+        let outgoing = amps[index];
         amps[index] = frame.iter().fold(0.0f64, |m, s| m.max(s.abs()));
         let total = amps.iter().fold(0.0f64, |m, &s| m.max(s));
         let want = if filled < lookahead {
@@ -653,7 +658,7 @@ fn limiter_matches_fundsp() {
         } else {
             let out = frames[index];
             frames[index] = frame;
-            let target = (total * 1.10).max(1.0);
+            let target = (total.max(outgoing) * 1.10).max(1.0);
             v[0] = pole(target, v[0], an, rn);
             v[1] = pole(v[0], v[1], an, rn);
             v[2] = pole(v[1], v[2], an, rn);
@@ -1345,8 +1350,8 @@ fn poisson_triggers_cosine_shot() {
 }
 
 /// `Dsf` against the sum it is a closed form of (Moorer 1976, fundsp `oscillator.rs:105-112`):
-/// `sum_{k=0}^{n} r^k sin(f + k d)` with `f = 2 pi phase`, `d = spacing f`, `n =
-/// floor(22050 / (hz spacing))`, the phase advanced before the output as in fundsp's
+/// `sum_{k=0}^{n} r^k sin(f + k d)` with `f = 2 pi phase`, `d = spacing f`, over every
+/// partial `hz (1 + k spacing)` up to 22050 Hz, the phase advanced before the output as in fundsp's
 /// tick (`oscillator.rs:177-190`). The phase is tracked with the same FMA, so only the
 /// closed form's rounding differs: its terms are O(1 / (1 - r)^2) before cancelling,
 /// hence 1e-10 for r up to 0.9.
@@ -1372,8 +1377,10 @@ fn dsf_is_the_discrete_summation() {
             phase[lane] = p - p.floor();
             let f = std::f64::consts::TAU * phase[lane];
             let d = f * spacing[lane];
-            let n = (22050.0 / hz[lane] / spacing[lane]).floor() as usize;
-            let want: f64 = (0..=n).map(|k| r[lane].powi(k as i32) * (f + k as f64 * d).sin()).sum();
+            let want: f64 = (0i32..)
+                .take_while(|&k| hz[lane] * (1.0 + k as f64 * spacing[lane]) <= 22050.0)
+                .map(|k| r[lane].powi(k) * (f + k as f64 * d).sin())
+                .sum();
             assert!(
                 (y.extractv(lane) - want).abs() < 1e-10,
                 "t {t} lane {lane}: {} vs {want}",
@@ -1381,6 +1388,10 @@ fn dsf_is_the_discrete_summation() {
             );
         }
     }
+    // 0 Hz holds its phase: at a quarter cycle and r = 1/2 the sum is that of
+    // (1/2)^k cos(k pi / 2), which is 1 / (1 + 1/4).
+    let mut still = Dsf::new(V4::splat(FS), V4::splat(0.25), V4::ONE, V4::splat(0.5));
+    assert!((still.tick(V4::ZERO).extractv(0) - 0.8).abs() < 1e-12);
     // Roughness clamps to fundsp's 0.0001...0.9999.
     let clamped = Dsf::new(V4::splat(FS), V4::ZERO, V4::ONE, V4::from_slice(&[-1.0, 0.0, 1.0, 2.0])).roughness();
     assert_eq!(clamped.into_array().as_slice(), &[0.0001, 0.0001, 0.9999, 0.9999]);
@@ -1453,6 +1464,37 @@ fn envelope_in_samples_input_at_segment_starts() {
     }
 }
 
+/// `WavetableRef::new` accepts a well-formed layout and refuses each way a layout can
+/// send a table read out of bounds. `read` gathers unchecked on the strength of it.
+#[test]
+fn wavetable_ref_new_checks_the_layout() {
+    use thermite_audio::oscillator::WavetableRef;
+
+    let pitch = [100.0f64, 200.0, 400.0];
+    let search = [100.0f64];
+    let (base, len) = ([0.0f64, 4.0, 8.0], [4.0f64, 4.0, 4.0]);
+    let data = [0.0f64; 12];
+    let ok = WavetableRef::new(&pitch, &search, &base, &len, &data).expect("a well-formed layout");
+    assert_eq!((ok.tables(), ok.pitch()), (3, &pitch[..]));
+    assert_eq!(ok.table(2).len(), 4);
+
+    let refused = |pitch: &[f64], search: &[f64], base: &[f64], len: &[f64], data: &[f64], why: &str| {
+        assert!(WavetableRef::new(pitch, search, base, len, data).is_none(), "accepted: {why}");
+    };
+    refused(&pitch[..2], &search, &base[..2], &len[..2], &data, "fewer than three tables");
+    refused(&pitch, &search, &base[..2], &len, &data, "a table without a base");
+    refused(&pitch, &search, &base, &len[..2], &data, "a table without a length");
+    refused(&pitch, &[], &base, &len, &data, "an empty search");
+    refused(&pitch, &search, &base, &len, &data[..11], "the last table past the data");
+    refused(&pitch, &search, &[0.0, 4.0, 9.0], &len, &data, "a base past the data");
+    refused(&pitch, &search, &base, &[4.0, 4.0, 3.0], &data, "a length that is not a power of two");
+    refused(&pitch, &search, &base, &[4.0, 4.0, 0.0], &data, "an empty table");
+    refused(&pitch, &search, &[0.0, 4.5, 8.0], &len, &data, "a fractional base");
+    refused(&pitch, &search, &[0.0, -4.0, 8.0], &len, &data, "a negative base");
+    refused(&pitch, &search, &[0.0, f64::NAN, 8.0], &len, &data, "a base that is not a number");
+    refused(&pitch, &search, &base, &[4.0, f64::INFINITY, 4.0], &data, "an infinite length");
+}
+
 /// A wavetable's spectrum is the partials it was built from (fundsp `make_wave`,
 /// `wavetable.rs:44-79`): bin `i` of `w[k] = s sum_l a_l sin(2 pi (l k / N + phi_l))`
 /// is `s a_i (N / 2) e^{j (2 pi phi_i - pi / 2)}`, with `a_i` the amplitude times
@@ -1469,7 +1511,7 @@ fn wavetable_spectrum_is_its_partials() {
         .fold(0.0f64, |m, &x| m.max(x.abs()));
     assert!((peak - 1.0).abs() < 1e-15, "shared scale peaks at 1: {peak}");
     for t in [0usize, 13, 30, view.tables() - 1] {
-        let (w, p) = (view.table(t), view.pitch[t]);
+        let (w, p) = (view.table(t), view.pitch()[t]);
         let n = w.len();
         let harmonics = (22000.0 / p).floor() as usize;
         assert_eq!(
@@ -1535,7 +1577,7 @@ fn fundsp_read(
         let (i2, i3) = ((i1 + 1) & mask, (i1 + 2) & mask);
         optimal4x44(table[i0], table[i1], table[i2], table[i3], w)
     };
-    let pitch = view.pitch;
+    let pitch = view.pitch();
     let table = if frequency >= pitch[*hint] && frequency <= pitch[*hint + 1] {
         *hint
     } else {
@@ -2427,8 +2469,7 @@ mod control {
             let p = (0.1 + n as f64 * rate / FS).fract();
             assert!((sine.tick(V4::ZERO).extractv(0) - (TAU * p).sin()).abs() < 1e-9);
             assert!((saw.tick(V4::ZERO).extractv(0) - (2.0 * p - 1.0)).abs() < 1e-9);
-            // Sample and hold changes only when the phase wraps.
-            phase += rate / FS;
+            // Sample and hold changes only on the first sample of a cycle.
             let v = sh.tick(V4::ZERO).extractv(0);
             if phase >= 1.0 {
                 phase -= 1.0;
@@ -2436,6 +2477,15 @@ mod control {
             } else {
                 assert_eq!(v, held);
             }
+            phase += rate / FS;
+        }
+        // The glide's slope is at most pi / 2 times the distance (up to 2) per cycle.
+        let mut smooth = Lfo::<V4>::seeded(V4::splat(FS), V4::splat(rate), V4::ZERO, LfoWave::SmoothRandom, 3);
+        let mut last = smooth.tick(V4::ZERO).extractv(0);
+        for _ in 0..10_000 {
+            let v = smooth.tick(V4::ZERO).extractv(0);
+            assert!((v - last).abs() <= std::f64::consts::PI * rate / FS + 1e-12);
+            last = v;
         }
         // Skew keeps the ends and moves the peak: a = 0.9 puts the sine's peak earlier.
         let mut skewed = Lfo::<V4>::seeded(V4::splat(FS), V4::splat(FS / 1000.0), V4::ZERO, LfoWave::Sine, 1);
@@ -2514,6 +2564,14 @@ mod control {
         let hz = t.hz(V4::from_slice(&[69.0, 69.5, 0.0, 127.0]));
         assert!((hz.extractv(1) - 440.0 * 2f64.powf(0.5 / 12.0)).abs() < 1e-9);
         assert!((hz.extractv(3) - t.key_hz(127)).abs() < 1e-9);
+        // Out-of-range notes clamp to the end keys. A NaN note reads in bounds: NaN, or an
+        // end key where the clamp's `max` or `min` resolves the NaN to its bound.
+        let hz = t.hz(V4::from_slice(&[-5.0, 1e9, f64::NAN, 0.0]));
+        assert!((hz.extractv(0) - t.key_hz(0)).abs() < 1e-9);
+        assert!((hz.extractv(1) - t.key_hz(127)).abs() < 1e-9);
+        let nan = hz.extractv(2);
+        let end = |k: u8| (nan - t.key_hz(k)).abs() < 1e-9;
+        assert!(nan.is_nan() || end(0) || end(127), "NaN note gave {nan}");
 
         let scl = "! just.scl\n!\nJust major\n 7\n!\n9/8\n5/4\n4/3\n3/2 fifth\n5/3\n15/8\n2/1\n";
         let s = Scale::<f64>::parse_scl(scl).unwrap();
@@ -2536,6 +2594,16 @@ mod control {
         assert!((t.key_hz(60) - 286.0 / 1.125).abs() < 1e-9);
         assert!((t.key_hz(72) - 2.0 * 286.0 / 1.125).abs() < 1e-9);
         assert!(Scale::<f64>::parse_scl("x\n2\n3/2\n").is_err());
+        assert!(Scale::<f64>::parse_scl("x\n9999999999999999999\n3/2\n").is_err());
+
+        // Unmapped keys may be left out at the end.
+        let map = KeyboardMap::<f64>::parse_kbm("4\n0\n127\n60\n60\n286\n0\n0\n1\n").unwrap();
+        assert_eq!(map.map, vec![Some(0), Some(1), None, None]);
+        // Out-of-range anchors and pitches are errors.
+        assert!(KeyboardMap::<f64>::parse_kbm("0\n0\n127\n-9223372036854775808\n60\n286\n0\n").is_err());
+        assert!(Tuning::new(&s, &KeyboardMap::linear(60, 60, -440.0)).is_err());
+        let empty = Scale::<f64> { description: String::new(), cents: vec![] };
+        assert!(Tuning::new(&empty, &KeyboardMap::linear(60, 60, 440.0)).is_err());
     }
 
     #[test]
@@ -2549,7 +2617,7 @@ mod control {
         z.pressure(3, 127);
         z.timbre(3, 0);
         assert_eq!((z.channel(3).pressure, z.channel(3).timbre), (1.0, 0.0));
-        z.note_on(3);
+        z.reset_channel(3);
         assert_eq!(z.channel(3).bend, 0.0);
     }
 
