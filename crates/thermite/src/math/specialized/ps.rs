@@ -1417,7 +1417,7 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f32>>(xa: &
     //
     // Without hardware FMA the exact `mul_add` is much slower, which is accepted here
     // for accuracy.
-    let x_lo = frac_hi.mul_add(pi2_hi, -x_hi) + frac_hi * pi2_lo + frac_lo * pi2_hi;
+    let x_lo = frac_hi.mul_sub(pi2_hi, x_hi) + frac_hi * pi2_lo + frac_lo * pi2_hi;
 
     // Close to a multiple of pi/2, frac_hi is a few units or zero and x_lo is not small beside it.
     let (x_hi, x_lo) = x_hi.two_sum(x_lo);
@@ -1863,9 +1863,9 @@ fn pow_log2_two_centre_f<P: Policy, V: FloatVectorWithBits<Element = f32>, const
     let lg1 = lg1 * (x2 * x);
 
     // Two words as in `pow_log2_agner_f`, every join strict.
-    let lg = V::HALF.nmul_adde(x2, x).two_sum(lg1).0;
+    let lg = x2.mul_adde(-V::HALF, x).two_sum(lg1).0;
     let x2err = V::HALF * x2_lo;
-    let lgerr = V::HALF.mul_adde(x2, lg.two_diff(x).0).two_diff(lg1).0;
+    let lgerr = x2.mul_adde(V::HALF, lg.two_diff(x).0).two_diff(lg1).0;
     let lg_lo = -lgerr.two_sum(x2err).0;
 
     // Plus `ln(4/3)` on the centre lanes. Fast2Sum: `ln(4/3) = 0.288 >= |lg| <= 0.183`,
@@ -1935,7 +1935,7 @@ fn pow_log2_agner_f<P: Policy, V: FloatVectorWithBits<Element = f32>, const TWO_
     // lg = (x - 0.5 * x2) + lg1. A strict add: `lgerr` below recovers this rounding from
     // `lg - x`, which `algebraic-scalar` could otherwise re-bracket as `(t - x) + lg1`, a
     // value that never contains it.
-    let lg = V::HALF.nmul_adde(x2, x).two_sum(lg1).0;
+    let lg = x2.mul_adde(-V::HALF, x).two_sum(lg1).0;
 
     // One word at `Medium` and below, or whenever the caller wants one (a plain log,
     // whose answer is one word: the two-word tail below is `powf`'s, which multiplies
@@ -1956,7 +1956,7 @@ fn pow_log2_agner_f<P: Policy, V: FloatVectorWithBits<Element = f32>, const TWO_
     // an algebraic subtract or add can fold back through `lg`'s strict add, and
     // `((t + lg1) - x + 0.5 x2) - lg1` is algebraically the rounding it exists to measure.
     let x2err = V::HALF * x2_lo;
-    let lgerr = V::HALF.mul_adde(x2, lg.two_diff(x).0).two_diff(lg1).0; // ((lg - x) + 0.5 * x2) - lg1
+    let lgerr = x2.mul_adde(V::HALF, lg.two_diff(x).0).two_diff(lg1).0; // ((lg - x) + 0.5 * x2) - lg1
     let lg_lo = -lgerr.two_sum(x2err).0;
 
     if const { NATURAL } {
@@ -2373,7 +2373,7 @@ where
         } else {
             // `log2(base) = log2(e) / log_base(e)`, folded at compile time.
             unsafe {
-                y.mul_adde(V::splat(const { core::f32::consts::LOG2_E / B::LOG_FACTOR }), -shift)
+                y.mul_sube(V::splat(const { core::f32::consts::LOG2_E / B::LOG_FACTOR }), shift)
                     .native_exp2::<P>()
             }
         };
@@ -2417,7 +2417,7 @@ where
         let r = if const { V::NATIVE_CAP.has(NativeCapability::POWF) } {
             (unsafe { x1.native_powf::<P>(y) }) * s
         } else {
-            unsafe { y.mul_adde(x1.native_log2::<P>(), -shift).native_exp2::<P>() }
+            unsafe { y.mul_sube(x1.native_log2::<P>(), shift).native_exp2::<P>() }
         };
         return if const { M1 } { r - s } else { r };
     }

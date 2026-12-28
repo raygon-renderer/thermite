@@ -101,7 +101,7 @@ pub trait RootFinder<V: FloatVector>: Sized {
         F: FnMut(V) -> (V, V, V),
     {
         self.drive::<P, V, _, _>(x0, active, f, |y, d1, d2| {
-            ((y + y) * d1) / (d1 + d1).mul_adde(d1, -(y * d2))
+            ((y + y) * d1) / (d1 + d1).mul_sube(d1, y * d2)
         })
     }
 

@@ -305,7 +305,7 @@ where
         // Just left of the origin zeta(1 - s) ~ -1/s can overflow. There the value is its
         // tangent, zeta(0) + s zeta'(0) = -1/2 - s ln(2 pi)/2, to rounding.
         let at_origin = reflect & s.cmp_gt(-<V as FloatConsts>::EPSILON);
-        reflected = at_origin.select(-(s.mul_adde(V::FRAC_LN_TAU_2, V::HALF)), reflected);
+        reflected = at_origin.select(s.mul_adde(-V::FRAC_LN_TAU_2, -V::HALF), reflected);
 
         // Away from the positive axis zeta is nowhere near 1, so taking the complement here is
         // an ordinary subtraction rather than the cancellation `zetac` exists to avoid.

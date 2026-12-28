@@ -1491,7 +1491,7 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
 
     // Recover rounding error via exact FMA, then add cross terms.
     // frac_lo * pi2_lo is O(2^-158), negligible.
-    let x_lo = frac_hi.mul_add(pi2_hi, -x_hi) + frac_hi * pi2_lo + frac_lo * pi2_hi;
+    let x_lo = frac_hi.mul_sub(pi2_hi, x_hi) + frac_hi * pi2_lo + frac_lo * pi2_hi;
 
     // Close to a multiple of pi/2, frac_hi is a few units or zero and x_lo is not small beside it.
     let (x_hi, x_lo) = x_hi.two_sum(x_lo);
@@ -1716,7 +1716,7 @@ where
         } else {
             // `log2(base) = log2(e) / log_base(e)`, folded at compile time.
             unsafe {
-                y.mul_adde(V::splat(const { core::f64::consts::LOG2_E / B::LOG_FACTOR }), -shift)
+                y.mul_sube(V::splat(const { core::f64::consts::LOG2_E / B::LOG_FACTOR }), shift)
                     .native_exp2::<P>()
             }
         };
@@ -1776,7 +1776,7 @@ where
         let r = if const { V::NATIVE_CAP.has(NativeCapability::POWF) } {
             (unsafe { x1.native_powf::<P>(y) }) * s
         } else {
-            unsafe { y.mul_adde(x1.native_log2::<P>(), -shift).native_exp2::<P>() }
+            unsafe { y.mul_sube(x1.native_log2::<P>(), shift).native_exp2::<P>() }
         };
         return if const { M1 } { r - s } else { r };
     }
@@ -2437,7 +2437,7 @@ where
         );
 
         // add initial terms to expansion
-        let lg = V::HALF.nmul_adde(x2, x) + lg1; // lg = (x - 0.5f * x2) + lg1;
+        let lg = x2.mul_adde(-V::HALF, x) + lg1; // lg = (x - 0.5f * x2) + lg1;
         let ef = exponent_f(x1).add_c(blend, V::ONE);
 
         (

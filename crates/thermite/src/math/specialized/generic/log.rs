@@ -271,7 +271,7 @@ where
         s = y.mul_adde(s, V::splat(E::from_ratio(1, 2 * k as crate::LargeInt + 3)));
     }
 
-    let series = (y + y).mul_adde(s, -x) * r;
+    let series = (y + y).mul_sube(s, x) * r;
 
     if const { !P::POLICY.avoid_branching } && crate::likely(near.all()) {
         return series;

@@ -1778,7 +1778,9 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     #[inline(always)]
     fn wrap_angle<P: Policy>(self) -> Self {
         // self - floor((self + π) / 2π) * 2π
-        (-Self::TAU).mul_adde(((self + Self::PI) * (Self::FRAC_1_PI * Self::HALF)).floor(), self)
+        ((self + Self::PI) * (Self::FRAC_1_PI * Self::HALF))
+            .floor()
+            .mul_adde(-Self::TAU, self)
     }
 
     #[inline(always)]
@@ -2055,7 +2057,7 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         } else if const { N == 2 } {
             // 3t^2 - 2t^3: two coefficients, no cancellation worth folding for.
             let three: Self = Self::splat(E::from_int(3));
-            (Self::TWO.nmul_adde(t, three)) * (t * t)
+            t.mul_adde(-Self::TWO, three) * (t * t)
         } else {
             // S(t) + S(1 - t) = 1, so evaluate on m = min(t, 1 - t) (exact) and reflect. On
             // [0, 1/2] the expansion about m = 1/2 has integer-times-power-of-two

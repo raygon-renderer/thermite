@@ -324,8 +324,8 @@ where
 
             // K = 2/sqrt(pi) + (4/pi) * sum_{n>=1} exp(-n^2/4) / n^2
             let k_const: V = thermite::const_splat!(ratio <E>: 2_537_271_786_276_855, 1 << 50);
-            let c_term = (ax_m * ax_m).mul_adde(V::FRAC_1_PI, -k_const);
-            let mid_im = -(c_term.mul_adde(b0.re, (V::FRAC_2_PI * e_dx2) * s));
+            let c_term = (ax_m * ax_m).mul_adde(-V::FRAC_1_PI, k_const);
+            let mid_im = c_term.mul_sube(b0.re, (V::FRAC_2_PI * e_dx2) * s);
             a1.im = mid.select(mid_im, a1.im);
         }
     }
@@ -350,7 +350,7 @@ where
     let c = x * y;
     let y2 = y * y;
     let bracket = |b: Complex<V>, prev: Complex<V>| {
-        Complex::new(prev.re.nmul_adde(y2, -(c * b.im)), prev.im.nmul_adde(y2, c * b.re))
+        Complex::new(prev.re.nmul_sube(y2, c * b.im), prev.im.nmul_adde(y2, c * b.re))
     };
 
     // n = 1: factor -2/2 = -1.  n = 2: factor -2/3.

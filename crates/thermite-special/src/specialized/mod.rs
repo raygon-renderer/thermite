@@ -1345,7 +1345,7 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
             let mut _iter = 0;
             while _iter < m {
                 _iter += 1;
-                scale *= Self::HALF.mul_adde(jf, t0);
+                scale *= jf.mul_adde(Self::HALF, t0);
                 jf += Self::ONE;
             }
 

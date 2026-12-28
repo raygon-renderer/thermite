@@ -191,7 +191,7 @@ where
         let (t, sigma) = p.two_sum(c);
 
         let inc = if const { matches!(V::HAS_NATIVE_FMA, tribool::True) } {
-            s.mul_add(x, -p) + sigma
+            s.mul_sub(x, p) + sigma
         } else {
             sigma
         };
