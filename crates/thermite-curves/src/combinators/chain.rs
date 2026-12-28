@@ -11,6 +11,7 @@ use crate::{AnalyticCurve, Curve, CurveAt, CurveNumber, CurveVector, Integral, J
 
 /// Per-lane select between two jets.
 #[inline(always)]
+#[thermite::no_panic]
 fn select_jet<V: FloatVector, const D: usize, const C: usize>(
     m: V::Mask,
     on: &Jet<V, D, C>,
@@ -28,6 +29,7 @@ fn select_jet<V: FloatVector, const D: usize, const C: usize>(
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn select_point<V: FloatVector, const D: usize>(m: V::Mask, on: Point<V, D>, mut off: Point<V, D>) -> Point<V, D> {
     for_each_coord!(D, d => {
         off[d] = m.select(on[d], off[d]);
@@ -88,22 +90,26 @@ impl<A, B, E: FloatElement> Chain<A, B, E> {
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn first(&self) -> &A {
         &self.a
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn second(&self) -> &B {
         &self.b
     }
 
     /// The parameter where `b` takes over.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn join(&self) -> E {
         self.join
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, S, A, B, const D: usize> Curve<D, S> for Chain<A, B, E> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -224,12 +230,14 @@ impl<K, E: FloatElement, const N: usize> ChainN<K, E, N> {
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn pieces(&self) -> &[K; N] {
         &self.pieces
     }
 
     /// Lanes of `x` on piece `p`.
     #[inline(always)]
+    #[thermite::no_panic]
     fn lanes<V: RealMath>(&self, x: V, p: usize) -> V::Mask
     where
         E: IntoVector<V>,
@@ -247,6 +255,7 @@ impl<K, E: FloatElement, const N: usize> ChainN<K, E, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, S, K, const D: usize, const N: usize> Curve<D, S> for ChainN<K, E, N> {
     #[inline(always)]
     fn segments(&self) -> usize {

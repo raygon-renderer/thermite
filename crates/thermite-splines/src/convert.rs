@@ -17,6 +17,7 @@ pub trait ToMonomial: Basis {
     fn monomial<V: FloatVector>(c: [V; 4]) -> [V; 4];
 }
 
+#[thermite::no_panic_all]
 impl ToMonomial for Monomial {
     #[inline(always)]
     fn monomial<V: FloatVector>(c: [V; 4]) -> [V; 4] {
@@ -24,6 +25,7 @@ impl ToMonomial for Monomial {
     }
 }
 
+#[thermite::no_panic_all]
 impl ToMonomial for CubicBSpline {
     /// ```math
     /// a = \left(\tfrac{c_0 + 4 c_1 + c_2}{6},\; \tfrac{c_2 - c_0}{2},\; \tfrac{c_0 + c_2}{2} - c_1,\; \tfrac{(c_3 - c_0) + 3 (c_1 - c_2)}{6}\right)
@@ -43,6 +45,7 @@ impl ToMonomial for CubicBSpline {
     }
 }
 
+#[thermite::no_panic_all]
 impl ToMonomial for CatmullRom {
     /// ```math
     /// a = \left(c_1,\; \tfrac{c_2 - c_0}{2},\; c_0 - \tfrac{5}{2} c_1 + 2 c_2 - \tfrac{1}{2} c_3,\; \tfrac{(c_3 - c_0) + 3 (c_1 - c_2)}{2}\right)
@@ -60,6 +63,7 @@ impl ToMonomial for CatmullRom {
     }
 }
 
+#[thermite::no_panic_all]
 impl ToMonomial for CubicHermite {
     /// From `(y0, D0, y1, D1)`, `D` the slopes scaled by the segment width:
     ///
@@ -79,10 +83,7 @@ impl ToMonomial for CubicHermite {
     }
 }
 
-/// Rows of the [`Monomial`] coefficients for `segments` segments.
-pub const fn monomial_rows(segments: usize) -> usize {
-    4 * segments
-}
+pub use crate::layout::monomial_rows;
 
 /// Converts a bank of `segments`-segment splines in basis `B` to [`Monomial`],
 /// in the [`SplineBank`](crate::SplineBank) row layout (`coeffs[j * stride + s]`).
@@ -101,6 +102,8 @@ pub fn to_monomial<V: SplineVector, B: ToMonomial>(
     segments: usize,
     out: &mut [V::Element],
 ) {
+    // The conversion reads four rows per segment.
+    const { assert!(B::WIDTH >= 4, "to_monomial needs WIDTH >= 4") };
     assert!(
         stride > 0 && stride % V::LANES == 0,
         "stride must be a positive multiple of V::LANES"
@@ -120,6 +123,7 @@ pub fn to_monomial<V: SplineVector, B: ToMonomial>(
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn to_monomial_impl<V: SplineVector, B: ToMonomial>(
     coeffs: &[V::Element],
     stride: usize,
@@ -129,20 +133,20 @@ fn to_monomial_impl<V: SplineVector, B: ToMonomial>(
     let (src, dst) = (coeffs.as_ptr(), out.as_mut_ptr());
     let mut i = 0;
     while i < segments {
-        let (r_in, r_out) = (i * B::STRIDE * stride, 4 * i * stride);
         let mut c = 0;
         while c < stride {
-            // SAFETY: input rows i * STRIDE .. + 4 and output rows 4i .. 4i + 4
-            // exist (checked lengths), and c + LANES <= stride.
+            let (r_in, r_out) = crate::layout::monomial_offsets(i, c, segments, stride, B::STRIDE, B::WIDTH);
+            // SAFETY: the four rows from each offset end inside the checked lengths
+            // (`monomial_offsets`, proved in `layout`), and c + LANES <= stride.
             unsafe {
-                let p = src.add(r_in + c);
+                let p = src.add(r_in);
                 let a = B::monomial([
                     V::load_unaligned(p),
                     V::load_unaligned(p.add(stride)),
                     V::load_unaligned(p.add(2 * stride)),
                     V::load_unaligned(p.add(3 * stride)),
                 ]);
-                let q = dst.add(r_out + c);
+                let q = dst.add(r_out);
                 a[0].store_unaligned(q);
                 a[1].store_unaligned(q.add(stride));
                 a[2].store_unaligned(q.add(2 * stride));

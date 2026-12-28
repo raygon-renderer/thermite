@@ -31,6 +31,7 @@ pub struct SplineCurve<'a, E, K, B, const D: usize> {
     _basis: PhantomData<B>,
 }
 
+#[thermite::no_panic_all]
 impl<E, K: Clone, B, const D: usize> Clone for SplineCurve<'_, E, K, B, D> {
     fn clone(&self) -> Self {
         Self {
@@ -40,11 +41,13 @@ impl<E, K: Clone, B, const D: usize> Clone for SplineCurve<'_, E, K, B, D> {
         }
     }
 }
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement, K: Knots<E>, B: Basis, const D: usize> SplineCurve<'a, E, K, B, D> {
     /// # Panics
     ///
     /// If `D` is zero, or any table is not `(segments - 1) * STRIDE + WIDTH`
     /// long, or longer than `i32::MAX`.
+    #[may_panic]
     pub fn new(knots: K, coeffs: [&'a [E]; D]) -> Self {
         assert!(D > 0, "at least one coordinate");
         let n = coeff_count::<B>(knots.segments());
@@ -85,7 +88,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis, const D: usize> SplineCurve<'a,
         let mut j = Jet::zero();
         for_each_coord!(D, d => {
             let c = segment_coeffs_at::<V, K, B, F>(self.coeffs[d], &seg);
-            let taylor = B::combine_taylor::<V, C>(t, c.as_ref());
+            let taylor = B::combine_taylor::<V, C>(t, &c);
             j.coords[d].c[0] = taylor[0];
             let mut k = 1;
             while k < C {
@@ -112,6 +115,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis, const D: usize> SplineCurve<'a,
 
 /// Coefficient tables are scalars, the same for every lane, so a spline curve
 /// has scalar parameters and evaluates at any width.
+#[thermite::no_panic_all]
 impl<E, K, B, const D: usize> Curve<D, E> for SplineCurve<'_, E, K, B, D>
 where
     E: FloatElement,
@@ -124,6 +128,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, V, K, B, const D: usize> CurveAt<V, D, E> for SplineCurve<'_, E, K, B, D>
 where
     E: FloatElement,

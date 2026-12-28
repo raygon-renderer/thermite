@@ -31,12 +31,14 @@ impl<V> SquaresVector for V where V: UnsignedIntegerVector<Element = u64> + MulL
 
 /// `x*x mod 2^64`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sq<V: SquaresVector>(x: V) -> V {
     x.mul_low_halves(x) + x.mul_low_halves(x.shri::<32>()).shli::<33>()
 }
 
 /// `rot32(s)^2 mod 2^64`.
 #[inline(always)]
+#[thermite::no_panic]
 fn rot_sq<V: SquaresVector>(s: V) -> V {
     let h = s.shri::<32>();
     h.mul_low_halves(h) + s.mul_low_halves(h).shli::<33>()
@@ -44,6 +46,7 @@ fn rot_sq<V: SquaresVector>(s: V) -> V {
 
 /// Rounds 1-3 shared by both generators, returning the unrotated `s` of round 3.
 #[inline(always)]
+#[thermite::no_panic]
 fn rounds3<V: SquaresVector>(y: V, z: V) -> V {
     let s = sq(y) + y;
     let s = rot_sq(s) + z;
@@ -52,6 +55,7 @@ fn rounds3<V: SquaresVector>(y: V, z: V) -> V {
 
 /// [`squares32`] from the Weyl term `y = ctr * key`.
 #[inline(always)]
+#[thermite::no_panic]
 fn squares32_weyl<V: SquaresVector>(y: V, key: V) -> V {
     let z = y + key;
     (rot_sq(rounds3(y, z)) + z).shri::<32>()
@@ -59,6 +63,7 @@ fn squares32_weyl<V: SquaresVector>(y: V, key: V) -> V {
 
 /// [`squares64`] from the Weyl term `y = ctr * key`.
 #[inline(always)]
+#[thermite::no_panic]
 fn squares64_weyl<V: SquaresVector>(y: V, key: V) -> V {
     let z = y + key;
     let t = rot_sq(rounds3(y, z)) + z;
@@ -67,12 +72,14 @@ fn squares64_weyl<V: SquaresVector>(y: V, key: V) -> V {
 
 /// The paper's 4-round generator. Each lane holds a 32-bit result in its low half.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn squares32<V: SquaresVector>(ctr: V, key: V) -> V {
     squares32_weyl(ctr * key, key)
 }
 
 /// The paper's 5-round 64-bit generator.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn squares64<V: SquaresVector>(ctr: V, key: V) -> V {
     squares64_weyl(ctr * key, key)
 }
@@ -89,6 +96,7 @@ pub struct Squares<V> {
     step: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SquaresVector> Squares<V> {
     /// Stream for `key` starting at counter 0.
     #[inline(always)]
@@ -129,6 +137,7 @@ impl<V: SquaresVector> Squares<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<Width: Lanes, S: FWS<Width>> SimdRng<Width, S> for Squares<Vector<<S as FWS<Width>>::u64xN>> {
     /// Sets per-lane keys and rewinds to counter 0 (see [`Squares::with_counter`]).
     #[inline(always)]

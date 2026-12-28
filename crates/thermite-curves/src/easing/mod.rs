@@ -48,6 +48,7 @@ use crate::CurveVector;
 /// `1 - h` above. Returns the lanes below `$1/2$` and `m`. `1 - t` is exact on
 /// `$[1/2, 1]$` (Sterbenz), so the fold loses nothing.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn fold<V: FloatVector>(t: V) -> (V::Mask, V) {
     let half: V = thermite::const_splat!(ratio <V::Element>: 1 / 2);
     let lo = t.cmp_lt(half);
@@ -56,6 +57,7 @@ pub(crate) fn fold<V: FloatVector>(t: V) -> (V::Mask, V) {
 
 /// The other half of [`fold`]: `h` on the lanes below `$1/2$`, `1 - h` above.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn unfold<V: FloatVector>(lo: V::Mask, h: V) -> V {
     lo.select(h, V::ONE - h)
 }
@@ -147,6 +149,7 @@ pub trait Easing<E: FloatElement, S = E>: Copy {
 pub struct Clamped<K>(pub K);
 
 #[inline(always)]
+#[thermite::no_panic]
 fn clamp<T: FloatVector>(t: T) -> T {
     if const { thermite::features::STRICT_IEEE754 } {
         // Compares are false on NaN, so NaN passes through both selects.

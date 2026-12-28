@@ -37,6 +37,7 @@ use crate::{CurveAt, CurveVector};
 
 /// The integer `n` as a constant in `V`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn splat_index<V, E: FloatElement + IntoVector<V>>(n: usize) -> V {
     E::from_int(n as thermite::LargeInt).into_vector()
 }

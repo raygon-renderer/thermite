@@ -64,6 +64,7 @@ pub struct RayRecord<E, const N: usize> {
     pub direction: [E; N],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Ray<V, N> {
     #[inline(always)]
     pub const fn new(origin: Point<V, N>, direction: Vector<V, N>) -> Self {
@@ -123,6 +124,7 @@ impl<V: FloatVector, const N: usize> Ray<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy, const N: usize> Ray<V, N> {
     /// The component-wise reciprocal of the direction, the precomputed input to
     /// [`RayOps::intersects_aabb`].
@@ -213,6 +215,7 @@ impl<V: SpatialMathWithPolicy, const N: usize> Ray<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Neg for Ray<V, N> {
     type Output = Self;
 
@@ -263,6 +266,7 @@ impl<V: FloatVector, const N: usize> RayError<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Default for RayError<V, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -270,6 +274,7 @@ impl<V: FloatVector, const N: usize> Default for RayError<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy> Ray<V, 3> {
     /// Transforms the ray by `m`: the origin as a point, the direction as a vector.
     ///
@@ -360,6 +365,7 @@ impl<V: SpatialMathWithPolicy> Ray<V, 3> {
 ///
 /// `$\delta t = |\mathbf{d}| \cdot \mathbf{e}_o / \|\mathbf{d}\|^2$`
 #[inline(always)]
+#[thermite::no_panic]
 fn nudge<V: SpatialMathWithPolicy>(d: Vector<V, 3>, o: Point<V, 3>, oe: Vector<V, 3>) -> Ray<V, 3> {
     let length_sq = d.norm_sqr();
 
@@ -380,6 +386,7 @@ fn nudge<V: SpatialMathWithPolicy>(d: Vector<V, 3>, o: Point<V, 3>, oe: Vector<V
 /// [`nudge`], then scale the direction to unit length, also returning that length so
 /// the caller can rescale its own `t` values.
 #[inline(always)]
+#[thermite::no_panic]
 fn nudge_and_normalize<V: SpatialMathWithPolicy>(d: Vector<V, 3>, o: Point<V, 3>, oe: Vector<V, 3>) -> (Ray<V, 3>, V) {
     let ray = nudge(d, o, oe);
 
@@ -422,6 +429,7 @@ pub trait RayOpsWithPolicy<V: SpatialMathWithPolicy, const N: usize>: Sized {
     ) -> (V, V, V::Mask);
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 pub trait RayOps<V: SpatialMathWithPolicy, const N: usize>: RayOpsWithPolicy<V, N> {
     #[inline(always)]
@@ -433,6 +441,7 @@ pub trait RayOps<V: SpatialMathWithPolicy, const N: usize>: RayOpsWithPolicy<V, 
 
 impl<R, V: SpatialMathWithPolicy, const N: usize> RayOps<V, N> for R where R: RayOpsWithPolicy<V, N> {}
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy, const N: usize> RayOpsWithPolicy<V, N> for Ray<V, N> {
     #[inline(always)]
     fn intersects_aabb_p<P: Policy>(&self, aabb: &Bounds<V, N>, inverse_direction: &Vector<V, N>) -> (V, V) {

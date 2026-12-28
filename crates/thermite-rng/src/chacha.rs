@@ -31,15 +31,20 @@ pub const BLOCK_WORDS: usize = 16;
 const MAX_LANES: usize = 64;
 
 #[inline(always)]
-fn quarter_round<V: UnsignedIntegerVector<Element = u32>>(x: &mut [V; 16], a: usize, b: usize, c: usize, d: usize) {
-    x[a] = x[a] + x[b];
-    x[d] = (x[d] ^ x[a]).roli::<16>();
-    x[c] = x[c] + x[d];
-    x[b] = (x[b] ^ x[c]).roli::<12>();
-    x[a] = x[a] + x[b];
-    x[d] = (x[d] ^ x[a]).roli::<8>();
-    x[c] = x[c] + x[d];
-    x[b] = (x[b] ^ x[c]).roli::<7>();
+#[thermite::no_panic]
+fn quarter_round<V: UnsignedIntegerVector<Element = u32>, const A: usize, const B: usize, const C: usize, const D: usize>(
+    x: &mut [V; 16],
+) {
+    // The word indices are compile-time constants, so the indexing below cannot fail.
+    const { assert!(A < 16 && B < 16 && C < 16 && D < 16) };
+    x[A] = x[A] + x[B];
+    x[D] = (x[D] ^ x[A]).roli::<16>();
+    x[C] = x[C] + x[D];
+    x[B] = (x[B] ^ x[C]).roli::<12>();
+    x[A] = x[A] + x[B];
+    x[D] = (x[D] ^ x[A]).roli::<8>();
+    x[C] = x[C] + x[D];
+    x[B] = (x[B] ^ x[C]).roli::<7>();
 }
 
 /// ChaCha with `DOUBLE_ROUNDS` double rounds (4 = ChaCha8, 6 = ChaCha12,
@@ -59,6 +64,7 @@ pub type ChaCha12<V> = ChaCha<V, 6>;
 /// ChaCha with 20 rounds.
 pub type ChaCha20<V> = ChaCha<V, 10>;
 
+#[thermite::no_panic_all]
 impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha<V, DOUBLE_ROUNDS> {
     /// Generator for `key`, stream 0, block 0. Same keystream as
     /// `chacha20::ChaCha{8,12,20}Rng::from_seed(seed)`.
@@ -150,15 +156,15 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
 
         let mut x = init;
         for _ in 0..DOUBLE_ROUNDS {
-            quarter_round(&mut x, 0, 4, 8, 12);
-            quarter_round(&mut x, 1, 5, 9, 13);
-            quarter_round(&mut x, 2, 6, 10, 14);
-            quarter_round(&mut x, 3, 7, 11, 15);
+            quarter_round::<V, 0, 4, 8, 12>(&mut x);
+            quarter_round::<V, 1, 5, 9, 13>(&mut x);
+            quarter_round::<V, 2, 6, 10, 14>(&mut x);
+            quarter_round::<V, 3, 7, 11, 15>(&mut x);
 
-            quarter_round(&mut x, 0, 5, 10, 15);
-            quarter_round(&mut x, 1, 6, 11, 12);
-            quarter_round(&mut x, 2, 7, 8, 13);
-            quarter_round(&mut x, 3, 4, 9, 14);
+            quarter_round::<V, 0, 5, 10, 15>(&mut x);
+            quarter_round::<V, 1, 6, 11, 12>(&mut x);
+            quarter_round::<V, 2, 7, 8, 13>(&mut x);
+            quarter_round::<V, 3, 4, 9, 14>(&mut x);
         }
 
         for (x, i) in x.iter_mut().zip(init) {
@@ -170,6 +176,7 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
     /// Fills `out` with the keystream from `block_pos()` in stream order, then
     /// moves to the block after the last one touched (a partly used block is
     /// discarded).
+    #[may_panic]
     pub fn fill(&mut self, out: &mut [u32]) {
         assert!(V::LANES <= MAX_LANES, "lane count above MAX_LANES");
 
@@ -205,6 +212,7 @@ pub struct ChaChaRng<V, const DOUBLE_ROUNDS: usize> {
     next: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaChaRng<V, DOUBLE_ROUNDS> {
     /// Buffered generator starting at `core`'s position.
     #[inline(always)]
@@ -221,7 +229,8 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
     /// Next keystream word vector.
     #[inline(always)]
     pub fn next_u32(&mut self) -> V {
-        if self.next == BLOCK_WORDS {
+        // `>=` rather than `==`: it bounds the index below with no check.
+        if self.next >= BLOCK_WORDS {
             self.buf = self.core.next_blocks();
             self.next = 0;
         }
@@ -231,6 +240,7 @@ impl<V: UnsignedIntegerVector<Element = u32>, const DOUBLE_ROUNDS: usize> ChaCha
     }
 }
 
+#[thermite::no_panic_all]
 impl<Width: Lanes, S: FWS<Width>, const DOUBLE_ROUNDS: usize> SimdRng<Width, S>
     for ChaChaRng<Vector<<S as FWS<Width>>::u32xN>, DOUBLE_ROUNDS>
 {

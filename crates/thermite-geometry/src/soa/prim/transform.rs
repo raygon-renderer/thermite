@@ -23,6 +23,7 @@ pub struct Transform<V: FloatVector> {
 /// `Transform<f32x8>` may be degenerate while the other seven are not, so a
 /// branch could not serve them all anyway.
 #[inline(always)]
+#[thermite::no_panic]
 fn select_matrix<V: FloatVector>(mask: V::Mask, t: Matrix<V, 4, 4>, f: Matrix<V, 4, 4>) -> Matrix<V, 4, 4> {
     let mut result = Matrix::splat(V::ZERO);
 
@@ -37,6 +38,7 @@ fn select_matrix<V: FloatVector>(mask: V::Mask, t: Matrix<V, 4, 4>, f: Matrix<V,
     result
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Transform<V> {
     #[inline(always)]
     fn default() -> Self {
@@ -44,6 +46,7 @@ impl<V: FloatVector> Default for Transform<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Transform<V> {
     /// The identity transform in every lane.
     pub const IDENTITY: Self = Self {
@@ -209,6 +212,7 @@ impl<V: FloatVector> Transform<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + TranscendentalMath> Transform<V> {
     /// Rotation by `angle` radians about a **pre-normalized** axis.
     ///
@@ -273,6 +277,7 @@ impl<V: FloatVector + TranscendentalMath> Transform<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Transform<V> {
     /// Rotation encoded as an axis-angle vector: the direction is the axis and
     /// the magnitude is the angle in radians.
@@ -350,6 +355,7 @@ impl<V: RealMath> Transform<V> {
 ///
 /// The inverses multiply in the opposite order because
 /// `$(AB)^{-1} = B^{-1}A^{-1}$`.
+#[thermite::no_panic_all]
 impl<V: FloatVector> Mul for Transform<V> {
     type Output = Self;
 
@@ -379,13 +385,16 @@ impl<V: FloatVector> Mul for Transform<V> {
 /// converged (or the cap is hit). Branching on `.all()` is legitimate here, since it
 /// is a reduction over the batch, not a decision about one lane's data.
 #[inline(always)]
+#[thermite::no_panic]
 fn polar_rotation<V: FloatVector>(m: Matrix<V, 3, 3>) -> Matrix<V, 3, 3> {
     // Convergence is quadratic, so reaching this cap means the input was
     // singular or wildly ill-conditioned, which `determinant` should have
     // caught before calling.
     const MAX_ITERATIONS: usize = 100;
 
-    let tolerance: V = thermite::const_splat!(ratio <V::Element>: 1, 10_000);
+    // The step after a change of delta is about delta^2 / 2, so half the square
+    // root of epsilon leaves the result converged to rounding.
+    let tolerance = <V as FloatVector>::EPSILON.sqrt() * V::HALF;
 
     let mut r = m;
 
@@ -411,6 +420,7 @@ fn polar_rotation<V: FloatVector>(m: Matrix<V, 3, 3>) -> Matrix<V, 3, 3> {
     r
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Transform<V> {
     /// Splits an affine transform into translation, rotation and scale/shear.
     ///

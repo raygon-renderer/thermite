@@ -72,6 +72,7 @@ pub trait GradientLinfSdf<V: SdfVector, const N: usize>: LinfSdf<V, N> {
     fn eval_linf_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>);
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedLinfSdf<V, N> for NBox<V, N> {
     #[inline(always)]
     fn aabb_linf(&self) -> Bounds<V, N> {
@@ -79,6 +80,7 @@ impl<V: SdfVector, const N: usize> BoundedLinfSdf<V, N> for NBox<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedLinfSdf<V, 2> for NSphere<V> {
     #[inline(always)]
     fn aabb_linf(&self) -> Bounds<V, 2> {
@@ -86,6 +88,7 @@ impl<V: SdfVector> BoundedLinfSdf<V, 2> for NSphere<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedLinfSdf<V, 2> for Ellipse2D<V> {
     #[inline(always)]
     fn aabb_linf(&self) -> Bounds<V, 2> {
@@ -93,6 +96,7 @@ impl<V: SdfVector> BoundedLinfSdf<V, 2> for Ellipse2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedLinfSdf<V, 2> for Rhombus2D<V> {
     #[inline(always)]
     fn aabb_linf(&self) -> Bounds<V, 2> {
@@ -102,6 +106,7 @@ impl<V: SdfVector> BoundedLinfSdf<V, 2> for Rhombus2D<V> {
 
 /// Axis-aligned box (and [`Box2D`](crate::Box2D)). In `$L^\infty$` the box SDF is
 /// just `$\max_i (|p_i| - b_i)$` - dimension-generic and the cheapest field here.
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> LinfSdf<V, N> for NBox<V, N> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector<V, N>) -> V {
@@ -113,6 +118,7 @@ impl<V: SdfVector, const N: usize> LinfSdf<V, N> for NBox<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientLinfSdf<V, N> for NBox<V, N> {
     #[inline(always)]
     fn eval_linf_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
@@ -143,6 +149,7 @@ impl<V: SdfVector, const N: usize> GradientLinfSdf<V, N> for NBox<V, N> {
 /// a = \tfrac12(n_x + n_y), \quad b = \tfrac12(n_x - n_y),
 /// ```
 /// with `$n = \max(|p|,\ |p|_{yx} - r)$`.
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for NSphere<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -163,6 +170,7 @@ impl<V: SdfVector> LinfSdf<V, 2> for NSphere<V> {
 /// n_x - \bigl(r_y\sqrt{m - d^2} - r_x d\bigr)\frac{r_x}{m}, \quad
 /// m = r_x^2 + r_y^2, \quad d = n_y - n_x.
 /// ```
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for Ellipse2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -178,6 +186,7 @@ impl<V: SdfVector> LinfSdf<V, 2> for Ellipse2D<V> {
 }
 
 /// Rhombus with axis half-extents `b = (w, h)` (vertices at `(±w, 0)`, `(0, ±h)`).
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for Rhombus2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -196,6 +205,7 @@ impl<V: SdfVector> LinfSdf<V, 2> for Rhombus2D<V> {
 /// Parabolic segment `$y = h_e (1 - x^2 / w_i^2)$` (matching
 /// [`ParabolaSegment2D`]). Unsigned distance to the arc; three branches (off the
 /// open end, past the apex, against the curve) lowered to lane-wise `select`s.
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> LinfSdf<V, 2> for ParabolaSegment2D<V, P> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -225,6 +235,7 @@ pub struct LinfRoundBox2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for LinfRoundBox2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -239,6 +250,7 @@ impl<V: SdfVector> LinfSdf<V, 2> for LinfRoundBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedLinfSdf<V, 2> for LinfRoundBox2D<V> {
     #[inline(always)]
     fn aabb_linf(&self) -> Bounds<V, 2> {
@@ -256,6 +268,7 @@ pub struct LinfOrientedBox2D<V: SdfVector> {
     pub sc: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfOrientedBox2D<V> {
     /// Builds from a half-size and a rotation `angle` (radians).
     #[inline(always)]
@@ -282,6 +295,7 @@ impl<V: SdfVector> LinfOrientedBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for LinfOrientedBox2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -298,6 +312,7 @@ impl<V: SdfVector> LinfSdf<V, 2> for LinfOrientedBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedLinfSdf<V, 2> for LinfOrientedBox2D<V> {
     #[inline(always)]
     fn aabb_linf(&self) -> Bounds<V, 2> {
@@ -314,6 +329,7 @@ pub struct LinfSegment2D<V: SdfVector> {
     pub b: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for LinfSegment2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -338,6 +354,7 @@ impl<V: SdfVector> LinfSdf<V, 2> for LinfSegment2D<V> {
 
 /// `$L^\infty$` distance between two points: `$\max(|p_x - c_x|, |p_y - c_y|)$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn linf_dist<V: SdfVector>(p: Vector2<V>, c: Vector2<V>) -> V {
     (p[0] - c[0]).abs().max((p[1] - c[1]).abs())
 }
@@ -353,6 +370,7 @@ pub struct LinfCapsule2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for LinfCapsule2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {
@@ -442,6 +460,7 @@ pub struct LinfArc2D<V: SdfVector> {
     pub w: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> LinfSdf<V, 2> for LinfArc2D<V> {
     #[inline(always)]
     fn eval_linf(&self, p: Vector2<V>) -> V {

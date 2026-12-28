@@ -94,6 +94,7 @@ macro_rules! jet_via_profile {
 /// [edge order](Window::EDGE_HALF_ORDER) in halves (0 if omitted).
 macro_rules! stored_span {
     ($($name:ident $(: $order:expr)?),* $(,)?) => {$(
+        #[thermite::no_panic_all]
         impl<S: Copy> $crate::window::Window<S> for $name<S> {
             $(const EDGE_HALF_ORDER: u32 = $order;)?
 
@@ -140,6 +141,7 @@ pub type Fx1<S, F> = Vector<
 
 /// Lane 0, for the scalar constructors that form their constants in a vector.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn lane0<V: GenericVector>(v: V) -> V::Element {
     v.extract::<0>()
 }
@@ -148,7 +150,8 @@ pub(super) fn lane0<V: GenericVector>(v: V) -> V::Element {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sampling {
     /// `w[0] = w[N-1]`, both on the edges: the filter-design form (scipy `sym=True`, MATLAB
-    /// `'symmetric'`).
+    /// `'symmetric'`). A single sample is the centre of a half-width of 1/2, so its value is
+    /// the window's peak, as in both.
     Symmetric,
     /// One period of an `N`-periodic window, `w[0]` on the edge and `w[N]` implied: the
     /// spectral-analysis form (scipy `sym=False`, MATLAB `'periodic'`, "DFT-even").
@@ -174,6 +177,7 @@ pub struct Span<S> {
 }
 
 
+#[thermite::no_panic_all]
 impl<S: Copy + Add<Output = S> + Mul<Output = S>> Span<S> {
     /// Support `[centre - half, centre + half]`.
     #[inline(always)]
@@ -187,6 +191,7 @@ impl<S: Copy + Add<Output = S> + Mul<Output = S>> Span<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Span<S> {
     /// The half-width `R`.
     #[inline(always)]
@@ -196,6 +201,7 @@ impl<S: Copy> Span<S> {
 }
 
 /// The span in `V`, field by field: per lane where the storage is.
+#[thermite::no_panic_all]
 impl<V, S: IntoVector<V>> IntoVector<Span<V>> for Span<S> {
     const IS_VECTOR: bool = S::IS_VECTOR;
 
@@ -210,6 +216,7 @@ impl<V, S: IntoVector<V>> IntoVector<Span<V>> for Span<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Span<E> {
     /// Support `[-half_width, half_width]`, evaluated at centred offsets.
     #[inline(always)]
@@ -239,6 +246,7 @@ impl<E: FloatElement> Span<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Span<V> {
     /// Support `[-half_width, half_width]` with a half-width per lane.
     #[inline(always)]
@@ -251,7 +259,10 @@ impl<V: RealMath> Span<V> {
     pub fn discrete_v(len: V, sampling: Sampling) -> Self {
         let n1 = len - V::ONE;
         match sampling {
-            Sampling::Symmetric => Self::new(n1 * V::HALF, n1 * V::HALF),
+            Sampling::Symmetric => {
+                let twice = n1.cmp_eq(V::ZERO).select(V::ONE, n1);
+                Self::new(n1 * V::HALF, twice * V::HALF)
+            }
             Sampling::Periodic => Self::new(len * V::HALF, len * V::HALF),
             Sampling::Centered => Self::new(n1 * V::HALF, len * V::HALF),
             Sampling::Open => Self::new(n1 * V::HALF, (len + V::ONE) * V::HALF),
@@ -262,6 +273,8 @@ impl<V: RealMath> Span<V> {
 /// `(2c, 2R)` for a discrete span of `len` samples, in integers.
 const fn discrete_doubled(len: i64, sampling: Sampling) -> (i64, i64) {
     match sampling {
+        // One sample sits at the centre. It needs a width for the profiles to divide by.
+        Sampling::Symmetric if len == 1 => (0, 1),
         Sampling::Symmetric => (len - 1, len - 1),
         Sampling::Periodic => (len, len),
         Sampling::Centered => (len - 1, len),
@@ -407,12 +420,14 @@ pub trait Profile<V: RealMath, S>: Window<S> {
 
 /// Zero outside the support. NaN input stays NaN.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn clip<V: RealMath>(d: V, w: V) -> V {
     d.cmp_lt(V::ZERO).select(V::ZERO, w)
 }
 
 /// The 1D reduction for a distance `a` from the centre against half-width `half`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn reduce<P: Policy, V: RealMath>(a: V, half: V) -> Reduced<V> {
     let d = half - a;
     let (a2_lo, rr_lo) = lows_1d::<P, _>(a, half);
@@ -428,15 +443,19 @@ pub(super) fn reduce<P: Policy, V: RealMath>(a: V, half: V) -> Reduced<V> {
 
 /// The radial reduction for a squared radius `r2` against `span`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn reduce_radial<P: Policy, V: RealMath>(r2: V, span: &Span<V>) -> Reduced<V> {
     let a = r2.sqrt();
+    let rr = span.half_sq - r2;
+    // `d` and `rr` round apart: on the rim `rr` can be below 0 where `d` is 0, inside.
+    let past = rr.cmp_lt(V::ZERO);
     Reduced {
         a,
         a2: r2,
         d: span.half - a,
-        rr: span.half_sq - r2,
+        rr: past.select(V::ZERO, rr),
         a2_lo: V::ZERO,
-        rr_lo: lows_radial::<P, _>(span.half_sq, r2),
+        rr_lo: past.select(V::ZERO, lows_radial::<P, _>(span.half_sq, r2)),
     }
 }
 
@@ -444,6 +463,7 @@ pub(super) fn reduce_radial<P: Policy, V: RealMath>(r2: V, span: &Span<V>) -> Re
 /// is formed from `d`, so `d` keeps its exactness. Under `Best` the second words account for
 /// `a`'s rounding.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn reduce_from_edge<P: Policy, V: RealMath>(d: V, half: V) -> Reduced<V> {
     let a = half - d;
     let (a2_lo, rr_lo) = lows_from_edge::<P, _>(d, half);
@@ -476,6 +496,7 @@ impl<V> WindowQuadrature for V where
 /// centre (positive side first, empty as `d0 == d1`). For the exact integrals of the
 /// polynomial windows, which integrate in `d`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn edge_ranges<V: RealMath, A: IntoVector<V>, B: IntoVector<V>>(a: A, b: B, span: &Span<V>) -> [(V, V); 2] {
     let (a, b): (V, V) = (a.into_vector(), b.into_vector());
     let (lo, hi) = (a - span.centre, b - span.centre);
@@ -486,6 +507,7 @@ pub(super) fn edge_ranges<V: RealMath, A: IntoVector<V>, B: IntoVector<V>>(a: A,
 
 /// `x` clamped to `[0, half]`.
 #[inline(always)]
+#[thermite::no_panic]
 fn clamp_distance<V: RealMath>(x: V, half: V) -> V {
     let x = x.cmp_lt(V::ZERO).select(V::ZERO, x);
     x.cmp_gt(half).select(half, x)
@@ -525,6 +547,7 @@ where
 #[derive(Clone, Copy, Debug)]
 pub struct Uniform<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: GenericVector> IntoVector<V> for Uniform<V> {
     const IS_VECTOR: bool = V::IS_COMPOSITE;
 
@@ -536,6 +559,7 @@ impl<V: GenericVector> IntoVector<V> for Uniform<V> {
 
 /// A rule node as a vector.
 #[inline(always)]
+#[thermite::no_panic]
 fn node<V: WindowQuadrature>(x: PrimalElement<V>) -> V {
     V::from_primal(<V::Primal as GenericVector>::splat(x))
 }
@@ -605,6 +629,9 @@ where
     let s: Span<V> = w.span().into_vector();
     let (lo, hi) = (a - s.centre, b - s.centre);
     let (bounds, n) = w.knots().panels(s.half);
+    // `panels` returns at most `bounds.len()`. The clamp makes the panel loop's
+    // indexing check-free.
+    let n = n.min(bounds.len());
     let (mut acc, mut acc_lo) = (zero, zero);
 
     // Distances covered on the positive side, then the negative side.
@@ -697,6 +724,7 @@ pub struct Knots<V> {
     len: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Knots<V> {
     /// No knots.
     #[inline(always)]
@@ -721,17 +749,21 @@ impl<V: RealMath> Knots<V> {
     ///
     /// Past [`MAX_KNOTS`].
     #[inline(always)]
+    #[may_panic]
     pub fn push(&mut self, a: V) {
         assert!(self.len < MAX_KNOTS, "a window reports at most MAX_KNOTS knots");
         self.at[self.len] = a;
         self.len += 1;
     }
 
-    /// Both sets of knots.
+    /// Both sets of knots, as far as [`MAX_KNOTS`] holds them. A knot left out only slows the
+    /// convergence of the panel it falls in.
     #[inline(always)]
     pub fn merge(mut self, other: Self) -> Self {
         for &a in other.as_slice() {
-            self.push(a);
+            if self.len < MAX_KNOTS {
+                self.push(a);
+            }
         }
         self
     }
@@ -756,7 +788,8 @@ impl<V: RealMath> Knots<V> {
     #[inline(always)]
     pub(super) fn panels(&self, half: V) -> ([V; MAX_KNOTS + 2], usize) {
         let mut b = [V::ZERO; MAX_KNOTS + 2];
-        let n = self.len;
+        // `push` keeps `len <= MAX_KNOTS`; the clamp never binds.
+        let n = self.len.min(MAX_KNOTS);
         let mut i = 0;
         while i < n {
             let a = self.at[i];

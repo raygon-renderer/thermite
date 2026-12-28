@@ -25,6 +25,12 @@ use crate::{BoundedSdf, GradientSdf, SDF, SdfVector, unit_or_zero};
 
 /// Rounds (inflates) a shape by `radius`. A constant offset leaves the gradient
 /// untouched.
+///
+/// The [`aabb`](BoundedSdf::aabb) of this, of [`Onion`] and of the smooth booleans
+/// grows the inner box by the offset, which assumes the inner field is an exact
+/// distance. Over a shape that only bounds the distance from below
+/// (`OctahedronBound3D`, `CrossPolytope`, `NEllipsoid`) the solid can grow farther
+/// than that and leave the box.
 #[derive(Debug, Clone, Copy)]
 pub struct Round<V: SdfVector, S> {
     pub shape: S,
@@ -215,10 +221,30 @@ impl<V: SdfVector, const N: usize, A: BoundedSdf<V, N>, B: BoundedSdf<V, N>> Bou
 // Smooth booleans (quadratic polynomial smin/smax)
 // ---------------------------------------------------------------------------
 
+/// The half-width `$4k$` of the quadratic blend band. Held above zero, so `k = 0`
+/// gives the hard min/max instead of `0/0`.
+#[inline(always)]
+#[thermite::no_panic]
+fn blend_band<V: SdfVector>(k: V) -> V {
+    (k * cint::<V, 4>()).max(V::MIN_POSITIVE)
+}
+
+/// A blended gradient scaled to unit length. Mixing two unit gradients that
+/// disagree gives a shorter one.
+#[inline(always)]
+#[thermite::no_panic]
+fn unit_blend<V: SdfVector, const N: usize>((_, g): (V, Vector<V, N>)) -> Vector<V, N> {
+    unit_or_zero(g, g.l2_norm())
+}
+
 /// Smooth union with blend radius `k`. Only an approximate SDF near the seam.
 ///
 /// Uses the polynomial smooth-min (Quilez): the blend is active where `$|d_a - d_b| < 4k$`;
-/// outside that band the result equals the hard union.
+/// outside that band, and everywhere when `k <= 0`, the result equals the hard union.
+///
+/// The gradient of every smooth boolean is the true gradient of the blended field,
+/// which is shorter than unit length inside the band.
+/// [`normal`](GradientSdf::normal) normalizes it.
 #[derive(Debug, Clone, Copy)]
 pub struct SmoothUnion<V: SdfVector, A, B> {
     pub a: A,
@@ -234,7 +260,7 @@ impl<V: SdfVector, const N: usize, A: SDF<V, N>, B: SDF<V, N>> SDF<V, N> for Smo
     fn eval(&self, p: Vector<V, N>) -> V {
         let da = self.a.eval(p);
         let db = self.b.eval(p);
-        let k = self.k * cint::<V, 4>();
+        let k = blend_band(self.k);
         let h = (k - (da - db).abs()).max(V::ZERO);
         (h * h).nmul_adde(frac::<V, 1, 4>() / k, da.min(db)) // min - 0.25/k*h^2
     }
@@ -248,7 +274,7 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>> G
         let (da, ga) = self.a.eval_grad(p);
         let (db, gb) = self.b.eval_grad(p);
 
-        let k = self.k * cint::<V, 4>();
+        let k = blend_band(self.k);
         let h = (k - (da - db).abs()).max(V::ZERO);
         let n = V::HALF * h / k;
 
@@ -256,6 +282,11 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>> G
         let dist = (h * h).nmul_adde(frac::<V, 1, 4>() / k, da.min(db));
         let grad = (gb - ga).mul_adde(t, ga); // mix(ga, gb, t)
         (dist, grad)
+    }
+
+    #[inline(always)]
+    fn normal(&self, p: Vector<V, N>) -> Vector<V, N> {
+        unit_blend(self.eval_grad(p))
     }
 }
 
@@ -281,7 +312,7 @@ impl<V: SdfVector, const N: usize, A: SDF<V, N>, B: SDF<V, N>> SDF<V, N> for Smo
     fn eval(&self, p: Vector<V, N>) -> V {
         let da = self.a.eval(p);
         let db = self.b.eval(p);
-        let k = self.k * cint::<V, 4>();
+        let k = blend_band(self.k);
         let h = (k - (da - db).abs()).max(V::ZERO);
         (h * h).mul_adde(frac::<V, 1, 4>() / k, da.max(db)) // max + 0.25/k*h^2
     }
@@ -295,7 +326,7 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>> G
         let (da, ga) = self.a.eval_grad(p);
         let (db, gb) = self.b.eval_grad(p);
 
-        let k = self.k * cint::<V, 4>();
+        let k = blend_band(self.k);
         let h = (k - (da - db).abs()).max(V::ZERO);
         let n = V::HALF * h / k;
 
@@ -303,6 +334,11 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>> G
         let dist = (h * h).mul_adde(frac::<V, 1, 4>() / k, da.max(db));
         let grad = (gb - ga).mul_adde(t, ga);
         (dist, grad)
+    }
+
+    #[inline(always)]
+    fn normal(&self, p: Vector<V, N>) -> Vector<V, N> {
+        unit_blend(self.eval_grad(p))
     }
 }
 
@@ -331,7 +367,7 @@ impl<V: SdfVector, const N: usize, A: SDF<V, N>, B: SDF<V, N>> SDF<V, N> for Smo
     fn eval(&self, p: Vector<V, N>) -> V {
         let da = self.a.eval(p);
         let db = self.b.eval(p);
-        let k = self.k * cint::<V, 4>();
+        let k = blend_band(self.k);
         let h = (k - (da + db).abs()).max(V::ZERO);
         (h * h).mul_adde(frac::<V, 1, 4>() / k, (-da).max(db)) // max(-a,b) + 0.25/k*h^2
     }
@@ -347,7 +383,7 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>> G
         let (da, ga) = self.a.eval_grad(p);
         let (db, gb) = self.b.eval_grad(p);
 
-        let k = self.k * cint::<V, 4>();
+        let k = blend_band(self.k);
         let h = (k - (da + db).abs()).max(V::ZERO);
         let n = V::HALF * h / k;
 
@@ -356,6 +392,11 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>> G
         // mix(-ga, gb, t) = -ga + (gb + ga)*t
         let grad = (gb + ga).mul_adde(t, ga * V::NEG_ONE);
         (dist, grad)
+    }
+
+    #[inline(always)]
+    fn normal(&self, p: Vector<V, N>) -> Vector<V, N> {
+        unit_blend(self.eval_grad(p))
     }
 }
 
@@ -406,13 +447,19 @@ pub trait SmoothKernel: Copy {
 }
 
 /// `(smin(a, b, k), weight_of_a)` for kernel `K`. `weight_of_a == g'(x)` is the
-/// mix factor used by both the gradient and material blending.
+/// mix factor used by both the gradient and material blending. `k <= 0` is the
+/// hard min.
 #[inline(always)]
 fn kernel_smin<K: SmoothKernel, V: SdfVector>(a: V, b: V, k: V) -> (V, V) {
+    let hard = k.cmp_le(V::ZERO);
     let kp = k / K::g0::<V>();
     let x = (b - a) / kp;
     let val = (-kp).mul_adde(K::g::<V>(x), b); // b - k'*g(x)
-    (val, K::gp::<V>(x))
+    let hard_weight = a.cmp_lt(b).select(V::ONE, V::ZERO);
+    (
+        hard.select(a.min(b), val),
+        hard.select(hard_weight, K::gp::<V>(x)),
+    )
 }
 
 /// Scalar smooth-min `smin(a, b, k)` for kernel `K`, value only (skips the mix
@@ -421,7 +468,8 @@ fn kernel_smin<K: SmoothKernel, V: SdfVector>(a: V, b: V, k: V) -> (V, V) {
 pub(crate) fn smin_k<K: SmoothKernel, V: SdfVector>(a: V, b: V, k: V) -> V {
     let kp = k / K::g0::<V>();
     let x = (b - a) / kp;
-    (-kp).mul_adde(K::g::<V>(x), b) // b - k'*g(x)
+    let val = (-kp).mul_adde(K::g::<V>(x), b); // b - k'*g(x)
+    k.cmp_le(V::ZERO).select(a.min(b), val)
 }
 
 /// Scalar smooth-max `smax(a, b, k) = -smin(-a, -b, k)` for kernel `K`.
@@ -442,6 +490,7 @@ pub(crate) fn smax_k<K: SmoothKernel, V: SdfVector>(a: V, b: V, k: V) -> V {
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Quadratic;
+#[thermite::no_panic_all]
 impl SmoothKernel for Quadratic {
     #[inline(always)]
     fn g0<V: SdfVector>() -> V {
@@ -467,6 +516,7 @@ impl SmoothKernel for Quadratic {
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cubic;
+#[thermite::no_panic_all]
 impl SmoothKernel for Cubic {
     #[inline(always)]
     fn g0<V: SdfVector>() -> V {
@@ -495,6 +545,7 @@ impl SmoothKernel for Cubic {
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Quartic;
+#[thermite::no_panic_all]
 impl SmoothKernel for Quartic {
     #[inline(always)]
     fn g0<V: SdfVector>() -> V {
@@ -526,6 +577,7 @@ impl SmoothKernel for Quartic {
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Circular;
+#[thermite::no_panic_all]
 impl SmoothKernel for Circular {
     #[inline(always)]
     fn g0<V: SdfVector>() -> V {
@@ -554,6 +606,7 @@ impl SmoothKernel for Circular {
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Root;
+#[thermite::no_panic_all]
 impl SmoothKernel for Root {
     #[inline(always)]
     fn g0<V: SdfVector>() -> V {
@@ -618,6 +671,11 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>, K
         let grad = (ga - gb).mul_adde(wa, gb);
         (val, grad)
     }
+
+    #[inline(always)]
+    fn normal(&self, p: Vector<V, N>) -> Vector<V, N> {
+        unit_blend(self.eval_grad(p))
+    }
 }
 
 impl<V: SdfVector, const N: usize, A: BoundedSdf<V, N>, B: BoundedSdf<V, N>, K: SmoothKernel> BoundedSdf<V, N>
@@ -659,6 +717,11 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>, K
         let (val, wa) = kernel_smin::<K, V>(-da, -db, self.k);
         let grad = (ga - gb).mul_adde(wa, gb);
         (-val, grad)
+    }
+
+    #[inline(always)]
+    fn normal(&self, p: Vector<V, N>) -> Vector<V, N> {
+        unit_blend(self.eval_grad(p))
     }
 }
 
@@ -702,6 +765,11 @@ impl<V: SdfVector, const N: usize, A: GradientSdf<V, N>, B: GradientSdf<V, N>, K
         let (val, wa) = kernel_smin::<K, V>(da, -db, self.k);
         let grad = gb.mul_adde(V::ONE - wa, ga * -wa); // (1-wa)*gb + (-wa)*ga
         (-val, grad)
+    }
+
+    #[inline(always)]
+    fn normal(&self, p: Vector<V, N>) -> Vector<V, N> {
+        unit_blend(self.eval_grad(p))
     }
 }
 
@@ -872,6 +940,7 @@ pub struct CorrectRepetition<V: SdfVector, S, const N: usize> {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn repetition_tile<V: SdfVector, const N: usize>(
     p: Vector<V, N>,
     spacing: Vector<V, N>,
@@ -943,14 +1012,15 @@ pub struct LimitedRepetition<V: SdfVector, S, const N: usize> {
 
 impl<V: SdfVector, S, const N: usize> LimitedRepetition<V, S, N> {
     /// Grid of `counts[i]` copies per axis centred on the origin, spaced by
-    /// `spacing`. Even counts straddle the origin (ids `..., -1, 0` etc.).
+    /// `spacing`. Tile ids are integers, so an even count has one more copy on the
+    /// negative side (ids `-1, 0` for two) and the middle of that axis lies half a
+    /// spacing below the origin. Translate by half a spacing to center it.
     #[inline(always)]
     pub fn centered(shape: S, spacing: Vector<V, N>, counts: [u32; N]) -> Self {
         let mut lo = Vector::ZERO;
         let mut hi = Vector::ZERO;
         for i in 0..N {
-            // ids span `counts` consecutive integers centred on 0:
-            // [-floor((n-1)/2), ceil((n-1)/2)] = [-(n/2), (n-1)/2] for our purposes.
+            // `counts` consecutive integer ids around 0: [-(n/2), (n-1)/2]
             let n = counts[i] as thermite::LargeInt;
             lo[i] = vint::<V>(-(n / 2));
             hi[i] = vint::<V>((n - 1) / 2);
@@ -984,6 +1054,7 @@ pub struct MirroredRepetition<V: SdfVector, S, const N: usize> {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn mirrored_fold<V: SdfVector, const N: usize>(p: Vector<V, N>, spacing: Vector<V, N>) -> (Vector<V, N>, Vector<V, N>) {
     // returns (folded point, per-axis sign +-1 for the gradient)
     let mut q = Vector::ZERO;

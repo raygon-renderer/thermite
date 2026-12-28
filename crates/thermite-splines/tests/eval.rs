@@ -1104,6 +1104,14 @@ fn uniform_catmull_rom_curve_is_classic() {
     }
 }
 
+/// `2^25 - 1` segments is not exact in `f32` (24-bit significand): `locate`'s clamp
+/// to `segments - 1` would round up to `segments`, one past the table.
+#[test]
+#[should_panic(expected = "segment count not exact")]
+fn uniform_rejects_an_inexact_segment_count() {
+    let _ = thermite_splines::Uniform::<f32>::new(0.0, 1.0, (1 << 25) - 1);
+}
+
 #[test]
 #[should_panic(expected = "consecutive points coincide")]
 fn catmull_rom_curve_rejects_duplicates() {
@@ -2409,6 +2417,18 @@ fn closed_frames_without_repeated_sample() {
     let met = cf_rotate(carried, t0, alpha * chord / total);
     let err = cf_dist(met, cf_col(&closed, 0));
     assert!(err < 1e-12, "closing step does not meet: {err:e}");
+    // 63 steps leave the last wide vector partly full: same frames as one lane.
+    let (mut wo, mut wc, mut wf) = (out3(n), out3(n), [out3(n), out3(n), out3(n), out3(n)]);
+    thermite::dispatch_dyn!(for<S> |xs: &[f64],
+                                    wo: &mut Out3,
+                                    wc: &mut Out3,
+                                    wf: &mut [Out3; 4]| {
+        rmf_closed_run::<f64xN>(false, xs, 0, wo, wc, wf);
+    });
+    for i in 0..n {
+        let err = cf_dist(cf_col(&wc, i), cf_col(&closed, i));
+        assert!(err < 1e-12, "wide closed frame {i}: {err:e}");
+    }
 }
 
 #[thermite::dispatch(V, outline)]
@@ -3316,6 +3336,39 @@ fn roots_and_extrema_on_knots_reported_once() {
     }
 }
 
+#[test]
+fn extrema_judge_knots_from_both_sides() {
+    let mut out = [f64::NAN; 4];
+    // Smooth steps 0 -> 1 -> 2: every knot slope is 0, and the spline is monotone.
+    let steps = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 2.0, 0.0];
+    let s = Spline::<_, _, CubicHermite>::new(Uniform::new(0.0, 1.0, 2), &steps);
+    assert_eq!(s.extrema::<S64>(&mut out), 0);
+    // |x|: the minimum is a corner.
+    let vee = [1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let s = Spline::<_, _, Monomial>::new(Uniform::new(-1.0, 1.0, 2), &vee);
+    assert_eq!(s.extrema::<S64>(&mut out), 1);
+    assert_eq!(out[0], 0.0);
+}
+
+#[test]
+fn solve_at_a_rounded_sample_reports_once() {
+    // Increasing Catmull-Rom data: y at the interior samples has one solution each.
+    let c = [0.8, 1.7, 3.2, 7.2, 9.7];
+    let s = Spline::<_, _, CatmullRom>::new(Uniform::new(0.0, 1.0, 2), &c);
+    let mut out = [f64::NAN; 4];
+    assert_eq!(s.solve::<S64>(3.2, &mut out), 1);
+    assert!((out[0] - 1.0).abs() <= 1e-12);
+}
+
+#[test]
+fn last_knot_is_inside_the_domain() {
+    let seg = Segment::new(0.2, 0.9);
+    assert_eq!(seg.domain(), (0.2, 0.9));
+    assert_eq!(seg.knot_at(S64::splat(1.0)).extract::<0>(), 0.9);
+    let uni = Uniform::new(0.1, 0.1, 5);
+    assert_eq!(uni.knot_at(S64::splat(5.0)).extract::<0>(), uni.domain().1);
+}
+
 /// Dyadic data whose first, last and one interior value are 0.
 #[test]
 fn roots_at_catmull_rom_data_zeros() {
@@ -4009,6 +4062,13 @@ fn lsq_rejects_bad_input() {
     let ok: Vec<f64> = (0..12).map(|j| j as f64 * 0.5).collect();
     assert!(lsq_fit1(&ok, &ok, None, &b6).is_ok());
 
+    // Repeats are one row: three distinct samples cannot pin a cubic.
+    let rep = [0.0, 0.5, 0.5, 1.0];
+    assert_eq!(
+        lsq_fit1(&rep, &rep, None, &[0.0, 1.0]),
+        Err(FitError::Underdetermined)
+    );
+
     // Zero-weight samples do not count towards the data.
     let mut w = vec![1.0; 20];
     for v in w.iter_mut().take(10) {
@@ -4064,6 +4124,21 @@ fn smooth_call<V: SplineVector<Element = f64>>(
     cap: usize,
 ) -> Result<Smoothed<f64>, FitError> {
     smooth::smooth::<V>(x, ys, stride, sets, w, s, cap)
+}
+
+#[test]
+fn smooth_interpolates_around_a_zero_weight() {
+    let x: Vec<f64> = (0..6).map(|j| j as f64).collect();
+    let y = [0.0, 2.0, 50.0, 1.0, 3.0, -1.0];
+    let w = [1.0, 1.0, 0.0, 1.0, 1.0, 1.0];
+    // `usize::MAX` is no cap.
+    let r = smooth_call::<S64>(&x, &y, 1, 1, Some(&w), 0.0, usize::MAX).unwrap();
+    assert_eq!(r.breaks, [0.0, 3.0, 5.0]);
+    let s = Spline::<_, _, Monomial>::new(NonUniform::new(&r.breaks), &r.coeffs);
+    for j in [0, 1, 3, 4, 5] {
+        let got = s.eval(S64::splat(x[j])).extract::<0>();
+        assert!((got - y[j]).abs() <= 1e-12, "{got} vs {}", y[j]);
+    }
 }
 
 /// Wide and 1-lane smoothing at the same stride. They must agree on the

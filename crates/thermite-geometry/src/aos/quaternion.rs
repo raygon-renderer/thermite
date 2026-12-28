@@ -24,6 +24,7 @@ use super::{AosFloat, Matrix4, V3, V4, vector::VectorExt as _};
 #[repr(transparent)]
 pub struct Quaternion<S: Simd3Vectors, E: AosFloat<S>>(pub V4<S, E>);
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Default for Quaternion<S, E> {
     #[inline(always)]
     fn default() -> Self {
@@ -31,6 +32,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Default for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     /// The rotation that does nothing, `$[0, 0, 0, 1]$`.
     ///
@@ -183,6 +185,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     /// Extracts a unit quaternion from the upper-left 3x3 rotation block of `m`,
     /// by Shepperd's method.
@@ -244,6 +247,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
     /// Rotation of `angle` radians about a **pre-normalized** axis:
     /// `$q = [\hat{a}\sin(\theta/2),\, \cos(\theta/2)]$`.
@@ -353,9 +357,9 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
 
     /// Spherical linear interpolation along the **shortest** arc.
     ///
-    /// Falls back to a normalized lerp once the quaternions are within
-    /// `$\cos\Omega > 0.9995$` of each other, where `$\sin\Omega$` cancels
-    /// catastrophically and the two paths agree to within float precision.
+    /// Falls back to a normalized lerp once `$\sin^2\Omega \le \epsilon$`, where
+    /// the orthogonal component loses its direction and the two paths agree to
+    /// within float precision.
     #[inline(always)]
     pub fn slerp(self, other: Self, t: E) -> Self {
         let d = self.dot(other);
@@ -363,24 +367,25 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
         // q and -q are the same rotation, so flip the far one to take the short way.
         let (other, d) = if d < E::ZERO { (-other, -d) } else { (other, d) };
 
-        let near = E::from_ratio(1999, 2000);
+        // The component of `other` orthogonal to `self`, which with `self` spans
+        // the arc between them. Its length is the sine of that arc.
+        let perp = Self(other.0 - self.0 * V4::<S, E>::splat(d));
+        let sin_sqr = perp.norm_sqr();
 
-        if d > near {
+        if sin_sqr <= E::EPSILON {
             // Nearly coincident: a plain lerp, renormalized.
             return Self(self.0 + (other.0 - self.0) * V4::<S, E>::splat(t)).normalize();
         }
 
-        let theta = d.scalar_acos();
-        let (sin, cos) = (theta * t).scalar_sin_cos();
+        // atan2 rather than acos(d), which loses half its digits near d = 1.
+        let sin_theta = thermite::element::FloatElement::sqrt(sin_sqr);
+        let (sin, cos) = (sin_theta.scalar_atan2(d) * t).scalar_sin_cos();
 
-        // The component of `other` orthogonal to `self`, which with `self` spans
-        // the arc between them.
-        let perp = Self(other.0 - self.0 * V4::<S, E>::splat(d)).normalize();
-
-        Self(self.0 * V4::<S, E>::splat(cos) + perp.0 * V4::<S, E>::splat(sin))
+        Self(self.0 * V4::<S, E>::splat(cos) + perp.0 * V4::<S, E>::splat(sin / sin_theta))
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     /// The shortest-arc rotation taking `start` onto `end`.
     ///
@@ -391,6 +396,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
     /// Lagrange's identity. Antiparallel inputs collapse it to zero, since the
     /// rotation is a half turn about an arbitrary perpendicular axis that the
     /// formula cannot name, so those fall back to a turn about any perpendicular.
+    /// A zero-length input gives the identity.
     #[inline(always)]
     pub fn from_rotation_arc(start: V3<S, E>, end: V3<S, E>) -> Self {
         let cross = start.cross3::<false>(end);
@@ -404,12 +410,15 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
 
         if q.norm_sqr() > E::ZERO {
             q.normalize()
-        } else {
+        } else if dot < E::ZERO {
             // Antiparallel: any perpendicular axis is a valid half turn. Take the
             // cross with whichever cardinal axis is least aligned with `start`.
             let axis = start.cross3::<false>(least_aligned_axis(start));
 
             Self::from_parts(axis.try_normalize(), E::ZERO)
+        } else {
+            // A zero-length input has no direction to turn from or to.
+            Self::IDENTITY
         }
     }
 }
@@ -420,6 +429,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Quaternion<S, E> {
 /// Generic over the vector type rather than over `(S, E)`, so the type falls out
 /// of the argument, since inference cannot see through the `V3<S, E>` projection.
 #[inline(always)]
+#[thermite::no_panic]
 fn least_aligned_axis<V: LinAlg3Vector>(v: V) -> V {
     let a = v.abs();
     let (x, y, z) = (a.extract::<0>(), a.extract::<1>(), a.extract::<2>());
@@ -437,6 +447,7 @@ fn least_aligned_axis<V: LinAlg3Vector>(v: V) -> V {
 }
 
 /// Quaternion composition: `self * rhs` rotates by `rhs` first, then by `self`.
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Mul for Quaternion<S, E> {
     type Output = Self;
 
@@ -450,6 +461,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Mul for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Mul<E> for Quaternion<S, E> {
     type Output = Self;
 
@@ -459,6 +471,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Mul<E> for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Add for Quaternion<S, E> {
     type Output = Self;
 
@@ -468,6 +481,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Add for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Sub for Quaternion<S, E> {
     type Output = Self;
 
@@ -477,6 +491,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Sub for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Div<E> for Quaternion<S, E> {
     type Output = Self;
 
@@ -486,6 +501,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Div<E> for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Neg for Quaternion<S, E> {
     type Output = Self;
 
@@ -495,6 +511,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Neg for Quaternion<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
     /// The exponential map: turns a **rotation vector** into the rotation it
     /// describes.
@@ -522,6 +539,9 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
     /// Returns the axis scaled by the angle in radians, so its magnitude is the
     /// amount of rotation. The identity maps to the zero vector.
     ///
+    /// `$q$` and `$-q$` are the same rotation, and this takes the shorter way
+    /// round, so the magnitude never exceeds `$\pi$`.
+    ///
     /// # What it is for
     ///
     /// `log` is what makes rotations subtractable. The "difference" between two
@@ -533,7 +553,8 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Quaternion<S, E> {
     /// [`slerp`](Self::slerp) and this pair are two views of one operation.
     #[inline(always)]
     pub fn log(self) -> V3<S, E> {
-        let (axis, angle) = self.to_axis_angle();
+        let short = if self.w() < E::ZERO { -self } else { self };
+        let (axis, angle) = short.to_axis_angle();
 
         axis * V3::<S, E>::splat(angle)
     }

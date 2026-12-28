@@ -18,6 +18,7 @@ pub struct Jet<V, const D: usize, const C: usize> {
     pub coords: [TaylorJet<V, C>; D],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const D: usize, const C: usize> Jet<V, D, C> {
     /// Every coefficient zero.
     #[inline(always)]
@@ -58,6 +59,7 @@ impl<V: FloatVector, const D: usize, const C: usize> Jet<V, D, C> {
     ///
     /// If `k >= C`.
     #[inline(always)]
+    #[may_panic]
     pub fn coefficient(&self, k: usize) -> Vector<V, D> {
         let mut p = Vector::ZERO;
         for_each_coord!(D, d => {
@@ -72,6 +74,7 @@ impl<V: FloatVector, const D: usize, const C: usize> Jet<V, D, C> {
     ///
     /// If `k >= C`.
     #[inline(always)]
+    #[may_panic]
     pub fn derivative(&self, k: usize) -> Vector<V, D> {
         // Built by multiplication: `from_int(k!)` would panic past 2^24 in f32.
         let mut f = V::Element::from_int(1);
@@ -147,6 +150,7 @@ impl<V: FloatVector, const D: usize, const C: usize> Jet<V, D, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + SpatialMathWithPolicy, const D: usize, const C: usize> Jet<V, D, C> {
     /// Unit tangent `T = r' / |r'|`. NaN where `r' = 0`.
     #[inline(always)]
@@ -189,6 +193,7 @@ impl<V: FloatVector + SpatialMathWithPolicy, const D: usize, const C: usize> Jet
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + SpatialMathWithPolicy, const C: usize> Jet<V, 2, C> {
     /// The tangent turned a quarter turn counterclockwise, `(-T_y, T_x)`. Unlike
     /// [`normal`](Self::normal) it never flips side, and is defined on straight
@@ -209,6 +214,7 @@ impl<V: FloatVector + SpatialMathWithPolicy, const C: usize> Jet<V, 2, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + SpatialMathWithPolicy, const C: usize> Jet<V, 3, C> {
     /// Binormal `B = T x N`, completing the Frenet frame. Undefined (NaN)
     /// wherever [`normal`](Self::normal) is.

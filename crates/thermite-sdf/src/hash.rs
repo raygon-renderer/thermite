@@ -127,6 +127,7 @@ pub trait VectorHash: Copy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SinHash;
 
+#[thermite::no_panic_all]
 impl LatticeHash for SinHash {
     #[inline(always)]
     fn hash<V: SdfVector + RealMathWithPolicy, P: Policy, const N: usize>(i: Vector<V, N>) -> V {
@@ -139,8 +140,16 @@ impl LatticeHash for SinHash {
             k = k.mul_adde(frac::<V, 1324, 1000>(), frac::<V, 747, 10>());
             j += 1;
         }
-        (h.sin_p::<P>() * frac::<V, 4375854, 100>()).fract() // *43758.54
+        fract_floor(h.sin_p::<P>() * frac::<V, 4375854, 100>()) // *43758.54
     }
+}
+
+/// `x - floor(x)`, in `$[0, 1)$` for either sign. `V::fract` truncates, so it
+/// returns a negative fraction for a negative `x`.
+#[inline(always)]
+#[thermite::no_panic]
+fn fract_floor<V: SdfVector>(x: V) -> V {
+    x - x.floor()
 }
 
 /// A distinct pseudo-random integer weight in `$[64, 320)$` for entry `idx` of
@@ -151,6 +160,7 @@ impl LatticeHash for SinHash {
 /// `$\propto (1, g, g^2, \dots)$` - i.e. all rows near-parallel - which collapses
 /// the offset onto a low-dimensional locus and produces lattice-aligned artifacts.
 #[inline(always)]
+#[thermite::no_panic]
 fn sin_weight<V: SdfVector>(idx: usize) -> V {
     let mut s = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     s ^= s >> 30;
@@ -161,6 +171,7 @@ fn sin_weight<V: SdfVector>(idx: usize) -> V {
     vint::<V>(64 + (s % 256) as thermite::LargeInt)
 }
 
+#[thermite::no_panic_all]
 impl VectorHash for SinHash {
     /// Each output component `c` uses its own independent (non-parallel) weight
     /// vector `$k^{(c)}$` of [`sin_weight`]s, then
@@ -180,7 +191,7 @@ impl VectorHash for SinHash {
                 h = cell[j].mul_adde(sin_weight::<V>(c * N + j), h);
                 j += 1;
             }
-            o[c] = (h.sin_p::<P>() * frac::<V, 4375854, 100>()).fract(); // *43758.54
+            o[c] = fract_floor(h.sin_p::<P>() * frac::<V, 4375854, 100>()); // *43758.54
             c += 1;
         }
         o
@@ -200,6 +211,7 @@ impl VectorHash for SinHash {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HoskinsHash;
 
+#[thermite::no_panic_all]
 impl HoskinsHash {
     /// Hoskins `hash11`, scalar `$\to [0, 1)$`:
     ///
@@ -215,6 +227,7 @@ impl HoskinsHash {
     }
 }
 
+#[thermite::no_panic_all]
 impl LatticeHash for HoskinsHash {
     #[inline(always)]
     fn hash<V: SdfVector + RealMathWithPolicy, P: Policy, const N: usize>(i: Vector<V, N>) -> V {
@@ -229,17 +242,20 @@ impl LatticeHash for HoskinsHash {
     }
 }
 
+#[thermite::no_panic_all]
 impl VectorHash for HoskinsHash {
     /// Each output component is an independent Hoskins `hash11` fold over the axes,
-    /// started from a distinct seed `$\tfrac12 + \tfrac{c}{3}$`, so the components
-    /// decorrelate while each still depends on every coordinate.
+    /// started from a distinct seed `$\tfrac12 + c\,\varphi$`, so the components
+    /// decorrelate while each still depends on every coordinate. The golden ratio
+    /// is irrational, so no two seeds differ by an integer, which would make one
+    /// component a copy of another in a neighboring cell.
     #[inline(always)]
     fn jitter<V: SdfVector + RealMathWithPolicy, P: Policy, const N: usize>(cell: Vector<V, N>) -> Vector<V, N> {
         let mut o = Vector::ZERO;
         let mut c = 0;
         while c < N {
-            // seed 0.5 + c/3 distinguishes the per-axis folds
-            let mut h = vint::<V>(c as thermite::LargeInt).mul_adde(frac::<V, 1, 3>(), frac::<V, 1, 2>());
+            // seed 0.5 + c*phi distinguishes the per-axis folds
+            let mut h = vint::<V>(c as thermite::LargeInt).mul_adde(V::PHI, V::HALF);
             let mut j = 0;
             while j < N {
                 h = HoskinsHash::hash11(h + cell[j]);
@@ -366,6 +382,24 @@ mod tests {
         assert!((0.0..1.0).contains(&h), "out of range: {h}");
         let h2 = <Scalarize<SinHash> as LatticeHash>::hash::<V, DefaultPolicy, 2>(c).extract::<0>();
         assert_eq!(h, h2, "deterministic");
+    }
+
+    // Every hash stays in [0, 1) over cells of both signs.
+    #[test]
+    fn hashes_stay_in_range() {
+        for x in -9..=9 {
+            for y in -9..=9 {
+                let c = cell2(x as f32, y as f32);
+                let a = <SinHash as VectorHash>::jitter::<V, DefaultPolicy, 2>(c);
+                let b = <HoskinsHash as VectorHash>::jitter::<V, DefaultPolicy, 2>(c);
+                let h = <SinHash as LatticeHash>::hash::<V, DefaultPolicy, 2>(c);
+
+                for v in [a[0], a[1], b[0], b[1], h] {
+                    let v = v.extract::<0>();
+                    assert!((0.0..1.0).contains(&v), "cell ({x}, {y}): {v}");
+                }
+            }
+        }
     }
 
     // Vectorize<H>: each component in range, deterministic.

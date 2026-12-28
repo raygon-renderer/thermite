@@ -16,7 +16,15 @@ use crate::spline::dot;
 /// Per-segment forms (`STRIDE == WIDTH`) are exact on [`NonUniform`](crate::NonUniform)
 /// knots: each segment's coefficients already include its width. The
 /// control-point bases assume equal widths.
-pub trait Basis {
+///
+/// # Safety
+///
+/// The evaluators read `WIDTH` coefficients per segment without bounds checks,
+/// into and out of [`Taps`](Self::Taps), so an implementation must guarantee that
+/// `Taps<V>`'s `as_ref` and `as_mut` are always exactly `WIDTH` long, and that
+/// `WIDTH` is at least 1.
+#[thermite::no_panic_all]
+pub unsafe trait Basis {
     /// Coefficients read per segment (4 for cubics).
     const WIDTH: usize;
 
@@ -44,37 +52,39 @@ pub trait Basis {
 
     /// One segment's value from its `WIDTH` taps `c`: `$\sum_k w_k(t)\, c_k$`.
     /// Power forms override it with Horner, which needs no weights.
+    // Taking `Taps` rather than a slice puts the length in the type: every index
+    // into `c` folds, even in an outlined body.
     #[inline(always)]
-    fn combine<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V
+    fn combine<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V
     where
         Self: Sized,
     {
-        dot::<V, Self>(Self::weights(t).as_ref(), c)
+        dot::<V, Self>(Self::weights(t).as_ref(), c.as_ref())
     }
 
     /// `$\frac{d}{dt}$` of [`combine`](Self::combine).
     #[inline(always)]
-    fn combine_d<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V
+    fn combine_d<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V
     where
         Self: Sized,
     {
-        dot::<V, Self>(Self::d_weights(t).as_ref(), c)
+        dot::<V, Self>(Self::d_weights(t).as_ref(), c.as_ref())
     }
 
     /// `$\frac{d^2}{dt^2}$` of [`combine`](Self::combine).
     #[inline(always)]
-    fn combine_d2<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V
+    fn combine_d2<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V
     where
         Self: Sized,
     {
-        dot::<V, Self>(Self::d2_weights(t).as_ref(), c)
+        dot::<V, Self>(Self::d2_weights(t).as_ref(), c.as_ref())
     }
 
     /// [`combine`](Self::combine) through the power form of the taps. Slower
     /// per point unless the taps are loop-invariant (single-segment knots),
     /// where the conversion hoists out and only Horner remains.
     #[inline(always)]
-    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V
+    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V
     where
         Self: Sized,
     {
@@ -85,7 +95,7 @@ pub trait Basis {
     /// with the power form of the taps, which needs no weights and keeps fewer
     /// vectors live when several tables share `t` (a curve's coordinates).
     #[inline(always)]
-    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &[V]) -> [V; 3]
+    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> [V; 3]
     where
         Self: Sized,
     {
@@ -97,7 +107,7 @@ pub trait Basis {
     /// and rejects `C > 3` at compile time. Cubic bases override it through
     /// the power form, exact to any order (zero past the third).
     #[inline(always)]
-    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &[V]) -> [V; C]
+    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &Self::Taps<V>) -> [V; C]
     where
         Self: Sized,
     {
@@ -121,6 +131,7 @@ pub trait Basis {
 /// (the Taylor shift): value, `$a_1 + 2 a_2 t + 3 a_3 t^2$`, `$a_2 + 3 a_3 t$`, `$a_3$`,
 /// then zeros.
 #[inline(always)]
+#[thermite::no_panic]
 fn power_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, a: [V; 4]) -> [V; C] {
     let three: V = thermite::const_splat!(int <V::Element>: 3);
     let a3x3 = a[3] * three;
@@ -142,6 +153,7 @@ fn power_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, a: [V; 4]) -> [
 
 /// Value, `$\frac{d}{dt}$` and `$\frac{d^2}{dt^2}$` of `$a_0 + a_1 t + a_2 t^2 + a_3 t^3$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn power_jet<V: FloatVector + CoreMath>(t: V, a: [V; 4]) -> [V; 3] {
     let three: V = thermite::const_splat!(int <V::Element>: 3);
     let six: V = thermite::const_splat!(int <V::Element>: 6);
@@ -162,21 +174,23 @@ fn power_jet<V: FloatVector + CoreMath>(t: V, a: [V; 4]) -> [V; 3] {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CubicBSpline;
 
-impl Basis for CubicBSpline {
+// SAFETY: `Taps` is `[V; 4]` and `WIDTH` is 4.
+#[thermite::no_panic_all]
+unsafe impl Basis for CubicBSpline {
     const WIDTH: usize = 4;
 
     #[inline(always)]
-    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V {
+    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V {
         t.poly(PerLane(&<Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]])))
     }
 
     #[inline(always)]
-    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &[V]) -> [V; 3] {
+    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> [V; 3] {
         power_jet(t, <Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]]))
     }
 
     #[inline(always)]
-    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &[V]) -> [V; C] {
+    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &Self::Taps<V>) -> [V; C] {
         power_taylor(t, <Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]]))
     }
     type Taps<V: FloatVector> = [V; 4];
@@ -236,21 +250,23 @@ impl Basis for CubicBSpline {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CatmullRom;
 
-impl Basis for CatmullRom {
+// SAFETY: `Taps` is `[V; 4]` and `WIDTH` is 4.
+#[thermite::no_panic_all]
+unsafe impl Basis for CatmullRom {
     const WIDTH: usize = 4;
 
     #[inline(always)]
-    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V {
+    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V {
         t.poly(PerLane(&<Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]])))
     }
 
     #[inline(always)]
-    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &[V]) -> [V; 3] {
+    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> [V; 3] {
         power_jet(t, <Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]]))
     }
 
     #[inline(always)]
-    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &[V]) -> [V; C] {
+    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &Self::Taps<V>) -> [V; C] {
         power_taylor(t, <Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]]))
     }
     type Taps<V: FloatVector> = [V; 4];
@@ -316,16 +332,18 @@ impl Basis for CatmullRom {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Monomial;
 
-impl Basis for Monomial {
+// SAFETY: `Taps` is `[V; 4]` and `WIDTH` is 4.
+#[thermite::no_panic_all]
+unsafe impl Basis for Monomial {
     const WIDTH: usize = 4;
 
     #[inline(always)]
-    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &[V]) -> [V; 3] {
+    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> [V; 3] {
         power_jet(t, [c[0], c[1], c[2], c[3]])
     }
 
     #[inline(always)]
-    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &[V]) -> [V; C] {
+    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &Self::Taps<V>) -> [V; C] {
         power_taylor(t, [c[0], c[1], c[2], c[3]])
     }
     const STRIDE: usize = 4;
@@ -358,18 +376,18 @@ impl Basis for Monomial {
 
     /// Horner: three FMAs, no powers of `t`.
     #[inline(always)]
-    fn combine<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V {
+    fn combine<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V {
         t.poly(PerLane(&[c[0], c[1], c[2], c[3]]))
     }
 
     #[inline(always)]
-    fn combine_d<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V {
+    fn combine_d<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V {
         let three: V = thermite::const_splat!(int <V::Element>: 3);
         t.poly(PerLane(&[c[1], c[2] + c[2], c[3] * three]))
     }
 
     #[inline(always)]
-    fn combine_d2<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V {
+    fn combine_d2<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V {
         let six: V = thermite::const_splat!(int <V::Element>: 6);
         (c[3] * six).mul_adde(t, c[2] + c[2])
     }
@@ -387,21 +405,23 @@ impl Basis for Monomial {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CubicHermite;
 
-impl Basis for CubicHermite {
+// SAFETY: `Taps` is `[V; 4]` and `WIDTH` is 4.
+#[thermite::no_panic_all]
+unsafe impl Basis for CubicHermite {
     const WIDTH: usize = 4;
 
     #[inline(always)]
-    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &[V]) -> V {
+    fn combine_power<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> V {
         t.poly(PerLane(&<Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]])))
     }
 
     #[inline(always)]
-    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &[V]) -> [V; 3] {
+    fn combine_jet<V: FloatVector + CoreMath>(t: V, c: &Self::Taps<V>) -> [V; 3] {
         power_jet(t, <Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]]))
     }
 
     #[inline(always)]
-    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &[V]) -> [V; C] {
+    fn combine_taylor<V: FloatVector + CoreMath, const C: usize>(t: V, c: &Self::Taps<V>) -> [V; C] {
         power_taylor(t, <Self as ToMonomial>::monomial([c[0], c[1], c[2], c[3]]))
     }
     const STRIDE: usize = 4;

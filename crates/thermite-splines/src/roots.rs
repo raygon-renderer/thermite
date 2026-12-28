@@ -16,10 +16,11 @@ use crate::fetch;
 use crate::spline::segment_coeffs;
 use crate::{Basis, Knots, Spline, SplineCurve, SplineVector};
 use thermite_curves::for_each_coord;
-use thermite_curves::util::{index_from_float, store_lanes};
+use thermite_curves::util::{index_from_float, index_splat, shift_up, store_lanes};
 
 /// The coefficients of `p'`.
 #[inline(always)]
+#[thermite::no_panic]
 fn derivative<V: SplineVector>(a: &[V; 4]) -> [V; 3] {
     let three: V = thermite::const_splat!(int <V::Element>: 3);
     [a[1], a[2] + a[2], a[3] * three]
@@ -28,6 +29,7 @@ fn derivative<V: SplineVector>(a: &[V; 4]) -> [V; 3] {
 /// The points in `[0, 1)` where `p'` changes sign, sorted, with absent ones
 /// set to 1, and whether each is present.
 #[inline(always)]
+#[thermite::no_panic]
 fn critical<V: FloatVector>(a: &[V; 4]) -> (V, V, V::Mask, V::Mask) {
     let three: V = thermite::const_splat!(int <V::Element>: 3);
     let four: V = thermite::const_splat!(int <V::Element>: 4);
@@ -58,6 +60,7 @@ const ROOT_STEPS: usize = 40;
 /// The root of the monotone `p - y` on `[lo, hi)` in `active` lanes (others
 /// return unspecified values).
 #[inline(always)]
+#[thermite::no_panic]
 fn piece_root<V: SplineVector>(a: &[V; 4], y: V, active: V::Mask, mut lo: V, mut hi: V, flo: V, fhi: V) -> V {
     let da = derivative(a);
     let rising = fhi.cmp_gt(flo);
@@ -87,6 +90,7 @@ fn piece_root<V: SplineVector>(a: &[V; 4], y: V, active: V::Mask, mut lo: V, mut
     t
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, K: Knots<E>, B: Basis + ToMonomial> Spline<'_, E, K, B> {
     /// Every `x` in [`Knots::domain`] (one period for wrapping knots) with
     /// `f(x) = y`, in increasing order, written to `out`. Returns how many
@@ -97,6 +101,7 @@ impl<E: FloatElement, K: Knots<E>, B: Basis + ToMonomial> Spline<'_, E, K, B> {
     /// extremum evaluates to exactly `y`. Use
     /// [`solve_tol`](Self::solve_tol) to accept near-touches.
     #[inline(always)]
+    #[may_panic]
     pub fn solve<V: SplineVector<Element = E>>(&self, y: E, out: &mut [E]) -> usize {
         self.solve_tol::<V>(y, E::ZERO, out)
     }
@@ -104,31 +109,36 @@ impl<E: FloatElement, K: Knots<E>, B: Basis + ToMonomial> Spline<'_, E, K, B> {
     /// [`solve`](Self::solve), also reporting each extremum within `tol` of
     /// `y` as a root (once, at the extremum).
     #[inline(always)]
+    #[may_panic]
     pub fn solve_tol<V: SplineVector<Element = E>>(&self, y: E, tol: E, out: &mut [E]) -> usize {
-        assert!(self.knots().segments() <= i32::MAX as usize, "too many segments");
+        assert_segments::<E>(self.knots().segments());
         solve_impl::<V, K, B>(self, y, tol, out)
     }
 
     /// The roots of `f`: [`solve`](Self::solve) with `y = 0`.
     #[inline(always)]
+    #[may_panic]
     pub fn roots<V: SplineVector<Element = E>>(&self, out: &mut [E]) -> usize {
         self.solve::<V>(E::ZERO, out)
     }
 
     /// Every `x` where `f'` changes sign (local minima and maxima inside the
-    /// domain, not the domain ends), in increasing order. Returns the count
-    /// as [`solve`](Self::solve) does.
+    /// domain, corners at the knots included), in increasing order. Not the
+    /// domain ends, nor the seam of wrapping knots, nor a flat run of whole
+    /// segments. Returns the count as [`solve`](Self::solve) does.
     #[inline(always)]
+    #[may_panic]
     pub fn extrema<V: SplineVector<Element = E>>(&self, out: &mut [E]) -> usize {
-        assert!(self.knots().segments() <= i32::MAX as usize, "too many segments");
+        assert_segments::<E>(self.knots().segments());
         extrema_impl::<V, K, B>(self, out)
     }
 
     /// `(min, max)` of `f` over [`Knots::domain`] (one period for wrapping
     /// knots): exact, from the segment ends and interior extrema.
     #[inline(always)]
+    #[may_panic]
     pub fn bounds<V: SplineVector<Element = E>>(&self) -> (E, E) {
-        assert!(self.knots().segments() <= i32::MAX as usize, "too many segments");
+        assert_segments::<E>(self.knots().segments());
         bounds_impl::<V, K, B>(self, &mut [], &mut [])
     }
 
@@ -139,9 +149,10 @@ impl<E: FloatElement, K: Knots<E>, B: Basis + ToMonomial> Spline<'_, E, K, B> {
     ///
     /// If `lo` or `hi` is not `segments()` long.
     #[inline(always)]
+    #[may_panic]
     pub fn segment_bounds<V: SplineVector<Element = E>>(&self, lo: &mut [E], hi: &mut [E]) -> (E, E) {
         let n = self.knots().segments();
-        assert!(n <= i32::MAX as usize, "too many segments");
+        assert_segments::<E>(n);
         assert!(lo.len() == n && hi.len() == n, "one bound per segment");
         bounds_impl::<V, K, B>(self, lo, hi)
     }
@@ -150,6 +161,7 @@ impl<E: FloatElement, K: Knots<E>, B: Basis + ToMonomial> Spline<'_, E, K, B> {
 /// Segments `b .. b + LANES` as monomial cubics, their knots, and the mask of
 /// real segments.
 #[inline(always)]
+#[thermite::no_panic]
 fn segments_at<V: SplineVector, K: Knots<V::Element>, B: Basis + ToMonomial>(
     spline: &Spline<'_, V::Element, K, B>,
     b: usize,
@@ -167,6 +179,34 @@ fn segments_at<V: SplineVector, K: Knots<V::Element>, B: Basis + ToMonomial>(
     let k0 = spline.knots().knot_at(j);
     let k1 = spline.knots().knot_at(j + V::ONE);
     (a, k0, k1, valid)
+}
+
+/// Asserts that every segment index is exact in the element type and fits a lookup.
+#[inline(always)]
+fn assert_segments<E: FloatElement>(n: usize) {
+    assert!(
+        n <= i32::MAX as usize && (n as thermite::LargeUInt) < E::MAX_LARGE_UINT,
+        "too many segments"
+    );
+}
+
+/// The value each segment ends on, from its cubic `a`: the next segment's start value
+/// where the two agree to rounding, so both judge a shared knot by the same number.
+/// `ahead` is the start of the segment after the top lane, and `followed` the lanes
+/// that have a next segment. A real jump keeps the cubic's own end.
+#[inline(always)]
+#[thermite::no_panic]
+fn end_value<V: SplineVector>(a: &[V; 4], ahead: V, followed: V::Mask) -> V {
+    let own = V::ONE.poly(PerLane(a));
+    let iota = V::Unsigned::indexed();
+    // The top lane reads an unspecified but safe value, replaced by `ahead`.
+    let moved = a[0].permutev(iota + V::Unsigned::ONE);
+    let top: V::Mask = iota.cmp_eq(index_splat::<V>(V::LANES - 1)).cast();
+    let next = top.select(ahead, moved);
+    let scale = a[0].abs() + a[1].abs() + a[2].abs() + a[3].abs();
+    let tol = scale * V::splat(V::Element::EPSILON * V::Element::from_int(16));
+    let shared = followed & (next - own).abs().cmp_le(tol);
+    shared.select(next, own)
 }
 
 /// Writes the lanes of `v` under `keep` to `out[*pos..]`, in lane order, as
@@ -212,10 +252,17 @@ fn solve_impl<V: SplineVector, K: Knots<V::Element>, B: Basis + ToMonomial>(
     let mut pos = 0;
     let mut end_root = false;
     let mut b = 0;
+    let mut segs = segments_at::<V, K, B>(spline, 0);
     while b < n {
-        let (a, k0, k1, valid) = segments_at::<V, K, B>(spline, b);
+        let (a, k0, k1, valid) = segs;
+        let mut ahead = V::ZERO;
+        if b + V::LANES < n {
+            segs = segments_at::<V, K, B>(spline, b + V::LANES);
+            ahead = segs.0[0].broadcast::<0>();
+        }
+        let followed = V::prefix_mask((n - 1 - b).min(V::LANES));
         let (e1, e2, v1, v2) = critical(&a);
-        let (f0, f1) = (a[0] - yv, V::ONE.poly(PerLane(&a)) - yv);
+        let (f0, f1) = (a[0] - yv, end_value(&a, ahead, followed) - yv);
         if b + V::LANES >= n {
             // The last segment's end, judged by the same cubic as its pieces.
             let last = V::indexed().cmp_eq(V::splat(V::Element::from_int((n - 1 - b) as thermite::LargeInt)));
@@ -225,6 +272,8 @@ fn solve_impl<V: SplineVector, K: Knots<V::Element>, B: Basis + ToMonomial>(
         // Touching extrema snap to an exact root.
         let fe1 = (v1 & fe1.abs().cmp_le(tolv)).select(V::ZERO, fe1);
         let fe2 = (v2 & fe2.abs().cmp_le(tolv)).select(V::ZERO, fe2);
+        // An absent extremum sits at t = 1, the segment's end.
+        let (fe1, fe2) = (v1.select(fe1, f1), v2.select(fe2, f1));
         // Pieces [0, e1), [e1, e2), [e2, 1). A piece holds a root when it
         // starts on one, or crosses with its end not a root (the next piece
         // or segment owns that).
@@ -259,13 +308,29 @@ fn extrema_impl<V: SplineVector, K: Knots<V::Element>, B: Basis + ToMonomial>(
     out: &mut [V::Element],
 ) -> usize {
     let n = spline.knots().segments();
+    // A root of p' this close to a segment's end belongs to the knot there.
+    let one_in = V::ONE - V::splat(V::Element::EPSILON * V::Element::from_int(64));
     let mut pos = 0;
+    // The slope sign just before each segment's start. Zero (no sign) before the first.
+    let mut carry = V::ZERO;
     let mut b = 0;
     while b < n {
         let (a, k0, k1, valid) = segments_at::<V, K, B>(spline, b);
         let (e1, e2, v1, v2) = critical(&a);
-        let r = [e1.mix(k0, k1), e2.mix(k0, k1), V::ZERO];
-        let m = [valid & v1, valid & v2, V::Mask::FALSY];
+        let v1 = v1 & e1.cmp_gt(V::ZERO) & e1.cmp_lt(one_in);
+        let v2 = v2 & e2.cmp_gt(V::ZERO) & e2.cmp_lt(one_in);
+        // The slope just after the start: the first nonzero derivative there. Each
+        // interior extremum flips it, so the count of flips stays consistent with the
+        // signs on both sides of a knot however the roots round.
+        let d = a[1].cmp_eq(V::ZERO).select(a[2], a[1]);
+        let d = d.cmp_eq(V::ZERO).select(a[3], d);
+        let start = d.cmp_gt(V::ZERO).select(V::ONE, d.cmp_lt(V::ZERO).select(V::NEG_ONE, V::ZERO));
+        let end = (v1 ^ v2).select(-start, start);
+        let before = shift_up(end, 1, carry);
+        carry = end.reverse().broadcast::<0>();
+        let knot = (before * start).cmp_lt(V::ZERO);
+        let r = [k0, e1.mix(k0, k1), e2.mix(k0, k1)];
+        let m = [valid & knot, valid & v1, valid & v2];
         emit3(r, m, out, &mut pos);
         b += V::LANES;
     }
@@ -307,10 +372,12 @@ fn bounds_impl<V: SplineVector, K: Knots<V::Element>, B: Basis + ToMonomial>(
     (lo_all.min_element(), hi_all.max_element())
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, K: Knots<E> + Clone, B: Basis + ToMonomial, const D: usize> SplineCurve<'_, E, K, B, D> {
     /// The exact axis-aligned bounding box `(min, max)`, per coordinate
     /// [`Spline::bounds`].
     #[inline(always)]
+    #[may_panic]
     pub fn bounds<V: SplineVector<Element = E>>(&self) -> ([E; D], [E; D]) {
         let (mut lo, mut hi) = ([E::ZERO; D], [E::ZERO; D]);
         for d in 0..D {
@@ -326,6 +393,7 @@ impl<E: FloatElement, K: Knots<E> + Clone, B: Basis + ToMonomial, const D: usize
     ///
     /// If any output slice is not `segments()` long.
     #[inline(always)]
+    #[may_panic]
     pub fn segment_bounds<V: SplineVector<Element = E>>(
         &self,
         lo: [&mut [E]; D],

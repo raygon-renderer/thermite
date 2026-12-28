@@ -45,6 +45,7 @@ pub const Quart: Quart = Power;
 #[allow(non_upper_case_globals)]
 pub const Quint: Quint = Power;
 
+#[thermite::no_panic_all]
 impl<const N: u32> Power<N> {
     /// `$1 + u + \cdots + u^{N-1}$`, so that `$1 - (1 - t)^N = t \cdot \mathrm{geometric}(1 - t)$`.
     #[inline(always)]
@@ -66,6 +67,7 @@ impl<const N: u32> Power<N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const N: u32> Easing<E> for Power<N> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T
@@ -132,6 +134,7 @@ impl<V> Pow<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Pow<S> {
     #[inline(always)]
     fn out<P: Policy, T: TranscendentalMathWithPolicy + PrimalProjection>(self, t: T) -> T
@@ -142,6 +145,7 @@ impl<S: Copy> Pow<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for Pow<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

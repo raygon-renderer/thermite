@@ -13,6 +13,7 @@ use super::{Matrix, Point, Vector, vector::VectorOps as _};
 #[repr(transparent)]
 pub struct Quaternion<V: FloatVector>(pub [V; 4]);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Quaternion<V> {
     #[inline(always)]
     fn default() -> Self {
@@ -20,6 +21,7 @@ impl<V: FloatVector> Default for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> GenericSelectable for Quaternion<V> {
     type SelectableMask = V::Mask;
 
@@ -42,6 +44,7 @@ impl<V: FloatVector> GenericSelectable for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Quaternion<V> {
     /// The rotation that does nothing: `[0, 0, 0, 1]`.
     pub const IDENTITY: Self = Self([V::ZERO, V::ZERO, V::ZERO, V::ONE]);
@@ -293,6 +296,7 @@ impl<V: FloatVector> Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + TranscendentalMath> Quaternion<V> {
     /// Spherical linear interpolation between two unit quaternions.
     ///
@@ -301,10 +305,10 @@ impl<V: FloatVector + TranscendentalMath> Quaternion<V> {
     /// is the component of `$\mathbf{q}_1$` orthogonal to `$\mathbf{q}_0$`.
     ///
     /// Both paths (the spherical one and the normalized-lerp fallback used when
-    /// `$\Omega \approx 0$`, where `$\sin\Omega$` cancels catastrophically) are
-    /// evaluated for every lane and blended, since different lanes may need
-    /// different paths. The fallback lanes' spherical result is `NaN` (the
-    /// orthogonal component is zero and cannot be normalized), which the select
+    /// `$\sin^2\Omega \le \epsilon$`, where the orthogonal component loses its
+    /// direction) are evaluated for every lane and blended, since different lanes
+    /// may need different paths. The fallback lanes' spherical result can be `NaN`
+    /// (a zero orthogonal component cannot be normalized), which the select
     /// discards.
     #[inline(always)]
     pub fn slerp(self, other: Self, t: V) -> Self {
@@ -325,16 +329,18 @@ impl<V: FloatVector + TranscendentalMath> Quaternion<V> {
 
         let nlerp = (self * (V::ONE - t) + other * t).normalize();
 
-        let theta = cos_theta.clamp(V::NEG_ONE, V::ONE).acos();
-        let qperp = (other - self * cos_theta).normalize();
+        // The component of `other` orthogonal to `self`. Its length is the sine of
+        // the arc, so the angle comes from the half-angle tangent
+        // sin / (1 + cos) instead of acos, which loses half its digits near 1.
+        let qperp = other - self * cos_theta;
+        let sin_sqr = qperp.norm_sqr();
+        let sin_theta = sin_sqr.sqrt();
+        let theta = (sin_theta / (V::ONE + cos_theta)).atan() * V::TWO;
+
         let (sin, cos) = (theta * t).sin_cos();
-        let spherical = self * cos + qperp * sin;
+        let spherical = self * cos + qperp * (sin / sin_theta);
 
-        // 0.9995 is the usual cutoff: beyond it the two quaternions are close
-        // enough that a normalized lerp is within float precision of the arc.
-        let near: V = thermite::const_splat!(ratio <V::Element>: 1999, 2000);
-
-        cos_theta.cmp_gt(near).select(nlerp, spherical)
+        sin_sqr.cmp_le(<V as FloatVector>::EPSILON).select(nlerp, spherical)
     }
 
     /// Build from Euler angles in radians as `$(yaw, pitch, roll) = (R_Y, R_X, R_Z)$`
@@ -367,6 +373,7 @@ impl<V: FloatVector + TranscendentalMath> Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + SpatialMath> Quaternion<V> {
     /// Shortest-arc rotation taking `start` onto `end`.
     ///
@@ -417,6 +424,7 @@ impl<V: FloatVector + SpatialMath> Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + RealMath> Quaternion<V> {
     /// The axis-angle form of this rotation: the unit axis and the angle in
     /// radians, the inverse of
@@ -507,6 +515,7 @@ impl<V: FloatVector + RealMath> Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Add for Quaternion<V> {
     type Output = Self;
 
@@ -522,6 +531,7 @@ impl<V: FloatVector> Add for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Sub for Quaternion<V> {
     type Output = Self;
 
@@ -537,6 +547,7 @@ impl<V: FloatVector> Sub for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Neg for Quaternion<V> {
     type Output = Self;
 
@@ -552,6 +563,7 @@ impl<V: FloatVector> Neg for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Mul<V> for Quaternion<V> {
     type Output = Self;
 
@@ -567,6 +579,7 @@ impl<V: FloatVector> Mul<V> for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Div<V> for Quaternion<V> {
     type Output = Self;
 
@@ -579,6 +592,7 @@ impl<V: FloatVector> Div<V> for Quaternion<V> {
 
 /// Quaternion composition: the Hamilton product `self * rhs` rotates by `rhs`
 /// first, then by `self`.
+#[thermite::no_panic_all]
 impl<V: FloatVector> Mul for Quaternion<V> {
     type Output = Self;
 
@@ -596,6 +610,7 @@ impl<V: FloatVector> Mul for Quaternion<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + RealMath> Quaternion<V> {
     /// The exponential map: turns a **rotation vector** into the rotation it
     /// describes.
@@ -625,6 +640,9 @@ impl<V: FloatVector + RealMath> Quaternion<V> {
     /// Returns the axis scaled by the angle in radians, so its magnitude is the
     /// amount of rotation. The identity maps to the zero vector.
     ///
+    /// `$q$` and `$-q$` are the same rotation, and this takes the shorter way
+    /// round, so the magnitude never exceeds `$\pi$`.
+    ///
     /// # What it is for
     ///
     /// `log` is what makes rotations subtractable. The "difference" between two
@@ -637,7 +655,15 @@ impl<V: FloatVector + RealMath> Quaternion<V> {
     /// [`slerp`](Self::slerp) and this pair are two views of one operation.
     #[inline(always)]
     pub fn log(self) -> Vector<V, 3> {
-        let (axis, angle) = self.to_axis_angle();
+        let flip = self.0[3].cmp_lt(V::ZERO);
+
+        let mut short = self;
+
+        for i in 0..4 {
+            short.0[i] = short.0[i].neg_c(flip);
+        }
+
+        let (axis, angle) = short.to_axis_angle();
 
         axis * angle
     }

@@ -12,6 +12,7 @@ pub mod xoshiro;
 ///
 /// Contains internal state suitable for generating `Width`-wide SIMD random numbers
 /// using the SIMD backend `S`.
+#[thermite::no_panic_all]
 pub trait SimdRng<Width: Lanes, S: FWS<Width>> {
     fn reseed(&mut self, seed: Vector<<S as FWS<Width>>::u64xN>);
 

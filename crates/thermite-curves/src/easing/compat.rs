@@ -49,6 +49,7 @@ pub struct EasesBounce;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AndroidBounce;
 
+#[thermite::no_panic_all]
 impl ExpoPenner {
     #[inline(always)]
     fn in_<P: Policy, V: TranscendentalMathWithPolicy>(t: V) -> V {
@@ -65,6 +66,7 @@ impl ExpoPenner {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Easing<E> for ExpoPenner {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T
@@ -112,6 +114,7 @@ impl<E: FloatElement> Easing<E> for ExpoPenner {
     }
 }
 
+#[thermite::no_panic_all]
 impl EasesBounce {
     #[inline(always)]
     fn out<V: TranscendentalMathWithPolicy>(t: V) -> V {
@@ -139,6 +142,7 @@ impl EasesBounce {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Easing<E> for EasesBounce {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T
@@ -179,6 +183,7 @@ impl<E: FloatElement> Easing<E> for EasesBounce {
     }
 }
 
+#[thermite::no_panic_all]
 impl AndroidBounce {
     #[inline(always)]
     fn out<V: TranscendentalMathWithPolicy>(t: V) -> V {
@@ -204,6 +209,7 @@ impl AndroidBounce {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Easing<E> for AndroidBounce {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

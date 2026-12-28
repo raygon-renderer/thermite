@@ -22,6 +22,7 @@ pub struct Box3D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Box3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -32,6 +33,7 @@ impl<V: SdfVector> SDF<V, 3> for Box3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for Box3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -42,11 +44,13 @@ impl<V: SdfVector> GradientSdf<V, 3> for Box3D<V> {
         let l = q.l2_norm();
 
         let outside = g.cmp_gt(V::ZERO);
-        // interior gradient snaps to whichever face(s) attain the max
+        // interior gradient snaps to the first face attaining the max
+        let fx = w[0].cmp_eq(g);
+        let fy = w[1].cmp_eq(g) & !fx;
         let face = Vector3::new([
-            w[0].cmp_eq(g).select(V::ONE, V::ZERO),
-            w[1].cmp_eq(g).select(V::ONE, V::ZERO),
-            w[2].cmp_eq(g).select(V::ONE, V::ZERO),
+            fx.select(V::ONE, V::ZERO),
+            fy.select(V::ONE, V::ZERO),
+            (fx | fy).select(V::ZERO, V::ONE),
         ]);
         let grad = outside.select(q / l, face) * s;
 
@@ -61,6 +65,7 @@ pub struct Torus3D<V: SdfVector> {
     pub rb: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Torus3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -70,14 +75,15 @@ impl<V: SdfVector> SDF<V, 3> for Torus3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for Torus3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
         let h = p[0].mul_adde(p[0], p[2] * p[2]).sqrt();
         let hra = h - self.ra;
         let dist = hra.mul_adde(hra, p[1] * p[1]).sqrt() - self.rb;
-        let grad = Vector3::new([p[0] * hra, p[1] * h, p[2] * hra]).normalize();
-        (dist, grad)
+        let grad = Vector3::new([p[0] * hra, p[1] * h, p[2] * hra]);
+        (dist, unit_or_zero(grad, grad.l2_norm()))
     }
 }
 
@@ -98,6 +104,7 @@ pub struct Link3D<V: SdfVector> {
     pub r2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Link3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -108,6 +115,7 @@ impl<V: SdfVector> SDF<V, 3> for Link3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for Link3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -118,8 +126,9 @@ impl<V: SdfVector> GradientSdf<V, 3> for Link3D<V> {
         let l = wr1.mul_adde(wr1, p[2] * p[2]).sqrt();
 
         // q - (r1*q.xy/w, 0)
-        let sub = Vector3::new([self.r1 * q[0] / w, self.r1 * q[1] / w, V::ZERO]);
-        (l - self.r2, (q - sub) / l)
+        let ws = w.cmp_gt(V::ZERO).select(w, V::ONE); // guard the link's center line
+        let sub = Vector3::new([self.r1 * q[0] / ws, self.r1 * q[1] / ws, V::ZERO]);
+        (l - self.r2, unit_or_zero(q - sub, l))
     }
 }
 
@@ -132,6 +141,7 @@ pub struct RoundCone3D<V: SdfVector> {
     pub r2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for RoundCone3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -139,6 +149,7 @@ impl<V: SdfVector> SDF<V, 3> for RoundCone3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for RoundCone3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -152,7 +163,8 @@ impl<V: SdfVector> GradientSdf<V, 3> for RoundCone3D<V> {
         let pb = p - self.b;
         let y = pa.dot(&ba);
         let z = y - l2;
-        let x2 = l2.mul_adde(pa.dot(&pa), -(y * y)); // l2*dot(pa,pa) - y^2
+        // l2*dot(pa,pa) - y^2, which is zero on the axis and can round below it
+        let x2 = l2.mul_adde(pa.dot(&pa), -(y * y)).max(V::ZERO);
         let y2 = y * y;
         let z2 = z * z;
         let k = (rr * rr * x2).mul_sign(rr);
@@ -171,7 +183,8 @@ impl<V: SdfVector> GradientSdf<V, 3> for RoundCone3D<V> {
         let wc = (x2 * a2).sqrt();
         let dist_c = y.mul_adde(rr, wc).mul_sube(il2, self.r1); // (wc + y*rr)*il2 - r1
         // il2 * (rr*ba + a2*(pa*l2 - y*ba)/wc)
-        let grad_c = ba.nmul_adde(y, pa * l2).mul_adde(a2 / wc, ba * rr) * il2;
+        let wcs = wc.cmp_gt(V::ZERO).select(wc, V::ONE); // guard the axis (x2 == 0)
+        let grad_c = ba.nmul_adde(y, pa * l2).mul_adde(a2 / wcs, ba * rr) * il2;
 
         let cond_a = ((a2 * z2).mul_sign(z)).cmp_gt(k);
         let cond_b = ((a2 * y2).mul_sign(y)).cmp_lt(k);
@@ -191,6 +204,7 @@ pub struct CappedCone3D<V: SdfVector> {
     pub r2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for CappedCone3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -198,6 +212,7 @@ impl<V: SdfVector> SDF<V, 3> for CappedCone3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for CappedCone3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -214,7 +229,8 @@ impl<V: SdfVector> GradientSdf<V, 3> for CappedCone3D<V> {
         let ay = p[1].abs() - self.he;
 
         // b = k*clamp(dot(q,k)/m, 0, 1) - q
-        let t = (qx.mul_adde(kx, qy * ky) / m).clamp(V::ZERO, V::ONE);
+        let foot = qx.mul_adde(kx, qy * ky) / m;
+        let t = foot.clamp(V::ZERO, V::ONE);
         let bx = kx.mul_sube(t, qx); // kx*t - qx
         let by = ky.mul_sube(t, qy);
 
@@ -223,7 +239,8 @@ impl<V: SdfVector> GradientSdf<V, 3> for CappedCone3D<V> {
         let lb = bx.mul_adde(bx, by * by);
 
         let pick = la.cmp_lt(lb);
-        let dist = s * pick.select(la, lb).sqrt();
+        let near = pick.select(la, lb).sqrt();
+        let dist = s * near;
 
         // la-branch: straight up/down cap normal; lb-branch: the slanted side
         let grad_la = Vector3::new([V::ZERO, p[1].signum(), V::ZERO]);
@@ -231,7 +248,14 @@ impl<V: SdfVector> GradientSdf<V, 3> for CappedCone3D<V> {
         let ls = l.cmp_gt(V::ZERO).select(l, V::ONE); // guard the axis (l == 0)
         let grad_lb = Vector3::new([ky * p[0] / ls, -kx, ky * p[2] / ls]) * inv_sqrt_m;
 
-        (dist, pick.select(grad_la, grad_lb))
+        // Past a rim (beyond the cap's radius, or off either end of the side) the
+        // nearest feature is that circle, and the normal points from it to `p`.
+        let rim = ((pick & ax.cmp_gt(V::ZERO)) | (!pick & t.cmp_ne(foot))) & near.cmp_gt(V::ZERO);
+        let ox = pick.select(ax, bx) / ls;
+        let oy = pick.select(ay * p[1].signum(), by);
+        let grad_rim = unit_or_zero(Vector3::new([ox * p[0], oy, ox * p[2]]), near) * s;
+
+        (dist, rim.select(grad_rim, pick.select(grad_la, grad_lb)))
     }
 }
 
@@ -246,6 +270,7 @@ pub struct VerticalCylinder3D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> VerticalCylinder3D<V> {
     /// From the total height (tip to tip) and radius.
     #[inline(always)]
@@ -263,6 +288,7 @@ impl<V: SdfVector> VerticalCylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for VerticalCylinder3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -277,6 +303,7 @@ impl<V: SdfVector> SDF<V, 3> for VerticalCylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for VerticalCylinder3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -309,6 +336,7 @@ pub struct Cylinder3D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Cylinder3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -316,6 +344,7 @@ impl<V: SdfVector> SDF<V, 3> for Cylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for Cylinder3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -347,6 +376,7 @@ impl<V: SdfVector> GradientSdf<V, 3> for Cylinder3D<V> {
 
 // --- bounding boxes ---
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Box3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -354,6 +384,7 @@ impl<V: SdfVector> BoundedSdf<V, 3> for Box3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Torus3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -362,6 +393,7 @@ impl<V: SdfVector> BoundedSdf<V, 3> for Torus3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Link3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -370,6 +402,7 @@ impl<V: SdfVector> BoundedSdf<V, 3> for Link3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for RoundCone3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -380,6 +413,7 @@ impl<V: SdfVector> BoundedSdf<V, 3> for RoundCone3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for CappedCone3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -388,6 +422,7 @@ impl<V: SdfVector> BoundedSdf<V, 3> for CappedCone3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for VerticalCylinder3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -395,6 +430,7 @@ impl<V: SdfVector> BoundedSdf<V, 3> for VerticalCylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Cylinder3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -427,6 +463,7 @@ pub struct BoxFrame3D<V: SdfVector> {
     pub e: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for BoxFrame3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -447,6 +484,7 @@ impl<V: SdfVector> SDF<V, 3> for BoxFrame3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for BoxFrame3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -463,6 +501,7 @@ pub struct InfiniteCylinder3D<V: SdfVector> {
     pub c: Vector3<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for InfiniteCylinder3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -472,6 +511,7 @@ impl<V: SdfVector> SDF<V, 3> for InfiniteCylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for InfiniteCylinder3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -491,6 +531,7 @@ pub struct HexPrism3D<V: SdfVector> {
     pub h: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for HexPrism3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -514,6 +555,7 @@ impl<V: SdfVector> SDF<V, 3> for HexPrism3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for HexPrism3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -529,6 +571,7 @@ pub struct VerticalCapsule3D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for VerticalCapsule3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -537,6 +580,7 @@ impl<V: SdfVector> SDF<V, 3> for VerticalCapsule3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for VerticalCapsule3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -547,6 +591,7 @@ impl<V: SdfVector> GradientSdf<V, 3> for VerticalCapsule3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for VerticalCapsule3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -565,6 +610,7 @@ pub struct RoundedCylinder3D<V: SdfVector> {
     pub h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for RoundedCylinder3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -575,6 +621,7 @@ impl<V: SdfVector> SDF<V, 3> for RoundedCylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for RoundedCylinder3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -597,6 +644,7 @@ impl<V: SdfVector> GradientSdf<V, 3> for RoundedCylinder3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for RoundedCylinder3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -615,6 +663,7 @@ pub struct CutSphere3D<V: SdfVector> {
     w: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> CutSphere3D<V> {
     /// Sphere of radius `r` cut by a horizontal plane at height `h`, retaining `y >= h`.
     /// `h` in `(-r, r)` for a proper cap. Precomputes `$w = \sqrt{r^2 - h^2}$`, the radius
@@ -629,6 +678,7 @@ impl<V: SdfVector> CutSphere3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for CutSphere3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -647,6 +697,7 @@ impl<V: SdfVector> SDF<V, 3> for CutSphere3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for CutSphere3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -676,6 +727,7 @@ impl<V: SdfVector> GradientSdf<V, 3> for CutSphere3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for CutSphere3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -696,6 +748,7 @@ pub struct CutHollowSphere3D<V: SdfVector> {
     w: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> CutHollowSphere3D<V> {
     /// Hollow spherical cap: sphere of radius `r` cut at height `h` with shell thickness
     /// `t`. Precomputes `$w = \sqrt{r^2 - h^2}$`.
@@ -710,6 +763,7 @@ impl<V: SdfVector> CutHollowSphere3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for CutHollowSphere3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -724,6 +778,7 @@ impl<V: SdfVector> SDF<V, 3> for CutHollowSphere3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for CutHollowSphere3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -744,6 +799,7 @@ pub struct DeathStar3D<V: SdfVector> {
     b: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> DeathStar3D<V> {
     /// Sphere of radius `ra` at the origin with a spherical bite of radius `rb` whose
     /// center is displaced by `d` along the x axis.
@@ -761,6 +817,7 @@ impl<V: SdfVector> DeathStar3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for DeathStar3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -779,6 +836,7 @@ impl<V: SdfVector> SDF<V, 3> for DeathStar3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for DeathStar3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -792,6 +850,7 @@ pub struct Octahedron3D<V: SdfVector> {
     pub s: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Octahedron3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -816,6 +875,7 @@ impl<V: SdfVector> SDF<V, 3> for Octahedron3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Octahedron3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -835,6 +895,7 @@ pub struct OctahedronBound3D<V: SdfVector> {
     pub s: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for OctahedronBound3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -842,6 +903,7 @@ impl<V: SdfVector> SDF<V, 3> for OctahedronBound3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for OctahedronBound3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -857,6 +919,7 @@ impl<V: SdfVector> GradientSdf<V, 3> for OctahedronBound3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for OctahedronBound3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -870,6 +933,7 @@ pub struct TriPrism3D<V: SdfVector> {
     pub h: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for TriPrism3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -887,6 +951,7 @@ pub struct SolidAngle3D<V: SdfVector> {
     pub ra: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for SolidAngle3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -902,6 +967,7 @@ impl<V: SdfVector> SDF<V, 3> for SolidAngle3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for SolidAngle3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -917,6 +983,7 @@ pub struct CappedTorus3D<V: SdfVector> {
     pub rb: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for CappedTorus3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -927,10 +994,13 @@ impl<V: SdfVector> SDF<V, 3> for CappedTorus3D<V> {
         let lenxy = px.mul_adde(px, py * py).sqrt();
         let k = sy.mul_sube(px, sx * py).cmp_gt(V::ZERO).select(dotxy, lenxy);
         let pp = p.dot(&p);
-        self.ra.nmul_adde(k * V::TWO, self.ra.mul_adde(self.ra, pp)).sqrt() - self.rb
+        // |p - nearest center|^2, zero on the center line, so it can round below zero
+        let d2 = self.ra.nmul_adde(k * V::TWO, self.ra.mul_adde(self.ra, pp));
+        d2.max(V::ZERO).sqrt() - self.rb
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for CappedTorus3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -945,6 +1015,7 @@ pub struct Cone3DVert<V: SdfVector> {
     pub h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Cone3DVert<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -966,6 +1037,7 @@ impl<V: SdfVector> SDF<V, 3> for Cone3DVert<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Cone3DVert<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -980,6 +1052,7 @@ pub struct InfiniteCone3D<V: SdfVector> {
     pub c: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for InfiniteCone3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1009,6 +1082,7 @@ pub struct RoundCone3DVert<V: SdfVector> {
     b: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> RoundCone3DVert<V> {
     /// Vertical rounded cone from base radius `r1` (at `y = 0`) to apex radius `r2`
     /// (at `y = h`). Precomputes the lateral taper `$b = \frac{r_1 - r_2}{h}$` (radial
@@ -1027,6 +1101,7 @@ impl<V: SdfVector> RoundCone3DVert<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for RoundCone3DVert<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1043,6 +1118,7 @@ impl<V: SdfVector> SDF<V, 3> for RoundCone3DVert<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for RoundCone3DVert<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -1061,6 +1137,7 @@ pub struct Pyramid3D<V: SdfVector> {
     pub h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Pyramid3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1088,6 +1165,7 @@ impl<V: SdfVector> SDF<V, 3> for Pyramid3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Pyramid3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -1108,6 +1186,7 @@ pub struct Rhombus3D<V: SdfVector> {
     pub ra: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for Rhombus3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1126,6 +1205,7 @@ impl<V: SdfVector> SDF<V, 3> for Rhombus3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for Rhombus3D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -1141,6 +1221,7 @@ pub struct VesicaSegment3D<V: SdfVector> {
     pub w: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for VesicaSegment3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1175,6 +1256,7 @@ pub struct CappedConeAB3D<V: SdfVector> {
     pub rb: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for CappedConeAB3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1209,19 +1291,24 @@ pub struct UdTriangle3D<V: SdfVector> {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn edge_dist2<V: SdfVector>(e: Vector3<V>, pv: Vector3<V>) -> V {
-    let q = e * (e.dot(&pv) / e.dot(&e)).clamp(V::ZERO, V::ONE) - pv;
+    // The max keeps a zero-length edge at 0/tiny = 0 rather than 0/0.
+    let q = e * (e.dot(&pv) / e.dot(&e).max(V::MIN_POSITIVE)).clamp(V::ZERO, V::ONE) - pv;
     q.dot(&q)
 }
 
 /// The vector from the closest point on edge `e` (rooted at `pv`'s origin) to the
 /// query, plus its squared length. `w` is the gradient direction (unnormalized).
 #[inline(always)]
+#[thermite::no_panic]
 fn edge_closest<V: SdfVector>(e: Vector3<V>, pv: Vector3<V>) -> (Vector3<V>, V) {
-    let w = pv - e * (e.dot(&pv) / e.dot(&e)).clamp(V::ZERO, V::ONE);
+    // Zero-length edges as in `edge_dist2`.
+    let w = pv - e * (e.dot(&pv) / e.dot(&e).max(V::MIN_POSITIVE)).clamp(V::ZERO, V::ONE);
     (w, w.dot(&w))
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for UdTriangle3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1241,6 +1328,7 @@ impl<V: SdfVector> SDF<V, 3> for UdTriangle3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for UdTriangle3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -1289,6 +1377,7 @@ pub struct UdQuad3D<V: SdfVector> {
     pub d: Vector3<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for UdQuad3D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -1315,6 +1404,7 @@ impl<V: SdfVector> SDF<V, 3> for UdQuad3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 3> for UdQuad3D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector3<V>) -> (V, Vector3<V>) {
@@ -1361,6 +1451,7 @@ impl<V: SdfVector> GradientSdf<V, 3> for UdQuad3D<V> {
 // Angle-based constructors for the sin/cos-parameterized shapes
 // ---------------------------------------------------------------------------
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> CappedTorus3D<V> {
     /// Build from the half-aperture `angle` (radians), computing `(sin, cos)`
     /// with precision policy `P`.
@@ -1378,6 +1469,7 @@ impl<V: SdfVector> CappedTorus3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> Cone3DVert<V> {
     /// Build from the side-angle `angle` (radians) and height `h`.
     #[inline(always)]
@@ -1393,6 +1485,7 @@ impl<V: SdfVector> Cone3DVert<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> InfiniteCone3D<V> {
     /// Build from the side-angle `angle` (radians).
     #[inline(always)]
@@ -1407,6 +1500,7 @@ impl<V: SdfVector> InfiniteCone3D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SolidAngle3D<V> {
     /// Build from the aperture `angle` (radians) and radius `ra`.
     #[inline(always)]

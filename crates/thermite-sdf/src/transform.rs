@@ -233,6 +233,7 @@ impl<V: SdfVector + TranscendentalMath, S> Rotate<V, S, 3> {
 
 /// The 2x2 counter-clockwise rotation by `angle` radians.
 #[inline]
+#[thermite::no_panic]
 pub fn rotation_2d<V: SdfVector + TranscendentalMath>(angle: V) -> Matrix<V, 2, 2> {
     let (s, c) = angle.sin_cos();
     // column-major: col0 = image of x-axis, col1 = image of y-axis
@@ -242,6 +243,7 @@ pub fn rotation_2d<V: SdfVector + TranscendentalMath>(angle: V) -> Matrix<V, 2, 
 /// The 3x3 rotation by `angle` radians about `axis` (Rodrigues' formula). `axis`
 /// is normalized internally, so any nonzero length works.
 #[inline]
+#[thermite::no_panic]
 pub fn rotation_3d<V: SdfVector + TranscendentalMath>(axis: Vector3<V>, angle: V) -> Matrix<V, 3, 3> {
     let a = axis.normalize();
     let (x, y, z) = (a[0], a[1], a[2]);

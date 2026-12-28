@@ -30,6 +30,7 @@ pub struct NSphere<V: SdfVector> {
     pub radius: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, N> for NSphere<V> {
     #[inline(always)]
     fn eval(&self, p: Vector<V, N>) -> V {
@@ -37,6 +38,7 @@ impl<V: SdfVector, const N: usize> SDF<V, N> for NSphere<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NSphere<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
@@ -46,6 +48,7 @@ impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NSphere<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedSdf<V, N> for NSphere<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, N> {
@@ -65,6 +68,7 @@ pub struct NBox<V: SdfVector, const N: usize> {
     pub b: Vector<V, N>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, N> for NBox<V, N> {
     #[inline(always)]
     fn eval(&self, p: Vector<V, N>) -> V {
@@ -79,6 +83,7 @@ impl<V: SdfVector, const N: usize> SDF<V, N> for NBox<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NBox<V, N> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
@@ -111,6 +116,7 @@ impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NBox<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedSdf<V, N> for NBox<V, N> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, N> {
@@ -137,6 +143,7 @@ pub struct NPlane<V: SdfVector, const N: usize> {
     pub h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, N> for NPlane<V, N> {
     #[inline(always)]
     fn eval(&self, p: Vector<V, N>) -> V {
@@ -144,6 +151,7 @@ impl<V: SdfVector, const N: usize> SDF<V, N> for NPlane<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NPlane<V, N> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
@@ -172,28 +180,32 @@ pub struct NCapsule<V: SdfVector, const N: usize> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, N> for NCapsule<V, N> {
     #[inline(always)]
     fn eval(&self, p: Vector<V, N>) -> V {
         let ba = self.b - self.a;
         let pa = p - self.a;
-        let h = (pa.dot(&ba) / ba.dot(&ba)).clamp(V::ZERO, V::ONE);
+        // The max makes a == b a sphere: 0/tiny = 0 rather than 0/0.
+        let h = (pa.dot(&ba) / ba.dot(&ba).max(V::MIN_POSITIVE)).clamp(V::ZERO, V::ONE);
         ba.nmul_adde(h, pa).l2_norm() - self.r // |pa - ba*h| - r
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NCapsule<V, N> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
         let ba = self.b - self.a;
         let pa = p - self.a;
-        let h = (pa.dot(&ba) / ba.dot(&ba)).clamp(V::ZERO, V::ONE);
+        let h = (pa.dot(&ba) / ba.dot(&ba).max(V::MIN_POSITIVE)).clamp(V::ZERO, V::ONE);
         let q = ba.nmul_adde(h, pa); // pa - ba*h
         let d = q.l2_norm();
         (d - self.r, unit_or_zero(q, d))
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedSdf<V, N> for NCapsule<V, N> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, N> {
@@ -214,6 +226,23 @@ pub struct NEllipsoid<V: SdfVector, const N: usize> {
     pub r: Vector<V, N>,
 }
 
+#[thermite::no_panic_all]
+impl<V: SdfVector, const N: usize> NEllipsoid<V, N> {
+    /// The distance at the center, where the approximation is `0/0`: minus the
+    /// smallest semi-axis, which is exact there.
+    #[inline(always)]
+    fn center_distance(&self) -> V {
+        let mut m = self.r[0];
+        let mut i = 1;
+        while i < N {
+            m = m.min(self.r[i]);
+            i += 1;
+        }
+        -m
+    }
+}
+
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, N> for NEllipsoid<V, N> {
     #[inline(always)]
     fn eval(&self, p: Vector<V, N>) -> V {
@@ -225,11 +254,12 @@ impl<V: SdfVector, const N: usize> SDF<V, N> for NEllipsoid<V, N> {
         let k0 = p1.dot(&p1).sqrt();
         let p2 = p1 / self.r;
         let dd = p2.dot(&p2);
-        let k1 = dd.cmp_gt(V::ZERO).select(dd.inverse_sqrt(), V::ZERO); // guard origin
-        k0.mul_sube(k0, k0) * k1
+        let d = k0.mul_sube(k0, k0) * dd.inverse_sqrt();
+        dd.cmp_eq(V::ZERO).select(self.center_distance(), d)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NEllipsoid<V, N> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
@@ -237,11 +267,14 @@ impl<V: SdfVector, const N: usize> GradientSdf<V, N> for NEllipsoid<V, N> {
         let k0 = p1.dot(&p1).sqrt();
         let p2 = p1 / self.r;
         let dd = p2.dot(&p2);
-        let k1 = dd.cmp_gt(V::ZERO).select(dd.inverse_sqrt(), V::ZERO); // guard origin
-        (k0.mul_sube(k0, k0) * k1, p2 * k1)
+        let center = dd.cmp_eq(V::ZERO);
+        let k1 = center.select(V::ZERO, dd.inverse_sqrt());
+        let d = center.select(self.center_distance(), k0.mul_sube(k0, k0) * k1);
+        (d, p2 * k1)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedSdf<V, N> for NEllipsoid<V, N> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, N> {
@@ -276,6 +309,7 @@ pub struct CrossPolytope<V: SdfVector> {
 /// `V::ONE` folds away); `core::array::map` does not inline reliably in
 /// `#[target_feature]` contexts, hence the manual loop.
 #[inline(always)]
+#[thermite::no_panic]
 fn inv_sqrt_n<V: SdfVector, const N: usize>() -> V {
     // N as a vector, accumulated so it stays const-foldable under a fixed N
     let mut nf = V::ZERO;
@@ -287,6 +321,7 @@ fn inv_sqrt_n<V: SdfVector, const N: usize>() -> V {
     V::ONE / nf.sqrt()
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, N> for CrossPolytope<V> {
     #[inline(always)]
     fn eval(&self, p: Vector<V, N>) -> V {
@@ -300,6 +335,7 @@ impl<V: SdfVector, const N: usize> SDF<V, N> for CrossPolytope<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> GradientSdf<V, N> for CrossPolytope<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector<V, N>) -> (V, Vector<V, N>) {
@@ -321,6 +357,7 @@ impl<V: SdfVector, const N: usize> GradientSdf<V, N> for CrossPolytope<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedSdf<V, N> for CrossPolytope<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, N> {

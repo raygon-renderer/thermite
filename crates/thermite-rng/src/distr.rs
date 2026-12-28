@@ -58,6 +58,7 @@ const fn width<V: RandomVector>() -> u32 {
 /// The top mantissa-width bits of `bits` placed under exponent `e_bits`:
 /// a float uniform on `[e, 2e)` for the power of two `e`.
 #[inline(always)]
+#[thermite::no_panic]
 fn mantissa_fill<V: RandomVector>(bits: V::Bits, e: V) -> V {
     let m = <V::Element as FloatElementWithBits>::MANTISSA_BITS;
     V::from_bits((bits >> (width::<V>() - m)) | e.into_bits())
@@ -65,12 +66,14 @@ fn mantissa_fill<V: RandomVector>(bits: V::Bits, e: V) -> V {
 
 /// Uniform on `[0, 1)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn uniform<V: RandomVector>(bits: V::Bits) -> V {
     mantissa_fill(bits, V::ONE) - V::ONE
 }
 
 /// Uniform on `(0, 1]`: never zero, so `ln` of it is finite.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn uniform_open0<V: RandomVector>(bits: V::Bits) -> V {
     // 2 - [1, 2) is exact (Sterbenz) and lands in (0, 1].
     V::TWO - mantissa_fill(bits, V::ONE)
@@ -78,24 +81,28 @@ pub fn uniform_open0<V: RandomVector>(bits: V::Bits) -> V {
 
 /// Uniform on `[-1, 1)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn uniform_pm1<V: RandomVector>(bits: V::Bits) -> V {
     mantissa_fill(bits, V::TWO) - thermite::const_splat!(int <V::Element>: 3)
 }
 
 /// `true` with probability `p` (`p` on `[0, 1]`).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn bernoulli<V: RandomVector>(bits: V::Bits, p: V) -> V::Mask {
     uniform::<V>(bits).cmp_lt(p)
 }
 
 /// Standard exponential, `-ln u` for `u` on `(0, 1]`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn exponential_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(bits: V::Bits) -> V {
     -uniform_open0::<V>(bits).ln_p::<P>()
 }
 
 /// [`exponential_p`] with the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn exponential<V: RandomVector + TranscendentalMathWithPolicy>(bits: V::Bits) -> V {
     exponential_p::<V, DefaultPolicy>(bits)
 }
@@ -104,6 +111,7 @@ pub fn exponential<V: RandomVector + TranscendentalMathWithPolicy>(bits: V::Bits
 /// `r = sqrt(-2 ln u1)`, `(r cos(pi v), r sin(pi v))` with `u1` on `(0, 1]` and
 /// `v` on `[-1, 1)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn normal_pair_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(b1: V::Bits, b2: V::Bits) -> (V, V) {
     let r = (exponential_p::<V, P>(b1) * V::TWO).sqrt();
     let (s, c) = uniform_pm1::<V>(b2).sincos_pi_p::<P>();
@@ -112,12 +120,14 @@ pub fn normal_pair_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(
 
 /// [`normal_pair_p`] with the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn normal_pair<V: RandomVector + TranscendentalMathWithPolicy>(b1: V::Bits, b2: V::Bits) -> (V, V) {
     normal_pair_p::<V, DefaultPolicy>(b1, b2)
 }
 
 /// One standard normal (the cosine half of [`normal_pair_p`]).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn normal_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(b1: V::Bits, b2: V::Bits) -> V {
     let r = (exponential_p::<V, P>(b1) * V::TWO).sqrt();
     r * uniform_pm1::<V>(b2).cos_pi_p::<P>()
@@ -125,6 +135,7 @@ pub fn normal_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(b1: V
 
 /// [`normal_p`] with the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn normal<V: RandomVector + TranscendentalMathWithPolicy>(b1: V::Bits, b2: V::Bits) -> V {
     normal_p::<V, DefaultPolicy>(b1, b2)
 }
@@ -138,6 +149,7 @@ pub fn normal<V: RandomVector + TranscendentalMathWithPolicy>(b1: V::Bits, b2: V
 /// `f32`). Meant for noise that is filtered afterwards, where the shape may not
 /// be audible.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn normal_fast<V: RandomVector>(bits: V::Bits) -> V {
     let q = <V::Element as RandomFloat>::IH4_Q;
     let m = <V::Element as FloatElementWithBits>::MANTISSA_BITS;
@@ -155,6 +167,7 @@ pub fn normal_fast<V: RandomVector>(bits: V::Bits) -> V {
 
 /// Lognormal: `exp(mu + sigma * n)` for a standard normal `n`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn lognormal_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(
     b1: V::Bits,
     b2: V::Bits,
@@ -166,6 +179,7 @@ pub fn lognormal_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(
 
 /// [`lognormal_p`] with the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn lognormal<V: RandomVector + TranscendentalMathWithPolicy>(b1: V::Bits, b2: V::Bits, mu: V, sigma: V) -> V {
     lognormal_p::<V, DefaultPolicy>(b1, b2, mu, sigma)
 }
@@ -174,12 +188,14 @@ pub fn lognormal<V: RandomVector + TranscendentalMathWithPolicy>(b1: V::Bits, b2
 /// `u` on `(0, 1]`, evaluated as `scale * exp(E / alpha)` with `E`
 /// [`exponential_p`].
 #[inline(always)]
+#[thermite::no_panic]
 pub fn pareto_p<V: RandomVector + TranscendentalMathWithPolicy, P: Policy>(bits: V::Bits, scale: V, alpha: V) -> V {
     scale * (exponential_p::<V, P>(bits) / alpha).exp_p::<P>()
 }
 
 /// [`pareto_p`] with the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn pareto<V: RandomVector + TranscendentalMathWithPolicy>(bits: V::Bits, scale: V, alpha: V) -> V {
     pareto_p::<V, DefaultPolicy>(bits, scale, alpha)
 }

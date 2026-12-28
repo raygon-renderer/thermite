@@ -60,6 +60,7 @@ impl<K, V: CurveVector> Reverse<K, V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<K, S> Reverse<K, S> {
     #[inline(always)]
     pub fn inner(&self) -> &K {
@@ -67,6 +68,7 @@ impl<K, S> Reverse<K, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S, K, const D: usize> Curve<D, S> for Reverse<K, S> {
     #[inline(always)]
     fn segments(&self) -> usize {

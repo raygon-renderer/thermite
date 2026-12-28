@@ -10,6 +10,9 @@ authors.workspace = true
 description = "SIMD random number generation built on the thermite vector traits"
 publish = false # not ready for release yet
 
+[features]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
+
 [dependencies]
 thermite = { workspace = true }
 

@@ -38,6 +38,7 @@ pub struct Ellipse<S, const D: usize> {
     w: S,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize> Ellipse<E, D> {
     /// The arc of `$c + u \cos\theta + v \sin\theta$` from `start` to `end`
     /// (radians). `end < start` runs the other way, from `u` toward `-v`.
@@ -102,6 +103,7 @@ impl<E: FloatElement, const D: usize> Ellipse<E, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Ellipse<E, 2> {
     /// A full circle of `radius`, counterclockwise from `+x`.
     pub fn circle(center: [E; 2], radius: E) -> Self {
@@ -121,6 +123,7 @@ impl<E: FloatElement> Ellipse<E, 2> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Ellipse<E, 2> {
     /// The full ellipse with semi-axis `rx` along the direction at angle
     /// `rotation` (radians, counterclockwise from `+x`) and `ry` perpendicular
@@ -138,11 +141,13 @@ impl<E: FloatElement + ScalarMath> Ellipse<E, 2> {
     }
 }
 
+#[thermite::no_panic]
 fn rotated_axes<E: FloatElement + ScalarMath>(rx: E, ry: E, rotation: E) -> ([E; 2], [E; 2]) {
     let (s, c) = rotation.scalar_sin_cos();
     ([rx * c, rx * s], [-(ry * s), ry * c])
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize> Ellipse<S, D> {
     /// `sin`, `cos` of `$\theta(x)$`.
     #[inline(always)]
@@ -194,6 +199,7 @@ impl<S: Copy, const D: usize> Ellipse<S, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize> Curve<D, S> for Ellipse<S, D> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -201,6 +207,7 @@ impl<S: Copy, const D: usize> Curve<D, S> for Ellipse<S, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>, const D: usize> CurveAt<V, D, S> for Ellipse<S, D> {
     #[inline(always)]
     fn breakpoint(&self, i: V) -> V {
@@ -229,6 +236,7 @@ impl<V: RealMath, S: IntoVector<V>, const D: usize> CurveAt<V, D, S> for Ellipse
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy, const D: usize> AnalyticCurve<E, D, S> for Ellipse<S, D> {
     #[inline(always)]
     fn position<T: CurveNumber<E>>(&self, x: T) -> [T; D]

@@ -369,6 +369,39 @@ fn quaternion_rotation_arc() {
 
     // Parallel: the identity.
     assert_v3_eq(Quat::from_rotation_arc(a, a).rotate_vector::<false>(a), a);
+
+    // A zero-length input names no rotation: the identity.
+    assert_eq!(Quat::from_rotation_arc(V3::ZERO, a), Quat::IDENTITY);
+    assert_eq!(Quat::from_rotation_arc(a, V3::ZERO), Quat::IDENTITY);
+}
+
+#[test]
+fn quaternion_log_takes_the_short_way() {
+    let rotation_vector = v3(0.1, -0.2, 0.3);
+
+    assert_v3_eq((-Quat::exp(rotation_vector)).log(), rotation_vector);
+}
+
+#[test]
+fn bounds_empty_and_mirrored() {
+    type B = Bounds3<S, f32>;
+
+    assert_eq!(B::EMPTY.surface_area(), 0.0);
+
+    // No zero entries in the linear part, so every corner component is infinite.
+    let m = Quat::from_axis_angle(v3(0.4, 0.5, 0.6)).to_matrix();
+    assert!(B::EMPTY.transform(&m).is_empty());
+
+    // A mirrored box still contains its points, and an empty one stays empty.
+    let mirrored = B::new(v3(1.0, 1.0, 1.0), v3(2.0, 3.0, 4.0)) * v3(-1.0, 1.0, 2.0);
+    assert_v3(mirrored.min, [-2.0, 1.0, 2.0]);
+    assert_v3(mirrored.max, [-1.0, 3.0, 8.0]);
+    assert!((B::EMPTY * v3(-1.0, 1.0, 2.0)).is_empty());
+
+    // x86 min/max: a NaN point does not erase what came before it.
+    let folded: B = [v3(0.0, 0.0, 0.0), V3::splat(f32::NAN), v3(5.0, 5.0, 5.0)].into_iter().collect();
+    assert_v3(folded.min, [0.0, 0.0, 0.0]);
+    assert_v3(folded.max, [5.0, 5.0, 5.0]);
 }
 
 // ---------------------------------------------------------------- bounds ----

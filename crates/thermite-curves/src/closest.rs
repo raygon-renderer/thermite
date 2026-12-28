@@ -17,7 +17,9 @@ use crate::{CurveAt, CurveVector, Point};
 ///
 /// # Panics
 ///
-/// If `per_segment` is zero or an output has the wrong length.
+/// If `per_segment` is zero, an output has the wrong length, or there are more
+/// samples than `i32::MAX` or than the element type counts exactly (`2^24` for
+/// `f32`).
 #[inline(always)]
 pub fn bake_polyline<V: CurveVector, const D: usize>(
     curve: &impl CurveAt<V, D, V::Element>,
@@ -26,8 +28,12 @@ pub fn bake_polyline<V: CurveVector, const D: usize>(
     points: [&mut [V::Element]; D],
 ) {
     assert!(per_segment > 0, "at least one sample per segment");
-    let m = curve.segments() * per_segment + 1;
+    let m = curve.segments().saturating_mul(per_segment).saturating_add(1);
     assert!(m <= i32::MAX as usize, "too many samples");
+    assert!(
+        (m as thermite::LargeUInt) < <V::Element as FloatElement>::MAX_LARGE_UINT,
+        "sample count not exact in the element type"
+    );
     assert_eq!(xs.len(), m, "xs needs segments * per_segment + 1 entries");
     assert!(points.iter().all(|p| p.len() == m), "one point per sample");
     bake_impl::<V, _, D>(curve, per_segment, xs, points);
@@ -74,8 +80,8 @@ fn bake_impl<V: CurveVector, C: CurveAt<V, D, V::Element>, const D: usize>(
 ///
 /// # Panics
 ///
-/// If the polyline has fewer than two samples or mismatched lengths, or the
-/// query and output lengths differ.
+/// If the polyline has fewer than two samples, too many (as [`bake_polyline`])
+/// or mismatched lengths, or the query and output lengths differ.
 #[inline(always)]
 pub fn closest<V: CurveVector, const D: usize>(
     curve: &impl CurveAt<V, D, V::Element>,
@@ -88,6 +94,10 @@ pub fn closest<V: CurveVector, const D: usize>(
     let m = xs.len();
     assert!(m >= 2, "at least two polyline samples");
     assert!(m <= i32::MAX as usize, "too many samples");
+    assert!(
+        (m as thermite::LargeUInt) < <V::Element as FloatElement>::MAX_LARGE_UINT,
+        "sample count not exact in the element type"
+    );
     assert!(points.iter().all(|p| p.len() == m), "one point per sample");
     let nq = x_out.len();
     assert!(
@@ -109,6 +119,7 @@ const REFINE_STEPS: usize = 16;
 ///
 /// `j` is below every `points[d].len()`.
 #[inline(always)]
+#[thermite::no_panic]
 unsafe fn sample_d2<V: CurveVector, const D: usize>(points: &[&[V::Element]; D], j: usize, q: &Point<V, D>) -> V {
     let mut d2 = V::ZERO;
     for_each_coord!(D, d => {

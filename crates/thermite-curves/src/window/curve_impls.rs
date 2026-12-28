@@ -18,6 +18,7 @@ use crate::{Curve, CurveAt};
 
 /// The plain support under a jet's.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn span_values<V: Copy, const C: usize>(s: &Span<TaylorJet<V, C>>) -> Span<V> {
     Span {
         centre: s.centre.c[0],
@@ -29,6 +30,7 @@ pub(super) fn span_values<V: Copy, const C: usize>(s: &Span<TaylorJet<V, C>>) ->
 
 /// The plain reduced input under a jet's: every field's value.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn values<V: Copy, const C: usize>(r: &Reduced<TaylorJet<V, C>>) -> Reduced<V> {
     Reduced {
         a: r.a.c[0],
@@ -102,6 +104,7 @@ macro_rules! curve_at {
 /// `Curve<1, S>` for leaf windows with a fixed knot count, so `segments()` needs no `V`.
 macro_rules! leaf_curve {
     ($($name:ident: $knots:expr),* $(,)?) => {$(
+        #[thermite::no_panic_all]
         impl<S: Copy> Curve<1, S> for $name<S> {
             #[inline(always)]
             fn segments(&self) -> usize {

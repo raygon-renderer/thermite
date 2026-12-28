@@ -17,6 +17,7 @@ pub struct TangentFrame<S: Simd3Vectors, E: AosFloat<S>> {
     pub bitangent: V3<S, E>,
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> TangentFrame<S, E> {
     /// Builds an orthonormal frame around a **unit** normal, picking an
     /// arbitrary tangent.

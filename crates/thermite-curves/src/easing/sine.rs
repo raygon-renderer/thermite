@@ -31,6 +31,7 @@ pub struct Sine;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Circ;
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Easing<E> for Sine {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T
@@ -75,6 +76,7 @@ impl<E: FloatElement> Easing<E> for Sine {
     }
 }
 
+#[thermite::no_panic_all]
 impl Circ {
     #[inline(always)]
     fn in_<V: CoreMathWithPolicy>(t: V) -> V {
@@ -89,6 +91,7 @@ impl Circ {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Easing<E> for Circ {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

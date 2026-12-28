@@ -20,6 +20,7 @@ fn domain<V: CurveVector, K: CurveAt<V, D, V::Element>, const D: usize>(inner: &
 
 /// Pass index `$\lfloor i / n \rfloor$` and local index `$i - p n$` of breakpoint `i`.
 #[inline(always)]
+#[thermite::no_panic]
 fn split_index<V: FloatVector, E: FloatElement + IntoVector<V>>(i: V, n: usize) -> (V, V) {
     let nv = splat_index::<V, E>(n);
     let p = ((i + V::HALF) / nv).floor();
@@ -49,9 +50,11 @@ pub struct Repeat<K, E> {
     count: usize,
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement> Repeat<K, E> {
     /// `count` periods (at least 1). The inner domain is read in `V`.
     #[inline(always)]
+    #[may_panic]
     pub fn new<V: CurveVector<Element = E>, const D: usize>(inner: K, count: usize) -> Self
     where
         K: CurveAt<V, D, E>,
@@ -91,6 +94,7 @@ impl<K, E: FloatElement> Repeat<K, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, S, K, const D: usize> Curve<D, S> for Repeat<K, E> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -157,10 +161,12 @@ pub struct PingPong<K, E> {
     passes: usize,
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement> PingPong<K, E> {
     /// `passes` traversals (at least 1, and 2 is there and back). The inner domain
     /// is read in `V`.
     #[inline(always)]
+    #[may_panic]
     pub fn new<V: CurveVector<Element = E>, const D: usize>(inner: K, passes: usize) -> Self
     where
         K: CurveAt<V, D, E>,
@@ -199,6 +205,7 @@ impl<K, E: FloatElement> PingPong<K, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, S, K, const D: usize> Curve<D, S> for PingPong<K, E> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -284,6 +291,7 @@ pub struct Rescale<K, E> {
     n: usize,
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement> Rescale<K, E> {
     /// The inner domain is read in `V`.
     ///
@@ -291,6 +299,7 @@ impl<K, E: FloatElement> Rescale<K, E> {
     ///
     /// Unless `u0 < u1`.
     #[inline(always)]
+    #[may_panic]
     pub fn new<V: CurveVector<Element = E>, const D: usize>(inner: K, u0: E, u1: E) -> Self
     where
         K: CurveAt<V, D, E>,
@@ -327,6 +336,7 @@ impl<K, E: FloatElement> Rescale<K, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, S, K, const D: usize> Curve<D, S> for Rescale<K, E> {
     #[inline(always)]
     fn segments(&self) -> usize {

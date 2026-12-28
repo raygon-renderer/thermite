@@ -17,6 +17,7 @@ pub struct Bartlett<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Bartlett<S> {
     /// The triangle window on `span`.
     #[inline(always)]
@@ -28,6 +29,7 @@ impl<S> Bartlett<S> {
 // Edge orders: `d` for Bartlett and Welch, `$d^3$` for Parzen's outer cubic and Bohman's series.
 stored_span!(Bartlett: 2, Welch: 2, Rectangular, Parzen: 6, Bohman: 6, Cauchy);
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Bartlett<S> {
     jet_via_profile!();
 
@@ -54,6 +56,7 @@ pub struct Welch<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Welch<S> {
     /// The Welch window on `span`.
     #[inline(always)]
@@ -62,6 +65,7 @@ impl<S> Welch<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Welch<S> {
     jet_via_profile!();
 
@@ -95,6 +99,7 @@ pub struct Rectangular<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Rectangular<S> {
     /// The rectangular window on `span`.
     #[inline(always)]
@@ -103,6 +108,7 @@ impl<S> Rectangular<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Rectangular<S> {
     jet_via_profile!();
 
@@ -130,6 +136,7 @@ pub struct Parzen<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Parzen<S> {
     /// The Parzen window on `span`.
     #[inline(always)]
@@ -138,6 +145,7 @@ impl<S> Parzen<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Parzen<S> {
     jet_via_profile!();
 
@@ -179,6 +187,7 @@ pub struct Bohman<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Bohman<S> {
     /// The Bohman window on `span`.
     #[inline(always)]
@@ -187,6 +196,7 @@ impl<S> Bohman<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Bohman<S> {
     jet_via_profile!();
 
@@ -225,6 +235,7 @@ pub struct Cauchy<S> {
     k: S,
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Mul<Output = S> + Div<Output = S>> Cauchy<S> {
     /// The Cauchy window with shape `alpha` on `span`.
     #[inline(always)]
@@ -234,6 +245,7 @@ impl<S: Copy + Mul<Output = S> + Div<Output = S>> Cauchy<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Cauchy<S> {
     jet_via_profile!();
 

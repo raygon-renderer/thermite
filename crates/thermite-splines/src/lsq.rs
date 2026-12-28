@@ -61,6 +61,7 @@ pub(crate) fn knot_vector<E: FloatElement>(breaks: &[E]) -> Vec<E> {
 
 /// Segment of `x`: `breaks[l] <= x < breaks[l + 1]`, the last segment closed.
 #[inline]
+#[thermite::no_panic]
 pub(crate) fn segment_of<E: FloatElement>(breaks: &[E], x: E) -> usize {
     let n = breaks.len() - 1;
     breaks[1..n].partition_point(|&b| b <= x)
@@ -211,6 +212,8 @@ pub(crate) fn design<E: FloatElement>(x: &[E], weights: Option<&[E]>, breaks: &[
     let mut rows = Vec::with_capacity(m);
     let mut wv = Vec::with_capacity(m);
     let mut matched = 0;
+    // The last sample matched. A repeat of it is the same row again, no new evidence.
+    let mut last = None;
     for (j, &xj) in x.iter().enumerate() {
         let l = segment_of(breaks, xj);
         let w = weights.map_or(E::ONE, |w| w[j]);
@@ -220,8 +223,10 @@ pub(crate) fn design<E: FloatElement>(x: &[E], weights: Option<&[E]>, breaks: &[
         if matched < l && matched < nc {
             return Err(FitError::Underdetermined);
         }
-        if matched < nc && matched <= l + 3 && w > E::ZERO && b[matched - l] > E::ZERO {
+        let repeat = last.is_some_and(|p| xj <= p);
+        if matched < nc && matched <= l + 3 && w > E::ZERO && b[matched - l] > E::ZERO && !repeat {
             matched += 1;
+            last = Some(xj);
         }
         seg.push(l);
         rows.push([b[0] * w, b[1] * w, b[2] * w, b[3] * w]);
@@ -259,6 +264,7 @@ pub(crate) fn qr<V: SplineVector>(d: &Design<V::Element>, ys: &[V::Element], str
 /// column, and the triangle row's last entry can fill in its new last slot,
 /// so the row is followed down until it vanishes or the matrix ends.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn rotate_in<V: SplineVector>(
     r: &mut [[V::Element; BAND]],
     z: &mut [V::Element],
@@ -274,8 +280,18 @@ pub(crate) fn rotate_in<V: SplineVector>(
         let piv = h[0];
         if piv != zero {
             let rj = &mut r[j];
-            let d = V::splat(rj[0] * rj[0] + piv * piv).sqrt().extract::<0>();
-            let (c, s) = (rj[0] / d, piv / d);
+            let d2 = rj[0] * rj[0] + piv * piv;
+            let (c, s, d) = if d2 >= V::Element::EPSILON * V::Element::EPSILON {
+                let d = V::splat(d2).sqrt().extract::<0>();
+                (rj[0] / d, piv / d, d)
+            } else {
+                // The squares may underflow: divide by the larger entry first.
+                let (ar, ap) = (if rj[0] < zero { -rj[0] } else { rj[0] }, if piv < zero { -piv } else { piv });
+                let big = if ar > ap { ar } else { ap };
+                let (a, b) = (rj[0] / big, piv / big);
+                let d = V::splat(a * a + b * b).sqrt().extract::<0>();
+                (a / d, b / d, d * big)
+            };
             rj[0] = d;
             let mut q = 1;
             while q < BAND {
@@ -333,6 +349,7 @@ pub(crate) fn back_substitute<V: SplineVector>(q: &Qr<V::Element>, stride: usize
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn back_substitute_impl<V: SplineVector>(r: &[[V::Element; BAND]], c: &mut [V::Element], stride: usize) {
     let nc = r.len();
     let mut i = nc;

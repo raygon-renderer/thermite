@@ -11,6 +11,7 @@ use super::{Vector, vector::VectorOps as _};
 #[repr(transparent)]
 pub struct Point<V: FloatVector, const N: usize>(pub [V; N]);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Point<V, N> {
     pub const ZERO: Self = Self::splat(V::ZERO);
 
@@ -83,6 +84,7 @@ impl<V: FloatVector, const N: usize> Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy, const N: usize> Point<V, N> {
     /// The Euclidean distance between two points.
     #[inline(always)]
@@ -132,6 +134,7 @@ impl<V: SpatialMathWithPolicy, const N: usize> Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Add<Vector<V, N>> for Point<V, N> {
     type Output = Self;
 
@@ -147,6 +150,7 @@ impl<V: FloatVector, const N: usize> Add<Vector<V, N>> for Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> AddAssign<Vector<V, N>> for Point<V, N> {
     #[inline(always)]
     fn add_assign(&mut self, rhs: Vector<V, N>) {
@@ -158,6 +162,7 @@ impl<V: FloatVector, const N: usize> AddAssign<Vector<V, N>> for Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> SubAssign<Vector<V, N>> for Point<V, N> {
     #[inline(always)]
     fn sub_assign(&mut self, rhs: Vector<V, N>) {
@@ -169,6 +174,7 @@ impl<V: FloatVector, const N: usize> SubAssign<Vector<V, N>> for Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Sub<Self> for Point<V, N> {
     type Output = Vector<V, N>;
 
@@ -184,6 +190,7 @@ impl<V: FloatVector, const N: usize> Sub<Self> for Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Sub<Vector<V, N>> for Point<V, N> {
     type Output = Self;
 
@@ -221,6 +228,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> From<Point<V, N>> for Vector<V, N> {
     #[inline(always)]
     fn from(point: Point<V, N>) -> Self {
@@ -228,6 +236,7 @@ impl<V: FloatVector, const N: usize> From<Point<V, N>> for Vector<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> From<Vector<V, N>> for Point<V, N> {
     #[inline(always)]
     fn from(vector: Vector<V, N>) -> Self {
@@ -235,6 +244,7 @@ impl<V: FloatVector, const N: usize> From<Vector<V, N>> for Point<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> thermite::mask::GenericSelectable for Point<V, N> {
     type SelectableMask = V::Mask;
 

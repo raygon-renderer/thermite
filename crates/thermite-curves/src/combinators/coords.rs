@@ -8,6 +8,7 @@ use thermite_jet::JetMathVector;
 use super::Affine;
 use crate::{AnalyticCurve, Curve, CurveAt, CurveNumber, Jet, Point};
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement, const D: usize> Affine<K, E, D, D> {
     /// Each coordinate scaled by its own factor (a diagonal matrix).
     pub fn scaled(inner: K, scale: [E; D]) -> Self {
@@ -32,6 +33,7 @@ impl<K, E: FloatElement, const D: usize> Affine<K, E, D, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement> Affine<K, E, 1, 1> {
     /// A 1-D map's output moved onto `[x0, x1]`: `$x_0 + (x_1 - x_0)\,m(u)$`,
     /// so an easing (output `0..1`) can drive a curve whose domain is not
@@ -41,6 +43,7 @@ impl<K, E: FloatElement> Affine<K, E, 1, 1> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement, const DI: usize, const DO: usize> Affine<K, E, DI, DO> {
     /// Output coordinate `o` is inner coordinate `pick[o]`: `[0, 1]` takes the
     /// xy plane of a 3D curve, `[1, 0]` swaps x and y.
@@ -48,6 +51,7 @@ impl<K, E: FloatElement, const DI: usize, const DO: usize> Affine<K, E, DI, DO> 
     /// # Panics
     ///
     /// If an index is not below `DI`.
+    #[may_panic]
     pub fn select(inner: K, pick: [usize; DO]) -> Self {
         let mut m = [[E::from_int(0); DI]; DO];
         let mut o = 0;

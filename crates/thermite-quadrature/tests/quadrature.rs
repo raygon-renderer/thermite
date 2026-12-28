@@ -14,8 +14,8 @@ use thermite::prelude::*;
 use thermite_dual::Dual;
 use thermite_quadrature::{
     Auto, DefaultQuadrature, ExpSinh, FastQuadrature, GaussKronrod, Integral, Outcome, Panel, Patterson, Quadrature,
-    QuadratureLanes, QuadratureLanesIn, QuadraturePlanner, QuadraturePolicy, QuadraturePolicyParameters, TanhSinh,
-    Tolerance,
+    QuadratureLanes, QuadratureLanesIn, QuadraturePlanner, QuadraturePolicy, QuadraturePolicyParameters, SinhSinh,
+    TanhSinh, Tolerance,
 };
 
 /// Portable: the scalar backend's one-lane vectors.
@@ -1108,6 +1108,54 @@ fn scratch_too_small_at<V: thermite_quadrature::QuadratureVector<Element = f64>>
     );
 }
 
+/// Ends a rule does not take: NaN, and the outcome says why.
+#[test]
+fn invalid_ends_are_reported() {
+    type V = P64;
+    let f: fn(V) -> V = |x| (-x * x).exp();
+    let inf = f64::INFINITY;
+    for (a, b) in [(0.0, 1.0), (-inf, inf), (inf, inf)] {
+        let r = <ExpSinh>::integrate_lanes::<Q, V, _>(f, a, b);
+        assert!(r.value.is_nan() && !r.converged, "exp-sinh [{a}, {b}]: {r:?}");
+        assert_eq!(r.outcome, Outcome::InvalidInterval, "exp-sinh [{a}, {b}]");
+    }
+    for (a, b) in [(0.0, 1.0), (0.0, inf), (inf, inf)] {
+        let r = <SinhSinh>::integrate_lanes::<Q, V, _>(f, a, b);
+        assert!(r.value.is_nan() && !r.converged, "sinh-sinh [{a}, {b}]: {r:?}");
+        assert_eq!(r.outcome, Outcome::InvalidInterval, "sinh-sinh [{a}, {b}]");
+    }
+    let r = <ExpSinh>::integrate_lanes::<Q, V, _>(f, 0.0, inf);
+    assert_eq!(r.outcome, Outcome::Converged);
+}
+
+/// The `end` handed to a `_with_offset` integrand is always one of the caller's, also once the
+/// run has split at a jump it found itself.
+#[test]
+fn offsets_are_from_the_callers_ends() {
+    offsets_are_from_the_callers_ends_at::<P64>();
+    offsets_are_from_the_callers_ends_at::<N64>();
+}
+
+fn offsets_are_from_the_callers_ends_at<V: thermite_quadrature::QuadratureVector<Element = f64>>() {
+    let third = V::splat(1.0 / 3.0);
+    for (a, b) in [(0.0, 1.0), (1.0, 0.0)] {
+        let mut scratch = [Panel::<V>::default(); 256];
+        let r = <Auto as QuadratureLanesIn>::integrate_lanes_in_with_offset::<Q, V, _, _>(
+            &mut scratch[..],
+            |x: V, end: V, offset: V| {
+                assert!((end.cmp_eq(V::ZERO) | end.cmp_eq(V::ONE)).all(), "a found point reached f");
+                assert!((end + offset - x).abs().cmp_le(V::splat(4.0 * f64::EPSILON)).all());
+                x.cmp_lt(third).select(V::ONE, V::splat(3.0))
+            },
+            a,
+            b,
+        );
+        // 1/3 + 3 * 2/3
+        let want = (b - a) * 7.0 / 3.0;
+        assert!((r.value - want).abs() < 1e-12, "[{a}, {b}]: {r:?}");
+    }
+}
+
 /// Room to start but not to finish: whatever comes back is honest about it.
 #[test]
 fn scratch_runs_out() {
@@ -1512,6 +1560,50 @@ outcomes!(outcomes_f64, P64);
 outcomes!(outcomes_f32, P32);
 outcomes!(outcomes_native_f64, N64);
 outcomes!(outcomes_native_f32, N32);
+
+/// An empty interval is 0, converged, whatever `f` does at the point.
+#[test]
+fn empty_interval() {
+    type V = P64;
+    let f: fn(V) -> V = |x| V::ONE / (V::ONE - x).sqrt();
+    let mut scratch = [Panel::<V>::default(); 8];
+    let r = <Auto as QuadratureLanesIn>::integrate_lanes_in::<Q, V, _, _>(&mut scratch[..], f, 1.0, 1.0);
+    assert!(r.converged && r.value == 0.0 && r.error == 0.0, "auto lanes: {r:?}");
+
+    // An unused per-lane breakpoint on the singular end, and one on an infinite end.
+    let plan = QuadraturePlanner::new(V::ZERO, V::ONE).breakpoint(V::ONE).singular_end();
+    let r = lane(plan.integrate::<Q, _>(f));
+    assert!(r.conv && (r.value - 2.0).abs() < 1e-7, "singular end: {r:?}");
+    let decay: fn(V) -> V = |x| (-x).exp();
+    let r = lane(QuadraturePlanner::new(V::ZERO, V::INFINITY).breakpoint(V::INFINITY).integrate::<Q, _>(decay));
+    assert!(r.conv && (r.value - 1.0).abs() < 1e-12, "infinite end: {r:?}");
+}
+
+/// The searches run on descending ends too: a box between the first panel's nodes.
+#[test]
+fn reversed_box() {
+    type V = P64;
+    let f: fn(V) -> V = |x| (x.cmp_gt(V::splat(0.41)) & x.cmp_lt(V::splat(0.49))).select(V::ONE, V::ZERO);
+    let mut scratch = [Panel::<V>::default(); PANELS];
+    let r = <Auto as QuadratureLanesIn>::integrate_lanes_in::<Q, V, _, _>(&mut scratch[..], f, 1.0, 0.0);
+    assert!((r.value + 0.08).abs() < 1e-7, "{r:?}");
+}
+
+/// An integrand that is not finite over a region is never reported as converged.
+#[test]
+fn undefined_region_is_overflow() {
+    type V = P64;
+    let f: fn(V) -> V = |x| (x - V::HALF).sqrt();
+    let mut scratch = [Panel::<V>::default(); PANELS];
+    let r = <GaussKronrod>::integrate_lanes_in::<Q, V, _, _>(&mut scratch[..], f, 0.0, 1.0);
+    assert!(!r.converged && r.outcome == Outcome::Overflow, "gauss-kronrod lanes: {r:?}");
+    let r = <GaussKronrod>::integrate::<Q, V, _>(f, V::ZERO, V::ONE);
+    assert!(!r.converged.any() && r.outcome == Outcome::Overflow, "gauss-kronrod: {r:?}");
+    let r = QuadraturePlanner::new(0.0, 1.0)
+        .singular_start()
+        .integrate_lanes_in::<Q, V, _, _>(&mut scratch[..], f);
+    assert!(!r.converged && r.outcome == Outcome::Overflow, "tanh-sinh panel: {r:?}");
+}
 
 /// Tanh-sinh on `x^-0.9` in f32: the area below the smallest node it can place, `10 d^0.1`, is
 /// above the tolerance, so the edge term stops it short: the format, not the level cap.

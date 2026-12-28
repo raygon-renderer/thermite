@@ -18,6 +18,7 @@ use super::{AosVector, Bounds};
 /// How far the diagonal plane moves when every axis plane moves by `amount`:
 /// the cube of half-extent `amount` has a corner at diagonal offset `D * amount`.
 #[inline(always)]
+#[thermite::no_panic]
 fn diagonal_pad<E: FloatElement, const D: usize>(amount: E) -> E {
     amount * E::from_int(D as LargeInt)
 }
@@ -25,12 +26,14 @@ fn diagonal_pad<E: FloatElement, const D: usize>(amount: E) -> E {
 /// Scalar max on the element. `FloatElement` is only `PartialOrd`, but the
 /// diagonal sums are ordinary finite scalars, so a comparison suffices.
 #[inline(always)]
+#[thermite::no_panic]
 fn emax<E: PartialOrd>(a: E, b: E) -> E {
     if b > a { b } else { a }
 }
 
 /// Scalar min on the element. Same argument as [`emax`].
 #[inline(always)]
+#[thermite::no_panic]
 fn emin<E: PartialOrd>(a: E, b: E) -> E {
     if b < a { b } else { a }
 }
@@ -77,6 +80,7 @@ pub struct Aabo<V: AosVector<D>, const D: usize> {
     pub sum_hi: V::Element,
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> UpSimplex<V, D> {
     /// The inverted sentinel (`lo = +inf`, `sum_hi = -inf`): contains no
     /// points, overlaps nothing, and is the identity for union.
@@ -107,8 +111,9 @@ impl<V: AosVector<D>, const D: usize> UpSimplex<V, D> {
     /// The smallest up-simplex containing both.
     #[inline(always)]
     pub fn union(self, other: Self) -> Self {
+        // `self` second in every fold here, see `Bounds::union`.
         Self {
-            lo: self.lo.min(other.lo),
+            lo: other.lo.min(self.lo),
             sum_hi: emax(self.sum_hi, other.sum_hi),
         }
     }
@@ -116,6 +121,7 @@ impl<V: AosVector<D>, const D: usize> UpSimplex<V, D> {
     /// The simplex bounding a stream of simplices. See
     /// [`Bounds::union_all`] for why this is not a `FromIterator` impl.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -124,7 +130,7 @@ impl<V: AosVector<D>, const D: usize> UpSimplex<V, D> {
     #[inline(always)]
     pub fn union_point(self, p: V) -> Self {
         Self {
-            lo: self.lo.min(p),
+            lo: p.min(self.lo),
             sum_hi: emax(self.sum_hi, p.hsum()),
         }
     }
@@ -166,6 +172,7 @@ impl<V: AosVector<D>, const D: usize> UpSimplex<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> DownSimplex<V, D> {
     /// The inverted sentinel (`hi = -inf`, `sum_lo = +inf`): contains no
     /// points, overlaps nothing, and is the identity for union.
@@ -197,13 +204,14 @@ impl<V: AosVector<D>, const D: usize> DownSimplex<V, D> {
     #[inline(always)]
     pub fn union(self, other: Self) -> Self {
         Self {
-            hi: self.hi.max(other.hi),
+            hi: other.hi.max(self.hi),
             sum_lo: emin(self.sum_lo, other.sum_lo),
         }
     }
 
     /// The simplex bounding a stream of simplices.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -212,7 +220,7 @@ impl<V: AosVector<D>, const D: usize> DownSimplex<V, D> {
     #[inline(always)]
     pub fn union_point(self, p: V) -> Self {
         Self {
-            hi: self.hi.max(p),
+            hi: p.max(self.hi),
             sum_lo: emin(self.sum_lo, p.hsum()),
         }
     }
@@ -245,6 +253,7 @@ impl<V: AosVector<D>, const D: usize> DownSimplex<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Aabo<V, D> {
     /// The inverted sentinel: contains no points and is the identity for union.
     pub const EMPTY: Self = Self {
@@ -306,6 +315,7 @@ impl<V: AosVector<D>, const D: usize> Aabo<V, D> {
 
     /// The octahedron bounding a stream of octahedra.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -361,6 +371,7 @@ impl<V: AosVector<D>, const D: usize> Aabo<V, D> {
 
 macro_rules! impl_fold_traits {
     ($($ty:ident),*) => {$(
+        #[thermite::no_panic_all]
         impl<V: AosVector<D>, const D: usize> Default for $ty<V, D> {
             /// [`EMPTY`](Self::EMPTY), so `default()` is a valid fold accumulator.
             #[inline(always)]
@@ -371,8 +382,10 @@ macro_rules! impl_fold_traits {
 
         /// Builds the bound of a stream of **points**. Streams of bounds go
         /// through `union_all` (see [`Bounds`] for the coherence reason).
+        #[thermite::no_panic_all]
         impl<V: AosVector<D>, const D: usize> FromIterator<V> for $ty<V, D> {
             #[inline(always)]
+            #[may_panic]
             fn from_iter<T: IntoIterator<Item = V>>(iter: T) -> Self {
                 iter.into_iter().fold(Self::EMPTY, Self::union_point)
             }

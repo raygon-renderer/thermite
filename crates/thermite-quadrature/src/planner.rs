@@ -60,6 +60,7 @@ struct Ends<T> {
     len: usize,
 }
 
+#[thermite::no_panic_all]
 impl<T: Copy> Ends<T> {
     #[inline(always)]
     fn of(a: Point<T>, inner: &[Point<T>], b: Point<T>) -> Self {
@@ -68,15 +69,16 @@ impl<T: Copy> Ends<T> {
             singular: [false; MAX_BREAKPOINTS + 2],
             len: 0,
         };
+        // `inner` is a planner's, at most `MAX_BREAKPOINTS` long: every push lands.
         let mut push = |p: Point<T>| {
-            (e.x[e.len], e.singular[e.len]) = (p.x, p.singular);
-            e.len += 1;
+            if let (Some(x), Some(s)) = (e.x.get_mut(e.len), e.singular.get_mut(e.len)) {
+                (*x, *s) = (p.x, p.singular);
+                e.len += 1;
+            }
         };
         push(a);
-        let mut i = 0;
-        while i < inner.len() {
-            push(inner[i]);
-            i += 1;
+        for &p in inner {
+            push(p);
         }
         push(b);
         e
@@ -84,15 +86,16 @@ impl<T: Copy> Ends<T> {
 
     #[inline(always)]
     fn x(&self) -> &[T] {
-        &self.x[..self.len]
+        &self.x[..self.len.min(MAX_BREAKPOINTS + 2)]
     }
 
     #[inline(always)]
     fn singular(&self) -> &[bool] {
-        &self.singular[..self.len]
+        &self.singular[..self.len.min(MAX_BREAKPOINTS + 2)]
     }
 }
 
+#[thermite::no_panic_all]
 impl<T: Copy> QuadraturePlanner<T> {
     /// `$\int_a^b$`, nothing known about the integrand.
     #[inline(always)]
@@ -104,6 +107,7 @@ impl<T: Copy> QuadraturePlanner<T> {
         }
     }
 
+    #[may_panic]
     #[inline(always)]
     fn with(mut self, x: T, singular: bool) -> Self {
         assert!(
@@ -114,12 +118,15 @@ impl<T: Copy> QuadraturePlanner<T> {
     }
 
     /// Adds a breakpoint: a point where the integrand, or a derivative, is discontinuous.
+    // Asserts through `with` past `MAX_BREAKPOINTS`.
+    #[may_panic]
     #[inline(always)]
     pub fn breakpoint(self, x: T) -> Self {
         self.with(x, false)
     }
 
     /// Adds a breakpoint where the integrand is singular.
+    #[may_panic]
     #[inline(always)]
     pub fn singular_point(self, x: T) -> Self {
         self.with(x, true)

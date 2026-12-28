@@ -33,6 +33,7 @@ pub enum Tolerance {
     Fraction(LargeInt, LargeInt),
 }
 
+#[thermite::no_panic_all]
 impl Tolerance {
     /// This tolerance in `V`'s element type.
     #[inline(always)]
@@ -225,6 +226,7 @@ impl<Q: QuadraturePolicy> Policy for QuadratureMath<Q> {
 
 /// `Q`'s tolerance in `V`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn tolerance<Q: QuadraturePolicy, V: RealMath>() -> V {
     Q::PARAMS.tolerance.value::<V>()
 }
@@ -232,6 +234,7 @@ pub fn tolerance<Q: QuadraturePolicy, V: RealMath>() -> V {
 /// [`nested_tolerance`] when `SQUARED`, else [`tolerance`]. Form it inside the dispatched
 /// integrator: outside, the vector arithmetic runs at the baseline ISA.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn rule_tolerance<Q: QuadraturePolicy, V: RealMath, const SQUARED: bool>() -> V {
     if const { SQUARED } {
         nested_tolerance::<Q, V>()
@@ -243,6 +246,7 @@ pub(super) fn rule_tolerance<Q: QuadraturePolicy, V: RealMath, const SQUARED: bo
 /// The difference below which tanh-sinh stops without its trend check
 /// ([`trend_margin`](QuadraturePolicyParameters::trend_margin)).
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn trend_quiet<Q: QuadraturePolicy, V: RealMath>() -> V {
     if const { Q::PARAMS.trend_margin == 0 } {
         V::ZERO
@@ -256,6 +260,7 @@ pub(super) fn trend_quiet<Q: QuadraturePolicy, V: RealMath>() -> V {
 
 /// The tolerance [`Auto`](super::Auto) holds the rules other than tanh-sinh to.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn nested_tolerance<Q: QuadraturePolicy, V: RealMath>() -> V {
     let t = tolerance::<Q, V>();
     if const { Q::PARAMS.squared } {

@@ -52,6 +52,7 @@ impl<E: Element, const I: usize> NewConst<E, U4> for IdentityColumn<E, I> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Matrix4<S: Simd3Vectors, E: AosFloat<S>>(pub [V4<S, E>; 4]);
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Default for Matrix4<S, E> {
     #[inline(always)]
     fn default() -> Self {
@@ -59,6 +60,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Default for Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     /// The all-zero matrix.
     pub const ZERO: Self = Self([<V4<S, E> as NumericVector>::ZERO; 4]);
@@ -84,13 +86,23 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     }
 
     /// Element `$(row, col)$`.
+    ///
+    /// # Panics
+    ///
+    /// If `row` or `col` is 4 or more.
     #[inline(always)]
+    #[may_panic]
     pub fn get(&self, row: usize, col: usize) -> E {
         self.0[col].extractv(row)
     }
 
     /// Sets element `$(row, col)$`.
+    ///
+    /// # Panics
+    ///
+    /// If `row` or `col` is 4 or more.
     #[inline(always)]
+    #[may_panic]
     pub fn set(&mut self, row: usize, col: usize, value: E) {
         self.0[col] = self.0[col].insertv(row, value);
     }
@@ -167,6 +179,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     /// Transforms a **point** by an affine matrix: `$M[p, 1]^T$`, dropping `w`.
     ///
@@ -201,9 +214,10 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     /// A normal is defined by the plane it is perpendicular to, and a non-uniform
     /// scale or shear tilts that plane the other way, so a normal does not
     /// transform like a direction. `DIVIDE = false` uses the un-divided cofactor
-    /// matrix, which is cheaper, never singular, and points the same direction, all of
-    /// which is what matters when the result is renormalized. Set `DIVIDE = true` for
-    /// the true `$(M^{-1})^T$` when the magnitude matters.
+    /// matrix, which is cheaper and never singular. It differs from
+    /// `$(M^{-1})^T$` only by the determinant, so it points the same way unless `M`
+    /// mirrors: a negative determinant flips the normal. Set `DIVIDE = true` for
+    /// the true `$(M^{-1})^T$` when the magnitude or a mirror matters.
     ///
     /// The result is **not** renormalized.
     #[inline(always)]
@@ -230,6 +244,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
 }
 
 /// `M * point`, the affine transform.
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     /// Transforms `N` points by this matrix in one call.
     ///
@@ -257,6 +272,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     /// A pure translation.
     #[inline(always)]
@@ -323,6 +339,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S> + thermite::math::ScalarMath> Matrix4<S, E> {
     /// Rotation by `angle` radians about a **pre-normalized** axis.
     ///
@@ -371,6 +388,7 @@ impl<S: Simd3Vectors, E: AosFloat<S> + thermite::math::ScalarMath> Matrix4<S, E>
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Add for Matrix4<S, E> {
     type Output = Self;
 
@@ -384,6 +402,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Add for Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Sub for Matrix4<S, E> {
     type Output = Self;
 
@@ -398,6 +417,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Sub for Matrix4<S, E> {
 }
 
 /// Matrix composition: `self * rhs` applies `rhs` first.
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Mul for Matrix4<S, E> {
     type Output = Self;
 
@@ -408,6 +428,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Mul for Matrix4<S, E> {
 }
 
 /// Dividing every entry by a scalar.
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Div<E> for Matrix4<S, E> {
     type Output = Self;
 
@@ -423,6 +444,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Div<E> for Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Neg for Matrix4<S, E> {
     type Output = Self;
 
@@ -437,6 +459,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Neg for Matrix4<S, E> {
 }
 
 /// Scaling every entry by a scalar.
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Mul<E> for Matrix4<S, E> {
     type Output = Self;
 

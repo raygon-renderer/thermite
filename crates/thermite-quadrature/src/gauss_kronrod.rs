@@ -23,6 +23,7 @@ pub struct GaussKronrod<const N: usize = 15, const MAX: u32 = 10>;
 
 /// The `[x, 1 - x, Kronrod weight, Gauss weight]` rows of the `N`-point rule.
 #[inline(always)]
+#[thermite::no_panic]
 fn rule<E: GaussKronrodTables, const N: usize>() -> &'static [[E; 4]] {
     const {
         assert!(
@@ -40,23 +41,28 @@ fn rule<E: GaussKronrodTables, const N: usize>() -> &'static [[E; 4]] {
     }
 }
 
-/// `(K, G, $\int |f|$)` on the panel `g`, per lane.
+/// `(K, G, $\int |f|$)` on the panel `g`, per lane, and the lanes where a value was lost
+/// ([`Geometry::values`]): `f` is not finite over a region there, and counted as 0.
 #[inline(always)]
-fn panel<V: QuadratureVector, F: FnMut(V, V, V) -> V, const N: usize>(f: &mut F, g: &Geometry<V>) -> (V, V, V) {
+fn panel<V: QuadratureVector, F: FnMut(V, V, V) -> V, const N: usize>(
+    f: &mut F,
+    g: &Geometry<V>,
+) -> (V, V, V, V::Mask) {
     let t = rule::<Elem<V>, N>();
-    let (y, _) = g.centre_value(f);
+    let (y, mut lost) = g.centre_value(f);
     let (wk, wg) = (promote_element::<V>(t[0][2]), promote_element::<V>(t[0][3]));
     let (mut k, mut ga, mut l1) = (wk * y, wg * y, wk * y.component_abs());
     let mut i = 1;
     while i < t.len() {
-        let (s, sa, _, _) = g.pair_at(f, t[i][0], t[i][1]);
+        let (s, sa, _, gone) = g.pair_at(f, t[i][0], t[i][1]);
+        lost |= gone;
         let (wk, wg) = (promote_element::<V>(t[i][2]), promote_element::<V>(t[i][3]));
         k = wk.mul_adde(s, k);
         ga = wg.mul_adde(s, ga);
         l1 = wk.mul_adde(sa, l1);
         i += 1;
     }
-    (k * g.half, ga * g.half, l1 * g.half.abs())
+    (k * g.half, ga * g.half, l1 * g.half.abs(), lost)
 }
 
 #[thermite::dispatch(V, outline)]
@@ -70,14 +76,19 @@ where
     let tolerance = tolerance::<Q, V>().component(0);
     let never = V::ZERO.cmp_lt(V::ZERO);
     let whole = Geometry::whole(a, b);
-    let (mut value, mut error, mut norm) = (V::ZERO, V::INFINITY, V::ZERO);
-    let (mut done, mut converged) = (never, never);
+    // An empty interval is done from the start.
+    let empty = a.cmp_eq(b);
+    let (mut value, mut error, mut norm) = (V::ZERO, empty.select(V::ZERO, V::INFINITY), V::ZERO);
+    let (mut done, mut converged) = (empty, empty);
+    // Lanes where `f`, or a sum, left the format: finer panels only find more of it.
+    let mut blown = never;
     let mut level = 0;
     loop {
         let panels = 1u64 << level;
         let width = (b - a) * exp2_neg::<V>(level);
         let (mut sum, mut err, mut l1) = (Sum::zero(), V::ZERO, V::ZERO);
         let (mut pa, mut p) = (a, 0);
+        let mut lost = never;
         while p < panels {
             let pb = if p + 1 == panels {
                 b
@@ -87,19 +98,24 @@ where
                     a,
                 )
             };
-            let (k, g, l) = panel::<V, F, N>(&mut f, &whole.panel(pa, pb));
+            let (k, g, l, gone) = panel::<V, F, N>(&mut f, &whole.panel(pa, pb));
+            lost |= gone;
             sum.add(k);
             err += scaled_error::<Q, V>((k - g).error_abs(), l);
             l1 += l;
             pa = pb;
             p += 1;
         }
+        let total = sum.value();
+        let gone = (lost | !(total.all_components_finite() & l1.all_components_finite())) & !done;
+        let err = gone.select(V::INFINITY, err);
         let ok = fits(err, l1, tolerance) & !done;
-        value = done.select(value, sum.value());
+        value = done.select(value, total);
         error = done.select(error, err);
         norm = done.select(norm, l1);
         converged |= ok;
-        done |= ok;
+        blown |= gone;
+        done |= ok | gone;
         if done.all() || level == MAX {
             break;
         }
@@ -113,6 +129,8 @@ where
         converged,
         outcome: if converged.all() {
             Outcome::Converged
+        } else if blown.any() {
+            Outcome::Overflow
         } else {
             Outcome::MaxDepth
         },
@@ -124,7 +142,9 @@ where
 type LaneArray<V, T> = GenericArray<T, <V as GenericVector>::Lanes>;
 
 /// Evaluates the panels `[la[i], lb[i]]`, one per lane, the first `n` of them into
-/// `slots[i]` at `depths[i]` (the rest are padding).
+/// `slots[i]` at `depths[i]` (the rest are padding). A panel that lost a value is blind, its
+/// error infinite until bisection isolates the region, and one with nothing but zeros besides
+/// is spent.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn eval_panels<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V, const N: usize>(
@@ -138,8 +158,12 @@ fn eval_panels<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V,
     n: usize,
 ) {
     let (pa, pb) = (V::from_slice(la), V::from_slice(lb));
-    let (k, g, l) = panel::<V, F, N>(f, &whole.panel(pa, pb));
-    let e = scaled_error::<Q, V>((k - g).error_abs(), l);
+    let (k, g, l, lost) = panel::<V, F, N>(f, &whole.panel(pa, pb));
+    let e = lost.select(V::INFINITY, scaled_error::<Q, V>((k - g).error_abs(), l));
+    // 1 where nothing was lost, 0 where something was, -1 where nothing else was seen.
+    let state = lost
+        .select(l.cmp_eq(V::ZERO).select(-V::ONE, V::ZERO), V::ONE)
+        .into_array();
     let (kb, lbuf, eb, keys) = (
         k.into_array(),
         l.into_array(),
@@ -150,7 +174,10 @@ fn eval_panels<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V,
     while i < n {
         let p = &mut store[slots[i]];
         (p.a, p.b, p.value, p.l1, p.err, p.key) = (la[i], lb[i], kb[i], lbuf[i], eb[i], keys[i]);
-        (p.kind, p.depth) = (Kind::Nested, depths[i]);
+        let s = V::splat(state[i]);
+        p.blind = s.cmp_le(V::ZERO).all();
+        p.kind = if s.cmp_lt(V::ZERO).all() { Kind::Spent } else { Kind::Nested };
+        p.depth = depths[i];
         i += 1;
     }
 }
@@ -175,6 +202,18 @@ where
         return no_room::<V>();
     }
     let (av, bv) = (V::splat(a), V::splat(b));
+    if av.cmp_eq(bv).all() {
+        // An empty interval: every node would sit on its end, where `f` is never sampled.
+        let zero = V::ZERO.extract::<0>();
+        return Integral {
+            value: zero,
+            error: zero,
+            l1: zero,
+            levels: 0,
+            converged: true,
+            outcome: Outcome::Converged,
+        };
+    }
     let whole = Geometry::whole(av, bv);
 
     // Start from LANES equal panels: one round of calls either way.
@@ -203,7 +242,9 @@ where
         // The totals and the worst refinable subintervals in one pass: `pick[..n]` by key,
         // largest first, an earlier panel first among equals. The value total (a compensated
         // sum, the longest chain) is formed only at the stop.
-        let (mut l1, mut err) = (V::ZERO, V::ZERO);
+        // `open` is the error bisection can still remove, and `stuck` whether a blind panel is
+        // past refining, which leaves the total error infinite for good.
+        let (mut l1, mut err, mut open, mut stuck) = (V::ZERO, V::ZERO, V::ZERO, false);
         let mut pick = LaneArray::<V, usize>::default();
         let mut n = 0;
         let mut i = 0;
@@ -212,6 +253,7 @@ where
             l1 += V::splat(p.l1);
             err += V::splat(p.err);
             if p.kind != Kind::Spent && (p.depth as u32) < MAX {
+                open += V::splat(p.err);
                 let mut j = n;
                 while j > 0 && p.key > store[pick[j - 1]].key {
                     j -= 1;
@@ -225,11 +267,18 @@ where
                     pick[j] = i;
                     n = (n + 1).min(per_round);
                 }
+            } else {
+                stuck |= p.blind;
             }
             i += 1;
         }
         let converged = fits(err, l1, tolerance).all();
-        if converged {
+        // With a blind panel stuck, stop once what is left to refine is negligible.
+        let futile = stuck
+            && (open * V::splat(<V::Element as FloatElement>::from_int(8)))
+                .within(l1, tolerance)
+                .all();
+        if converged || futile {
             n = 0;
         }
         let full = n != 0 && !scratch.reserve_panels(count + n);
@@ -240,6 +289,8 @@ where
             }
             let outcome = if converged {
                 Outcome::Converged
+            } else if stuck {
+                Outcome::Overflow
             } else if full {
                 Outcome::OutOfScratch
             } else {

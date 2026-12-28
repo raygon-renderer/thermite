@@ -25,6 +25,7 @@ pub struct Bounds<V: AosVector<D>, const D: usize> {
     pub max: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Bounds<V, D> {
     /// The inverted sentinel box (`min = +inf`, `max = -inf`), which contains no
     /// points and is the **identity for union**: `EMPTY | b == b`.
@@ -69,9 +70,11 @@ impl<V: AosVector<D>, const D: usize> Bounds<V, D> {
     /// The smallest box containing both.
     #[inline(always)]
     pub fn union(self, other: Self) -> Self {
+        // `self` goes second: x86 min/max return the second operand on NaN, so a
+        // NaN input leaves the accumulated box alone there.
         Self {
-            min: self.min.min(other.min),
-            max: self.max.max(other.max),
+            min: other.min.min(self.min),
+            max: other.max.max(self.max),
         }
     }
 
@@ -80,6 +83,7 @@ impl<V: AosVector<D>, const D: usize> Bounds<V, D> {
     /// The counterpart to the [`FromIterator`] impl, which takes points. See
     /// there for why only one of the two can be a trait impl.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -87,9 +91,10 @@ impl<V: AosVector<D>, const D: usize> Bounds<V, D> {
     /// The smallest box containing `self` and `p`.
     #[inline(always)]
     pub fn union_point(self, p: V) -> Self {
+        // Operand order as in `union`.
         Self {
-            min: self.min.min(p),
-            max: self.max.max(p),
+            min: p.min(self.min),
+            max: p.max(self.max),
         }
     }
 
@@ -168,9 +173,12 @@ impl<V: AosVector<D>, const D: usize> Bounds<V, D> {
 
     /// The measure of the boundary: the perimeter in 2D, `$2(d_x d_y + d_x d_z + d_y d_z)$`
     /// in 3D. The cost metric behind the surface-area heuristic.
+    ///
+    /// An inverted axis counts as zero extent, so [`EMPTY`](Self::EMPTY)
+    /// measures zero.
     #[inline(always)]
     pub fn surface_area(&self) -> V::Element {
-        V::boundary_measure(self.diagonal())
+        V::boundary_measure(self.diagonal().max(V::ZERO))
     }
 
     /// The index of the longest axis, the one a BVH builder splits on.
@@ -270,6 +278,7 @@ impl<V: AosVector<D>, const D: usize> Bounds<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<3, Corners = [V; 8]>> Bounds<V, 3> {
     /// The AABB of this box transformed by `m`, the union of its eight
     /// transformed corners.
@@ -277,13 +286,19 @@ impl<V: AosVector<3, Corners = [V; 8]>> Bounds<V, 3> {
     /// A rotated box is no longer axis-aligned, so this is conservative: the
     /// tightest axis-aligned box that still contains the transformed geometry.
     /// The corners go through
-    /// [`transform_points`](Matrix4::transform_points) in one batch.
+    /// [`transform_points`](Matrix4::transform_points) in one batch. An empty
+    /// box stays [`EMPTY`](Self::EMPTY).
     ///
     /// Generic over the matrix's `(S, E)` at the method rather than the impl:
     /// `V3<S, E>` is a projection, so an impl header naming it cannot
     /// constrain `S` and `E`, but the matrix argument can.
     #[inline(always)]
     pub fn transform<S: Simd3Vectors, E: AosFloat<S, V3 = V>>(&self, m: &Matrix4<S, E>) -> Self {
+        // Its corners mix +inf and -inf, which a rotation spreads over every axis.
+        if self.is_empty() {
+            return Self::EMPTY;
+        }
+
         let corners = m.transform_points(self.vertices());
 
         let mut out = Self::from_point(corners[0]);
@@ -296,6 +311,7 @@ impl<V: AosVector<3, Corners = [V; 8]>> Bounds<V, 3> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Default for Bounds<V, D> {
     /// [`EMPTY`](Self::EMPTY), so `default()` is a valid fold accumulator.
     #[inline(always)]
@@ -312,13 +328,16 @@ impl<V: AosVector<D>, const D: usize> Default for Bounds<V, D> {
 /// get `FromIterator` (they have no operator alternative once `BitOr<V>` is
 /// gone) and boxes get `|`, which makes folding a stream of boxes a one-liner.
 /// See [`union_all`](Bounds::union_all).
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> FromIterator<V> for Bounds<V, D> {
     #[inline(always)]
+    #[may_panic]
     fn from_iter<T: IntoIterator<Item = V>>(iter: T) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union_point)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> BitOr for Bounds<V, D> {
     type Output = Self;
 
@@ -328,6 +347,7 @@ impl<V: AosVector<D>, const D: usize> BitOr for Bounds<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> BitOrAssign for Bounds<V, D> {
     #[inline(always)]
     fn bitor_assign(&mut self, rhs: Self) {
@@ -335,19 +355,26 @@ impl<V: AosVector<D>, const D: usize> BitOrAssign for Bounds<V, D> {
     }
 }
 
-/// Per-axis scaling of the box about the origin.
+/// Per-axis scaling of the box about the origin. A negative factor mirrors that
+/// axis, so its min and max trade places.
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Mul<V> for Bounds<V, D> {
     type Output = Self;
 
     #[inline(always)]
     fn mul(self, rhs: V) -> Self {
+        // Swapped by the factor's sign rather than reordered by min/max, which
+        // would turn an empty box into a full one.
+        let mirrored = rhs.cmp_lt(V::ZERO);
+
         Self {
-            min: self.min * rhs,
-            max: self.max * rhs,
+            min: mirrored.select(self.max, self.min) * rhs,
+            max: mirrored.select(self.min, self.max) * rhs,
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> MulAssign<V> for Bounds<V, D> {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: V) {
@@ -355,6 +382,7 @@ impl<V: AosVector<D>, const D: usize> MulAssign<V> for Bounds<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> BitAnd for Bounds<V, D> {
     type Output = Self;
 
@@ -364,6 +392,7 @@ impl<V: AosVector<D>, const D: usize> BitAnd for Bounds<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> BitAndAssign for Bounds<V, D> {
     #[inline(always)]
     fn bitand_assign(&mut self, rhs: Self) {

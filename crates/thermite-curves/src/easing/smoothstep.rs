@@ -29,6 +29,7 @@ use crate::CurveVector;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Smoothstep<const N: usize>;
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const N: usize> Easing<E> for Smoothstep<N> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T
@@ -104,6 +105,7 @@ pub struct Steps<V> {
     jump: Jump,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Steps<V> {
     /// `n` steps (a positive integer per lane) jumping at `jump`.
     #[inline(always)]
@@ -129,6 +131,7 @@ impl<V: FloatVector> Steps<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Steps<S> {
     #[inline(always)]
     fn in_<T: CoreMathWithPolicy + PrimalProjection>(&self, t: T) -> T
@@ -154,6 +157,7 @@ impl<S: Copy> Steps<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for Steps<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

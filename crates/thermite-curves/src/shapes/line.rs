@@ -21,6 +21,7 @@ pub struct Line<S, const D: usize> {
     delta: [S; D],
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize> Line<E, D> {
     /// The segment from `a` (at `x = 0`) to `b` (at `x = 1`).
     pub fn new(a: [E; D], b: [E; D]) -> Self {
@@ -47,6 +48,7 @@ impl<E: FloatElement, const D: usize> Line<E, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize> Curve<D, S> for Line<S, D> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -54,6 +56,7 @@ impl<S: Copy, const D: usize> Curve<D, S> for Line<S, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>, const D: usize> CurveAt<V, D, S> for Line<S, D> {
     #[inline(always)]
     fn breakpoint(&self, i: V) -> V {
@@ -101,6 +104,7 @@ impl<V: RealMath, S: IntoVector<V>, const D: usize> CurveAt<V, D, S> for Line<S,
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy, const D: usize> AnalyticCurve<E, D, S> for Line<S, D> {
     #[inline(always)]
     fn position<T: CurveNumber<E>>(&self, x: T) -> [T; D]

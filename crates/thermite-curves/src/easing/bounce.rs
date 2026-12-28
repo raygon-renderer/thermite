@@ -42,6 +42,7 @@ pub struct Bounce<V, const N: usize = 3> {
     in_last: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Bounce<V, N> {
     /// Coefficient of restitution `e` in `(0, 1)`.
     #[inline(always)]
@@ -88,6 +89,7 @@ impl<V: FloatVector, const N: usize> Bounce<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const N: usize> Bounce<S, N> {
     #[inline(always)]
     fn out<T: FloatVector + PrimalProjection>(&self, t: T) -> T
@@ -133,6 +135,7 @@ impl<S: Copy, const N: usize> Bounce<S, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Bounce<V, 3> {
     /// Penner's bounce: `$e = 1/2$`, three rebounds.
     #[inline(always)]
@@ -141,6 +144,7 @@ impl<V: FloatVector> Default for Bounce<V, 3> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy, const N: usize> Easing<E, S> for Bounce<S, N> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

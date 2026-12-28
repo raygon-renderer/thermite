@@ -19,6 +19,7 @@ use super::{Matrix, Point, Vector, vector::VectorOpsWithPolicy as _};
 #[repr(transparent)]
 pub struct Bounds<V: FloatVector, const N: usize>(pub [[V; 2]; N]);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Bounds<V, N> {
     /// The inverted sentinel box (`min = +inf`, `max = -inf`), which encompasses
     /// no points and is the **identity for union**: `Bounds::EMPTY | b == b`.
@@ -103,6 +104,7 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
     /// The box bounding a stream of boxes. The same fold as
     /// `FromIterator<Bounds>`, named for symmetry with the AoS layout.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -224,9 +226,12 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
     /// For `N == 3` this is the familiar `2 * (dx*dy + dx*dz + dy*dz)`, the cost
     /// metric behind the surface-area heuristic. For `N == 2` it degenerates to
     /// the perimeter.
+    ///
+    /// An inverted axis counts as zero extent, so [`EMPTY`](Self::EMPTY)
+    /// measures zero.
     #[inline(always)]
     pub fn surface_area(&self) -> V {
-        let d = self.diagonal();
+        let d = self.diagonal().max(Vector::ZERO);
 
         let mut total = V::ZERO;
 
@@ -266,6 +271,7 @@ impl<V: FloatVector, const N: usize> Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy, const N: usize> Bounds<V, N> {
     /// The center and radius of the smallest sphere enclosing the box.
     #[inline(always)]
@@ -314,6 +320,7 @@ pub trait BoxCorners<const N: usize>: FloatVector {
     fn corners(bounds: &Bounds<Self, N>) -> Self::Corners;
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> BoxCorners<2> for V {
     type Corners = [Point<V, 2>; 4];
 
@@ -323,6 +330,7 @@ impl<V: FloatVector> BoxCorners<2> for V {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> BoxCorners<3> for V {
     type Corners = [Point<V, 3>; 8];
 
@@ -341,6 +349,7 @@ impl<V: FloatVector> BoxCorners<3> for V {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Bounds<V, 3> {
     /// The AABB of this box transformed by `m`: the union of its eight
     /// transformed corners, so conservative for any rotation. The same
@@ -351,6 +360,7 @@ impl<V: FloatVector> Bounds<V, 3> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: BoxCorners<N>, const N: usize> Bounds<V, N> {
     /// All `2^N` corners at once, in [`vertex`](Self::vertex) order: a
     /// `[Point; 4]` in 2D, a `[Point; 8]` in 3D.
@@ -360,6 +370,7 @@ impl<V: BoxCorners<N>, const N: usize> Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Default for Bounds<V, N> {
     /// [`EMPTY`](Self::EMPTY), so `Bounds::default()` is a valid fold accumulator.
     #[inline(always)]
@@ -368,6 +379,7 @@ impl<V: FloatVector, const N: usize> Default for Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> From<Point<V, N>> for Bounds<V, N> {
     #[inline(always)]
     fn from(point: Point<V, N>) -> Self {
@@ -375,40 +387,50 @@ impl<V: FloatVector, const N: usize> From<Point<V, N>> for Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> FromIterator<Point<V, N>> for Bounds<V, N> {
     #[inline(always)]
+    #[may_panic]
     fn from_iter<I: IntoIterator<Item = Point<V, N>>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union_point)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> FromIterator<Bounds<V, N>> for Bounds<V, N> {
     #[inline(always)]
+    #[may_panic]
     fn from_iter<I: IntoIterator<Item = Bounds<V, N>>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> BitOrAssign<Point<V, N>> for Bounds<V, N> {
     #[inline(always)]
     fn bitor_assign(&mut self, rhs: Point<V, N>) {
+        // `self` goes second: x86 min/max return the second operand on NaN, so a
+        // NaN point leaves the accumulated box alone there.
         for i in 0..N {
-            self.0[i][0] = self.0[i][0].min(rhs[i]);
-            self.0[i][1] = self.0[i][1].max(rhs[i]);
+            self.0[i][0] = rhs[i].min(self.0[i][0]);
+            self.0[i][1] = rhs[i].max(self.0[i][1]);
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> BitOrAssign for Bounds<V, N> {
     #[inline(always)]
     fn bitor_assign(&mut self, rhs: Self) {
+        // Operand order as in the point union.
         for i in 0..N {
-            self.0[i][0] = self.0[i][0].min(rhs.0[i][0]);
-            self.0[i][1] = self.0[i][1].max(rhs.0[i][1]);
+            self.0[i][0] = rhs.0[i][0].min(self.0[i][0]);
+            self.0[i][1] = rhs.0[i][1].max(self.0[i][1]);
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> BitAndAssign for Bounds<V, N> {
     #[inline(always)]
     fn bitand_assign(&mut self, rhs: Self) {
@@ -416,16 +438,26 @@ impl<V: FloatVector, const N: usize> BitAndAssign for Bounds<V, N> {
     }
 }
 
+/// Per-axis scaling of the box about the origin. A negative factor mirrors that
+/// axis, so its min and max trade places.
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> MulAssign<Vector<V, N>> for Bounds<V, N> {
     #[inline(always)]
     fn mul_assign(&mut self, rhs: Vector<V, N>) {
         for i in 0..N {
-            self.0[i][0] *= rhs[i];
-            self.0[i][1] *= rhs[i];
+            let [min, max] = self.0[i];
+
+            // Swapped by the factor's sign rather than reordered by min/max,
+            // which would turn an empty box into a full one.
+            let mirrored = rhs[i].cmp_lt(V::ZERO);
+
+            self.0[i][0] = mirrored.select(max, min) * rhs[i];
+            self.0[i][1] = mirrored.select(min, max) * rhs[i];
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> BitOr<Point<V, N>> for Bounds<V, N> {
     type Output = Self;
 
@@ -436,6 +468,7 @@ impl<V: FloatVector, const N: usize> BitOr<Point<V, N>> for Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> BitOr for Bounds<V, N> {
     type Output = Self;
 
@@ -446,6 +479,7 @@ impl<V: FloatVector, const N: usize> BitOr for Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> BitAnd for Bounds<V, N> {
     type Output = Self;
 
@@ -455,6 +489,7 @@ impl<V: FloatVector, const N: usize> BitAnd for Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Mul<Vector<V, N>> for Bounds<V, N> {
     type Output = Self;
 
@@ -465,6 +500,7 @@ impl<V: FloatVector, const N: usize> Mul<Vector<V, N>> for Bounds<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> GenericSelectable for Bounds<V, N> {
     type SelectableMask = V::Mask;
 

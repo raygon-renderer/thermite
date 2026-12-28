@@ -27,6 +27,7 @@ impl<K, T> Vectorize<K, T> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<K: Clone, T> Clone for Vectorize<K, T> {
     #[inline(always)]
     fn clone(&self) -> Self {

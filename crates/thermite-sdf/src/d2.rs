@@ -18,10 +18,12 @@ use crate::consts::{cint, frac};
 use crate::{BoundedSdf, GradientSdf, SDF, SdfConsts, SdfVector, unit_or_zero};
 
 #[inline(always)]
+#[thermite::no_panic]
 fn closest_on_segment<V: SdfVector>(p: Vector2<V>, a: Vector2<V>, b: Vector2<V>) -> (V, Vector2<V>, V) {
     let e = b - a;
     let w = p - a;
-    let h = (w.dot(&e) / e.dot(&e)).clamp(V::ZERO, V::ONE);
+    // The max keeps a zero-length edge at 0/tiny = 0 rather than 0/0.
+    let h = (w.dot(&e) / e.dot(&e).max(V::MIN_POSITIVE)).clamp(V::ZERO, V::ONE);
     let q = e.nmul_adde(h, w); // w - e*h
     (q.dot(&q), q, w.cross(e))
 }
@@ -39,6 +41,7 @@ pub struct Pie2D<V: SdfVector> {
     pub sc: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> Pie2D<V> {
     /// Construct from a half-aperture angle (radians), computing `(sin, cos)`
     /// with the given precision policy `P`.
@@ -55,6 +58,7 @@ impl<V: SdfVector> Pie2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Pie2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -72,6 +76,7 @@ impl<V: SdfVector> SDF<V, 2> for Pie2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Pie2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -104,6 +109,7 @@ pub struct Arc2D<V: SdfVector> {
     pub rb: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> Arc2D<V> {
     /// Construct from a half-aperture angle (radians), computing `(sin, cos)`
     /// with the given precision policy `P`.
@@ -121,6 +127,7 @@ impl<V: SdfVector> Arc2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Arc2D<V> {
     #[inline(always)]
     fn eval(&self, q0: Vector2<V>) -> V {
@@ -137,6 +144,7 @@ impl<V: SdfVector> SDF<V, 2> for Arc2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Arc2D<V> {
     #[inline(always)]
     fn eval_grad(&self, q0: Vector2<V>) -> (V, Vector2<V>) {
@@ -181,6 +189,7 @@ pub struct Vesica2D<V: SdfVector> {
     b: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> Vesica2D<V> {
     /// From the intersecting-circles parameterization: circle radius `r` and
     /// center offset `d` (with `d < r`).
@@ -213,6 +222,7 @@ impl<V: SdfVector> Vesica2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Vesica2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -230,6 +240,7 @@ impl<V: SdfVector> SDF<V, 2> for Vesica2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Vesica2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -240,12 +251,12 @@ impl<V: SdfVector> GradientSdf<V, 2> for Vesica2D<V> {
         // branch A: along the chord
         let qa = Vector2::new([p[0], p[1] - b]);
         let la = qa.l2_norm().mul_sign(self.d);
-        let grad_a = s * qa / la;
+        let grad_a = unit_or_zero(s * qa, la);
 
         // branch B: along the circular caps
         let qb = Vector2::new([p[0] + self.d, p[1]]);
         let lb = qb.l2_norm();
-        let grad_b = s * qb / lb;
+        let grad_b = unit_or_zero(s * qb, lb);
 
         let pick = (p[1] - b).mul_sube(self.d, p[0] * b).cmp_gt(V::ZERO);
         (pick.select(la, lb - self.r), pick.select(grad_a, grad_b))
@@ -262,6 +273,7 @@ pub struct Cross2D<V: SdfVector> {
     pub b: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Cross2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -283,6 +295,7 @@ impl<V: SdfVector> SDF<V, 2> for Cross2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Cross2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -324,6 +337,7 @@ pub struct Hexagon2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Hexagon2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -346,6 +360,7 @@ impl<V: SdfVector> SDF<V, 2> for Hexagon2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Hexagon2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -383,6 +398,7 @@ pub struct IsoscelesTriangle2D<V: SdfVector> {
     pub q: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for IsoscelesTriangle2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -399,6 +415,7 @@ impl<V: SdfVector> SDF<V, 2> for IsoscelesTriangle2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for IsoscelesTriangle2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -426,6 +443,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for IsoscelesTriangle2D<V> {
 
 /// Convex polygon distance shared by [`Triangle2D`] and [`Quad2D`].
 #[inline(always)]
+#[thermite::no_panic]
 fn convex_polygon<V: SdfVector, const N: usize>(p: Vector2<V>, v: &[Vector2<V>; N]) -> (V, Vector2<V>) {
     // signed area orientation reference
     let gs = (v[0] - v[N - 1]).cross(v[1] - v[0]);
@@ -454,6 +472,7 @@ fn convex_polygon<V: SdfVector, const N: usize>(p: Vector2<V>, v: &[Vector2<V>; 
 /// Distance-only variant of [`convex_polygon`] that skips the per-edge `qmin`
 /// vector tracking and the final normalize.
 #[inline(always)]
+#[thermite::no_panic]
 fn convex_polygon_dist<V: SdfVector, const N: usize>(p: Vector2<V>, v: &[Vector2<V>; N]) -> V {
     let gs = (v[0] - v[N - 1]).cross(v[1] - v[0]);
 
@@ -478,6 +497,7 @@ pub struct Triangle2D<V: SdfVector> {
     pub v: [Vector2<V>; 3],
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Triangle2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -485,6 +505,7 @@ impl<V: SdfVector> SDF<V, 2> for Triangle2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Triangle2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -498,6 +519,7 @@ pub struct Quad2D<V: SdfVector> {
     pub v: [Vector2<V>; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Quad2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -505,6 +527,7 @@ impl<V: SdfVector> SDF<V, 2> for Quad2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Quad2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -526,6 +549,7 @@ pub struct Moon2D<V: SdfVector> {
     b: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> Moon2D<V> {
     /// Outer circle of radius `ra` at the origin; inner (cutting) circle of radius `rb`
     /// centered at `(d, 0)`. The crescent retains the region inside `ra` but outside `rb`.
@@ -543,6 +567,7 @@ impl<V: SdfVector> Moon2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Moon2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -559,6 +584,7 @@ impl<V: SdfVector> SDF<V, 2> for Moon2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Moon2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -601,6 +627,7 @@ pub struct Trapezoid2D<V: SdfVector> {
     pub he: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Trapezoid2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -625,6 +652,7 @@ impl<V: SdfVector> SDF<V, 2> for Trapezoid2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Trapezoid2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -656,7 +684,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for Trapezoid2D<V> {
         let smax = s2.cmp_gt(s1).select(s2, s1);
 
         let d = dmin.sqrt().mul_sign(smax);
-        (d, Vector2::new([qmin[0] * sx, qmin[1]]) / d)
+        (d, unit_or_zero(Vector2::new([qmin[0] * sx, qmin[1]]), d))
     }
 }
 
@@ -664,6 +692,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for Trapezoid2D<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Heart2D;
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Heart2D {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -684,6 +713,7 @@ impl<V: SdfVector> SDF<V, 2> for Heart2D {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Heart2D {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -697,7 +727,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for Heart2D {
         let q0 = p - Vector2::new([quarter, V::ONE - quarter]); // (0.25, 0.75)
         let la = q0.l2_norm();
         let dist_a = la - r;
-        let grad_a0 = q0 / la;
+        let grad_a0 = unit_or_zero(q0, la);
         let grad_a = Vector2::new([grad_a0[0] * sx, grad_a0[1]]);
 
         // lower-body branch
@@ -713,7 +743,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for Heart2D {
         let lb = db.sqrt();
         let sgn = p[0].cmp_gt(p[1]).select(V::ONE, V::NEG_ONE);
         let dist_b = lb * sgn;
-        let grad_b0 = qb / lb * sgn;
+        let grad_b0 = unit_or_zero(qb, lb) * sgn;
         let grad_b = Vector2::new([grad_b0[0] * sx, grad_b0[1]]);
 
         let upper = (p[1] + p[0]).cmp_gt(V::ONE);
@@ -721,6 +751,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for Heart2D {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Heart2D {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -744,6 +775,7 @@ pub struct Ellipse2D<V: SdfVector> {
     pub ab: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Ellipse2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -759,6 +791,7 @@ impl<V: SdfVector> SDF<V, 2> for Ellipse2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Ellipse2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -799,6 +832,7 @@ impl<V: SdfVector, P: Policy> Parabola2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> Parabola2D<V, P> {
     /// Solve for the nearest parameter `x` on the parabola. Returns the folded
     /// `|pos.x|` and the sign of the original `pos.x` so callers can build the
@@ -827,7 +861,8 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> Parabola2D<V, P> {
         // most expensive ops here, so only evaluate them when a lane asks for it.
         let needs_trig = h.cmp_le(V::ZERO);
         if needs_trig.any() {
-            let x_trig = (r.atan2_p::<P>(q) / third).cos_p::<P>() * V::TWO * p.sqrt();
+            // p can sit just below zero where p^3 underflows
+            let x_trig = (r.atan2_p::<P>(q) / third).cos_p::<P>() * V::TWO * p.max(V::ZERO).sqrt();
             x = needs_trig.select(x_trig, x);
         }
 
@@ -835,6 +870,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> Parabola2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Parabola2D<V, P> {
     #[inline(always)]
     fn eval(&self, pos: Vector2<V>) -> V {
@@ -845,6 +881,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Parabola2D<V, P
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> GradientSdf<V, 2> for Parabola2D<V, P> {
     #[inline(always)]
     fn eval_grad(&self, pos: Vector2<V>) -> (V, Vector2<V>) {
@@ -860,6 +897,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> GradientSdf<V, 2> for Parabol
 
 // --- bounding boxes ---
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Ellipse2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -867,6 +905,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Ellipse2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Cross2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -875,14 +914,17 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Cross2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Vesica2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
-        // half-width r-d, half-height b = sqrt(r^2-d^2) (precomputed)
-        Bounds::symmetric(Vector2::new([self.r - self.d, self.b]))
+        // Half-width r-d. The tips are at b = sqrt(r^2-d^2) (precomputed), but
+        // with d < 0 each arc's top at x = +/-d is part of the lens and reaches r.
+        Bounds::symmetric(Vector2::new([self.r - self.d, self.d.select_negative(self.r, self.b)]))
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Trapezoid2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -890,6 +932,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Trapezoid2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for IsoscelesTriangle2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -903,6 +946,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for IsoscelesTriangle2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Triangle2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -911,6 +955,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Triangle2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Quad2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -919,6 +964,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Quad2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Pie2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -934,6 +980,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Pie2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Arc2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -949,6 +996,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Arc2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Hexagon2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -959,6 +1007,7 @@ impl<V: SdfVector> BoundedSdf<V, 2> for Hexagon2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Moon2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -979,6 +1028,7 @@ pub struct RoundedBox2D<V: SdfVector> {
     pub r: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for RoundedBox2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -994,6 +1044,7 @@ impl<V: SdfVector> SDF<V, 2> for RoundedBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for RoundedBox2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -1019,6 +1070,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for RoundedBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for RoundedBox2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1033,6 +1085,7 @@ pub struct ChamferBox2D<V: SdfVector> {
     pub chamfer: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for ChamferBox2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1050,6 +1103,7 @@ impl<V: SdfVector> SDF<V, 2> for ChamferBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for ChamferBox2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1065,6 +1119,7 @@ pub struct OrientedBox2D<V: SdfVector> {
     pub th: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for OrientedBox2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1079,6 +1134,7 @@ impl<V: SdfVector> SDF<V, 2> for OrientedBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for OrientedBox2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -1110,6 +1166,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for OrientedBox2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for OrientedBox2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1127,6 +1184,7 @@ pub struct Rhombus2D<V: SdfVector> {
     pub b: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Rhombus2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1142,6 +1200,7 @@ impl<V: SdfVector> SDF<V, 2> for Rhombus2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Rhombus2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1157,6 +1216,7 @@ pub struct Parallelogram2D<V: SdfVector> {
     pub sk: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Parallelogram2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1191,6 +1251,7 @@ impl<V: SdfVector> SDF<V, 2> for Parallelogram2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Parallelogram2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1204,6 +1265,7 @@ pub struct EquilateralTriangle2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for EquilateralTriangle2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1218,6 +1280,7 @@ impl<V: SdfVector> SDF<V, 2> for EquilateralTriangle2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for EquilateralTriangle2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -1261,6 +1324,7 @@ pub struct UnevenCapsule2D<V: SdfVector> {
     b: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> UnevenCapsule2D<V> {
     /// Capsule from bottom radius `r1` (at `y = 0`), top radius `r2` (at `y = h`), and
     /// center-to-center height `h`.
@@ -1281,6 +1345,7 @@ impl<V: SdfVector> UnevenCapsule2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for UnevenCapsule2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1298,6 +1363,7 @@ impl<V: SdfVector> SDF<V, 2> for UnevenCapsule2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for UnevenCapsule2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -1328,6 +1394,7 @@ impl<V: SdfVector> GradientSdf<V, 2> for UnevenCapsule2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for UnevenCapsule2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1342,6 +1409,7 @@ pub struct Pentagon2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Pentagon2D<V>
 where
     V::Element: SdfConsts,
@@ -1366,6 +1434,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Pentagon2D<V>
 where
     V::Element: SdfConsts,
@@ -1405,6 +1474,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Pentagon2D<V>
 where
     V::Element: SdfConsts,
@@ -1423,6 +1493,7 @@ pub struct Octagon2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Octagon2D<V>
 where
     V::Element: SdfConsts,
@@ -1447,6 +1518,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Octagon2D<V>
 where
     V::Element: SdfConsts,
@@ -1486,6 +1558,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Octagon2D<V>
 where
     V::Element: SdfConsts,
@@ -1504,6 +1577,7 @@ pub struct Hexagram2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Hexagram2D<V>
 where
     V::Element: SdfConsts,
@@ -1528,6 +1602,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for Hexagram2D<V>
 where
     V::Element: SdfConsts,
@@ -1574,6 +1649,7 @@ pub struct RoundedX2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for RoundedX2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1586,6 +1662,7 @@ impl<V: SdfVector> SDF<V, 2> for RoundedX2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> GradientSdf<V, 2> for RoundedX2D<V> {
     #[inline(always)]
     fn eval_grad(&self, p: Vector2<V>) -> (V, Vector2<V>) {
@@ -1607,6 +1684,7 @@ pub struct Polygon2D<V: SdfVector, const N: usize> {
     pub v: [Vector2<V>; N],
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> SDF<V, 2> for Polygon2D<V, N> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1620,7 +1698,11 @@ impl<V: SdfVector, const N: usize> SDF<V, 2> for Polygon2D<V, N> {
         while i < N {
             let e = v[j] - v[i];
             let w = p - v[i];
-            let b = e.nmul_adde((w.dot(&e) / e.dot(&e)).clamp(V::ZERO, V::ONE), w); // w - e*clamp(...)
+            // w - e*clamp(...), where the max covers a repeated vertex (0/0)
+            let b = e.nmul_adde(
+                (w.dot(&e) / e.dot(&e).max(V::MIN_POSITIVE)).clamp(V::ZERO, V::ONE),
+                w,
+            );
             d = d.min(b.dot(&b));
 
             // winding: flip sign when all three or none of the conditions hold
@@ -1638,6 +1720,7 @@ impl<V: SdfVector, const N: usize> SDF<V, 2> for Polygon2D<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, const N: usize> BoundedSdf<V, 2> for Polygon2D<V, N> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1663,6 +1746,7 @@ pub struct Pentagram2D<V: SdfVector> {
     pub r: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Pentagram2D<V>
 where
     V::Element: SdfConsts,
@@ -1713,6 +1797,7 @@ pub struct CutDisk2D<V: SdfVector> {
     w: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> CutDisk2D<V> {
     /// Disk of radius `r` cut by a horizontal chord at height `h`, retaining `y >= h`.
     /// `h` must be in `(-r, r)`; at the limits the shape degenerates. Precomputes the
@@ -1727,6 +1812,7 @@ impl<V: SdfVector> CutDisk2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for CutDisk2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1746,6 +1832,7 @@ impl<V: SdfVector> SDF<V, 2> for CutDisk2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for CutDisk2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1763,6 +1850,7 @@ pub struct Ring2D<V: SdfVector> {
     pub th: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Ring2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1780,6 +1868,7 @@ impl<V: SdfVector> SDF<V, 2> for Ring2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Ring2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1796,6 +1885,7 @@ pub struct Horseshoe2D<V: SdfVector> {
     pub w: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Horseshoe2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1814,6 +1904,7 @@ impl<V: SdfVector> SDF<V, 2> for Horseshoe2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for Horseshoe2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -1833,6 +1924,7 @@ pub struct OrientedVesica2D<V: SdfVector> {
     pub w: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for OrientedVesica2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1855,14 +1947,14 @@ impl<V: SdfVector> SDF<V, 2> for OrientedVesica2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for OrientedVesica2D<V> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
-        // The lens is inscribed in the circle through its tips: centre c=(a+b)/2,
-        // radius r=|b-a|/2 (its flatter arcs bulge less than that circle). Bounding
-        // disk - tight at the tips and waist, conservative elsewhere.
+        // Bounding disk about the centre c=(a+b)/2. The farthest points of the lens
+        // are its tips at |b-a|/2, or its waist at w when that is the longer one.
         let c = (self.a + self.b) * V::HALF;
-        let r = (self.b - self.a).l2_norm() * V::HALF;
+        let r = ((self.b - self.a).l2_norm() * V::HALF).max(self.w);
         Bounds::from_corners(c - Vector2::splat(r), c + Vector2::splat(r))
     }
 }
@@ -1873,6 +1965,7 @@ pub struct RoundedCross2D<V: SdfVector> {
     pub h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for RoundedCross2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1906,6 +1999,7 @@ pub struct Egg2D<V: SdfVector> {
     y: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> Egg2D<V> {
     /// Egg from height `he`, bottom cap radius `ra`, top cap radius `rb`, and bulge `bu`.
     ///
@@ -1924,6 +2018,7 @@ impl<V: SdfVector> Egg2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Egg2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1951,6 +2046,7 @@ pub struct Tunnel2D<V: SdfVector> {
     pub wh: Vector2<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Tunnel2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -1979,6 +2075,7 @@ pub struct Stairs2D<V: SdfVector> {
     pub n: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for Stairs2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -2037,6 +2134,7 @@ impl<V: SdfVector> SDF<V, 2> for Stairs2D<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct CoolS2D;
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for CoolS2D {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -2084,6 +2182,7 @@ pub struct Star2D<V: SdfVector, P: Policy = DefaultPolicy> {
     _policy: PhantomData<P>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> Star2D<V, P> {
     /// Build from point count `n` and sharpness `m` (in `[2, n]`), precomputing angle
     /// constants with policy `P`.
@@ -2110,6 +2209,7 @@ impl<V: SdfVector, P: Policy> Star2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Star2D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -2133,6 +2233,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Star2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> BoundedSdf<V, 2> for Star2D<V, P> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -2151,6 +2252,7 @@ pub struct CircleWave2D<V: SdfVector> {
     pub ra: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> CircleWave2D<V> {
     /// Build from the bend parameter `tb` and radius `ra`, with policy `P`.
     #[inline(always)]
@@ -2170,6 +2272,7 @@ impl<V: SdfVector> CircleWave2D<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for CircleWave2D<V> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -2224,6 +2327,7 @@ impl<V: SdfVector, P: Policy> ParabolaSegment2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for ParabolaSegment2D<V, P> {
     #[inline(always)]
     fn eval(&self, pos: Vector2<V>) -> V {
@@ -2240,8 +2344,9 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for ParabolaSegment
         let mut x = r + p / r;
         let needs_trig = h.cmp_le(V::ZERO);
         if needs_trig.any() {
-            let r2 = p.sqrt();
-            let xt = (q / (p * r2)).acos_p::<P>() / third;
+            let r2 = p.max(V::ZERO).sqrt();
+            // acos(q / p^(3/2)) as an atan2, which is defined at p = q = 0
+            let xt = (-h).max(V::ZERO).sqrt().atan2_p::<P>(q) / third;
             x = needs_trig.select(xt.cos_p::<P>() * V::TWO * r2, x);
         }
         x = x.min(self.wi);
@@ -2275,6 +2380,7 @@ impl<V: SdfVector, P: Policy> QuadraticBezier2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticBezier2D<V, P> {
     #[inline(always)]
     fn eval(&self, pos: Vector2<V>) -> V {
@@ -2314,12 +2420,25 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticBezier
         let needs_trig = h.cmp_lt(V::ZERO);
         if needs_trig.any() {
             let z = (-p).max(V::ZERO).sqrt();
-            let vv = (q / (p * z * V::TWO)).acos_p::<P>() / third;
+            // acos(q / (2 p z)) with p = -z^2, as an atan2 so rounding cannot push
+            // the quotient past 1
+            let vv = (-h).max(V::ZERO).sqrt().atan2_p::<P>(-q) / third;
             let m = vv.cos_p::<P>();
             let n = vv.sin_p::<P>() * V::SQRT_3;
             let tx = (m * V::TWO).mul_sube(z, kx).clamp(V::ZERO, V::ONE); // 2*m*z - kx
             let ty = (n + m).nmul_sube(z, kx).clamp(V::ZERO, V::ONE); // -(n+m)*z - kx
             res = needs_trig.select(bez(tx, b, c, d).min(bez(ty, b, c, d)), res);
+        }
+
+        // Evenly spaced control points on a line have b = 0 and no cubic to solve.
+        // With |b| <= sqrt(eps)|a| the curve is a segment to within the parameter
+        // error the cubic would make, so project onto its chord instead.
+        let aa = a.dot(&a);
+        let straight = b.dot(&b).cmp_le(aa * <V as FloatVector>::EPSILON);
+        if straight.any() {
+            let c2 = (aa * cint::<V, 4>()).max(V::MIN_POSITIVE); // |c|^2
+            let ts = (-d.dot(&c) / c2).clamp(V::ZERO, V::ONE);
+            res = straight.select(bez(ts, b, c, d), res);
         }
         res.sqrt()
     }
@@ -2333,6 +2452,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticBezier
 /// so the endpoints already bound that axis; mapping it to `t = 0` keeps the
 /// result finite without changing the box.
 #[inline(always)]
+#[thermite::no_panic]
 fn bezier_root<V: SdfVector>(num: V, den: V) -> V {
     let zero = den.cmp_eq(V::ZERO);
     zero.select(V::ZERO, num / zero.select(V::ONE, den))
@@ -2347,6 +2467,7 @@ fn bezier_root<V: SdfVector>(num: V, den: V) -> V {
 /// `$b = p_1 - p_0$`, clamped to `[0, 1]`. Dimension-generic, so the same code
 /// gives the 2D and 3D boxes.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn quadratic_bezier_aabb<V: SdfVector, const N: usize>(
     p0: Vector<V, N>,
     p1: Vector<V, N>,
@@ -2370,7 +2491,12 @@ pub fn quadratic_bezier_aabb<V: SdfVector, const N: usize>(
 /// `$a = -p_0 + 3p_1 - 3p_2 + p_3$`, `$b = p_0 - 2p_1 + p_2$`,
 /// `$c = -p_0 + p_1$`; its two clamped roots, plus the endpoints `p0`/`p3`,
 /// bound each axis. Dimension-generic.
+///
+/// The roots come from `$s = -(b + \operatorname{sign}(b)\sqrt{b^2 - ac})$` as
+/// `$s/a$` and `$c/s$`. Neither cancels, and the second is still the root of the
+/// linear derivative when `$a = 0$`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn cubic_bezier_aabb<V: SdfVector, const N: usize>(
     p0: Vector<V, N>,
     p1: Vector<V, N>,
@@ -2384,7 +2510,8 @@ pub fn cubic_bezier_aabb<V: SdfVector, const N: usize>(
     let mut hi = p0.max(p3);
     for i in 0..N {
         let g = b[i].mul_sube(b[i], a[i] * c[i]).max(V::ZERO).sqrt(); // sqrt(max(b^2 - a c, 0))
-        for t in [bezier_root(-b[i] - g, a[i]), bezier_root(-b[i] + g, a[i])] {
+        let s = -(b[i] + g.mul_sign(b[i]));
+        for t in [bezier_root(s, a[i]), bezier_root(c[i], s)] {
             // cubic at t: p0 + t*(3c + t*(3b + t*a))
             let three = V::ONE + V::TWO;
             let q = a[i]
@@ -2398,6 +2525,7 @@ pub fn cubic_bezier_aabb<V: SdfVector, const N: usize>(
     Bounds::from_corners(lo, hi)
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> BoundedSdf<V, 2> for QuadraticBezier2D<V, P>
 where
     Self: SDF<V, 2>,
@@ -2425,6 +2553,7 @@ impl<V: SdfVector, P: Policy> BlobbyCross2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for BlobbyCross2D<V, P> {
     #[inline(always)]
     fn eval(&self, pos: Vector2<V>) -> V {
@@ -2444,8 +2573,9 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for BlobbyCross2D<V
         let mut x = (q + r).cbrt_p::<P>() + (q - r).cbrt_p::<P>();
         let needs_trig = h.cmp_le(V::ZERO);
         if needs_trig.any() {
-            let r2 = p.sqrt();
-            let xt = (q / (p * r2)).acos_p::<P>() / third;
+            let r2 = p.max(V::ZERO).sqrt();
+            // acos(q / p^(3/2)) as an atan2, which is defined at p = q = 0
+            let xt = (-h).max(V::ZERO).sqrt().atan2_p::<P>(q) / third;
             x = needs_trig.select(xt.cos_p::<P>() * V::TWO * r2, x);
         }
         x = x.min(V::FRAC_1_SQRT_2);
@@ -2469,6 +2599,7 @@ impl<V: SdfVector, P: Policy> QuadraticCircle2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> Default for QuadraticCircle2D<V, P> {
     #[inline(always)]
     fn default() -> Self {
@@ -2476,6 +2607,7 @@ impl<V: SdfVector, P: Policy> Default for QuadraticCircle2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticCircle2D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -2496,7 +2628,9 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for QuadraticCircle
         let needs_trig = h.cmp_lt(V::ZERO);
         if needs_trig.any() {
             let z = (-c).max(V::ZERO).sqrt();
-            let vv = (a / (c * z)).acos_p::<P>() / third;
+            // acos(a / (c z)) with c = -z^2, as an atan2 so rounding cannot push the
+            // quotient past 1
+            let vv = (-h).max(V::ZERO).sqrt().atan2_p::<P>(-a) / third;
             let tt = -z * vv.sin_p::<P>().mul_adde(V::SQRT_3, vv.cos_p::<P>()); // cos + sin*sqrt3
             t = needs_trig.select(tt, t);
         }
@@ -2529,6 +2663,7 @@ impl<V: SdfVector, P: Policy> Hyperbola2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Hyperbola2D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -2552,7 +2687,9 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Hyperbola2D<V, 
         let needs_trig = h.cmp_lt(V::ZERO);
         if needs_trig.any() {
             let mm = (-r).max(V::ZERO).sqrt();
-            let ut = mm * ((q / (r * mm)).acos_p::<P>() / third).cos_p::<P>();
+            // acos(q / (r mm)) with r = -mm^2, as an atan2 so rounding cannot push
+            // the quotient past 1
+            let ut = mm * ((-h).max(V::ZERO).sqrt().atan2_p::<P>(-q) / third).cos_p::<P>();
             u = needs_trig.select(ut, u);
         }
 

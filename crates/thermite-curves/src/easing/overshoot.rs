@@ -39,6 +39,7 @@ pub struct Overshoot<V> {
     oi_b: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Overshoot<V> {
     /// Overshoot `s` for in, out and out-in, and `1.525 s` for in-out.
     #[inline(always)]
@@ -69,6 +70,7 @@ impl<V: FloatVector> Overshoot<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Overshoot<V> {
     /// Penner's `s = 1.70158`.
     #[inline(always)]
@@ -77,6 +79,7 @@ impl<V: FloatVector> Default for Overshoot<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for Overshoot<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

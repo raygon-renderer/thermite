@@ -21,6 +21,7 @@ pub struct Constant<S, const D: usize> {
     pub hi: S,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize> Constant<E, D> {
     /// `point` over `[0, 1]`.
     #[inline(always)]
@@ -37,6 +38,7 @@ impl<S, const D: usize> Constant<S, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize> Curve<D, S> for Constant<S, D> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -44,6 +46,7 @@ impl<S: Copy, const D: usize> Curve<D, S> for Constant<S, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>, const D: usize> CurveAt<V, D, S> for Constant<S, D> {
     #[inline(always)]
     fn breakpoint(&self, i: V) -> V {
@@ -84,6 +87,7 @@ impl<V: RealMath, S: IntoVector<V>, const D: usize> CurveAt<V, D, S> for Constan
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy, const D: usize> AnalyticCurve<E, D, S> for Constant<S, D> {
     #[inline(always)]
     fn position<T: CurveNumber<E>>(&self, _x: T) -> [T; D]

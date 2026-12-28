@@ -19,6 +19,7 @@ default = ["alloc"]
 alloc = []
 std = ["alloc", "thermite/std", "thermite-curves/std"]
 wasm = ["thermite/wasm", "thermite-curves/wasm"]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 
 [dependencies]
 thermite = { workspace = true }

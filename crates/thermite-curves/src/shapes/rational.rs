@@ -45,6 +45,7 @@ pub struct RationalBezier<S, const D: usize, const N: usize> {
     den: Bezier<S, 1, N>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize, const N: usize> Default for RationalBezier<E, D, N> {
     /// Every point zero with unit weights: the constant curve at the origin.
     /// A placeholder for [`batch`](RationalBezier::batch) output.
@@ -66,6 +67,7 @@ impl<E: FloatElement, const D: usize, const N: usize> Default for RationalBezier
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize, const N: usize> RationalBezier<E, D, N> {
     /// From the control points and their weights (which should be positive),
     /// scalar parameters. The tables are built in `V`, its lanes across the
@@ -113,6 +115,7 @@ impl<E: FloatElement, const D: usize, const N: usize> RationalBezier<E, D, N> {
     ///
     /// If `points`, `weights` and `out` differ in length.
     #[inline(always)]
+    #[may_panic]
     pub fn batch<V: CurveVector<Element = E>>(points: &[[[E; D]; N]], weights: &[[E; N]], out: &mut [Self]) {
         assert_eq!(points.len(), out.len(), "one output per curve");
         assert_eq!(weights.len(), out.len(), "one weight set per curve");
@@ -141,6 +144,7 @@ impl<E: FloatElement, const D: usize, const N: usize> RationalBezier<E, D, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CurveVector, const D: usize, const N: usize> RationalBezier<V, D, N> {
     /// From control points and weights that differ per lane (per-lane
     /// parameters). Built in `V`.
@@ -177,6 +181,7 @@ impl<V: CurveVector, const D: usize, const N: usize> RationalBezier<V, D, N> {
 /// The weighted points `w_i P_i`, each rounded once (the de Casteljau path's
 /// numerator).
 #[inline(always)]
+#[thermite::no_panic]
 fn weighted<S: Copy + core::ops::Mul<Output = S>, const D: usize, const N: usize>(
     points: &[[S; D]; N],
     weights: &[S; N],
@@ -194,6 +199,7 @@ fn weighted<S: Copy + core::ops::Mul<Output = S>, const D: usize, const N: usize
 /// pass per numerator coordinate and one for the denominator, the ragged tail
 /// padded.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn rational_batch<V: CurveVector, const D: usize, const N: usize>(
     points: &[[[V::Element; D]; N]],
     weights: &[[V::Element; N]],
@@ -254,6 +260,7 @@ fn rational_batch<V: CurveVector, const D: usize, const N: usize>(
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize> RationalBezier<E, D, 3> {
     /// The minor circular arc from `p0` to `p2` about `center`, in any
     /// dimension (the arc lies in the plane of the three points), with no
@@ -276,6 +283,7 @@ impl<E: FloatElement, const D: usize> RationalBezier<E, D, 3> {
     /// The parameterization is not by arc length: the speed varies by the
     /// factor `$1 / \cos(\theta/2)$` along the arc.
     #[inline(always)]
+    #[may_panic]
     pub fn circular_arc<V: CurveVector<Element = E>>(center: [E; D], p0: [E; D], p2: [E; D]) -> Self {
         let zero = E::ZERO;
         let mut a = [zero; D];
@@ -299,6 +307,7 @@ impl<E: FloatElement, const D: usize> RationalBezier<E, D, 3> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize, const N: usize> Curve<D, S> for RationalBezier<S, D, N> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -306,6 +315,7 @@ impl<S: Copy, const D: usize, const N: usize> Curve<D, S> for RationalBezier<S, 
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CurveVector, S: Copy + IntoVector<V>, const D: usize, const N: usize> CurveAt<V, D, S>
     for RationalBezier<S, D, N>
 {
@@ -342,12 +352,15 @@ impl<V: CurveVector, S: Copy + IntoVector<V>, const D: usize, const N: usize> Cu
         while k < C {
             for_each_coord!(D, d => {
                 let mut acc = n.coords[d].c[k];
-                let mut j = 1;
-                while j <= k && j < N {
-                    acc = q[j].nmul_adde(out.coords[d].c[k - j], acc);
-                    j += 1;
+                if let Some((done, rest)) = out.coords[d].c.split_at_mut_checked(k) {
+                    // (q[j], out[k - j]) for j = 1..=k, j < N.
+                    for (qj, oj) in q.iter().take(N).skip(1).zip(done.iter().rev()) {
+                        acc = qj.nmul_adde(*oj, acc);
+                    }
+                    if let Some(dst) = rest.first_mut() {
+                        *dst = acc * inv;
+                    }
                 }
-                out.coords[d].c[k] = acc * inv;
             });
             k += 1;
         }
@@ -355,6 +368,7 @@ impl<V: CurveVector, S: Copy + IntoVector<V>, const D: usize, const N: usize> Cu
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy, const D: usize, const N: usize> AnalyticCurve<E, D, S> for RationalBezier<S, D, N> {
     /// De Casteljau on the weighted points over de Casteljau on the weights.
     #[inline(always)]

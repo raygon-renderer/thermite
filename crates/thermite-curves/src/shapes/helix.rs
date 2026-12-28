@@ -36,6 +36,7 @@ pub struct Helix<S> {
     rise: [S; 3],
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Helix<E> {
     /// A helix around `axis_dir` (any nonzero length) through `base`, starting
     /// at phase 0 of a right-handed frame built from the axis
@@ -107,6 +108,7 @@ impl<E: FloatElement> Helix<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Curve<3, S> for Helix<S> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -114,6 +116,7 @@ impl<S: Copy> Curve<3, S> for Helix<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> CurveAt<V, 3, S> for Helix<S> {
     #[inline(always)]
     fn breakpoint(&self, i: V) -> V {
@@ -160,6 +163,7 @@ impl<V: RealMath, S: IntoVector<V>> CurveAt<V, 3, S> for Helix<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> AnalyticCurve<E, 3, S> for Helix<S> {
     #[inline(always)]
     fn position<T: CurveNumber<E>>(&self, x: T) -> [T; 3]

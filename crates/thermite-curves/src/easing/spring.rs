@@ -56,6 +56,7 @@ pub struct Spring<V> {
 /// Terms of the small-`t` series: about `2 / 19!` relative to the leading term at the edge of its window.
 const SERIES: usize = 18;
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy + FloatConsts> Spring<V> {
     /// Damping ratio `$\zeta \ge 0$` and natural frequency `$\omega > 0$`.
     #[inline(always)]
@@ -90,17 +91,17 @@ impl<V: TranscendentalMathWithPolicy + FloatConsts> Spring<V> {
 
     /// SwiftUI's `(duration, bounce)` parameterization: `$\omega = 2\pi / \mathrm{duration}$`
     /// (duration in units of `t`), `$\zeta = 1 - \mathrm{bounce}$` for `bounce >= 0` and
-    /// `$\mathrm{duration} / (\mathrm{duration} + 4\pi\,\mathrm{bounce})$` below,
-    /// with `bounce` in `(-1, 1)`.
+    /// `$1 / (1 + \mathrm{bounce})$` below, with `bounce` in `(-1, 1)`.
     #[inline(always)]
     pub fn from_duration_bounce(duration: V, bounce: V) -> Self {
         let omega = V::TAU / duration;
-        let over = duration / V::FOUR_PI.mul_adde(bounce, duration);
+        let over = V::ONE / (V::ONE + bounce);
         let zeta = bounce.cmp_ge(V::ZERO).select(V::ONE - bounce, over);
         Self::new(zeta, omega)
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Spring<S> {
     #[inline(always)]
     fn x<P: Policy, V: TranscendentalMathWithPolicy + FloatConsts + PrimalProjection>(&self, t: V) -> V
@@ -147,6 +148,7 @@ impl<S: Copy> Spring<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for Spring<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

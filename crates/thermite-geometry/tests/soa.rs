@@ -322,6 +322,43 @@ fn empty_is_the_union_identity() {
 }
 
 #[test]
+fn bounds_empty_and_mirrored() {
+    type B = Bounds<V, 3>;
+
+    assert_eq!(s(B::EMPTY.surface_area()), 0.0);
+
+    // A quarter turn about z: 0 * inf in every corner.
+    let quarter = Matrix::<V, 4, 4>::from_axis_angle(GVector::<V, 3>::Z, V::FRAC_PI_2);
+    assert!(B::EMPTY.transform(&quarter).is_empty().all());
+
+    // A mirrored box still contains its points, and an empty one stays empty.
+    let mirrored = B::from_corners(vec3(1.0, 1.0, 1.0), vec3(2.0, 3.0, 4.0)) * vec3(-1.0, 1.0, 2.0);
+    assert_point3(mirrored.min_point(), [-2.0, 1.0, 2.0]);
+    assert_point3(mirrored.max_point(), [-1.0, 3.0, 8.0]);
+    assert!((B::EMPTY * vec3(-1.0, 1.0, 2.0)).is_empty().all());
+}
+
+/// On an axis the closest point is the axis end, in the quadrant of `p`.
+#[test]
+fn closest_point_on_ellipse() {
+    use thermite_geometry::soa::algo::d2::point_on_ellipse;
+
+    let at = |x: f32, y: f32, a: f32, b: f32| {
+        let q = point_on_ellipse(Point::new([v(x), v(y)]), GVector::new([v(a), v(b)]));
+        (s(q[0]), s(q[1]))
+    };
+
+    for (p, want) in [((3.0, 0.0), (2.0, 0.0)), ((-3.0, 0.0), (-2.0, 0.0)), ((0.0, -3.0), (0.0, -1.0))] {
+        let q = at(p.0, p.1, 2.0, 1.0);
+        assert!(close(q.0, want.0) && close(q.1, want.1), "{p:?}: {q:?}");
+    }
+
+    // The center of a circle is equally far from all of it.
+    let (x, y) = at(0.0, 0.0, 1.0, 1.0);
+    assert!(close(x * x + y * y, 1.0));
+}
+
+#[test]
 fn bounds_from_iterator() {
     let pts = [pt3(1.0, -2.0, 0.5), pt3(-3.0, 4.0, 0.0), pt3(0.0, 0.0, 2.0)];
 

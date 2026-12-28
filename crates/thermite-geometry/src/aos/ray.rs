@@ -5,6 +5,7 @@ use core::ops::Neg;
 use thermite::{prelude::*, simd::Simd3Vectors};
 
 use super::{AosFloat, AosVector, Matrix4, V3, matrix::gamma, vector::VectorExt as _};
+use crate::error_bounds::affine_point_roundings;
 
 /// A ray `$\mathbf{r}(t) = \mathbf{o} + t\,\mathbf{d}$` in `D` dimensions.
 ///
@@ -65,6 +66,7 @@ impl<V: AosVector<D>, const D: usize> RayError<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Default for RayError<V, D> {
     #[inline(always)]
     fn default() -> Self {
@@ -72,6 +74,7 @@ impl<V: AosVector<D>, const D: usize> Default for RayError<V, D> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Ray<V, D> {
     #[inline(always)]
     pub const fn new(origin: V, direction: V) -> Self {
@@ -170,6 +173,7 @@ impl<V: AosVector<D>, const D: usize> Ray<V, D> {
 /// The transforms are generic over the matrix's `(S, E)` at the method rather
 /// than the impl: `V3<S, E>` is a projection, so an impl header naming it
 /// cannot constrain `S` and `E`, but the matrix argument can.
+#[thermite::no_panic_all]
 impl<V: AosVector<3> + LinAlg3Vector> Ray<V, 3> {
     /// Transforms the ray by `m`: the origin as a point, the direction as a
     /// vector.
@@ -258,6 +262,7 @@ impl<V: AosVector<3> + LinAlg3Vector> Ray<V, 3> {
 /// than over `(S, E)`: inference cannot see through the `V3<S, E>` projection to
 /// recover `S`, so the type has to come from the argument.
 #[inline(always)]
+#[thermite::no_panic]
 fn nudged_origin<V: LinAlg3Vector>(d: V, o: V, oe: V) -> V {
     let zero = <V::Element as thermite::element::Element>::ZERO;
 
@@ -278,6 +283,7 @@ fn nudged_origin<V: LinAlg3Vector>(d: V, o: V, oe: V) -> V {
 /// Each row of the product is a dot product of 3 terms, so its error is bounded
 /// by `$\gamma_3 \sum_j |M_{rj}||v_j|$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn transform_vector_with_error<S: Simd3Vectors, E: AosFloat<S>>(
     m: &Matrix4<S, E>,
     v: V3<S, E>,
@@ -294,6 +300,7 @@ fn transform_vector_with_error<S: Simd3Vectors, E: AosFloat<S>>(
 /// The translation column contributes because the point's implicit `w = 1`
 /// multiplies it.
 #[inline(always)]
+#[thermite::no_panic]
 fn transform_point_with_error<S: Simd3Vectors, E: AosFloat<S>>(m: &Matrix4<S, E>, p: V3<S, E>) -> (V3<S, E>, V3<S, E>) {
     let abs_p = p.abs();
     let [c0, c1, c2] = m.linear().map(|c| c.abs());
@@ -304,7 +311,9 @@ fn transform_point_with_error<S: Simd3Vectors, E: AosFloat<S>>(m: &Matrix4<S, E>
         c1.mul_adde(abs_p.broadcast::<1>(), c2.mul_adde(abs_p.broadcast::<2>(), c3)),
     );
 
-    (m.transform_point(p), bound * V3::<S, E>::splat(gamma::<E>(3)))
+    let terms = affine_point_roundings::<V3<S, E>>();
+
+    (m.transform_point(p), bound * V3::<S, E>::splat(gamma::<E>(terms)))
 }
 
 /// Transforms a point that already carries an error interval, propagating it.
@@ -312,8 +321,11 @@ fn transform_point_with_error<S: Simd3Vectors, E: AosFloat<S>>(m: &Matrix4<S, E>
 /// The incoming error is itself transformed by `$|M|$`, and that transform
 /// rounds too, hence the extra `$(1 + \gamma_3)$` factor:
 ///
-/// `$e' = \gamma_3 \sum_j |M_{rj}||p_j| + (1 + \gamma_3)\sum_j |M_{rj}| e_j$`
+/// `$e' = \gamma_n \sum_j |M_{rj}||p_j| + (1 + \gamma_3)\sum_j |M_{rj}| e_j$`
+///
+/// with `$n = 3$` where multiply-adds fuse and 4 where they do not.
 #[inline(always)]
+#[thermite::no_panic]
 fn transform_point_propagate_error<S: Simd3Vectors, E: AosFloat<S>>(
     m: &Matrix4<S, E>,
     p: V3<S, E>,
@@ -338,6 +350,7 @@ fn transform_point_propagate_error<S: Simd3Vectors, E: AosFloat<S>>(
 
 /// Transforms a direction that already carries an error interval, propagating it.
 #[inline(always)]
+#[thermite::no_panic]
 fn transform_vector_propagate_error<S: Simd3Vectors, E: AosFloat<S>>(
     m: &Matrix4<S, E>,
     v: V3<S, E>,
@@ -358,6 +371,7 @@ fn transform_vector_propagate_error<S: Simd3Vectors, E: AosFloat<S>>(
     (out, from_v + from_e.mul_adde(g3, from_e))
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     /// Transforms a direction and bounds the floating-point error of the result.
     /// See [`gamma`](super::matrix::gamma).
@@ -385,6 +399,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Matrix4<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, const D: usize> Neg for Ray<V, D> {
     type Output = Self;
 

@@ -29,6 +29,7 @@ const PHI: u64 = 0x9e3779b97f4a7c15;
 
 /// The `n`-th SplitMix64 output after `seed` (`n` from 1), as in rand's `seed_from_u64`.
 #[inline(always)]
+#[thermite::no_panic]
 fn splitmix64(seed: u64, n: u64) -> u64 {
     let mut z = seed.wrapping_add(PHI.wrapping_mul(n));
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -38,6 +39,7 @@ fn splitmix64(seed: u64, n: u64) -> u64 {
 
 /// [`splitmix64`] on every lane.
 #[inline(always)]
+#[thermite::no_panic]
 fn splitmix64_v<V: UnsignedIntegerVector<Element = u64>>(seed: V, n: u64) -> V {
     let mut z = seed + V::splat(PHI.wrapping_mul(n));
     z = (z ^ z.shri::<30>()) * V::splat(0xbf58476d1ce4e5b9);
@@ -47,6 +49,7 @@ fn splitmix64_v<V: UnsignedIntegerVector<Element = u64>>(seed: V, n: u64) -> V {
 
 /// The xoshiro state transition shared by the `++`, `**` and `+` scramblers.
 #[inline(always)]
+#[thermite::no_panic]
 fn advance<V: UnsignedIntegerVector, const A: i32, const B: i32>(s: &mut [V; 4]) {
     let t = s[1].shli::<A>();
 
@@ -61,6 +64,7 @@ fn advance<V: UnsignedIntegerVector, const A: i32, const B: i32>(s: &mut [V; 4])
 
 /// Applies the jump polynomial `poly` to every lane.
 #[inline(always)]
+#[thermite::no_panic]
 fn jump_by<V: UnsignedIntegerVector, const A: i32, const B: i32>(s: &mut [V; 4], poly: [V::Element; 4]) {
     let mut acc = [V::ZERO; 4];
 
@@ -82,6 +86,7 @@ fn jump_by<V: UnsignedIntegerVector, const A: i32, const B: i32>(s: &mut [V; 4],
 
 /// Lanes whose whole state is zero (a fixed point of the transition).
 #[inline(always)]
+#[thermite::no_panic]
 fn zero_lanes<V: UnsignedIntegerVector>(s: &[V; 4]) -> V::Mask {
     (s[0] | s[1] | s[2] | s[3]).cmp_eq(V::ZERO)
 }
@@ -92,6 +97,7 @@ pub struct Xoshiro256PlusPlus<V> {
     s: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: UnsignedIntegerVector<Element = u64>> Xoshiro256PlusPlus<V> {
     /// Generator from raw per-lane state. A lane whose state is all zero is
     /// replaced by the state of seed 0, as rand's `from_seed` does.
@@ -107,6 +113,7 @@ impl<V: UnsignedIntegerVector<Element = u64>> Xoshiro256PlusPlus<V> {
     /// # Panics
     ///
     /// If `seeds` is shorter than the lane count.
+    #[may_panic]
     #[inline(always)]
     pub fn from_seeds(seeds: &[u64]) -> Self {
         Self::from_seed_vector(V::from_slice(seeds))
@@ -168,6 +175,7 @@ pub struct Xoshiro128PlusPlus<V> {
     s: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: UnsignedIntegerVector<Element = u32>> Xoshiro128PlusPlus<V> {
     /// Generator from raw per-lane state. A lane whose state is all zero is
     /// replaced by the state of seed 0, as rand's `from_seed` does.
@@ -183,6 +191,7 @@ impl<V: UnsignedIntegerVector<Element = u32>> Xoshiro128PlusPlus<V> {
     /// # Panics
     ///
     /// If `seeds` is shorter than the lane count.
+    #[may_panic]
     #[inline(always)]
     pub fn from_seeds(seeds: &[u64]) -> Self {
         assert!(seeds.len() >= V::LANES, "need one seed per lane");
@@ -190,6 +199,7 @@ impl<V: UnsignedIntegerVector<Element = u32>> Xoshiro128PlusPlus<V> {
     }
 
     /// Two SplitMix64 outputs per lane, each split low half first.
+    #[may_panic]
     #[inline(always)]
     fn seed_words(seed: impl Fn(usize) -> u64) -> [V; 4] {
         core::array::from_fn(|w| {
@@ -242,6 +252,7 @@ impl<V: UnsignedIntegerVector<Element = u32>> Xoshiro128PlusPlus<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<Width: Lanes, S: FWS<Width>> SimdRng<Width, S> for Xoshiro256PlusPlus<Vector<<S as FWS<Width>>::u64xN>> {
     /// Lane `i` reseeded like rand's `seed_from_u64(seed[i])`.
     #[inline(always)]
@@ -255,6 +266,7 @@ impl<Width: Lanes, S: FWS<Width>> SimdRng<Width, S> for Xoshiro256PlusPlus<Vecto
     }
 }
 
+#[thermite::no_panic_all]
 impl<Width: Lanes, S: FWS<Width>> SimdRng<Width, S> for Xoshiro128PlusPlus<Vector<<S as FWS<Width>>::u32xN>> {
     /// Lane `i` reseeded like rand's `seed_from_u64(seed[i])`.
     #[inline(always)]

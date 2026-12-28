@@ -86,6 +86,7 @@ pub trait LatticePrimitive: Copy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SphereCell;
 
+#[thermite::no_panic_all]
 impl LatticePrimitive for SphereCell {
     #[inline(always)]
     fn distance<V: SdfVector, const N: usize>(d: Vector<V, N>, h: V) -> V {
@@ -103,6 +104,7 @@ impl LatticePrimitive for SphereCell {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BoxCell;
 
+#[thermite::no_panic_all]
 impl LatticePrimitive for BoxCell {
     #[inline(always)]
     fn distance<V: SdfVector, const N: usize>(d: Vector<V, N>, h: V) -> V {
@@ -208,6 +210,7 @@ pub trait OctaveTransform: Copy {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IqRotation;
 
+#[thermite::no_panic_all]
 impl OctaveTransform for IqRotation {
     #[inline(always)]
     fn apply<V: SdfVector, const N: usize>(p: Vector<V, N>) -> Vector<V, N> {
@@ -272,6 +275,7 @@ impl OctaveTransform for IqRotation {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GivensRotation;
 
+#[thermite::no_panic_all]
 impl OctaveTransform for GivensRotation {
     #[inline(always)]
     fn apply<V: SdfVector, const N: usize>(p: Vector<V, N>) -> Vector<V, N> {

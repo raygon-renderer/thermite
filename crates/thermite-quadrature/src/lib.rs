@@ -157,11 +157,15 @@ pub enum Outcome {
     /// shrink toward the end. Only a sign: an integrable singularity with `$\alpha$` within
     /// about `$10^{-3}$` of `-1` looks the same in floating point.
     ProbablyDivergent,
+    /// The rule does not take these ends: [`ExpSinh`] needs exactly one infinite end, and
+    /// [`SinhSinh`] two opposite ones. The value is NaN.
+    InvalidInterval,
 }
 
 impl Outcome {
     /// The more serious of two outcomes: the one to report for a result made of both.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn worse(self, other: Outcome) -> Outcome {
         let rank = |o: Outcome| match o {
             Outcome::Converged => 0,
@@ -170,6 +174,7 @@ impl Outcome {
             Outcome::OutOfScratch => 3,
             Outcome::Overflow => 4,
             Outcome::ProbablyDivergent => 5,
+            Outcome::InvalidInterval => 6,
         };
         if rank(other) > rank(self) { other } else { self }
     }
@@ -314,6 +319,7 @@ where
 /// `l1` (see [`QuadraturePolicyParameters::scaled_error`]).
 /// Componentwise: each part's difference against its own `l1`.
 #[inline(always)]
+#[thermite::no_panic]
 fn scaled_error<Q: QuadraturePolicy, V: QuadratureVector>(diff: V, l1: V) -> V {
     if const { !Q::PARAMS.scaled_error } {
         return diff;
@@ -324,6 +330,7 @@ fn scaled_error<Q: QuadraturePolicy, V: QuadratureVector>(diff: V, l1: V) -> V {
 /// [`scaled_error`] on one component.
 struct ScaledError;
 
+#[thermite::no_panic_all]
 impl ComponentZip for ScaledError {
     #[inline(always)]
     fn zip<C: FloatVector>(diff: C, l1: C) -> C {
@@ -337,6 +344,7 @@ impl ComponentZip for ScaledError {
 
 /// `$2^{-k}$` in the primal element, exact.
 #[inline(always)]
+#[thermite::no_panic]
 fn exp2_neg<V: QuadratureVector>(k: u32) -> V {
     V::from_primal(Pr::<V>::ONE / Pr::<V>::splat(<Elem<V> as FloatElement>::from_int((1 as LargeInt) << k)))
 }
@@ -346,18 +354,21 @@ type Pr<V> = <V as PrimalProjection>::Primal;
 
 /// A node constant as a vector.
 #[inline(always)]
+#[thermite::no_panic]
 fn promote_element<V: QuadratureVector>(e: Elem<V>) -> V {
     V::from_primal(<Pr<V>>::splat(e))
 }
 
 /// A run of table entries as a vector, `fill` past the end.
 #[inline(always)]
+#[thermite::no_panic]
 fn promote_slice<V: QuadratureVector>(s: &[Elem<V>], fill: Elem<V>) -> V {
     V::from_primal(<Pr<V>>::from_slice_or(s, fill))
 }
 
 /// `0` and `1` in the primal element.
 #[inline(always)]
+#[thermite::no_panic]
 fn zero_one<V: QuadratureVector>() -> (Elem<V>, Elem<V>) {
     (
         <Elem<V> as FloatElement>::from_int(0),
@@ -369,6 +380,7 @@ fn zero_one<V: QuadratureVector>() -> (Elem<V>, Elem<V>) {
 /// endpoint once `$x > 1/2$` (so a point near an endpoint is exact relative to its distance),
 /// with the offset from that endpoint.
 #[inline(always)]
+#[thermite::no_panic]
 fn points<V: RealMath>(a: V, b: V, mid: V, half: V, x: V, xc: V) -> [(V, V, V); 2] {
     let near = xc.cmp_lt(x);
     let edge = half * xc;
@@ -387,6 +399,7 @@ fn points<V: RealMath>(a: V, b: V, mid: V, half: V, x: V, xc: V) -> [(V, V, V); 
 /// How far from `mid` the centre node is sampled: a couple of ulps, and at least the smallest
 /// normal (next to 0 the neighbours are subnormal, which flushing math reads as 0).
 #[inline(always)]
+#[thermite::no_panic]
 fn off_centre<V: RealMath>(mid: V) -> V {
     mid.abs() * <V as FloatConsts>::EPSILON + <V as SignedVector>::MIN_POSITIVE
 }
@@ -394,6 +407,7 @@ fn off_centre<V: RealMath>(mid: V) -> V {
 /// Lanes where the error `err` is within `tol` times the `$L^1$` norm `l1` and the norm is
 /// finite: with both infinite (sums that overflowed) the bare test would pass.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn fits<V: QuadratureVector>(err: V, l1: V, tol: <V as ComponentVector>::Component) -> V::Mask {
     err.within(l1, tol) & l1.all_components_finite()
 }
@@ -401,6 +415,7 @@ pub(crate) fn fits<V: QuadratureVector>(err: V, l1: V, tol: <V as ComponentVecto
 /// A finite value (every component), or 0: an integrable singularity can still overflow at
 /// the extreme nodes.
 #[inline(always)]
+#[thermite::no_panic]
 fn finite<V: QuadratureVector>(y: V) -> V {
     y.all_components_finite().select(y, V::ZERO)
 }
@@ -419,6 +434,7 @@ struct Geometry<V> {
     half: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Geometry<V> {
     #[inline(always)]
     fn whole(a: V, b: V) -> Self {
@@ -465,6 +481,7 @@ impl<V: QuadratureVector> Geometry<V> {
     /// mean of `f` at `$\pm\sqrt{\varepsilon}$` half-widths from the centre, whose first-order
     /// terms cancel. 0 if none of those is finite, and then lost (see
     /// [`values`](Geometry::values)).
+    #[may_panic]
     #[inline(always)]
     fn centre_value<F: FnMut(V, V, V) -> V>(&self, f: &mut F) -> (V, V::Mask) {
         let mut y = V::ZERO;
@@ -507,6 +524,7 @@ impl<V: QuadratureVector> Geometry<V> {
     /// as in [`values`](Geometry::values). A point that rounds
     /// onto an end but keeps a nonzero offset is evaluated: the offset form can still place
     /// it, and the plain form's value there, when finite, carries a negligible weight.
+    #[may_panic]
     #[inline(always)]
     fn pair<F: FnMut(V, V, V) -> V>(&self, f: &mut F, x: V, xc: V) -> (V, V, V::Mask, V::Mask) {
         let pts = points(self.pa, self.pb, self.mid, self.half, x, xc);
@@ -520,6 +538,7 @@ impl<V: QuadratureVector> Geometry<V> {
     /// `f` leaves the format, not an end singularity. In `centre` lanes the two points are the
     /// centre and the point just above it, and both values are the centre's, or the other's
     /// where the centre's is not finite.
+    #[may_panic]
     #[inline(always)]
     fn values<F: FnMut(V, V, V) -> V>(
         &self,
@@ -563,6 +582,7 @@ impl<V: QuadratureVector> Geometry<V> {
 
     /// [`pair`](Geometry::pair) for a node the same in every lane, so whether it is placed from
     /// the panel ends (`near`) is one branch instead of per-lane selects.
+    #[may_panic]
     #[inline(always)]
     fn pair_node<F: FnMut(V, V, V) -> V>(&self, f: &mut F, x: V, xc: V, near: bool) -> (V, V, V::Mask, V::Mask) {
         // (left, right, their offsets from the nearer endpoint)
@@ -582,6 +602,7 @@ impl<V: QuadratureVector> Geometry<V> {
     }
 
     /// [`pair_node`](Geometry::pair_node) at a tabulated node.
+    #[may_panic]
     #[inline(always)]
     fn pair_at<F: FnMut(V, V, V) -> V>(&self, f: &mut F, x: Elem<V>, xc: Elem<V>) -> (V, V, V::Mask, V::Mask)
     where
@@ -615,6 +636,7 @@ struct Nest<E: 'static> {
     ext: [&'static [E]; 4],
 }
 
+#[thermite::no_panic_all]
 impl<E: QuadratureTables> Nest<E> {
     /// Patterson's, from the 3-point Gauss rule: 3, 7, ..., 255 points.
     #[inline(always)]
@@ -659,8 +681,11 @@ impl<E: QuadratureTables> Nest<E> {
     /// The level that introduces node index `i`.
     #[inline(always)]
     fn introduced(&self, i: usize) -> usize {
+        // The constructors index `start[..=levels]`, so `levels <= NEST_LEVELS`: the clamp
+        // never binds.
+        let levels = self.levels.min(NEST_LEVELS);
         let mut k = 0;
-        while k + 1 < self.levels && self.start[k + 1] <= i {
+        while k + 1 < levels && self.start[k + 1] <= i {
             k += 1;
         }
         k
@@ -706,6 +731,7 @@ fn nested_lanes<V: QuadratureVector, F: FnMut(V, V, V) -> V>(
 /// pair, so its lane is halved.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 fn add_levels<V: QuadratureVector>(
     nest: &Nest<Elem<V>>,
     next: usize,
@@ -723,11 +749,17 @@ fn add_levels<V: QuadratureVector>(
         s *= once;
         sa *= once;
     }
+    // `top < NEST_LEVELS` (it indexes `acc`), and the tables cover every row: the clamp never
+    // binds and every `get` succeeds.
+    let top = top.min(NEST_LEVELS - 1);
     let mut k = nest.introduced(next);
     while k <= top {
         let len = nest.start[k + 1];
-        if next < len {
-            let wk = promote_slice::<V>(&nest.w[nest.row[k] + next..nest.row[k] + to.min(len)], zero);
+        let row = nest.row[k];
+        if next < len
+            && let Some(w) = nest.w.get(row + next..row + to.min(len))
+        {
+            let wk = promote_slice::<V>(w, zero);
             acc[k] = wk.mul_adde(s, acc[k]);
             abs[k] = wk.mul_adde(sa, abs[k]);
         }
@@ -799,6 +831,7 @@ struct Sum<V> {
     c: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Sum<V> {
     #[inline(always)]
     fn zero() -> Self {
@@ -910,6 +943,7 @@ struct Levels<
     stop: bool,
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector, const MIN: u32, const MAX: u32, const PREDICT: bool, const TREND: bool>
     Levels<V, MIN, MAX, PREDICT, TREND>
 {
@@ -963,6 +997,16 @@ impl<V: QuadratureVector, const MIN: u32, const MAX: u32, const PREDICT: bool, c
         self
     }
 
+    /// Lanes outside `live` hold an empty interval, or belong to another rule: finished from the
+    /// start with value 0 and error 0, so they neither drive the levels deeper nor fail.
+    #[inline(always)]
+    fn only(mut self, live: V::Mask) -> Self {
+        self.done = !live;
+        self.converged = !live;
+        self.error = live.select(self.error, V::ZERO);
+        self
+    }
+
     /// The level to evaluate next, if any.
     #[inline(always)]
     fn next(&self) -> Option<u32> {
@@ -984,7 +1028,10 @@ impl<V: QuadratureVector, const MIN: u32, const MAX: u32, const PREDICT: bool, c
         let level = self.next;
         self.next += 1;
         if level == 0 {
-            (self.value, self.norm, self.edge, self.i_prev) = (e.value, e.l1, e.edge, e.value);
+            // Lanes done already ([`only`](Levels::only)) keep their zeros.
+            self.value = self.done.select(self.value, e.value);
+            self.norm = self.done.select(self.norm, e.l1);
+            (self.edge, self.i_prev) = (e.edge, e.value);
             return;
         }
         let never = V::ZERO.cmp_lt(V::ZERO);
@@ -1105,6 +1152,7 @@ impl<V: QuadratureVector, const MIN: u32, const MAX: u32, const PREDICT: bool, c
 /// The factor is also returned: the next level takes the larger of its own and this one, so
 /// a single drop that two levels' agreement makes by accident does not clear the evidence.
 #[inline(always)]
+#[thermite::no_panic]
 fn algebraic<V: QuadratureVector>(err: V, last: V, before: V::Component) -> (V, V::Component) {
     type C<V> = <V as ComponentVector>::Component;
     let r = err.error_ratio(last);
@@ -1117,6 +1165,7 @@ fn algebraic<V: QuadratureVector>(err: V, last: V, before: V::Component) -> (V, 
 
 /// [`Levels::add`], outlined: it does not depend on the integrand, so one copy serves them all.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn levels_add<V: QuadratureVector, const MIN: u32, const MAX: u32, const PREDICT: bool, const TREND: bool>(
     lv: &mut Levels<V, MIN, MAX, PREDICT, TREND>,
     e: Estimate<V>,
@@ -1129,6 +1178,7 @@ fn levels_add<V: QuadratureVector, const MIN: u32, const MAX: u32, const PREDICT
 /// where such a lane's last level saw the sign (`rising`), overflowed where its sums left the
 /// format (`blown`).
 #[inline(always)]
+#[thermite::no_panic]
 fn lane_outcome<M: GenericMask>(converged: M, limited: M, rising: M, blown: M) -> Outcome {
     let open = !converged;
     if !open.any() {
@@ -1146,6 +1196,7 @@ fn lane_outcome<M: GenericMask>(converged: M, limited: M, rising: M, blown: M) -
 
 /// Lane 0 of a lanes-form result, every lane of which holds the same value.
 #[inline(always)]
+#[thermite::no_panic]
 fn lane0<V: GenericVector>(r: Integral<V, V::Mask>) -> Integral<V::Element, bool> {
     Integral {
         value: r.value.extract::<0>(),

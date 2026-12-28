@@ -53,6 +53,7 @@ impl<K, E> Offset<K, E> {
 /// (the ladder only takes such pairs, with no const assert, since the untaken
 /// arms name other pairs).
 #[inline(always)]
+#[thermite::no_panic]
 fn offset_jet<V: CurveVector, const C: usize, const CI: usize>(j: Jet<V, 2, CI>, d: V) -> Jet<V, 2, C> {
     // r' as a series: coefficient k is (k + 1) c_{k + 1}.
     let mut vx = TaylorJet::<V, C>::from_coeffs([V::ZERO; C]);

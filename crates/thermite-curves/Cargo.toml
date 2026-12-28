@@ -16,6 +16,7 @@ rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
 [features]
 std = ["thermite/std", "thermite-jet/std", "thermite-special/std", "thermite-quadrature/std"]
 wasm = ["thermite/wasm", "thermite-special/wasm", "thermite-quadrature/wasm"]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 
 [dependencies]
 thermite = { workspace = true }

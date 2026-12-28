@@ -50,8 +50,9 @@ pub struct Panel<V: QuadratureVector> {
     /// Tanh-sinh: its last level saw the sign of a divergent end (`Row::rising`).
     rising: bool,
     /// Nested: a node value was not finite (counted as 0), so the rules' agreement says nothing
-    /// about what lies there: the error is infinite until bisection isolates it.
-    blind: bool,
+    /// about what lies there: the error is infinite until bisection isolates it. Tanh-sinh: such
+    /// a value away from the ends.
+    pub(super) blind: bool,
     /// Nested, at a segment end: `f` just inside that end is far beyond anything the nodes saw
     /// ([`end_gap`]): tanh-sinh next, whose nodes crowd toward the ends.
     spike: bool,
@@ -97,6 +98,7 @@ pub(super) type Found<E> = Points<E, MAX_FOUND>;
 /// with its neighbours in the same segment) and that segment, for [`pin`]. Sorts `slots` by
 /// position.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn find_kinks<V: QuadratureVector>(slots: &mut [Panel<V>], depth: u8) -> ([[V::Element; 4]; MAX_FOUND], usize) {
     slots.sort_unstable_by(|x, y| x.a.partial_cmp(&y.a).unwrap_or(core::cmp::Ordering::Equal));
     let n = slots.len();
@@ -174,6 +176,7 @@ fn pin<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
     Some(lo.extract::<0>())
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Clone for Panel<V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -183,6 +186,7 @@ impl<V: QuadratureVector> Clone for Panel<V> {
 
 impl<V: QuadratureVector> Copy for Panel<V> {}
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Default for Panel<V> {
     #[inline(always)]
     fn default() -> Self {
@@ -227,6 +231,7 @@ pub trait Panels<V: QuadratureVector> {
     fn slots(&mut self) -> &mut [Panel<V>];
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Panels<V> for [Panel<V>] {
     #[inline(always)]
     fn reserve_panels(&mut self, n: usize) -> bool {
@@ -239,6 +244,7 @@ impl<V: QuadratureVector> Panels<V> for [Panel<V>] {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector, const N: usize> Panels<V> for [Panel<V>; N] {
     #[inline(always)]
     fn reserve_panels(&mut self, n: usize) -> bool {
@@ -270,6 +276,7 @@ impl<V: QuadratureVector> Panels<V> for alloc::vec::Vec<Panel<V>> {
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     fn slots(&mut self) -> &mut [Panel<V>] {
         self
     }
@@ -319,6 +326,7 @@ pub trait QuadratureLanesIn {
 
 /// The result when the scratch cannot hold even the first panels.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn no_room<V: QuadratureVector>() -> Integral<V::Element, bool> {
     let nan = V::NAN.extract::<0>();
     Integral {
@@ -333,16 +341,19 @@ pub(super) fn no_room<V: QuadratureVector>() -> Integral<V::Element, bool> {
 
 /// Element arithmetic through the vector type.
 #[inline(always)]
+#[thermite::no_panic]
 fn el<V: QuadratureVector>(x: V::Element) -> V {
     V::splat(x)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn pr<V: QuadratureVector>(x: Elem<V>) -> Pr<V> {
     Pr::<V>::splat(x)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn primal0<V: QuadratureVector>(x: V) -> Elem<V> {
     x.to_primal().extract::<0>()
 }
@@ -352,12 +363,14 @@ pub(super) type CElem<V> = <<V as ComponentVector>::Component as GenericVector>:
 
 /// An error estimate's lane 0 for the totals, and its ranking key.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn err_key<V: QuadratureVector>(err: V) -> (V::Element, CElem<V>) {
     (err.extract::<0>(), err.max_component().extract::<0>())
 }
 
 /// `x * k > y` in the primal element.
 #[inline(always)]
+#[thermite::no_panic]
 fn exceeds<V: QuadratureVector>(x: Elem<V>, k: LargeInt, y: Elem<V>) -> bool {
     (pr::<V>(x) * pr::<V>(<Elem<V> as FloatElement>::from_int(k)))
         .cmp_gt(pr::<V>(y))
@@ -368,6 +381,7 @@ type LaneArray<V, T> = GenericArray<T, <V as GenericVector>::Lanes>;
 
 /// An empty panel covering `g`'s panel inside `g`'s segment.
 #[inline(always)]
+#[thermite::no_panic]
 fn fresh<V: QuadratureVector>(g: &Geometry<V>, depth: u8, last: Elem<V>) -> Panel<V> {
     Panel {
         a: g.pa.extract::<0>(),
@@ -390,6 +404,7 @@ struct Ends<T> {
     probe: u8,
 }
 
+#[thermite::no_panic_all]
 impl<T> Ends<T> {
     /// Nothing known: a segment's own ends are never sampled.
     #[inline(always)]
@@ -402,6 +417,7 @@ impl<T> Ends<T> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Panel<V> {
     #[inline(always)]
     fn ends(&self) -> Ends<V::Element> {
@@ -428,6 +444,7 @@ impl<V: QuadratureVector> Panel<V> {
 /// not yet felt), so the gap term is then the panel's whole `$L^1$` and the panel goes to
 /// tanh-sinh ([`Panel::spike`]).
 #[inline(always)]
+#[thermite::no_panic]
 fn end_gap<V: QuadratureVector>(
     g: &Geometry<V>,
     nest: &Nest<Elem<V>>,
@@ -438,17 +455,21 @@ fn end_gap<V: QuadratureVector>(
     raw: Elem<V>,
 ) -> (V::Element, bool) {
     let half = pr::<V>(primal0(g.half.abs()));
-    let gap = half * Pr::<V>::splat(nest.xc[nest.start[2] - 1]);
+    // Every table has level 1's nodes, so the lookup always succeeds.
+    let outer = nest.xc.get(nest.start[2].wrapping_sub(1));
+    let gap = half * outer.map_or(Pr::<V>::ZERO, |&x| Pr::<V>::splat(x));
     // A few dozen ulp (the weights sum to about 4 in absolute value) of the panel's mean |f|,
     // of f(end), and of f's change over an ulp of x.
     let mean = pr::<V>(primal0(el::<V>(l1))) / (half + half);
     let ulps = <Pr<V> as FloatConsts>::EPSILON * Pr::<V>::splat(<Elem<V> as FloatElement>::from_int(64));
     #[inline(always)]
+    #[thermite::no_panic]
     fn p<V: QuadratureVector>(e: V::Element) -> Pr<V> {
         pr::<V>(primal0(el::<V>(e)))
     }
     // Whether f(end) is within 64 times the panel's mean |f| (or the nodes saw only zeros).
     #[inline(always)]
+    #[thermite::no_panic]
     fn tame<V: QuadratureVector>(e: V::Element, mean: Pr<V>) -> bool {
         p::<V>(e)
             .abs()
@@ -521,6 +542,7 @@ fn sample_ends<V: QuadratureVector, F: FnMut(V, V, V) -> V>(f: &mut F, g: &Geome
         pass += 1;
     }
     #[inline(always)]
+    #[thermite::no_panic]
     fn pick<V: QuadratureVector>(v: V) -> Option<V::Element> {
         if v.all_components_finite().all() {
             Some(v.extract::<0>())
@@ -540,6 +562,7 @@ fn sample_ends<V: QuadratureVector, F: FnMut(V, V, V) -> V>(f: &mut F, g: &Geome
 /// least the smallest normal away: next to 0 the neighbours are subnormal, which flushing
 /// math reads as 0 itself.
 #[inline(always)]
+#[thermite::no_panic]
 fn beside<V: QuadratureVector>(x: V) -> (V, V) {
     let p = primal0(x);
     let tiny = <Pr<V> as SignedVector>::MIN_POSITIVE;
@@ -670,11 +693,8 @@ fn start_nested<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V
         fb: if probe_b { probed.or(ends.fb) } else { ends.fb },
         probe: 0,
     };
-    // A node that was not finite leaves the gaps unchecked and the panel blind. One where no
-    // node was finite is given up (a region where `f` overflows or is undefined).
     if !kept.all() {
-        let p = blinded(with_ends(p, ends, (V::ZERO.extract::<0>(), false)));
-        return if seen { p } else { Panel { kind: Kind::Spent, ..p } };
+        return unresolved(p, ends, seen);
     }
     let ext = [
         ext[0].sum_elements(),
@@ -691,6 +711,7 @@ fn start_nested<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V
 /// cancel exactly in the difference. The error is then at least the variation about the mean
 /// `asc`, which bounds the Kronrod rule's error about as well as the integral's.
 #[inline(always)]
+#[thermite::no_panic]
 fn gap_error<V: QuadratureVector>(err: V, raw: Elem<V>, gap: V::Element, asc: V::Element) -> V {
     let err = err + el::<V>(gap);
     if pr::<V>(raw).cmp_lt(pr::<V>(primal0(el::<V>(gap)))).all() {
@@ -702,6 +723,7 @@ fn gap_error<V: QuadratureVector>(err: V, raw: Elem<V>, gap: V::Element, asc: V:
 
 /// `p` marked blind ([`Panel::blind`]): its error infinite.
 #[inline(always)]
+#[thermite::no_panic]
 fn blinded<V: QuadratureVector>(p: Panel<V>) -> Panel<V> {
     let (err, key) = err_key(V::INFINITY);
     Panel {
@@ -712,8 +734,19 @@ fn blinded<V: QuadratureVector>(p: Panel<V>) -> Panel<V> {
     }
 }
 
+/// A new nested panel with a node that was not finite: its gaps unchecked and itself blind.
+/// Where no node was finite (`seen` false) it is given up, as a region where `f` overflows or
+/// is undefined.
+#[inline(always)]
+#[thermite::no_panic]
+fn unresolved<V: QuadratureVector>(p: Panel<V>, ends: Ends<V::Element>, seen: bool) -> Panel<V> {
+    let p = blinded(with_ends(p, ends, (V::ZERO.extract::<0>(), false)));
+    if seen { p } else { Panel { kind: Kind::Spent, ..p } }
+}
+
 /// `p` with its end values and end-gap term recorded, the term added to its error.
 #[inline(always)]
+#[thermite::no_panic]
 fn with_ends<V: QuadratureVector>(p: Panel<V>, ends: Ends<V::Element>, (gap, spike): (V::Element, bool)) -> Panel<V> {
     let (err, key) = err_key(gap_error::<V>(el::<V>(p.err), p.raw, gap, p.asc));
     Panel {
@@ -814,7 +847,9 @@ fn start_halves<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V
         half_sums(ext[2]),
         half_sums(ext[3]),
     );
-    let checked = (ok | !used).all();
+    // Per half, whether every node was finite, and whether any was.
+    let (kept_l, seen_l) = ((ok | !(used & lo)).all(), (ok & used & lo).any());
+    let (kept_r, seen_r) = ((ok | !(used & !lo)).all(), (ok & used & !lo).any());
     // The steepest node pair's difference quotient, over both halves.
     let xp = x.to_primal();
     let q = (yr - yl).to_primal().abs() / ((xp + xp) * pr::<V>(primal0(left.half.abs())));
@@ -869,16 +904,19 @@ fn start_halves<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V
             probe: 0,
         },
     );
-    let zero_gap = (V::ZERO.extract::<0>(), false);
-    let (gl, gr) = if checked {
-        (
-            end_gap(&left, nest, [e0.0, e1.0, e2.0, e3.0], slope, el_, pl.l1, pl.raw),
-            end_gap(&right, nest, [e0.1, e1.1, e2.1, e3.1], slope, er, pr_.l1, pr_.raw),
-        )
+    let l = if kept_l {
+        let gap = end_gap(&left, nest, [e0.0, e1.0, e2.0, e3.0], slope, el_, pl.l1, pl.raw);
+        with_ends(pl, el_, gap)
     } else {
-        (zero_gap, zero_gap)
+        unresolved(pl, el_, seen_l)
     };
-    (with_ends(pl, el_, gl), with_ends(pr_, er, gr))
+    let r = if kept_r {
+        let gap = end_gap(&right, nest, [e0.1, e1.1, e2.1, e3.1], slope, er, pr_.l1, pr_.raw);
+        with_ends(pr_, er, gap)
+    } else {
+        unresolved(pr_, er, seen_r)
+    };
+    (l, r)
 }
 
 /// A nested panel's error from its two rules' difference `raw`. The scaled estimate
@@ -890,6 +928,7 @@ fn start_halves<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V
 /// overstates how smooth it is) and its `$L^1$` (whose cap is the higher where a jump
 /// inflates the variation's ratio past 1), the larger standing.
 #[inline(always)]
+#[thermite::no_panic]
 fn panel_error<Q: QuadraturePolicy, V: QuadratureVector>(raw: V, asc: V, l1: V, last: Elem<V>, ratio: u32) -> V {
     let scaled = scaled_error::<Q, V>(raw, asc).max(scaled_error::<Q, V>(raw, l1));
     if exceeds::<V>(primal0(raw), ratio as LargeInt, last) {
@@ -901,6 +940,7 @@ fn panel_error<Q: QuadraturePolicy, V: QuadratureVector>(raw: V, asc: V, l1: V, 
 
 /// A nested panel on `g` at level 1 from its levels' unscaled sums (`w f`, then `w |f|`).
 #[inline(always)]
+#[thermite::no_panic]
 fn nested_panel<Q: QuadraturePolicy, V: QuadratureVector>(
     g: &Geometry<V>,
     depth: u8,
@@ -995,6 +1035,7 @@ fn raise<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
 /// jump or singularity near its end taken for an endpoint singularity, and two levels can
 /// agree by accident far below the true error: the difference before stands.
 #[inline(always)]
+#[thermite::no_panic]
 fn tanh_error<Q: QuadraturePolicy, V: QuadratureVector>(
     diff: V,
     last: Elem<V>,
@@ -1022,8 +1063,10 @@ fn tanh_error<Q: QuadraturePolicy, V: QuadratureVector>(
     }
 }
 
-/// Saves a tanh-sinh state into the panel.
+/// Saves a tanh-sinh state into the panel. A panel that lost a value away from its ends, at this
+/// level or (`p.blind`) one before, is blind.
 #[inline(always)]
+#[thermite::no_panic]
 fn save_tanh<Q: QuadraturePolicy, V: QuadratureVector>(
     mut p: Panel<V>,
     run: &Running<V>,
@@ -1042,7 +1085,8 @@ fn save_tanh<Q: QuadraturePolicy, V: QuadratureVector>(
     let diff = (e.value - before).error_abs();
     let ev = diff + e.edge;
     let (err, key) = err_key(tanh_error::<Q, V>(diff, last, older, e.l1, scale, level) + e.edge);
-    Panel {
+    let blind = p.blind || e.lost.any();
+    let p = Panel {
         value: e.value.extract::<0>(),
         l1: e.l1.extract::<0>(),
         err,
@@ -1052,7 +1096,8 @@ fn save_tanh<Q: QuadraturePolicy, V: QuadratureVector>(
         kind: Kind::TanhSinh,
         level,
         ..p
-    }
+    };
+    if blind { blinded(p) } else { p }
 }
 
 /// Switches a panel to tanh-sinh, through its first `MIN` levels. `scale` is the `$L^1$` norm
@@ -1077,8 +1122,10 @@ fn start_tanh<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
         if level == MIN {
             let last = primal0((prev.value - before).abs());
             let older = primal0((before - older).abs());
+            // The nested rule's blindness goes with it: these nodes judge `f` afresh.
+            let blind = false;
             return save_tanh::<Q, V>(
-                Panel { rising, ..p },
+                Panel { rising, blind, ..p },
                 &run,
                 e,
                 prev.value,
@@ -1225,6 +1272,8 @@ fn locate<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
 /// height however narrow the interval, while a kink, a cusp or a steep stretch halves it with each
 /// halving at least, so the search gives up as soon as the change halves (after two grids, a
 /// kink costs about two vectors of evaluations). The upper end of the final pair is the jump.
+/// The panel's ends are sampled just inside it ([`beside`]): `f` is never called at a segment's
+/// end, and a half line's stretch has its Jacobian only past its own.
 /// `f` at the panel's ends and on both sides of the jump come with it, for the end-gap checks of
 /// the segments it splits the panel into.
 #[thermite::dispatch(V, outline)]
@@ -1246,6 +1295,7 @@ fn pin_jump<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
     }
     let (mut lo, mut hi) = (primal0(g.pa), primal0(g.pb));
     let width = hi - lo;
+    let (in_lo, in_hi) = (primal0(beside::<V>(g.pa).1), primal0(beside::<V>(g.pb).0));
     let (mut ylo, mut yhi) = (zero, zero);
     // Grid points 1..=n between the ends at 0 and n + 1.
     let (mut xs, mut ys) = ([zero; 66], [zero; 66]);
@@ -1254,11 +1304,11 @@ fn pin_jump<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
     let wide = const { V::LANES >= MIN_GRID };
     let first = if wide { n - 2 } else { n };
     if !wide {
-        let ends = value(f, g, Pr::<V>::prefix_mask(1).select(pr::<V>(lo), pr::<V>(hi))).into_array();
+        let ends = value(f, g, Pr::<V>::prefix_mask(1).select(pr::<V>(in_lo), pr::<V>(in_hi))).into_array();
         (ylo, yhi) = if const { V::LANES >= 2 } {
             (ends[0], ends[lanes - 1])
         } else {
-            (ends[0], value(f, g, pr::<V>(hi)).extract::<0>())
+            (ends[0], value(f, g, pr::<V>(in_hi)).extract::<0>())
         };
     }
     let mut fs = (ylo, yhi);
@@ -1279,7 +1329,8 @@ fn pin_jump<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
                 let one = Pr::<V>::ONE;
                 let frac = (idx - one) / denom;
                 let x = pr::<V>(hi - lo).mul_add(frac, pr::<V>(lo));
-                let x = Pr::<V>::prefix_mask(2).select(Pr::<V>::prefix_mask(1).select(pr::<V>(lo), pr::<V>(hi)), x);
+                let ends = Pr::<V>::prefix_mask(1).select(pr::<V>(in_lo), pr::<V>(in_hi));
+                let x = Pr::<V>::prefix_mask(2).select(ends, x);
                 let (xa, ya) = (x.into_array(), value(f, g, x).into_array());
                 (ylo, yhi) = (ya[0], ya[1]);
                 let mut l = 2;
@@ -1337,6 +1388,10 @@ fn pin_jump<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
                 .cmp_le(eps * eps * pr::<V>(width))
                 .all()
         {
+            // At the panel's own end there is nothing to split, nor anything past it to sample.
+            if nlo == primal0(g.pa) || nhi == primal0(g.pb) {
+                return None;
+            }
             // A jump is flat on both sides at float scale, but a spike narrower than a float
             // spacing (one sample far off its neighbours both ways) is not, and splitting there
             // would only move it into the next panel.
@@ -1359,7 +1414,7 @@ fn pin_jump<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(
             if !flat.all() {
                 return None;
             }
-            // A jump at 0 sits on it exactly. At the panel's own end there is nothing to split.
+            // A jump at 0 sits on it exactly.
             let x = if nlo <= zero && zero <= nhi { zero } else { nhi };
             let inside = pr::<V>(x).cmp_gt(pr::<V>(primal0(g.pa))) & pr::<V>(x).cmp_lt(pr::<V>(primal0(g.pb)));
             return inside.all().then_some(Jump {
@@ -1378,9 +1433,9 @@ const SCAN_POINTS: usize = 64;
 /// from each end: the largest such offset below the uniform grid's first point, `1 / 65`.
 const SCAN_FIRST: usize = 13;
 
-/// Where `f` is nonzero in the segment `g`, whose Gauss-Kronrod 15 panel saw only zeros: a
-/// feature narrower than the gaps between those nodes (a window, a compact kernel) would
-/// otherwise be accepted as an integral of 0 with an error of 0. Samples a uniform grid of
+/// Where `f` is nonzero in the segment `g`, whose first panel saw only zeros: a feature
+/// narrower than the gaps between those nodes (a window, a compact kernel) would otherwise be
+/// accepted as an integral of 0 with an error of 0. Samples a uniform grid of
 /// [`SCAN_POINTS`], and offsets from each end shrinking by `$\sqrt 2$` down to `$\varepsilon$`
 /// of the width (on a half line's stretch the far end is infinity, and those offsets reach out
 /// along it geometrically: a pulse on `[100, 200]` sits there). Returns the points just outside
@@ -1499,9 +1554,10 @@ fn jump_halves<Q: QuadraturePolicy, V: QuadratureVector, F: FnMut(V, V, V) -> V>
 /// One that is not is bisected, which isolates an interior kink or peak. A panel at `a` or
 /// `b` still converging slowly after a few bisections holds an endpoint singularity and
 /// switches to tanh-sinh, as does one whose segment-end sample is wild ([`Panel::spike`]) once
-/// it is as deep. A tanh-sinh panel that stops converging is bisected again. The thresholds
-/// are `Q`'s.
+/// it is as deep. A tanh-sinh panel that stops converging, or is blind, is bisected again. The
+/// thresholds are `Q`'s.
 #[inline(always)]
+#[thermite::no_panic]
 fn decide<Q: QuadraturePolicy, V: QuadratureVector>(p: &Panel<V>, at_end: bool) -> Action {
     let q = Q::PARAMS;
     match p.kind {
@@ -1543,7 +1599,10 @@ fn decide<Q: QuadraturePolicy, V: QuadratureVector>(p: &Panel<V>, at_end: bool) 
         Kind::TanhSinh => {
             // An edge term the size of the error: the format cannot place nodes closer.
             let edge = primal0(el::<V>(p.sums[4]).abs());
-            if exceeds::<V>(edge, q.edge_ratio as LargeInt, p.raw) {
+            if p.blind {
+                // More levels only find more of the region where `f` is not finite.
+                Action::Bisect
+            } else if exceeds::<V>(edge, q.edge_ratio as LargeInt, p.raw) {
                 Action::Spend
             } else if (p.level as u32) < TANH_SINH_DEEPEST
                 && !(p.level >= 4 && exceeds::<V>(p.raw, q.tanh_sinh_ratio as LargeInt, p.last))
@@ -1583,7 +1642,10 @@ where
         let r = adaptive_scaled::<Q, V, _, S, LEARN>(
             scratch,
             #[inline(always)]
-            |x: V, e: V, o: V| f(x, e, o) * down,
+            |x: V, e: V, o: V| {
+                let (e, o) = given_end::<V>(ends, e, o);
+                f(x, e, o) * down
+            },
             ends,
             singular,
         );
@@ -1597,11 +1659,43 @@ where
     }
 }
 
+/// The segment end and offset the integrand is promised: one of `ends` (ascending). A run also
+/// measures from points it found itself (a pinned jump, a located singularity, the edge of a
+/// scan), and there `(e, o)` becomes the nearer of the two `ends` around `e`.
+#[inline(always)]
+fn given_end<V: QuadratureVector>(ends: &[V::Element], e: V, o: V) -> (V, V) {
+    let last = ends.len() - 1;
+    let mut given = e.cmp_eq(V::splat(ends[0]));
+    let mut i = 1;
+    while i <= last {
+        given |= e.cmp_eq(V::splat(ends[i]));
+        i += 1;
+    }
+    if thermite::likely(given.all()) {
+        return (e, o);
+    }
+    let (mut lo, mut hi) = (V::splat(ends[0]), V::splat(ends[last]));
+    let mut i = 1;
+    while i < last {
+        let (below, above) = (V::splat(ends[i]), V::splat(ends[last - i]));
+        lo = below.cmp_lt(e).select(below, lo);
+        hi = above.cmp_gt(e).select(above, hi);
+        i += 1;
+    }
+    let (from_lo, from_hi) = ((e - lo) + o, (e - hi) + o);
+    let left = from_lo.abs().cmp_lt(from_hi.abs());
+    (
+        given.select(e, left.select(lo, hi)),
+        given.select(o, left.select(from_lo, from_hi)),
+    )
+}
+
 /// The scales of the overflow retries ([`adaptive`], `planned_per_lane`): `$2^{-K}$` for `f`
 /// and `$2^K$` back (K = 64, or 32 in
 /// binary32).
 #[cold]
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub(super) fn rescale_factors<V: QuadratureVector>() -> (V, V) {
     let narrow =
         <V as FloatConsts>::EPSILON.cmp_gt(V::splat(<V::Element as FloatElement>::from_ratio(1, 10_000_000_000)));
@@ -1620,6 +1714,7 @@ pub(super) fn rescale_factors<V: QuadratureVector>() -> (V, V) {
 /// the format.
 #[cold]
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn scaled_back<V: QuadratureVector>(
     retry: (Integral<V::Element, bool>, Found<V::Element>),
     up: V,
@@ -1679,7 +1774,7 @@ where
     let mut i = 0;
     while i < segments {
         let p = scratch.slots()[i];
-        if p.kind == Kind::Nested
+        if (p.kind == Kind::Nested || (p.kind == Kind::TanhSinh && !p.blind))
             && pr::<V>(primal0(el::<V>(p.l1))).cmp_eq(Pr::<V>::ZERO).all()
             && scratch.reserve_panels(count + 2)
         {

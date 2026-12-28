@@ -40,6 +40,7 @@ pub struct Elastic<V> {
     d: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMathWithPolicy + FloatConsts> Elastic<V> {
     /// Amplitude `a` and period `p`. In-out uses period `1.5 p`.
     #[inline(always)]
@@ -66,6 +67,7 @@ impl<V: RealMathWithPolicy + FloatConsts> Elastic<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Elastic<S> {
     #[inline(always)]
     fn envelope<P: Policy, T: RealMathWithPolicy + PrimalProjection>(&self, x: T) -> T
@@ -80,6 +82,7 @@ impl<S: Copy> Elastic<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMathWithPolicy + FloatConsts> Default for Elastic<V> {
     /// Penner's `a = 1`, `p = 0.3` (in-out `0.45`).
     #[inline(always)]
@@ -88,6 +91,7 @@ impl<V: RealMathWithPolicy + FloatConsts> Default for Elastic<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for Elastic<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

@@ -24,6 +24,7 @@ struct Unit<V> {
     end: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Unit<V> {
     /// Power-basis coefficients: `c = 3 p1`, `b = 3 (p2 - p1) - c`, `a = 1 - c - b`.
     #[inline(always)]
@@ -53,6 +54,7 @@ impl<V: FloatVector> Unit<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Unit<S> {
     #[inline(always)]
     fn eval<P: Policy, V: CoreMathWithPolicy + PrimalProjection>(&self, t: V) -> V
@@ -69,16 +71,15 @@ impl<S: Copy> Unit<S> {
             promote_value::<V>(self.by),
             promote_value::<V>(self.cy),
         );
-        let tc = t.max(V::ZERO).min(V::ONE);
-        // Solve x(s) = tc on the open interval. The ends are exact (x(0) = 0,
+        // Solve x(s) = t on the open interval. The ends are exact (x(0) = 0,
         // x(1) = 1). Other lanes solve a stand-in so the bracket stays valid.
-        let inside = tc.cmp_gt(V::ZERO) & tc.cmp_lt(V::ONE);
-        let target = inside.select(tc, V::HALF);
+        let inside = t.cmp_gt(V::ZERO) & t.cmp_lt(V::ONE);
+        let target = inside.select(t, V::HALF);
         let three: V = thermite::const_splat!(int <V::Element>: 3);
         let a3 = three * ax;
         // Halley: x'' is one more FMA, and cubic convergence takes a third fewer
         // steps. The solve runs until its slowest lane is done.
-        let (s, _) = StandardNewton::new(<V as FloatVector>::EPSILON + <V as FloatVector>::EPSILON)
+        let (mut s, _) = StandardNewton::new(<V as FloatVector>::EPSILON + <V as FloatVector>::EPSILON)
             .bounded(V::ZERO, V::ONE)
             .solve_halley::<P, _>(target, inside, |s: V| {
                 let x = ax.mul_adde(s, bx).mul_adde(s, cx) * s;
@@ -86,13 +87,27 @@ impl<S: Copy> Unit<S> {
                 let ddx = (a3 + a3).mul_adde(s, bx + bx);
                 (x - target, dx, ddx)
             });
-        // y(0) = 0 and y(1) = 1 exactly, where the power form rounds at s = 1.
-        let y = inside.select(ay.mul_adde(s, by).mul_adde(s, cy) * s, tc);
-        let slope = t.cmp_lt(V::ZERO).select(
+        // The solve stops on the value alone. On a composite each Newton step from there
+        // doubles the derivative orders that are right, and a composite of `n` parts
+        // carries orders below `n`.
+        let mut known = 1;
+        while known < const { size_of::<V>() / size_of::<V::Primal>() } {
+            let x = ax.mul_adde(s, bx).mul_adde(s, cx) * s;
+            let dx = a3.mul_adde(s, bx + bx).mul_adde(s, cx);
+            s = dx.cmp_ne(V::ZERO).select(s - (x - target) / dx, s);
+            known *= 2;
+        }
+        // At and past the ends: the end's value (exact) and its gradient.
+        let start = t.cmp_le(V::ZERO);
+        let end = start.select(V::ZERO, V::ONE);
+        let slope = start.select(
             promote_value::<V>(self.start),
             promote_value::<V>(self.end),
         );
-        slope.mul_adde(t - tc, y)
+        inside.select(
+            ay.mul_adde(s, by).mul_adde(s, cy) * s,
+            slope.mul_adde(t - end, end),
+        )
     }
 }
 
@@ -120,6 +135,7 @@ pub struct CubicBezier<V> {
     out: Unit<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> CubicBezier<V> {
     /// Control points `(x1, y1)` and `(x2, y2)`, `x1, x2` in `[0, 1]`.
     #[inline(always)]
@@ -174,6 +190,7 @@ impl<V: FloatVector> CubicBezier<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for CubicBezier<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

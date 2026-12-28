@@ -13,6 +13,11 @@
 //! ```
 //!
 //! The estimate is `$\ge 0$` everywhere, reaching `$0$` on (and inside) the set.
+//!
+//! It is only tight near the set. It grows like `$r \log r$`, so several set radii
+//! away it exceeds the true distance, even with the extra factor of 1/2 the 3D
+//! fractals apply. Clip rays to [`aabb`](BoundedSdf::aabb) before sphere tracing.
+//!
 //! Lanes escape the iteration at different counts, so the loop freezes escaped
 //! lanes with a mask and stops early once none remain active.
 
@@ -33,13 +38,29 @@ use crate::{BoundedSdf, SDF, SdfVector, unit_or_zero};
 /// (configurable) bailout, a lane has escaped. This is the historical default the
 /// escape-based fractals fall back to when none is set.
 #[inline(always)]
+#[thermite::no_panic]
 fn escape<V: SdfVector>() -> V {
     cint::<V, 256>()
+}
+
+/// Radius of a disk (or ball) around the filled Julia set of `$z^2 + c$`, given
+/// `c2` `$= |c|^2$`.
+///
+/// Past `$R = \tfrac12\bigl(1 + \sqrt{1 + 4|c|}\bigr)$`, the root of
+/// `$R^2 - |c| = R$`, `$|z|$` grows every step. It is held at 2 or more because a
+/// point just outside a small `R` grows too slowly to escape within the
+/// iteration budget, and so still evaluates as part of the set.
+#[inline(always)]
+#[thermite::no_panic]
+fn julia_radius<V: SdfVector>(c2: V) -> V {
+    let r = c2.sqrt().mul_adde(cint::<V, 4>(), V::ONE).sqrt().mul_adde(V::HALF, V::HALF);
+    r.max(V::TWO)
 }
 
 /// `mod(x, 2) - 1` - folds a coordinate into a single `[-1, 1]` cell, for the
 /// Menger/Sierpinski domain repetition.
 #[inline(always)]
+#[thermite::no_panic]
 fn fold_cell<V: SdfVector>(x: V) -> V {
     (x * V::HALF).floor().nmul_adde(V::TWO, x) - V::ONE // x - 2*floor(x/2) - 1
 }
@@ -124,6 +145,7 @@ pub struct QuaternionJulia3D<V: SdfVector, P: Policy = DefaultPolicy> {
     _policy: PhantomData<P>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> QuaternionJulia3D<V, P> {
     /// Builds with the slice `w = 0`, the given iteration budget, and the default
     /// [`bailout`](Self::bailout).
@@ -145,6 +167,7 @@ impl<V: SdfVector, P: Policy> QuaternionJulia3D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> QuaternionJulia3D<V, P> {
     /// Shared iteration. `TRAP` gates orbit-trap accumulation (compiled out for
     /// the distance-only [`eval`](SDF::eval)).
@@ -193,8 +216,8 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> QuaternionJulia3D<V, P> {
             i += 1;
         }
 
-        // d = sqrt(m2/dz2) * 0.5*log(m2) * 0.5  (the trailing 0.5 keeps it an
-        // upper bound, per the article's part 3). Lanes still active never
+        // d = sqrt(m2/dz2) * 0.5*log(m2) * 0.5  (the trailing 0.5 keeps it below
+        // the true distance near the set, see the module docs). Lanes still active never
         // escaped (they are inside the set) -> distance 0.
         let d = (m2 / dz2).sqrt() * (m2.ln() * frac::<V, 1, 4>());
         let orbit = FractalOrbit {
@@ -209,6 +232,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> QuaternionJulia3D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 3> for QuaternionJulia3D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -216,6 +240,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 3> for QuaternionJulia
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 3> for QuaternionJulia3D<V, P> {
     #[inline(always)]
     fn eval_orbit(&self, p: Vector3<V>) -> (V, FractalOrbit<V, 3>) {
@@ -223,11 +248,13 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 3> for Quaterni
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> BoundedSdf<V, 3> for QuaternionJulia3D<V, P> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
-        // the filled set lives well within the escape radius (|q| <= 2)
-        Bounds::symmetric(Vector3::splat(V::TWO))
+        let [cx, cy, cz, cw] = self.c;
+        let c2 = cx.mul_adde(cx, cy.mul_adde(cy, cz.mul_adde(cz, cw * cw)));
+        Bounds::symmetric(Vector3::splat(julia_radius(c2)))
     }
 }
 
@@ -269,6 +296,7 @@ pub struct Mandelbulb3D<V: SdfVector, P: Policy = DefaultPolicy> {
     _policy: PhantomData<(V, P)>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> Mandelbulb3D<V, P> {
     /// Builds the classic power-8 bulb with the given iteration budget.
     #[inline(always)]
@@ -295,6 +323,7 @@ impl<V: SdfVector, P: Policy> Mandelbulb3D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> Mandelbulb3D<V, P> {
     /// Shared iteration. `TRAP` gates orbit-trap accumulation.
     #[inline(always)]
@@ -372,6 +401,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> Mandelbulb3D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 3> for Mandelbulb3D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -379,6 +409,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 3> for Mandelbulb3D<V,
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 3> for Mandelbulb3D<V, P> {
     #[inline(always)]
     fn eval_orbit(&self, p: Vector3<V>) -> (V, FractalOrbit<V, 3>) {
@@ -386,6 +417,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 3> for Mandelbu
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> BoundedSdf<V, 3> for Mandelbulb3D<V, P> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -429,6 +461,7 @@ pub struct Julia2D<V: SdfVector, P: Policy = DefaultPolicy> {
     _policy: PhantomData<P>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> Julia2D<V, P> {
     /// Builds with the given constant and iteration budget (default [`bailout`](Self::bailout)).
     #[inline(always)]
@@ -448,6 +481,7 @@ impl<V: SdfVector, P: Policy> Julia2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> Julia2D<V, P> {
     #[inline(always)]
     fn iterate<const TRAP: bool>(&self, p: Vector2<V>) -> (V, FractalOrbit<V, 2>) {
@@ -498,6 +532,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> Julia2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Julia2D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -505,6 +540,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Julia2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 2> for Julia2D<V, P> {
     #[inline(always)]
     fn eval_orbit(&self, p: Vector2<V>) -> (V, FractalOrbit<V, 2>) {
@@ -512,10 +548,11 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 2> for Julia2D<
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> BoundedSdf<V, 2> for Julia2D<V, P> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
-        Bounds::symmetric(Vector2::splat(V::TWO))
+        Bounds::symmetric(Vector2::splat(julia_radius(self.c.norm_sqr())))
     }
 }
 
@@ -533,6 +570,7 @@ pub struct Mandelbrot2D<V: SdfVector, P: Policy = DefaultPolicy> {
     _policy: PhantomData<(V, P)>,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector, P: Policy> Mandelbrot2D<V, P> {
     /// Builds with the given iteration budget (default [`bailout`](Self::bailout)).
     #[inline(always)]
@@ -551,6 +589,7 @@ impl<V: SdfVector, P: Policy> Mandelbrot2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> Mandelbrot2D<V, P> {
     #[inline(always)]
     fn iterate<const TRAP: bool>(&self, p: Vector2<V>) -> (V, FractalOrbit<V, 2>) {
@@ -608,6 +647,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> Mandelbrot2D<V, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Mandelbrot2D<V, P> {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -615,6 +655,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> SDF<V, 2> for Mandelbrot2D<V,
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 2> for Mandelbrot2D<V, P> {
     #[inline(always)]
     fn eval_orbit(&self, p: Vector2<V>) -> (V, FractalOrbit<V, 2>) {
@@ -622,6 +663,7 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy> FractalSdf<V, 2> for Mandelbr
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector + RealMathWithPolicy, P: Policy> BoundedSdf<V, 2> for Mandelbrot2D<V, P> {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {
@@ -651,6 +693,7 @@ pub struct MengerSponge {
     pub iterations: u32,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 3> for MengerSponge {
     #[inline(always)]
     fn eval(&self, p: Vector3<V>) -> V {
@@ -682,6 +725,7 @@ impl<V: SdfVector> SDF<V, 3> for MengerSponge {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 3> for MengerSponge {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 3> {
@@ -698,6 +742,7 @@ pub struct SierpinskiCarpet {
     pub iterations: u32,
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> SDF<V, 2> for SierpinskiCarpet {
     #[inline(always)]
     fn eval(&self, p: Vector2<V>) -> V {
@@ -723,6 +768,7 @@ impl<V: SdfVector> SDF<V, 2> for SierpinskiCarpet {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SdfVector> BoundedSdf<V, 2> for SierpinskiCarpet {
     #[inline(always)]
     fn aabb(&self) -> Bounds<V, 2> {

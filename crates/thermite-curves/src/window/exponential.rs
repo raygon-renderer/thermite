@@ -25,6 +25,7 @@ pub struct Gaussian<S> {
     two_sigma2: S,
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Add<Output = S> + Mul<Output = S>> Gaussian<S> {
     /// The Gaussian window with standard deviation `sigma` on `span`.
     #[inline(always)]
@@ -41,6 +42,7 @@ impl<S: Copy + Add<Output = S> + Mul<Output = S>> Gaussian<S> {
 // than any power, which is no order (its knots handle it).
 stored_span!(Gaussian, GeneralizedGaussian, Exponential, PlanckTaper, ConfinedGaussian: 2, AvciNacaroglu);
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Gaussian<S> {
     jet_via_profile!();
 
@@ -60,6 +62,7 @@ pub struct GeneralizedGaussian<S> {
     p: S,
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Mul<Output = S>> GeneralizedGaussian<S> {
     /// The generalized normal window with scale `sigma` and shape `p` on `span`.
     #[inline(always)]
@@ -72,6 +75,7 @@ impl<S: Copy + Mul<Output = S>> GeneralizedGaussian<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for GeneralizedGaussian<S> {
     jet_via_profile!();
 
@@ -93,6 +97,7 @@ pub struct Exponential<S> {
     tau: S,
 }
 
+#[thermite::no_panic_all]
 impl<S> Exponential<S> {
     /// The exponential window with decay length `tau` on `span`.
     #[inline(always)]
@@ -101,6 +106,7 @@ impl<S> Exponential<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Exponential<S> {
     jet_via_profile!();
 
@@ -118,6 +124,7 @@ pub struct HannPoisson<S> {
     alpha: S,
 }
 
+#[thermite::no_panic_all]
 impl<S> HannPoisson<S> {
     /// The Hann-Poisson window with decay `alpha` on `span`.
     #[inline(always)]
@@ -129,6 +136,7 @@ impl<S> HannPoisson<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy> Window<S> for HannPoisson<S> {
     const EDGE_HALF_ORDER: u32 = 4;
 
@@ -138,6 +146,7 @@ impl<S: Copy> Window<S> for HannPoisson<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for HannPoisson<S> {
     jet_via_profile!();
 
@@ -165,6 +174,7 @@ pub struct PlanckTaper<S> {
     taper: S,
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Mul<Output = S>> PlanckTaper<S> {
     /// The Planck taper with taper fraction `epsilon` on `span`.
     #[inline(always)]
@@ -176,6 +186,7 @@ impl<S: Copy + Mul<Output = S>> PlanckTaper<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for PlanckTaper<S> {
     jet_via_profile!();
 
@@ -237,6 +248,7 @@ pub struct ConfinedGaussian<S> {
     c: S,
 }
 
+#[thermite::no_panic_all]
 impl<F: WellFormedFloatElement> ConfinedGaussian<F> {
     /// The approximate confined Gaussian with relative temporal width `sigma_t` on `span`, its
     /// constants formed in the 1-lane register of ISA `S`.
@@ -255,6 +267,7 @@ impl<F: WellFormedFloatElement> ConfinedGaussian<F> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> ConfinedGaussian<V> {
     /// As [`new`](ConfinedGaussian::new), from a span and `sigma_t` that convert into `V`.
     #[inline(always)]
@@ -277,6 +290,7 @@ impl<V: RealMath> ConfinedGaussian<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for ConfinedGaussian<S> {
     jet_via_profile!();
 
@@ -301,6 +315,7 @@ pub struct AvciNacaroglu<S> {
     yr_lo: S,
 }
 
+#[thermite::no_panic_all]
 impl<F: WellFormedFloatElement> AvciNacaroglu<F> {
     /// The Avci-Nacaroglu window with shape `alpha` on `span`, its constants formed in the
     /// 1-lane register of ISA `S`.
@@ -318,6 +333,7 @@ impl<F: WellFormedFloatElement> AvciNacaroglu<F> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> AvciNacaroglu<V> {
     /// As [`new`](AvciNacaroglu::new), from a span and `alpha` that convert into `V`.
     #[inline(always)]
@@ -333,6 +349,7 @@ impl<V: RealMath> AvciNacaroglu<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for AvciNacaroglu<S> {
     jet_via_profile!();
 

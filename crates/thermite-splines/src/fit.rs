@@ -90,6 +90,7 @@ pub fn closed_coeffs<V: SplineVector>(ys: &[V::Element], stride: usize, out: &mu
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn closed_coeffs_impl<V: SplineVector>(ys: &[V::Element], stride: usize, out: &mut [V::Element]) {
     let n = ys.len() / stride;
     let mut c = 0;
@@ -157,6 +158,7 @@ pub fn bspline_natural<V: SplineVector>(ys: &[V::Element], stride: usize, out: &
 ///
 /// `(r + 1) * stride <= rows.len()` and `c + LANES <= stride`.
 #[inline(always)]
+#[thermite::no_panic]
 unsafe fn ld<V: GenericVector>(rows: &[V::Element], stride: usize, r: usize, c: usize) -> V {
     unsafe { V::load_unaligned(rows.as_ptr().add(r * stride + c)) }
 }
@@ -165,11 +167,13 @@ unsafe fn ld<V: GenericVector>(rows: &[V::Element], stride: usize, r: usize, c: 
 ///
 /// As [`ld`].
 #[inline(always)]
+#[thermite::no_panic]
 unsafe fn st<V: GenericVector>(v: V, rows: &mut [V::Element], stride: usize, r: usize, c: usize) {
     unsafe { v.store_unaligned(rows.as_mut_ptr().add(r * stride + c)) }
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn catmull_rom_rows_impl<V: SplineVector>(ys: &[V::Element], stride: usize, out: &mut [V::Element]) {
     let n = ys.len() / stride;
     let mut c = 0;
@@ -193,6 +197,7 @@ fn catmull_rom_rows_impl<V: SplineVector>(ys: &[V::Element], stride: usize, out:
 
 /// `true` where `a` and `b` are both positive or both negative.
 #[inline(always)]
+#[thermite::no_panic]
 fn same_strict_sign<V: SplineVector>(a: V, b: V) -> V::Mask {
     (a.cmp_gt(V::ZERO) & b.cmp_gt(V::ZERO)) | (a.cmp_lt(V::ZERO) & b.cmp_lt(V::ZERO))
 }
@@ -200,6 +205,7 @@ fn same_strict_sign<V: SplineVector>(a: V, b: V) -> V::Mask {
 /// The one-sided slope at an end, from the end
 /// segment's width and slope (`h0`, `m0`) and its neighbour's (`h1`, `m1`).
 #[inline(always)]
+#[thermite::no_panic]
 fn pchip_edge<V: SplineVector>(h0: V, h1: V, m0: V, m1: V) -> V {
     let d = (h0 + h0 + h1).mul_adde(m0, -(h0 * m1)) / (h0 + h1);
     // Sign as in numpy: -1, 0 or 1. Zero only matches zero.
@@ -214,6 +220,7 @@ fn pchip_edge<V: SplineVector>(h0: V, h1: V, m0: V, m1: V) -> V {
 /// Interior slope at a sample: weighted harmonic mean of the neighbouring
 /// segment slopes, 0 where they differ in sign or either is 0.
 #[inline(always)]
+#[thermite::no_panic]
 fn pchip_interior<V: SplineVector>(h_prev: V, h_next: V, m_prev: V, m_next: V) -> V {
     let w1 = (h_next + h_next) + h_prev;
     let w2 = h_next + (h_prev + h_prev);
@@ -302,6 +309,7 @@ struct ThomasFactors<E> {
     len: usize,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> ThomasFactors<E> {
     fn new() -> Self {
         let four = E::from_int(4);
@@ -321,6 +329,7 @@ impl<E: FloatElement> ThomasFactors<E> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn get(&self, i: usize) -> E {
         self.table[if i < self.len { i } else { self.len - 1 }]
     }

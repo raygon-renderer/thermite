@@ -11,6 +11,7 @@ publish = false
 
 [features]
 std = ["thermite/std"]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 
 [dependencies]
 thermite = { workspace = true }

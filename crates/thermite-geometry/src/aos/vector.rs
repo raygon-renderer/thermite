@@ -22,6 +22,7 @@ use super::AosVector;
 ///
 /// Everything that reduces across the components (`dot`, the norms) returns a
 /// **scalar**, not a vector, since one object per register means one answer.
+#[thermite::no_panic_all]
 pub trait VectorExt<const D: usize>: AosVector<D> {
     /// `$\|v\|^2 = v \cdot v$`. No square root, so prefer it whenever you only
     /// compare lengths.
@@ -194,6 +195,7 @@ pub trait VectorExt<const D: usize>: AosVector<D> {
 impl<V: AosVector<D>, const D: usize> VectorExt<D> for V {}
 
 /// The 3D-only vector operations: everything that needs a cross product.
+#[thermite::no_panic_all]
 pub trait Vector3Ext: AosVector<3> + LinAlg3Vector {
     // No `refract` here: [`LinAlg3Vector::refract`] already is the
     // implementation, a backend primitive that computes the replicated dot
@@ -204,10 +206,11 @@ pub trait Vector3Ext: AosVector<3> + LinAlg3Vector {
     /// means total internal reflection, and the result is the zero vector).
     #[inline(always)]
     fn refract_checked(self, n: Self, eta: Self::Element) -> (Self, bool) {
-        let d = self.dot3(n);
-        let k = Self::Element::ONE - eta * eta * (Self::Element::ONE - d * d);
+        // Read off the result, so the flag cannot disagree with it: a refracted
+        // unit vector has length 1, and total internal reflection gives zero.
+        let refracted = LinAlg3Vector::refract(self, n, eta);
 
-        (LinAlg3Vector::refract(self, n, eta), k >= Self::Element::ZERO)
+        (refracted, refracted.dot3(refracted) > Self::Element::ZERO)
     }
 
 }
@@ -215,6 +218,7 @@ pub trait Vector3Ext: AosVector<3> + LinAlg3Vector {
 impl<V: AosVector<3> + LinAlg3Vector> Vector3Ext for V {}
 
 /// The 2D-only vector operations: the planar analogues of the cross product.
+#[thermite::no_panic_all]
 pub trait Vector2Ext: AosVector<2> {
     /// The vector rotated a quarter turn counter-clockwise: `(-y, x)`.
     #[inline(always)]
@@ -244,6 +248,7 @@ impl<V: AosVector<2>> Vector2Ext for V {}
 /// A point and a vector share a representation here, so this trait exists for
 /// the operations whose *meaning* is affine: distances between positions rather
 /// than lengths of displacements.
+#[thermite::no_panic_all]
 pub trait PointExt<const D: usize>: AosVector<D> {
     /// The Euclidean distance between two points.
     #[inline(always)]

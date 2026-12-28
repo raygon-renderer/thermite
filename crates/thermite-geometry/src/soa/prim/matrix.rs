@@ -71,6 +71,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize> Add<Self> for Matrix<V, C, R> {
     type Output = Self;
 
@@ -84,6 +85,7 @@ impl<V: FloatVector, const C: usize, const R: usize> Add<Self> for Matrix<V, C, 
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize> Sub<Self> for Matrix<V, C, R> {
     type Output = Self;
 
@@ -97,6 +99,7 @@ impl<V: FloatVector, const C: usize, const R: usize> Sub<Self> for Matrix<V, C, 
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize> Mul<V> for Matrix<V, C, R> {
     type Output = Self;
 
@@ -110,6 +113,7 @@ impl<V: FloatVector, const C: usize, const R: usize> Mul<V> for Matrix<V, C, R> 
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize> Div<V> for Matrix<V, C, R> {
     type Output = Self;
 
@@ -147,6 +151,7 @@ impl<V: FloatVector, const C: usize, const R: usize> Matrix<V, C, R> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize, const K: usize> Mul<Matrix<V, K, C>> for Matrix<V, C, R> {
     type Output = Matrix<V, K, R>;
 
@@ -176,6 +181,7 @@ impl<V: FloatVector, const C: usize, const R: usize, const K: usize> Mul<Matrix<
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize> Mul<Vector<V, C>> for Matrix<V, C, R> {
     type Output = Vector<V, R>;
 
@@ -216,6 +222,7 @@ impl<V: FloatVector, const C: usize, const R: usize> Mul<Vector<V, C>> for Matri
 /// `Vector<V, 4>` when `C == 4`, this one a `Vector<V, 3>`.)
 macro_rules! impl_mat4_mul_vector3 {
     ($($rows:literal),*) => {$(
+        #[thermite::no_panic_all]
         impl<V: FloatVector> Mul<Vector<V, 3>> for Matrix<V, 4, $rows> {
             type Output = Vector<V, 3>;
 
@@ -248,6 +255,7 @@ macro_rules! impl_mat4_mul_vector3 {
 // 4x4 (the usual affine/projective matrix) and 4x3 (a compact affine one).
 impl_mat4_mul_vector3!(3, 4);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const C: usize, const R: usize> Neg for Matrix<V, C, R> {
     type Output = Self;
 
@@ -261,6 +269,7 @@ impl<V: FloatVector, const C: usize, const R: usize> Neg for Matrix<V, C, R> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
     /// The multiplicative identity: ones on the diagonal, zeroes elsewhere.
     pub const IDENTITY: Self = {
@@ -321,6 +330,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
 /// The cross product of two 3-element columns, the building block of the 3x3
 /// inverse (whose rows are the cross products of the input's columns).
 #[inline(always)]
+#[thermite::no_panic]
 fn cross3<V: FloatVector>(a: [V; 3], b: [V; 3]) -> [V; 3] {
     [
         a[1].mul_sube(b[2], a[2] * b[1]),
@@ -339,12 +349,14 @@ fn cross3<V: FloatVector>(a: [V; 3], b: [V; 3]) -> [V; 3] {
 /// the products inside an FMA are exact. Balancing pays from four terms up -
 /// see the determinant below.
 #[inline(always)]
+#[thermite::no_panic]
 fn cofactor3<V: FloatVector>(x: V, a: V, y: V, b: V, z: V, c: V) -> V {
     x.mul_adde(a, y.nmul_adde(b, z * c))
 }
 
 /// `-(x*a) + y*b - z*c`, the sign-flipped [`cofactor3`], at the same cost.
 #[inline(always)]
+#[thermite::no_panic]
 fn ncofactor3<V: FloatVector>(x: V, a: V, y: V, b: V, z: V, c: V) -> V {
     x.nmul_adde(a, z.nmul_adde(c, y * b))
 }
@@ -384,7 +396,13 @@ fn ncofactor3<V: FloatVector>(x: V, a: V, y: V, b: V, z: V, c: V) -> V {
 /// item, not a claim that one-sided is the accurate choice.
 #[inline(always)]
 #[rustfmt::skip]
+#[thermite::no_panic]
 fn adjugate_det4<V: FloatVector>(m: &[V]) -> ([V; 16], V) {
+    // Every caller passes a 4x4's 16 entries. As an array the indexing below needs no checks.
+    let Some(m) = m.first_chunk::<16>() else {
+        return ([V::ZERO; 16], V::ZERO);
+    };
+
     // Name the entries by (row, column). Storage is column-major.
     let (m00, m10, m20, m30) = (m[ 0], m[ 1], m[ 2], m[ 3]);
     let (m01, m11, m21, m31) = (m[ 4], m[ 5], m[ 6], m[ 7]);
@@ -449,6 +467,7 @@ fn adjugate_det4<V: FloatVector>(m: &[V]) -> ([V; 16], V) {
     (adj, det)
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Matrix<V, 3, 3> {
     /// Widens a 3x3 into the linear block of a 4x4, filling in `[0, 0, 0, 1]`.
     ///
@@ -468,6 +487,7 @@ impl<V: FloatVector> Matrix<V, 3, 3> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
     /// The determinant.
     ///
@@ -675,6 +695,7 @@ impl<V: FloatVector, const N: usize> Matrix<V, N, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Matrix<V, 4, 4> {
     /// The upper-left 3x3 block: the linear (rotation/scale/shear) part of an
     /// affine transform, with the translation column dropped.
@@ -756,10 +777,10 @@ impl<V: FloatVector> Matrix<V, 4, 4> {
     /// does not transform like a direction. The result is **not** renormalized.
     ///
     /// This builds the cofactor matrix directly rather than inverting: the
-    /// cofactor is the adjugate's transpose, so it points normals exactly where
-    /// `$(M^{-1})^T$` would, differing only by the determinant, a positive
-    /// scale that renormalizing removes anyway. It is cheaper and, unlike a true
-    /// inverse, never singular. Prefer
+    /// cofactor is the adjugate's transpose, so it differs from `$(M^{-1})^T$`
+    /// only by the determinant. Renormalizing removes its magnitude but not its
+    /// sign, so a matrix that mirrors (negative determinant) returns the normal
+    /// flipped. It is cheaper and, unlike a true inverse, never singular. Prefer
     /// [`Transform::transform_normal`](super::Transform::transform_normal) when
     /// an inverse is already cached.
     #[inline(always)]
@@ -784,7 +805,8 @@ impl<V: FloatVector> Matrix<V, 4, 4> {
     ///
     /// A rotated box is no longer axis-aligned, so this is the union of all eight
     /// transformed corners, which is conservative and the tightest axis-aligned box that
-    /// still contains the transformed geometry.
+    /// still contains the transformed geometry. Lanes holding an empty box stay
+    /// [`EMPTY`](Bounds::EMPTY).
     #[inline(always)]
     pub fn transform_bounds(&self, bounds: &Bounds<V, 3>) -> Bounds<V, 3> {
         let mut result = Bounds::EMPTY;
@@ -793,10 +815,13 @@ impl<V: FloatVector> Matrix<V, 4, 4> {
             result |= self.transform_point(bounds.vertex(corner));
         }
 
-        result
+        // The corners of an empty box mix +inf and -inf, which a rotation
+        // spreads over every axis.
+        bounds.is_empty().select(Bounds::EMPTY, result)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Matrix<V, 4, 4> {
     /// A pure translation.
     #[inline(always)]
@@ -834,6 +859,7 @@ impl<V: FloatVector> Matrix<V, 4, 4> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + TranscendentalMath> Matrix<V, 4, 4> {
     /// Rotation by `angle` radians about a **pre-normalized** axis (Rodrigues).
     #[inline(always)]
@@ -896,6 +922,7 @@ impl<V: FloatVector + TranscendentalMath> Matrix<V, 4, 4> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy> Matrix<V, 4, 4> {
     /// Transform a vector, and bound the floating-point error of the result.
     ///
@@ -932,12 +959,15 @@ impl<V: SpatialMathWithPolicy> Matrix<V, 4, 4> {
             );
         }
 
-        (self.transform_point(p), Vector(error) * gamma::<V>(3))
+        let terms = crate::error_bounds::affine_point_roundings::<V>();
+
+        (self.transform_point(p), Vector(error) * gamma::<V>(terms))
     }
 
     /// Transform a point that already carries an error interval, propagating it.
     ///
-    /// `error' = gamma(3) * sum_j |M_rj| |p_j| + (1 + gamma(3)) * sum_j |M_rj| e_j`
+    /// `error' = gamma(n) * sum_j |M_rj| |p_j| + (1 + gamma(3)) * sum_j |M_rj| e_j`,
+    /// with `n = 3` where multiply-adds fuse and 4 where they do not.
     #[inline(always)]
     pub fn transform_point_propagate_error(&self, p: Point<V, 3>, error: Vector<V, 3>) -> (Point<V, 3>, Vector<V, 3>) {
         let (out, from_p) = self.transform_point_with_error(p);
@@ -962,6 +992,7 @@ impl<V: SpatialMathWithPolicy> Matrix<V, 4, 4> {
 
 /// `Matrix4x4 * Point3`, the affine transform (the point's `w` is 1, so the
 /// translation column applies).
+#[thermite::no_panic_all]
 impl<V: FloatVector> Mul<Point<V, 3>> for Matrix<V, 4, 4> {
     type Output = Point<V, 3>;
 
@@ -972,6 +1003,7 @@ impl<V: FloatVector> Mul<Point<V, 3>> for Matrix<V, 4, 4> {
 }
 
 /// `Matrix4x4 * Bounds3`, the AABB of the transformed box.
+#[thermite::no_panic_all]
 impl<V: FloatVector> Mul<Bounds<V, 3>> for Matrix<V, 4, 4> {
     type Output = Bounds<V, 3>;
 

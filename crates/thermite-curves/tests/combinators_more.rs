@@ -540,6 +540,21 @@ fn arc_length_from_tables_matches_build() {
     }
 }
 
+#[test]
+#[should_panic(expected = "too many intervals")]
+fn arc_length_tables_reject_a_wrapping_count() {
+    // 2 * 2^(BITS - 1) would wrap to 0 intervals.
+    let two = Repeat::new::<S64, 2>(circle(), 2);
+    let _ = ArcLength::from_tables::<2>(two, 1 << (usize::BITS - 1), vec![0.0f64], vec![]);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn store_lanes_rejects_a_wrapping_start() {
+    type W4 = thermite::simd::f64x4<thermite::backend::scalar::Scalar>;
+    thermite_curves::util::store_lanes(W4::ZERO, &mut [0.0; 4], usize::MAX - 1, 4);
+}
+
 // ---- wide vs 1-lane ----
 
 const WC: usize = 5;

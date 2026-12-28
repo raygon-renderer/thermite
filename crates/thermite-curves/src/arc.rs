@@ -20,10 +20,23 @@ pub type ArcRule = GaussKronrod<15, 0>;
 /// Panels [`curve_length_between`] keeps on the stack.
 const STACK_PANELS: usize = 64;
 
-/// Intervals in the arc-length table for `subdivisions` per segment.
+/// Intervals in the arc-length table for `subdivisions` per segment, saturated at
+/// `usize::MAX` (which no table accepts).
 #[inline(always)]
 pub fn arc_length_intervals<E, const D: usize>(curve: &impl Curve<D, E>, subdivisions: usize) -> usize {
-    curve.segments() * subdivisions
+    curve.segments().saturating_mul(subdivisions)
+}
+
+/// Asserts that a table of `m` intervals is not empty, that its `4 m` coefficients can
+/// be looked up, and that the interval indices are exact in `E`.
+#[inline(always)]
+pub(crate) fn assert_interval_count<E: FloatElement>(m: usize) {
+    assert!(m > 0, "no intervals");
+    assert!(m <= i32::MAX as usize / 4, "too many intervals");
+    assert!(
+        (m as thermite::LargeUInt) < E::MAX_LARGE_UINT,
+        "interval count not exact in the element type"
+    );
 }
 
 /// Builds the inverse arc-length map `s -> x`, for constant-speed motion:
@@ -48,8 +61,9 @@ pub fn arc_length_intervals<E, const D: usize>(curve: &impl Curve<D, E>, subdivi
 ///
 /// # Panics
 ///
-/// If `subdivisions` is zero, the output lengths are wrong, or an interval
-/// has zero length.
+/// If `subdivisions` is zero, there are more than `i32::MAX / 4` intervals or
+/// more than the element type counts exactly (`2^24` for `f32`), the output
+/// lengths are wrong, or an interval has zero length.
 #[inline(always)]
 pub fn arc_length<V: CurveVector, const D: usize>(
     curve: &impl CurveAt<V, D, V::Element>,
@@ -81,7 +95,7 @@ fn arc_length_table<V: CurveVector, C: CurveAt<V, D, V::Element>, R: Quadrature,
 ) -> Integral<V::Element, bool> {
     assert!(subdivisions > 0, "at least one subdivision");
     let m = arc_length_intervals(curve, subdivisions);
-    assert!(m <= i32::MAX as usize / 4, "too many intervals");
+    assert_interval_count::<V::Element>(m);
     assert_eq!(s_knots.len(), m + 1, "s_knots needs m + 1 entries");
     assert_eq!(coeffs.len(), 4 * m, "coeffs needs 4 m entries");
     let r = arc_length_impl::<V, C, R, Q, D, false>(curve, subdivisions, s_knots, coeffs, &mut [], &mut []);
@@ -113,8 +127,11 @@ fn arc_length_impl<
     let mut carry = V::ZERO;
     let (mut error, mut l1) = (V::ZERO, V::ZERO);
     let (mut levels, mut converged, mut outcome) = (0, true, Outcome::Converged);
-    // Speed at each interval's start = the previous interval's end, moved up a lane.
-    let mut carry_speed = speed_at(curve, interval_boundary(curve, V::ZERO, sub, inv_sub));
+    // The speed may jump at a segment join, where a curve evaluates its next piece. An
+    // interval ending on one takes its end speed this far inside, past the rounding of any
+    // parameter in the domain.
+    let ends = curve.breakpoint(V::ZERO).abs() + interval_boundary(curve, last, sub, inv_sub).abs();
+    let inset = ends * V::splat(V::Element::EPSILON * V::Element::from_int(16));
     let mut b = 0;
     while b < m {
         let count = (m - b).min(V::LANES);
@@ -140,9 +157,11 @@ fn arc_length_impl<
         store_lanes(s, s_knots, b + 1, count);
         let s_start = shift_up(s, 1, carry);
         carry = s.reverse().broadcast::<0>();
-        let sb = speed_at(curve, xb);
-        let sa = shift_up(sb, 1, carry_speed);
-        carry_speed = sb.reverse().broadcast::<0>();
+        let next = j + V::ONE;
+        let at_join = (((next + V::HALF) * inv_sub).floor() * sub).cmp_eq(next);
+        let inside = xb - inset.min(dx * V::HALF);
+        let sb = speed_at(curve, at_join.select(inside, xb));
+        let sa = speed_at(curve, xa);
         let (da, db) = (len / sa, len / sb);
         let rows = V::interleave_radix_by::<4, 1>([xa, da, xb, db]);
         let total = 4 * count;
@@ -230,7 +249,7 @@ fn arc_length_maps_table<
 ) -> Integral<V::Element, bool> {
     assert!(subdivisions > 0, "at least one subdivision");
     let m = arc_length_intervals(curve, subdivisions);
-    assert!(m <= i32::MAX as usize / 4, "too many intervals");
+    assert_interval_count::<V::Element>(m);
     assert_eq!(s_knots.len(), m + 1, "s_knots needs m + 1 entries");
     assert_eq!(x_knots.len(), m + 1, "x_knots needs m + 1 entries");
     assert_eq!(inverse.len(), 4 * m, "inverse needs 4 m entries");
@@ -287,12 +306,14 @@ pub fn curve_length_between<
 
 /// `i` in every lane, as a breakpoint index.
 #[inline(always)]
+#[thermite::no_panic]
 fn index_v<V: CurveVector>(i: usize) -> V {
     V::splat(V::Element::from_int(i as LargeInt))
 }
 
 /// The length of two pieces laid end to end.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn sum_integral<V: CurveVector>(p: Integral<V, V::Mask>, q: Integral<V, V::Mask>) -> Integral<V, V::Mask> {
     Integral {
         value: p.value + q.value,
@@ -306,6 +327,7 @@ pub(crate) fn sum_integral<V: CurveVector>(p: Integral<V, V::Mask>, q: Integral<
 
 /// The length of `n` copies of one piece.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn repeat_integral<V: CurveVector>(r: Integral<V, V::Mask>, n: usize) -> Integral<V, V::Mask> {
     let k = V::splat(V::Element::from_int(n as LargeInt));
     Integral {
@@ -318,6 +340,7 @@ pub(crate) fn repeat_integral<V: CurveVector>(r: Integral<V, V::Mask>, n: usize)
 
 /// A closed-form length (error 0, converged).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn exact_integral<V: CurveVector>(len: V) -> Integral<V, V::Mask> {
     Integral {
         value: len,
@@ -331,6 +354,7 @@ pub(crate) fn exact_integral<V: CurveVector>(len: V) -> Integral<V, V::Mask> {
 
 /// One integral's result in every lane.
 #[inline(always)]
+#[thermite::no_panic]
 fn splat_integral<V: CurveVector>(r: Integral<V::Element, bool>) -> Integral<V, V::Mask> {
     let all = V::ZERO.cmp_eq(V::ZERO);
     Integral {
@@ -367,8 +391,9 @@ fn length_lanes<V: CurveVector, S: IntoVector<V>, K: CurveAt<V, D, S>, const D: 
     let mut g = 0;
     while g < n {
         let end = (g + MAX_BREAKPOINTS + 1).min(n);
-        let s0 = curve.breakpoint(index_v(g)).max(lo).min(hi);
-        let s1 = curve.breakpoint(index_v(end)).max(lo).min(hi);
+        // The first and last runs reach the range's own ends, which may lie past the domain.
+        let s0 = if g == 0 { lo } else { curve.breakpoint(index_v(g)).max(lo).min(hi) };
+        let s1 = if end == n { hi } else { curve.breakpoint(index_v(end)).max(lo).min(hi) };
         if s0.cmp_lt(s1).any() {
             let mut plan = QuadraturePlanner::new(s0, s1);
             let mut i = g + 1;
@@ -480,6 +505,7 @@ fn length_run<V: CurveVector, S: IntoVector<V>, C: CurveAt<V, D, S>, P: Panels<V
 
 /// Two integrals over adjacent intervals as one.
 #[inline(always)]
+#[thermite::no_panic]
 fn join<E: FloatElement>(p: Integral<E, bool>, q: Integral<E, bool>) -> Integral<E, bool> {
     Integral {
         value: p.value + q.value,

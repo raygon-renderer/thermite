@@ -34,6 +34,7 @@ pub(super) const DEEPEST: u32 = 10;
 /// `$w_\pm = \tfrac{\pi}{2}\cosh t\, e^{\pm u}$`. Below `T` neither node nor weight overflows,
 /// and the weights scale the rounded nodes, so each pair stays consistent.
 #[inline(always)]
+#[thermite::no_panic]
 fn node_at<P: Policy, T: RealMath>(t: T) -> (T, T, T, T) {
     let (s, c) = t.sinh_cosh_p::<P>();
     let xp = (s * T::FRAC_PI_2).exp_p::<P>();
@@ -55,6 +56,7 @@ struct HalfLine<V: GenericVector> {
     scale: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> HalfLine<V> {
     /// The half line of `$\int_a^b$` and the sign of the result relative to it: NaN for a lane
     /// without exactly one infinite end (contributing nothing, so it converges at once).
@@ -79,6 +81,7 @@ impl<V: QuadratureVector> HalfLine<V> {
     }
 
     /// `f` at `t = 0` (`x = 1` past the end, or 0 if not finite).
+    #[may_panic]
     #[inline(always)]
     fn centre<F: FnMut(V, V, V) -> V>(&self, f: &mut F) -> V {
         self.valid.select(
@@ -91,6 +94,7 @@ impl<V: QuadratureVector> HalfLine<V> {
     /// node pair `$x_\pm$`. A non-finite value contributes nothing.
     /// Also `$x |f|$` at each point (`$x_-$`, then `$x_+$`), for [`rises`] and [`tail`], and the
     /// two distances `x` from the end.
+    #[may_panic]
     #[inline(always)]
     #[allow(clippy::type_complexity)]
     fn pair<F: FnMut(V, V, V) -> V>(&self, f: &mut F, xp: V, xm: V, wp: V, wm: V) -> (V, V, V::Mask, [V; 2], [V; 2]) {
@@ -137,6 +141,7 @@ pub(super) struct Row<V: GenericVector> {
 /// for a fast decay. 0 where `$x |f|$` does not fall outward ([`rises`] covers those), or is
 /// subnormal there (too coarse to measure a decay).
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn tail<V: QuadratureVector>(outer: V, inner: V, x: V, xi: V) -> V {
     let decays = outer.cmp_ge(<V as SignedVector>::MIN_POSITIVE) & inner.cmp_gt(outer) & x.cmp_ne(xi);
     let t = outer * (x / xi).ln().abs() / (inner / outer).ln();
@@ -152,6 +157,7 @@ pub(super) fn tail<V: QuadratureVector>(outer: V, inner: V, x: V, xi: V) -> V {
 /// exponent) or a decay that steepens outward is left as [`tail`] has it. `$p \le 1$` diverges,
 /// which [`diverges`] reports. Doubled for safety.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn tail3<V: QuadratureVector>(o: [V; 3], x: [V; 3]) -> V {
     let base = tail(o[0], o[1], x[0], x[1]);
     let inner = tail(o[1], o[2], x[1], x[2]);
@@ -173,6 +179,7 @@ pub(super) fn tail3<V: QuadratureVector>(o: [V; 3], x: [V; 3]) -> V {
 /// both positive: the sign of a divergent end, where `$|f|$` falls no faster than
 /// `$1/|x - c|$` toward a finite end `c` or `$1/|x|$` toward infinity.
 #[inline(always)]
+#[thermite::no_panic]
 fn rises<V: QuadratureVector>(outer: V, inner: V) -> V::Mask {
     let int = |k: LargeInt| V::splat(<V::Element as FloatElement>::from_int(k));
     (outer * int(1024)).cmp_ge(inner * int(1023)) & inner.cmp_gt(V::ZERO)
@@ -183,13 +190,15 @@ fn rises<V: QuadratureVector>(outer: V, inner: V) -> V::Mask {
 /// Zero where
 /// there are not three.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn outer_three<V: QuadratureVector>(rise: [V; 3], n: usize, at: [V; 3]) -> ([V; 3], [V; 3]) {
     let (mut found, mut x) = ([V::ZERO; 3], [V::ZERO; 3]);
     let mut k = 0;
     let mut v = 0;
     while v < 3 && k < 3 {
         let (a, xa) = (rise[v].into_array(), at[v].into_array());
-        let mut i = if v == 0 { n } else { V::LANES };
+        // `n <= LANES` at every call; the clamp never binds.
+        let mut i = if v == 0 { n.min(V::LANES) } else { V::LANES };
         while i > 0 && k < 3 {
             i -= 1;
             let t = V::splat(a[i]);
@@ -208,6 +217,7 @@ pub(super) fn outer_three<V: QuadratureVector>(rise: [V; 3], n: usize, at: [V; 3
 /// area [`tail`] predicts past the outermost node is at least that past the one inside it (to
 /// `$2^{-10}$`), as for `$1 / (x |\ln x|)$`, whose `$x |f|$` falls only logarithmically.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn diverges<V: QuadratureVector>(o: [V; 3], x: [V; 3]) -> V::Mask {
     let int = |k: LargeInt| V::splat(<V::Element as FloatElement>::from_int(k));
     let (t0, t1) = (tail(o[0], o[1], x[0], x[1]), tail(o[1], o[2], x[1], x[2]));
@@ -216,6 +226,7 @@ pub(super) fn diverges<V: QuadratureVector>(o: [V; 3], x: [V; 3]) -> V::Mask {
 
 /// `v` pushed onto the front of `h` (newest first) where `m`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn shift<V: QuadratureVector>(m: V::Mask, h: [V; 3], v: V) -> [V; 3] {
     [m.select(v, h[0]), m.select(h[0], h[1]), m.select(h[1], h[2])]
 }
@@ -347,6 +358,7 @@ fn row_lanes<P: Policy, V: QuadratureVector, F: FnMut(V, V, V) -> V>(f: &mut F, 
 /// The outermost term of a vector of `n` nodes whose points were kept (dropped ones are NaN),
 /// in every lane.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn outermost<V: QuadratureVector>(terms: V, n: usize) -> V {
     let buf = terms.into_array();
     let mut i = n;
@@ -368,6 +380,7 @@ pub(super) struct Trapezoid<V> {
     h: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Trapezoid<V> {
     /// From `f` at the centre (lanes form: in lane 0 only, the rest 0).
     #[inline(always)]
@@ -401,9 +414,21 @@ impl<V: QuadratureVector> Trapezoid<V> {
 
 /// The result scaled by `sign`. A NaN sign marks a lane whose ends the rule does not take.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn signed<V: RealMath>(mut r: Integral<V, V::Mask>, sign: V) -> Integral<V, V::Mask> {
     r.value *= sign;
     r.converged &= sign.is_finite();
+    r
+}
+
+/// `r` with [`Outcome::InvalidInterval`] where a lane has ends the rule does not take (a NaN
+/// `sign`). For the rules' own entry points: [`Auto`] runs them with such lanes on purpose.
+#[inline(always)]
+#[thermite::no_panic]
+pub(super) fn checked<T, M, V: RealMath>(mut r: Integral<T, M>, sign: V) -> Integral<T, M> {
+    if !sign.is_finite().all() {
+        r.outcome = Outcome::InvalidInterval;
+    }
     r
 }
 
@@ -468,8 +493,9 @@ where
     let mut pass = 0;
     while pass < 2 {
         let mut run = Trapezoid::new(g.centre(&mut f), false);
-        let mut lv =
-            Levels::<V, MIN, MAX, true>::new(tolerance::<Q, V>(), 0).predicting(policy::nested_tolerance::<Q, V>());
+        let mut lv = Levels::<V, MIN, MAX, true>::new(tolerance::<Q, V>(), 0)
+            .predicting(policy::nested_tolerance::<Q, V>())
+            .only(g.valid);
         while let Some(level) = lv.next() {
             lv.add(run.level(row::<QuadratureMath<Q>, V, F>(&mut f, level, &g)));
         }
@@ -499,7 +525,9 @@ where
                     outcome: if converged.all() {
                         Outcome::Converged
                     } else {
-                        r.outcome.worse(first.outcome)
+                        // This pass reran the other lanes unchanged, so its outcome
+                        // covers every lane.
+                        r.outcome
                     },
                 };
                 return signed(r, sign);
@@ -531,7 +559,7 @@ where
     while let Some(level) = lv.next() {
         lv.add(run.level(row_lanes::<QuadratureMath<Q>, V, _>(&mut f, level, &g)));
     }
-    lane0(signed(lv.finish(), sign))
+    checked(lane0(signed(lv.finish(), sign)), sign)
 }
 
 impl<const MIN: u32, const MAX: u32> Quadrature for ExpSinh<MIN, MAX> {
@@ -543,7 +571,7 @@ impl<const MIN: u32, const MAX: u32> Quadrature for ExpSinh<MIN, MAX> {
         F: FnMut(V, V, V) -> V,
     {
         const { assert!(MAX <= DEEPEST, "ExpSinh levels stop at 10") };
-        per_lane::<Q, V, F, MIN, MAX>(f, a, b)
+        checked(per_lane::<Q, V, F, MIN, MAX>(f, a, b), HalfLine::new(a, b).1)
     }
 }
 

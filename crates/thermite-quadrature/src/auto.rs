@@ -59,6 +59,7 @@ where
 
 /// `x` where `m`, else `y`, field by field.
 #[inline(always)]
+#[thermite::no_panic]
 fn pick<V: QuadratureVector>(m: V::Mask, x: Integral<V, V::Mask>, y: Integral<V, V::Mask>) -> Integral<V, V::Mask> {
     Integral {
         value: m.select(x.value, y.value),
@@ -84,6 +85,9 @@ where
     V: QuadratureVector,
     F: FnMut(V, V, V) -> V,
 {
+    // An unused breakpoint may sit on an infinite end. That empty segment becomes [0, 0].
+    let nowhere = a.cmp_eq(b) & a.abs().cmp_eq(V::INFINITY);
+    let (a, b) = (nowhere.select(V::ZERO, a), nowhere.select(V::ZERO, b));
     let (a_inf, b_inf) = (a.abs().cmp_eq(V::INFINITY), b.abs().cmp_eq(V::INFINITY));
     let whole = a_inf & b_inf;
     let half = (a_inf | b_inf) & !whole;
@@ -93,7 +97,8 @@ where
     }
     let mut r = None;
     if bounded.any() {
-        // An empty interval in the lanes it does not take: every point there is dropped.
+        // An empty interval in the lanes it does not take: done from the start
+        // ([`Levels::only`]).
         let (fa, fb) = (bounded.select(a, V::ZERO), bounded.select(b, V::ZERO));
         r = Some(finite_segment::<Q, V, F>(f, fa, fb, singular));
     }
@@ -221,6 +226,7 @@ where
 /// retry `r`, scaled back by `up`.
 #[cold]
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn merge_rescaled<V: QuadratureVector>(
     first: Integral<V, V::Mask>,
     r: Integral<V, V::Mask>,
@@ -235,7 +241,8 @@ fn merge_rescaled<V: QuadratureVector>(
     } else if (blown & !fits).any() {
         Outcome::Overflow
     } else {
-        r.outcome.worse(first.outcome)
+        // The retry ran the other lanes unchanged, so its outcome covers every lane.
+        r.outcome
     };
     Integral {
         value: blown.select(value, first.value),
@@ -279,13 +286,25 @@ where
 
 /// Whether `x` is infinite.
 #[inline(always)]
+#[thermite::no_panic]
 fn infinite<V: QuadratureVector>(x: V::Element) -> bool {
     V::splat(x).abs().cmp_eq(V::INFINITY).all()
 }
 
-/// One integral across the lanes over the segments between consecutive `ends` (sorted, the
-/// outer ones possibly infinite), in one adaptive run in `scratch`: each half line is mapped
-/// onto a finite stretch of a virtual line (see `HalfStretch`).
+/// `r`, negated for `descending` ends.
+#[inline(always)]
+#[thermite::no_panic]
+fn oriented<V: QuadratureVector>(mut r: Integral<V::Element, bool>, descending: bool) -> Integral<V::Element, bool> {
+    if descending {
+        r.value = (-V::splat(r.value)).extract::<0>();
+    }
+    r
+}
+
+/// One integral across the lanes over the segments between consecutive `ends` (sorted either
+/// way round, the outer ones possibly infinite), in one adaptive run in `scratch`: each half
+/// line is mapped onto a finite stretch of a virtual line (see `HalfStretch`). Descending ends
+/// run ascending, which the searches inside a panel assume, and the value is negated.
 #[thermite::dispatch(V, outline)]
 pub(super) fn planned_lanes<Q, V, F, S, const LEARN: bool>(
     scratch: &mut S,
@@ -301,21 +320,45 @@ where
 {
     let mut f = f;
     let n = ends.len();
+    let zero = V::ZERO.extract::<0>();
+    let (first, last) = (V::splat(ends[0]), V::splat(ends[n - 1]));
+    if first.cmp_eq(last).all() {
+        // An empty interval: every node would sit on its end, where `f` is never sampled.
+        let r = Integral {
+            value: zero,
+            error: zero,
+            l1: zero,
+            levels: 0,
+            converged: true,
+            outcome: Outcome::Converged,
+        };
+        return (r, Found::new(ends[0]));
+    }
+    let descending = last.cmp_lt(first).all();
+    let mut up = [zero; MAX_BREAKPOINTS + 2];
+    let mut up_singular = [false; MAX_BREAKPOINTS + 2];
+    let mut i = 0;
+    while i < n {
+        let k = if descending { n - 1 - i } else { i };
+        (up[i], up_singular[i]) = (ends[k], singular[k]);
+        i += 1;
+    }
+    let (ends, singular) = (&up[..n], &up_singular[..n]);
     let (lo, hi) = (infinite::<V>(ends[0]), infinite::<V>(ends[n - 1]));
     if !lo && !hi {
         // A closure argument, never `&mut f`: `impl FnMut for &mut F` does not inline into
         // dispatched code.
-        return adaptive::<Q, V, _, S, LEARN>(
+        let (r, found) = adaptive::<Q, V, _, S, LEARN>(
             scratch,
             #[inline(always)]
             |x: V, e: V, o: V| f(x, e, o),
             ends,
             singular,
         );
+        return (oriented::<V>(r, descending), found);
     }
     // Each half line maps onto a finite stretch of a virtual line, so one adaptive run covers
     // every segment and can subdivide (and learn) out on the half lines too.
-    let zero = V::ZERO.extract::<0>();
     let lo_half = if lo {
         let c = if n == 2 && hi { zero } else { ends[1] };
         let dir = V::splat(ends[0]).cmp_gt(V::ZERO).select(V::ONE, -V::ONE);
@@ -386,7 +429,7 @@ where
             found.merge(x, p.singular);
         }
     }
-    (r, found)
+    (oriented::<V>(r, descending), found)
 }
 
 /// The length scale of the half line from `c` toward `dir` times infinity: the power of 4 `L`
@@ -469,6 +512,7 @@ struct HalfStretch<V: QuadratureVector> {
     dir: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> HalfStretch<V> {
     #[inline(always)]
     fn new(c: V::Element, dir: V, scale: V::Element) -> Self {

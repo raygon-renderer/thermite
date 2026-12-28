@@ -13,6 +13,7 @@ use crate::SdfVector;
 /// Compile-time rational constant `N/D`, splatted into the vector type `V`
 /// (const-folded via [`FloatElement::ConstRatio`]).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn frac<V: SdfVector, const N: i64, const D: i64>() -> V {
     V::splat(const { <V::Element as FloatElement>::ConstRatio::<N, D>::VALUE })
 }
@@ -20,6 +21,7 @@ pub(crate) fn frac<V: SdfVector, const N: i64, const D: i64>() -> V {
 /// Compile-time integer constant `N`, splatted into the vector type `V`
 /// (const-folded via [`FloatElement::ConstInt`]).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn cint<V: SdfVector, const N: i64>() -> V {
     V::splat(const { <V::Element as FloatElement>::ConstInt::<N>::VALUE })
 }
@@ -28,6 +30,7 @@ pub(crate) fn cint<V: SdfVector, const N: i64>() -> V {
 /// takes a non-const value (e.g. a per-axis instance count); the magnitude must
 /// be exactly representable in the float format.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn vint<V: SdfVector>(n: thermite::LargeInt) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n))
 }

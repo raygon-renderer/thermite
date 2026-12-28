@@ -722,6 +722,18 @@ fn spring_regimes() {
         );
         assert!((x - y).abs() < 1e-14, "duration/bounce at {t}");
     }
+    // A negative bounce is overdamped: 1 / (1 - 0.5) = 2.
+    let (a, b) = (
+        Spring::from_duration_bounce(S64::splat(0.5), S64::splat(-0.5)),
+        Spring::new(S64::splat(2.0), S64::splat(4.0 * std::f64::consts::PI)),
+    );
+    for t in grid() {
+        let (x, y) = (
+            a.ease_out(S64::splat(t)).extract::<0>(),
+            b.ease_out(S64::splat(t)).extract::<0>(),
+        );
+        assert!((x - y).abs() < 1e-14, "negative bounce at {t}");
+    }
     // Overdamped far out does not overflow.
     let k = Spring::new(S64::splat(50.0), S64::splat(400.0));
     assert!(k.ease_out(S64::splat(1.0)).extract::<0>().is_finite());

@@ -20,6 +20,7 @@ pub struct Transform<S: Simd3Vectors, E: AosFloat<S>> {
     pub inverse: Matrix4<S, E>,
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Default for Transform<S, E> {
     #[inline(always)]
     fn default() -> Self {
@@ -27,6 +28,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Default for Transform<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Transform<S, E> {
     /// The identity transform.
     pub const IDENTITY: Self = Self {
@@ -165,6 +167,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>> Transform<S, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Transform<S, E> {
     /// Rotation by `angle` radians about a **pre-normalized** axis.
     ///
@@ -288,6 +291,7 @@ impl<S: Simd3Vectors, E: AosFloat<S> + ScalarMath> Transform<S, E> {
 /// Composition `$T_\text{self} \circ T_\text{rhs}$`: `rhs` applies first.
 ///
 /// The inverses multiply in the opposite order, since `$(AB)^{-1} = B^{-1}A^{-1}$`.
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Mul for Transform<S, E> {
     type Output = Self;
 
@@ -318,10 +322,13 @@ pub type Decomposed<S, E> = (V3<S, E>, Quaternion<S, E>, [V3<S, E>; 3]);
 /// where the SoA form has to keep the whole batch iterating until its slowest
 /// lane is done.
 #[inline(always)]
+#[thermite::no_panic]
 fn polar_rotation<S: Simd3Vectors, E: AosFloat<S>>(m: [V3<S, E>; 3]) -> [V3<S, E>; 3] {
     const MAX_ITERATIONS: usize = 100;
 
-    let tolerance = E::from_ratio(1, 10_000);
+    // The step after a change of delta is about delta^2 / 2, so half the square
+    // root of epsilon leaves the result converged to rounding.
+    let tolerance = thermite::element::FloatElement::sqrt(E::EPSILON) * E::from_ratio(1, 2);
 
     let mut r = m;
 
@@ -359,6 +366,7 @@ fn polar_rotation<S: Simd3Vectors, E: AosFloat<S>>(m: [V3<S, E>; 3]) -> [V3<S, E
     r
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>> Transform<S, E> {
     /// Splits an affine transform into translation, rotation and scale/shear.
     ///

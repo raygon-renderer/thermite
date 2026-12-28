@@ -14,6 +14,7 @@ use crate::{AnalyticCurve, Curve, CurveAt, CurveNumber, CurveVector, Jet, Point,
 
 /// Breakpoint `i` of a single segment `[lo, hi]`, exact at both ends.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn one_segment<V: thermite::math::RealMath, S: IntoVector<V>>(i: V, lo: S, hi: S) -> V {
     i.cmp_le(V::ZERO).select(lo.into_vector(), hi.into_vector())
 }
@@ -90,6 +91,7 @@ impl<K, M, P> Eased<K, M, P> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S, K, M: EaseVariant, P> Curve<1, S> for Eased<K, M, P> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -104,6 +106,7 @@ where
     P: Policy,
 {
     #[inline(always)]
+    #[thermite::no_panic]
     fn breakpoint(&self, i: V) -> V {
         if const { M::SEGMENTS == 1 } {
             one_segment(i, E::from_int(0), E::from_int(1))
@@ -160,6 +163,7 @@ impl<K, M> Reparam<K, M> {
 /// `r(m(u))` from `r`'s jet `a` at `m(u)` and `m`'s jet. Powers of `h` are built once,
 /// in place, and shared by every coordinate.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn compose_jet<V: FloatVector, const D: usize, const C: usize>(
     a: Jet<V, D, C>,
     m: &TaylorJet<V, C>,
@@ -177,26 +181,24 @@ pub(crate) fn compose_jet<V: FloatVector, const D: usize, const C: usize>(
     while k < C {
         for_each_coord!(D, d => {
             let ak = a.coords[d].c[k];
-            let mut n = k;
-            while n < C {
-                out.coords[d].c[n] = if k == 1 {
-                    ak * p[n]
-                } else {
-                    ak.mul_adde(p[n], out.coords[d].c[n])
-                };
-                n += 1;
+            for (o, &pn) in out.coords[d].c.iter_mut().zip(p.iter()).skip(k) {
+                *o = if k == 1 { ak * pn } else { ak.mul_adde(pn, *o) };
             }
         });
         // p <- p h, in place from the top: entry n needs p[k..n].
         let mut n = C - 1;
         while n > k {
-            let mut acc = m.c[1] * p[n - 1];
-            let mut j = 2;
-            while j <= n - k {
-                acc = m.c[j].mul_adde(p[n - j], acc);
-                j += 1;
+            if let Some((lo, hi)) = p.split_at_mut_checked(n) {
+                // (m.c[j], p[n - j]) for j = 1..=n - k.
+                let mut terms = m.c.iter().skip(1).zip(lo.iter().skip(k).rev());
+                if let (Some((m1, p1)), Some(dst)) = (terms.next(), hi.first_mut()) {
+                    let mut acc = *m1 * *p1;
+                    for (mj, pj) in terms {
+                        acc = mj.mul_adde(*pj, acc);
+                    }
+                    *dst = acc;
+                }
             }
-            p[n] = acc;
             n -= 1;
         }
         k += 1;

@@ -86,6 +86,7 @@ use crate::{SDF, SdfVector};
 /// a neighbor whose offset from the nearest feature is below this is the feature
 /// itself (its bisector is degenerate / at infinity).
 #[inline(always)]
+#[thermite::no_panic]
 fn edge_eps<V: SdfVector>() -> V {
     frac::<V, 1, 100000>() // 1e-5, matching IQ's reference threshold
 }
@@ -99,6 +100,7 @@ const fn side(rings: usize) -> usize {
 /// Decodes the `m`-th offset of a `base^N` neighborhood scan into `$\{lo, \dots,
 /// lo+base-1\}^N$`, as a float vector. `m` ranges over `0..base^N`.
 #[inline(always)]
+#[thermite::no_panic]
 fn neighbor_offset<V: SdfVector, const N: usize>(mut m: usize, base: usize, lo: thermite::LargeInt) -> Vector<V, N> {
     let mut g = Vector::ZERO;
     let mut k = 0;
@@ -125,6 +127,7 @@ const fn pow_n(base: usize, n: usize) -> usize {
 /// Splits `p` into its integer cell `i = floor(p)` and the in-cell fraction
 /// `f = p - i`.
 #[inline(always)]
+#[thermite::no_panic]
 fn cell_split<V: SdfVector, const N: usize>(p: Vector<V, N>) -> (Vector<V, N>, Vector<V, N>) {
     let mut i = Vector::ZERO;
     let mut k = 0;
@@ -294,7 +297,8 @@ impl<V: SdfVector + RealMathWithPolicy, P: Policy, K: SmoothKernel, H: VectorHas
             let o = H::jitter::<V, P, N>(i + g);
             let r = (g + o) - f;
             let d = r.l2_norm(); // actual distance (smin works in distance units)
-            md = smin_k::<K, V>(md, d, self.smooth);
+            // Seeded with the first distance: `Root` has no value at infinity.
+            md = if m == 0 { d } else { smin_k::<K, V>(md, d, self.smooth) };
             m += 1;
         }
         md
@@ -536,6 +540,14 @@ mod tests {
             // a tiny blend radius reproduces F1 closely
             let d_tiny = s(sv_tiny.eval(p(x, y)));
             assert!((d_tiny - d_f1).abs() < 5e-3, "smooth->F1: {d_tiny} vs {d_f1}");
+        }
+    }
+
+    #[test]
+    fn smooth_voronoi_root_kernel_is_finite() {
+        let sv = SmoothVoronoi::<V>::new(v(0.05)).with_kernel(crate::ops::Root);
+        for &(x, y) in &PTS2 {
+            assert!(s(sv.eval(p(x, y))).is_finite());
         }
     }
 

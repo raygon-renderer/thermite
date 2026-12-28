@@ -3,11 +3,24 @@
 use thermite::LargeInt;
 use thermite::prelude::*;
 
-use crate::SplineVector;
-use thermite_curves::util::{index_from_float, index_splat};
+use crate::{SplineVector, knot_search};
+use thermite_curves::util::index_from_float;
 
 /// A partition of the domain into segments.
-pub trait Knots<E: FloatElement> {
+///
+/// # Safety
+///
+/// The evaluators read coefficient tables without bounds checks at the segment
+/// indices this trait returns, so an implementation must guarantee, for every input
+/// (NaN and infinities included):
+///
+/// - [`locate`](Self::locate) and [`locate_scaled`](Self::locate_scaled) return an
+///   index below [`segments`](Self::segments) in every lane;
+/// - `segments()` is at least 1 and never changes for the life of the value (tables
+///   are validated against it once, at construction);
+/// - if [`SINGLE_SEGMENT`](Self::SINGLE_SEGMENT) is `true`, `segments()` is 1.
+#[thermite::no_panic_all]
+pub unsafe trait Knots<E: FloatElement> {
     /// `true` when the type always has exactly one segment, so every lane's
     /// index is 0. Evaluators then broadcast the coefficients and never read
     /// the index.
@@ -48,15 +61,17 @@ pub trait Knots<E: FloatElement> {
 #[derive(Debug, Clone, Copy)]
 pub struct Segment<E> {
     x0: E,
-    h: E,
+    x1: E,
     scale: E,
     offset: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Segment<E> {
     /// # Panics
     ///
     /// If `x1 - x0` is not finite and positive.
+    #[may_panic]
     pub fn new(x0: E, x1: E) -> Self {
         let h = x1 - x0;
         assert!(h > E::ZERO && (h - h) == E::ZERO, "x1 - x0 must be finite and positive");
@@ -65,12 +80,14 @@ impl<E: FloatElement> Segment<E> {
             scale,
             offset: -x0 * scale,
             x0,
-            h,
+            x1,
         }
     }
 }
 
-impl<E: FloatElement> Knots<E> for Segment<E> {
+// SAFETY: one segment, every index 0.
+#[thermite::no_panic_all]
+unsafe impl<E: FloatElement> Knots<E> for Segment<E> {
     const SINGLE_SEGMENT: bool = true;
 
     #[inline(always)]
@@ -80,7 +97,7 @@ impl<E: FloatElement> Knots<E> for Segment<E> {
 
     #[inline(always)]
     fn domain(&self) -> (E, E) {
-        (self.x0, self.x0 + self.h)
+        (self.x0, self.x1)
     }
 
     #[inline(always)]
@@ -93,7 +110,7 @@ impl<E: FloatElement> Knots<E> for Segment<E> {
 
     #[inline(always)]
     fn knot_at<V: SplineVector<Element = E>>(&self, i: V) -> V {
-        i.mul_adde(V::splat(self.h), V::splat(self.x0))
+        i.cmp_gt(V::ZERO).select(V::splat(self.x1), V::splat(self.x0))
     }
 }
 
@@ -102,31 +119,46 @@ impl<E: FloatElement> Knots<E> for Segment<E> {
 #[derive(Debug, Clone, Copy)]
 pub struct Uniform<E> {
     x0: E,
+    /// The last knot, `x0 + segments * h`.
+    x1: E,
     h: E,
     scale: E,
     offset: E,
     segments: usize,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Uniform<E> {
     /// # Panics
     ///
-    /// If `segments` is zero, or `h` is not finite and positive.
+    /// If `segments` is zero or not exact in `E` (above 2^24 for `f32`), or `h` is not
+    /// finite and positive.
+    #[may_panic]
     pub fn new(x0: E, h: E, segments: usize) -> Self {
         assert!(segments > 0, "at least one segment");
+        // `locate` clamps the index to `segments - 1` in `E`: an inexact count could
+        // round it up to `segments`, past the table.
+        assert!(
+            (segments as thermite::LargeUInt) < E::MAX_LARGE_UINT,
+            "segment count not exact in the element type"
+        );
         assert!(h > E::ZERO && (h - h) == E::ZERO, "h must be finite and positive");
         let scale = E::ONE / h;
         Self {
             scale,
             offset: -x0 * scale,
             x0,
+            x1: x0 + h * E::from_int(segments as LargeInt),
             h,
             segments,
         }
     }
 }
 
-impl<E: FloatElement> Knots<E> for Uniform<E> {
+// SAFETY: `segments` is fixed, at least 1 and exact in `E` (`new`); `locate_scaled`
+// clamps to `segments - 1` and sends NaN to 0.
+#[thermite::no_panic_all]
+unsafe impl<E: FloatElement> Knots<E> for Uniform<E> {
     #[inline(always)]
     fn segments(&self) -> usize {
         self.segments
@@ -134,7 +166,7 @@ impl<E: FloatElement> Knots<E> for Uniform<E> {
 
     #[inline(always)]
     fn domain(&self) -> (E, E) {
-        (self.x0, self.x0 + self.h * E::from_int(self.segments as LargeInt))
+        (self.x0, self.x1)
     }
 
     #[inline(always)]
@@ -152,7 +184,10 @@ impl<E: FloatElement> Knots<E> for Uniform<E> {
 
     #[inline(always)]
     fn knot_at<V: SplineVector<Element = E>>(&self, i: V) -> V {
-        i.mul_adde(V::splat(self.h), V::splat(self.x0))
+        // The last knot is the domain's end exactly, whichever way the products round.
+        let n = V::splat(E::from_int(self.segments as LargeInt));
+        let k = i.mul_adde(V::splat(self.h), V::splat(self.x0));
+        i.cmp_ge(n).select(V::splat(self.x1), k)
     }
 }
 
@@ -170,14 +205,23 @@ pub struct NonUniform<'a, E> {
     knots: &'a [E],
 }
 
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement> NonUniform<'a, E> {
     /// # Panics
     ///
-    /// If there are fewer than two knots, more than `i32::MAX`, or they are
-    /// not strictly increasing (NaN included).
+    /// If there are fewer than two knots, more than `i32::MAX` or than the element
+    /// type counts exactly (`2^24` for `f32`), or they are not strictly
+    /// increasing (NaN included).
+    #[may_panic]
     pub fn new(knots: &'a [E]) -> Self {
         assert!(knots.len() >= 2, "at least two knots");
         assert!(knots.len() <= i32::MAX as usize, "too many knots");
+        // `knot_at` clamps to the segment count in `E`: an inexact count could round
+        // up past the last knot.
+        assert!(
+            (knots.len() as thermite::LargeUInt) <= E::MAX_LARGE_UINT,
+            "knot count not exact in the element type"
+        );
         assert!(
             knots.windows(2).all(|w| w[0] < w[1]),
             "knots must be strictly increasing"
@@ -186,7 +230,31 @@ impl<'a, E: FloatElement> NonUniform<'a, E> {
     }
 }
 
-impl<E: FloatElement> Knots<E> for NonUniform<'_, E> {
+/// One [`NonUniform`] search: each lane of `x` looks for its segment from `base`.
+struct SearchLanes<'a, V: SplineVector> {
+    knots: &'a [V::Element],
+    x: V,
+    base: V::Unsigned,
+}
+
+#[thermite::no_panic_all]
+impl<V: SplineVector> knot_search::Lanes for SearchLanes<'_, V> {
+    #[inline(always)]
+    unsafe fn probe(&mut self, half: usize) {
+        // `NonUniform::new` caps the table at i32::MAX, so `half` always fits the lane
+        // type. The fallback (probe = base) is never taken and stays in bounds.
+        let probe = self.base + V::Unsigned::splat(half.try_into().unwrap_or_default());
+        // SAFETY: probe < segments < knots.len(), the caller's contract.
+        let k = unsafe { V::lookup_unchecked(self.knots, probe) };
+        let take: <V::Unsigned as GenericVector>::Mask = k.cmp_le(self.x).cast();
+        self.base = take.select(probe, self.base);
+    }
+}
+
+// SAFETY: the knots are a shared slice of 2 to `i32::MAX` entries (`new`), so
+// `segments()` is fixed and at least 1; the binary search keeps its probes below it.
+#[thermite::no_panic_all]
+unsafe impl<E: FloatElement> Knots<E> for NonUniform<'_, E> {
     #[inline(always)]
     fn segments(&self) -> usize {
         self.knots.len() - 1
@@ -194,25 +262,24 @@ impl<E: FloatElement> Knots<E> for NonUniform<'_, E> {
 
     #[inline(always)]
     fn domain(&self) -> (E, E) {
-        (self.knots[0], self.knots[self.knots.len() - 1])
+        // `new` guarantees at least two knots: one length check, no panic.
+        match *self.knots {
+            [first, .., last] => (first, last),
+            _ => (E::ZERO, E::ZERO),
+        }
     }
 
     #[inline(always)]
     fn locate_scaled<V: SplineVector<Element = E>>(&self, x: V) -> (V::Unsigned, V, V) {
-        // Invariant: the answer is in [base, base + len). Probes stay below
-        // `segments`, so every lookup is in bounds for any `x`.
-        let mut base = V::Unsigned::ZERO;
-        let mut len = self.segments();
-        while len > 1 {
-            let half = len / 2;
-            let probe = base + index_splat::<V>(half);
-            // SAFETY: probe <= base + len - 1 <= segments - 1 < knots.len().
-            let k = unsafe { V::lookup_unchecked(self.knots, probe) };
-            let take: <V::Unsigned as GenericVector>::Mask = k.cmp_le(x).cast();
-            base = take.select(probe, base);
-            len -= half;
-        }
-        // SAFETY: base <= segments - 1, so base + 1 <= segments < knots.len().
+        let mut lanes = SearchLanes {
+            knots: self.knots,
+            x,
+            base: V::Unsigned::ZERO,
+        };
+        // SAFETY: at least one segment, every base at 0.
+        unsafe { knot_search::search(&mut lanes, self.segments()) };
+        let base = lanes.base;
+        // SAFETY: base < segments (`search`), so base + 1 <= segments < knots.len().
         let (lo, hi) = unsafe {
             (
                 V::lookup_unchecked(self.knots, base),
@@ -232,7 +299,7 @@ impl<E: FloatElement> Knots<E> for NonUniform<'_, E> {
         let last = V::splat(E::from_int(self.segments() as LargeInt));
         let i = i.clamp(V::ZERO, last);
         let i = i.cmp_ge(V::ZERO).select(i, V::ZERO);
-        // SAFETY: 0 <= i <= segments < knots.len().
+        // SAFETY: 0 <= i <= segments < knots.len(), and `segments` is exact in `E` (`new`).
         unsafe { V::lookup_unchecked(self.knots, index_from_float(i)) }
     }
 }
@@ -249,6 +316,7 @@ pub struct Periodic<K, E> {
     inv_period: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, K: Knots<E>> Periodic<K, E> {
     pub fn new(inner: K) -> Self {
         let (x0, x1) = inner.domain();
@@ -278,7 +346,9 @@ impl<E: FloatElement, K: Knots<E>> Periodic<K, E> {
     }
 }
 
-impl<E: FloatElement, K: Knots<E>> Knots<E> for Periodic<K, E> {
+// SAFETY: segments, single-segment flag and indices are all the inner knots'.
+#[thermite::no_panic_all]
+unsafe impl<E: FloatElement, K: Knots<E>> Knots<E> for Periodic<K, E> {
     const SINGLE_SEGMENT: bool = K::SINGLE_SEGMENT;
 
     #[inline(always)]
@@ -316,6 +386,7 @@ pub struct PingPong<K, E> {
     inv_period: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, K: Knots<E>> PingPong<K, E> {
     pub fn new(inner: K) -> Self {
         let (x0, x1) = inner.domain();
@@ -345,7 +416,9 @@ impl<E: FloatElement, K: Knots<E>> PingPong<K, E> {
     }
 }
 
-impl<E: FloatElement, K: Knots<E>> Knots<E> for PingPong<K, E> {
+// SAFETY: segments, single-segment flag and indices are all the inner knots'.
+#[thermite::no_panic_all]
+unsafe impl<E: FloatElement, K: Knots<E>> Knots<E> for PingPong<K, E> {
     const SINGLE_SEGMENT: bool = K::SINGLE_SEGMENT;
 
     #[inline(always)]

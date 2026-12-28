@@ -11,6 +11,7 @@ pub struct TangentFrame<V: FloatVector> {
     pub bitangent: Vector<V, 3>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TangentFrame<V> {
     /// An all-zero frame. Degenerate, and only useful as a placeholder.
     pub const ZERO: Self = Self {
@@ -68,6 +69,7 @@ impl<V: FloatVector> TangentFrame<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: SpatialMath> TangentFrame<V> {
     /// Build a frame around a normal using a supplied (mesh) tangent, falling
     /// back to [`new`](Self::new) wherever that tangent is unusable.

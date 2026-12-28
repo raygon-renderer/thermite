@@ -65,6 +65,7 @@ pub struct Bezier<S, const D: usize, const N: usize> {
     pub(crate) taylor: [[[S; N]; N]; D],
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Default, const D: usize, const N: usize> Default for Bezier<S, D, N> {
     /// Every control point zero: the constant curve at the origin, whose
     /// tables are all zero. A placeholder for [`batch`](Bezier::batch) output.
@@ -78,6 +79,7 @@ impl<S: Copy + Default, const D: usize, const N: usize> Default for Bezier<S, D,
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, const D: usize, const N: usize> Bezier<E, D, N> {
     /// From the control points `P_0 .. P_{N-1}` (scalar parameters). The
     /// tables are built in `V`, its lanes across the coordinates.
@@ -114,6 +116,7 @@ impl<E: FloatElement, const D: usize, const N: usize> Bezier<E, D, N> {
     ///
     /// If `points` and `out` differ in length.
     #[inline(always)]
+    #[may_panic]
     pub fn batch<V: CurveVector<Element = E>>(points: &[[[E; D]; N]], out: &mut [Self]) {
         assert_eq!(points.len(), out.len(), "one output per curve");
         let binom = pascal_row::<E, N>();
@@ -127,6 +130,7 @@ impl<E: FloatElement, const D: usize, const N: usize> Bezier<E, D, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CurveVector, const D: usize, const N: usize> Bezier<V, D, N> {
     /// From control points that differ per lane (per-lane parameters): lane
     /// `l` is the curve through lane `l` of every point. Built in `V`.
@@ -158,6 +162,7 @@ impl<V: CurveVector, const D: usize, const N: usize> Bezier<V, D, N> {
 /// products `points[i][d] * weights[i]` as double words when `PRODUCT`) into
 /// `taylor`, every entry written.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn vector_tables<V: CurveVector, const D: usize, const N: usize, const PRODUCT: bool>(
     points: &[[V; D]; N],
     weights: &[V; N],
@@ -190,6 +195,7 @@ pub(crate) fn vector_tables<V: CurveVector, const D: usize, const N: usize, cons
 
 /// [`power_table`] into a local table.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn local_table<W: CurveVector, const N: usize>(dd: &mut [(W, W); N]) -> [[W; N]; N] {
     let mut t = MaybeUninit::uninit();
     power_table::<W, N>(dd, &mut t);
@@ -197,6 +203,7 @@ pub(crate) fn local_table<W: CurveVector, const N: usize>(dd: &mut [(W, W); N]) 
     unsafe { t.assume_init() }
 }
 
+#[thermite::no_panic_all]
 impl<S, const D: usize, const N: usize> Bezier<S, D, N> {
     /// The control points as given (for a rational curve's numerator, the
     /// weighted points, each rounded).
@@ -225,6 +232,7 @@ pub(crate) fn stage<V: CurveVector>(count: usize, f: impl Fn(usize) -> V::Elemen
 /// exact products `a[i][c] * m[i]` as double words when `PRODUCT` (otherwise `a`
 /// itself). Lanes are columns, `V::LANES` per builder pass.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub(crate) fn scalar_tables<V: CurveVector, const C: usize, const N: usize, const PRODUCT: bool>(
     a: &[[V::Element; C]; N],
     m: &[V::Element; N],
@@ -254,10 +262,11 @@ pub(crate) fn scalar_tables<V: CurveVector, const C: usize, const N: usize, cons
             let mut i = 0;
             while i < N - k {
                 let s = t[k][i];
-                let mut l = 0;
-                while l < count {
-                    taylor[c0 + l][k][i] = s.extractv(l);
-                    l += 1;
+                // Columns `c0 .. c0 + count`, walked rather than indexed: `c0 + l < C`
+                // did not fold when `C` is not a multiple of the lane count.
+                let cols = taylor.get_mut(c0..).unwrap_or_default();
+                for (l, col) in cols.iter_mut().take(count).enumerate() {
+                    col[k][i] = s.extractv(l);
                 }
                 i += 1;
             }
@@ -270,6 +279,7 @@ pub(crate) fn scalar_tables<V: CurveVector, const C: usize, const N: usize, cons
 /// [`Bezier::batch`]'s tables: `V::LANES` curves per pass, one builder pass per
 /// coordinate, the ragged tail padded.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn bezier_batch<V: CurveVector, const D: usize, const N: usize>(
     points: &[[[V::Element; D]; N]],
     out: &mut [Bezier<V::Element, D, N>],
@@ -305,6 +315,7 @@ fn bezier_batch<V: CurveVector, const D: usize, const N: usize>(
 
 /// Lane `l` of the vector table `t` into the scalar table `out`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn copy_lane<V: CurveVector, const N: usize>(t: &[[V; N]; N], out: &mut [[V::Element; N]; N], l: usize) {
     let mut k = 0;
     while k < N {
@@ -351,6 +362,7 @@ macro_rules! for_points {
 /// entry written into `out`, from its control values as unevaluated sums
 /// `hi + lo` in `dd` (used as scratch).
 #[thermite::dispatch(W, outline)]
+#[thermite::no_panic]
 pub(crate) fn power_table<W: CurveVector, const N: usize>(dd: &mut [(W, W); N], out: &mut MaybeUninit<[[W; N]; N]>) {
     const { assert!(N >= 1, "a Bezier curve needs at least one control point") };
     let (zero, one) = (W::Element::from_int(0), W::Element::from_int(1));
@@ -396,6 +408,7 @@ pub(crate) fn power_table<W: CurveVector, const N: usize>(dd: &mut [(W, W); N], 
 #[derive(Clone, Copy)]
 struct Stored<'a, S>(&'a [S]);
 
+#[thermite::no_panic_all]
 impl<S: IntoVector<V>, V: FloatVector> PolyCoeffs<V> for Stored<'_, S> {
     const LEN: usize = 0;
 
@@ -410,6 +423,7 @@ impl<S: IntoVector<V>, V: FloatVector> PolyCoeffs<V> for Stored<'_, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize, const N: usize> Bezier<S, D, N> {
     /// Row `k` of coordinate `d`'s power table at `$u = x - 1/2$`.
     #[inline(always)]
@@ -417,7 +431,12 @@ impl<S: Copy, const D: usize, const N: usize> Bezier<S, D, N> {
     where
         S: IntoVector<V>,
     {
-        u.poly(Stored(&self.taylor[d][k][..N - k]))
+        // `d < D`, `k < N` at every call: the empty fallback is never taken.
+        let row = match self.taylor.get(d).and_then(|t| t.get(k)) {
+            Some(r) => r.get(..N - k).unwrap_or(&[]),
+            None => &[],
+        };
+        u.poly(Stored(row))
     }
 
     /// Normalized coefficients `k < C` at `x`, coordinate by coordinate.
@@ -450,29 +469,39 @@ impl<S: Copy, const D: usize, const N: usize> Bezier<S, D, N> {
                     if l <= C {
                         let k = l - 1;
                         let mut t = [V::ZERO; C];
-                        let mut i = 0;
-                        while i < l {
-                            t[i] = q[i];
-                            i += 1;
+                        for (ti, qi) in t.iter_mut().zip(q.iter()).take(l) {
+                            *ti = *qi;
                         }
                         let mut r = 0;
                         while r < k {
-                            let mut i = 0;
-                            while i < k - r {
-                                t[i] = t[i + 1] - t[i];
-                                i += 1;
+                            // Pairwise by slice pattern: an index loop kept a bounds
+                            // check after vectorization.
+                            let mut s = t.get_mut(..=k - r).unwrap_or_default();
+                            while let [a, rest @ ..] = core::mem::take(&mut s)
+                                && let [b, ..] = rest
+                            {
+                                *a = *b - *a;
+                                s = rest;
                             }
                             r += 1;
                         }
-                        out.coords[d].c[k] = if k == 0 { t[0] } else { t[0] * self.binom[k].into_vector() };
+                        // `1 <= l <= min(C, N)`: every lookup below succeeds.
+                        if let (Some(o), Some(&t0)) = (out.coords[d].c.get_mut(k), t.first()) {
+                            *o = match self.binom.get(k) {
+                                Some(bk) if k != 0 => t0 * bk.into_vector(),
+                                _ => t0,
+                            };
+                        }
                     }
-                    if l == 1 {
+                    if l <= 1 {
                         break;
                     }
-                    let mut i = 0;
-                    while i + 1 < l {
-                        q[i] = x.mix(q[i], q[i + 1]);
-                        i += 1;
+                    let mut s = q.get_mut(..l).unwrap_or_default();
+                    while let [a, rest @ ..] = core::mem::take(&mut s)
+                        && let [b, ..] = rest
+                    {
+                        *a = x.mix(*a, *b);
+                        s = rest;
                     }
                     l -= 1;
                 }
@@ -482,6 +511,7 @@ impl<S: Copy, const D: usize, const N: usize> Bezier<S, D, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const D: usize, const N: usize> Curve<D, S> for Bezier<S, D, N> {
     #[inline(always)]
     fn segments(&self) -> usize {
@@ -489,6 +519,7 @@ impl<S: Copy, const D: usize, const N: usize> Curve<D, S> for Bezier<S, D, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CurveVector, S: Copy + IntoVector<V>, const D: usize, const N: usize> CurveAt<V, D, S> for Bezier<S, D, N> {
     #[inline(always)]
     fn breakpoint(&self, i: V) -> V {
@@ -512,6 +543,7 @@ impl<V: CurveVector, S: Copy + IntoVector<V>, const D: usize, const N: usize> Cu
 
 /// Every entry of `row` broadcast.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn splat_row<V: CurveVector, const N: usize>(row: [V::Element; N]) -> [V; N] {
     let mut out = [V::ZERO; N];
     let mut i = 0;
@@ -524,6 +556,7 @@ pub(crate) fn splat_row<V: CurveVector, const N: usize>(row: [V::Element; N]) ->
 
 /// `[w_i]` per entry: the weights as one-dimensional points.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn as_points<S: Copy, const N: usize>(w: &[S; N]) -> [[S; 1]; N] {
     let mut out = [[w[0]]; N];
     let mut i = 1;
@@ -536,6 +569,7 @@ pub(crate) fn as_points<S: Copy, const N: usize>(w: &[S; N]) -> [[S; 1]; N] {
 
 /// Row `N - 1` of Pascal's triangle, by additions (exact while representable).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn pascal_row<E: FloatElement, const N: usize>() -> [E; N] {
     let mut row = [E::ZERO; N];
     row[0] = E::ONE;
@@ -554,6 +588,7 @@ pub(crate) fn pascal_row<E: FloatElement, const N: usize>() -> [E; N] {
 /// holds the control values and ends with `b_j` at `w[N - 1 - j]` (step `j`
 /// leaves only `w[..N - 1 - j]` live for later steps).
 #[inline(always)]
+#[thermite::no_panic]
 fn centered_coefficients<V: FloatVector, const N: usize>(w: &mut [(V, V); N], binom: &[V::Element; N]) {
     let half: V = thermite::const_splat!(ratio <V::Element>: 1 / 2);
     let mut t = [(V::ZERO, V::ZERO); N];
@@ -584,6 +619,7 @@ fn centered_coefficients<V: FloatVector, const N: usize>(w: &mut [(V, V); N], bi
 
 /// Accurate double-word sum.
 #[inline(always)]
+#[thermite::no_panic]
 fn dw_add<V: FloatVector>(a: (V, V), b: (V, V)) -> (V, V) {
     let words = thermite::with_bits!([a.0, a.1, b.0, b.1]: [V; 4] as fn(v: [W; _]) -> [V; 2] {
         let [ah, al, bh, bl] = v;
@@ -601,6 +637,7 @@ fn dw_add<V: FloatVector>(a: (V, V), b: (V, V)) -> (V, V) {
 
 /// Double-word times a single word.
 #[inline(always)]
+#[thermite::no_panic]
 fn dw_mul<V: FloatVector>(a: (V, V), b: V) -> (V, V) {
     let words = thermite::with_bits!([a.0, a.1, b]: [V; 3] as fn(v: [W; _]) -> [V; 2] {
         let [ah, al, b] = v;
@@ -616,6 +653,7 @@ fn dw_mul<V: FloatVector>(a: (V, V), b: V) -> (V, V) {
 
 /// `a * b` exactly, as `hi + lo`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn two_prod<V: FloatVector>(a: V, b: V) -> (V, V) {
     let words = thermite::with_bits!([a, b]: [V; 2] as fn(v: [W; _]) -> [V; 2] {
         let (p, e) = v[0].two_prod(v[1]);
@@ -627,6 +665,7 @@ pub(crate) fn two_prod<V: FloatVector>(a: V, b: V) -> (V, V) {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy, const D: usize, const N: usize> AnalyticCurve<E, D, S> for Bezier<S, D, N> {
     /// The de Casteljau triangle on the control points.
     #[inline(always)]
@@ -645,6 +684,7 @@ impl<E: FloatElement, S: Copy, const D: usize, const N: usize> AnalyticCurve<E, 
 /// Coordinate `d` of the Bezier curve with control points `points` (each
 /// times `weights[i]` when given) at `x`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn de_casteljau<E: FloatElement, S, T: CurveNumber<E>, const D: usize, const N: usize>(
     x: T,
     points: &[[S; D]; N],
@@ -655,6 +695,10 @@ where
     S: Copy + IntoVector<T::Primal>,
 {
     let mut q = [T::ZERO; N];
+    // Every caller passes `d < D`.
+    if d >= D {
+        return T::ZERO;
+    }
     let mut i = 0;
     while i < N {
         q[i] = match weights {
@@ -665,12 +709,17 @@ where
     }
     let mut l = N;
     while l > 1 {
-        let mut i = 0;
-        while i + 1 < l {
-            q[i] = x.mix(q[i], q[i + 1]);
-            i += 1;
+        if let Some(s) = q.get_mut(..l) {
+            let mut i = 0;
+            while i + 1 < s.len() {
+                s[i] = x.mix(s[i], s[i + 1]);
+                i += 1;
+            }
         }
         l -= 1;
     }
-    q[0]
+    match q.first() {
+        Some(&q0) => q0,
+        None => T::ZERO,
+    }
 }

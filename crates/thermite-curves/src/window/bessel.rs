@@ -33,6 +33,7 @@ use thermite_special::{RealSpecialMath, SpecialMath as _};
 /// second word: `$\sqrt{R^2 - a^2}$` by one Newton correction, then the exact product and
 /// quotient. The second word stays zero otherwise.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn arg<P: Policy, V: RealMath>(r: &Reduced<V>, yr: V, yr_lo: V, half: V) -> (V, V, V) {
     let q = r.rr.sqrt();
     if const { best::<P>() } {
@@ -72,6 +73,7 @@ macro_rules! bessel_window {
 
         stored_span!($name);
 
+        #[thermite::no_panic_all]
         impl<F: WellFormedFloatElement> $name<F> {
             #[doc = concat!("The ", stringify!($name), " window with shape `", stringify!($param), "` on `span`, its constants formed in the 1-lane register of ISA `S`.")]
             #[inline(always)]
@@ -89,6 +91,7 @@ macro_rules! bessel_window {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: $bound> $name<V> {
             #[doc = concat!("As [`new`](", stringify!($name), "::new), from a span and `", stringify!($param), "` that convert into `V`: per-lane parameters, or composite ones whose derivatives carry through the constants.")]
             #[inline(always)]
@@ -108,6 +111,7 @@ bessel_window!(
     Kaiser, beta: RealSpecialMath
 );
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMath> Kaiser<V> {
     /// The constants, formed in `V`.
     #[inline(always)]
@@ -123,6 +127,7 @@ impl<V: RealSpecialMath> Kaiser<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMath, S: IntoVector<V>> Profile<V, S> for Kaiser<S> {
     #[inline(always)]
     fn profile<P: Policy>(&self, span: &Span<V>, r: Reduced<V>) -> V {
@@ -151,6 +156,7 @@ impl<V: RealSpecialMath, S: IntoVector<V>> Profile<V, S> for Kaiser<S> {
 /// `$\frac{d^k}{du^k} \frac{I_n(z)}{z^n} = (\beta^2/2)^k \frac{I_{n+k}(z)}{z^{n+k}}$`, from the
 /// scaled `$I_n$` and the limit `$1/(2^n n!)$` at `z = 0`.
 #[inline(always)]
+#[thermite::no_panic]
 fn bessel_u_jet<V, const C: usize, const OFF: usize>(yr: V, norm: V, s: &Span<V>, rr: TaylorJet<V, C>) -> TaylorJet<V, C>
 where
     V: RealSpecialMath + JetMathVector,
@@ -209,6 +215,7 @@ bessel_window!(
     Cosh, alpha: RealMath
 );
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Cosh<V> {
     /// The constants, formed in `V`.
     #[inline(always)]
@@ -224,6 +231,7 @@ impl<V: RealMath> Cosh<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Cosh<S> {
     jet_via_profile!();
 
@@ -237,6 +245,7 @@ impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Cosh<S> {
 
 /// `$(1 - e^{-2y})/2y$`, 1 at `y = 0`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sinhc_scaled<P: Policy, V: RealMath>(y: V) -> V {
     let y2 = y + y;
     let h = (-(-y2).exp_m1_p::<P>()).approx_div_p::<P>(y2);
@@ -253,6 +262,7 @@ bessel_window!(
     Knab, alpha: RealMath
 );
 
+#[thermite::no_panic_all]
 impl<V: RealMath> Knab<V> {
     /// The constants, formed in `V`.
     #[inline(always)]
@@ -268,6 +278,7 @@ impl<V: RealMath> Knab<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Knab<S> {
     jet_via_profile!();
 
@@ -287,6 +298,7 @@ bessel_window!(
     I1Cosh, alpha: RealSpecialMath
 );
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMath> I1Cosh<V> {
     /// The constants, formed in `V`.
     #[inline(always)]
@@ -302,6 +314,7 @@ impl<V: RealSpecialMath> I1Cosh<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealSpecialMath, S: IntoVector<V>> Profile<V, S> for I1Cosh<S> {
     #[inline(always)]
     fn profile<P: Policy>(&self, span: &Span<V>, r: Reduced<V>) -> V {

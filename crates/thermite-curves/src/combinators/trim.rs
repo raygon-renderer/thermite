@@ -61,6 +61,7 @@ fn first_past<V: CurveVector, K: CurveAt<V, D, V::Element>, const D: usize>(
     lo
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement> Trim<K, E> {
     /// The inner breakpoints are read in `V`.
     ///
@@ -68,6 +69,7 @@ impl<K, E: FloatElement> Trim<K, E> {
     ///
     /// Unless `a < b`.
     #[inline(always)]
+    #[may_panic]
     pub fn new<V: CurveVector<Element = E>, const D: usize>(inner: K, a: E, b: E) -> Self
     where
         K: CurveAt<V, D, E>,
@@ -107,6 +109,7 @@ impl<K, E: FloatElement> Trim<K, E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, S, K, const D: usize> Curve<D, S> for Trim<K, E> {
     #[inline(always)]
     fn segments(&self) -> usize {

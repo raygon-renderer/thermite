@@ -505,6 +505,20 @@ where
     }
 }
 
+/// Slopes of `cubic-bezier` by hand, `y'(s) / x'(s)`: ease-in-out at `s = 1/2`, where the
+/// solver's start is already exact, and ease-in at the start, where `y1 / x1 = 0`.
+#[test]
+fn cubic_bezier_slopes() {
+    let slope = |kind: CubicBezier<S64>, u: f64| {
+        let [j] = Eased::<_, In>::new(kind).jet::<4>(S64::splat(u)).coords;
+        j.c[1].extract::<0>()
+    };
+    let mid = slope(CubicBezier::css_ease_in_out(), 0.5);
+    // x' = 3/4 (p1 + 2 (p2 - p1) + 1 - p2) = 0.87 and y' = 1.5.
+    close(mid, 1.5 / 0.87, 1e-14, "ease-in-out at 1/2");
+    close(slope(CubicBezier::css_ease_in(), 0.0), 0.0, 1e-15, "ease-in at 0");
+}
+
 fn check_family_variants<K, St>(kind: K, what: &str)
 where
     K: Easing<f64, St>,

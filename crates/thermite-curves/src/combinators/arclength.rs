@@ -7,7 +7,7 @@ use super::reparam::compose_jet;
 use super::{Affine, Reparam};
 
 use crate::arc::exact_integral;
-use crate::util::{index_from_float, index_splat};
+use crate::util::index_from_float;
 use thermite::math::PrimalProjection;
 use thermite_jet::JetMathVector;
 
@@ -90,8 +90,9 @@ impl<K, S: AsRef<[E]>, E: FloatElement> ArcLength<K, S, E> {
     ///
     /// # Panics
     ///
-    /// If the table lengths do not match, there are more than `i32::MAX`
-    /// entries, or the lengths do not start at 0 and strictly increase.
+    /// If the table lengths do not match, there are no intervals or too many
+    /// (as [`arc_length`](crate::arc_length)), or the lengths do not start at 0
+    /// and strictly increase.
     pub fn from_tables<const D: usize>(inner: K, subdivisions: usize, knots: S, coeffs: S) -> Self
     where
         K: Curve<D, E>,
@@ -99,9 +100,9 @@ impl<K, S: AsRef<[E]>, E: FloatElement> ArcLength<K, S, E> {
         let m = crate::arc_length_intervals::<E, D>(&inner, subdivisions);
         let (k, c) = (knots.as_ref(), coeffs.as_ref());
         assert!(subdivisions > 0, "at least one subdivision");
+        crate::arc::assert_interval_count::<E>(m);
         assert_eq!(k.len(), m + 1, "knots needs m + 1 entries");
         assert_eq!(c.len(), 4 * m, "coeffs needs 4 m entries");
-        assert!(c.len() <= i32::MAX as usize, "table too large");
         assert!(k[0] == E::from_int(0), "lengths start at 0");
         assert!(k.windows(2).all(|w| w[0] < w[1]), "lengths must strictly increase");
         let length = k[m];
@@ -115,38 +116,65 @@ impl<K, S: AsRef<[E]>, E: FloatElement> ArcLength<K, S, E> {
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn inner(&self) -> &K {
         &self.inner
     }
 
     /// Total length `L`.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn length(&self) -> E {
         self.length
     }
 
-    /// The inner parameter `x(s)` from the table.
+    /// Whether the tables hold at least one interval: `m >= 1`, `m + 1` lengths, `4 m`
+    /// coefficients, within `lookup`'s `i32::MAX`.
     #[inline(always)]
+    const fn table_ok(knots_len: usize, coeffs_len: usize) -> bool {
+        knots_len >= 2 && coeffs_len <= i32::MAX as usize && coeffs_len % 4 == 0 && coeffs_len / 4 == knots_len - 1
+    }
+
+    /// The inner parameter `x(s)` from the table. NaN if the tables' lengths no longer
+    /// agree (only a storage type whose `as_ref` changes after construction).
+    // The shapes are checked here, per call, against the slices actually read: `S` is
+    // the caller's type, so shapes validated at construction are not trusted later.
+    #[inline(always)]
+    #[thermite::no_panic]
     pub fn parameter<V: CurveVector<Element = E>>(&self, s: V) -> V {
         let (knots, coeffs) = (self.knots.as_ref(), self.coeffs.as_ref());
+        // What both constructors guarantee.
+        if !Self::table_ok(knots.len(), coeffs.len()) {
+            return V::NAN;
+        }
         let m = knots.len() - 1;
+        let index = |n: usize| V::Unsigned::splat(n.try_into().unwrap_or_default());
         // Answer in [base, base + len), probes stay below m.
         let mut base = V::Unsigned::ZERO;
         let mut len = m;
+        // SAFETY (all lookups): probes and `base` stay below `m`, so `base + 1 <= m <
+        // knots.len()` and `4 base + 3 < 4 m == coeffs.len() <= i32::MAX` (checked above).
         while len > 1 {
             let half = len / 2;
-            let probe = base + index_splat::<V>(half);
-            let take: <V::Unsigned as GenericVector>::Mask = V::lookup(knots, probe).cmp_le(s).cast();
+            let probe = base + index(half);
+            let take: <V::Unsigned as GenericVector>::Mask =
+                unsafe { V::lookup_unchecked(knots, probe) }.cmp_le(s).cast();
             base = take.select(probe, base);
             len -= half;
         }
-        let (lo, hi) = (V::lookup(knots, base), V::lookup(knots, base + V::Unsigned::ONE));
+        let (lo, hi) = unsafe {
+            (V::lookup_unchecked(knots, base), V::lookup_unchecked(knots, base + V::Unsigned::ONE))
+        };
         let t = (s - lo) / (hi - lo);
-        let row = base * index_splat::<V>(4);
-        let x0 = V::lookup(coeffs, row);
-        let m0 = V::lookup(coeffs, row + V::Unsigned::ONE);
-        let x1 = V::lookup(coeffs, row + index_splat::<V>(2));
-        let m1 = V::lookup(coeffs, row + index_splat::<V>(3));
+        let row = base * index(4);
+        let (x0, m0, x1, m1) = unsafe {
+            (
+                V::lookup_unchecked(coeffs, row),
+                V::lookup_unchecked(coeffs, row + V::Unsigned::ONE),
+                V::lookup_unchecked(coeffs, row + index(2)),
+                V::lookup_unchecked(coeffs, row + index(3)),
+            )
+        };
         // Cubic Hermite in monomial form.
         let dx = x1 - x0;
         let c2 = (dx + dx + dx) - (m0 + m0) - m1;
@@ -158,6 +186,7 @@ impl<K, S: AsRef<[E]>, E: FloatElement> ArcLength<K, S, E> {
 /// The inverse of `$h(e) = \sum_{k \ge 1} b_k e^k$`, as `$g_k$` (`$g_0 = 0$`), by
 /// order-by-order reversion: `p[j][n]` is coefficient `n` of `$g^j$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn revert<V: FloatVector, const C: usize>(b: &[V; C]) -> [V; C] {
     let mut g = [V::ZERO; C];
     if const { C < 2 } {
@@ -173,18 +202,30 @@ fn revert<V: FloatVector, const C: usize>(b: &[V; C]) -> [V; C] {
         let mut acc = V::ZERO;
         let mut j = 2;
         while j <= k {
+            // q = sum of g[i] p[j - 1][k - i] for i = 1..=k + 1 - j, in that order.
             let mut q = V::ZERO;
-            let mut i = 1;
-            while i <= k + 1 - j {
-                q = g[i].mul_adde(p[j - 1][k - i], q);
-                i += 1;
+            let prev = p.get(j - 1).and_then(|r| r.get(j - 1..k));
+            if let (Some(gs), Some(prev)) = (g.get(1..k + 2 - j), prev) {
+                for (gi, pr) in gs.iter().zip(prev.iter().rev()) {
+                    q = gi.mul_adde(*pr, q);
+                }
             }
-            p[j][k] = q;
-            acc = b[j].mul_adde(q, acc);
+            if let Some(e) = p.get_mut(j).and_then(|r| r.get_mut(k)) {
+                *e = q;
+            }
+            if let Some(bj) = b.get(j) {
+                acc = bj.mul_adde(q, acc);
+            }
             j += 1;
         }
-        g[k] = -(acc * inv_b1);
-        p[1][k] = g[k];
+        // `k < C`: both writes land.
+        let gk = -(acc * inv_b1);
+        if let Some(e) = g.get_mut(k) {
+            *e = gk;
+        }
+        if let Some(e) = p[1].get_mut(k) {
+            *e = gk;
+        }
         k += 1;
     }
     g
@@ -204,6 +245,7 @@ where
 {
     /// `L`: the parameter is distance.
     #[inline(always)]
+    #[thermite::no_panic]
     fn length(&self) -> Integral<V, V::Mask>
     where
         V: CurveVector,
@@ -278,6 +320,7 @@ where
 pub type Timed<K, S, M, E> = Reparam<ArcLength<K, S, E>, Affine<M, E, 1, 1>>;
 
 /// Builds a [`Timed`] curve: `timing` (output `0..1`) scaled onto the length.
+#[thermite::no_panic]
 pub fn timed<K, S: AsRef<[E]>, M, E: FloatElement>(curve: ArcLength<K, S, E>, timing: M) -> Timed<K, S, M, E> {
     let len = curve.length();
     Reparam::new(curve, Affine::onto(timing, E::from_int(0), len))

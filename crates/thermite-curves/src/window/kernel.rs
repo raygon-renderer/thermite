@@ -30,6 +30,7 @@ pub struct MitchellNetravali<S> {
     c: [S; 9],
 }
 
+#[thermite::no_panic_all]
 impl<F: WellFormedFloatElement> MitchellNetravali<F> {
     /// The Mitchell-Netravali kernel with parameters `b`, `c` on `span`, its coefficients formed
     /// in the 1-lane register of ISA `S`.
@@ -50,6 +51,7 @@ impl<F: WellFormedFloatElement> MitchellNetravali<F> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath> MitchellNetravali<V> {
     /// As [`new`](MitchellNetravali::new), from a span and parameters that convert into `V`.
     #[inline(always)]
@@ -87,6 +89,7 @@ impl<V: RealMath> MitchellNetravali<V> {
 
 stored_span!(MitchellNetravali, LanczosKernel);
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for MitchellNetravali<S> {
     jet_via_profile!();
 
@@ -122,6 +125,7 @@ impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for MitchellNetravali<S> {
 
     /// Exact: the 2-point Gauss rule integrates each cubic piece exactly.
     #[inline(always)]
+    #[may_panic]
     fn integral<P: Policy, A: IntoVector<V>, B: IntoVector<V>>(&self, a: A, b: B) -> V
     where
         V: WindowQuadrature,
@@ -139,6 +143,7 @@ pub struct LanczosKernel<S> {
     lobes: S,
 }
 
+#[thermite::no_panic_all]
 impl<S> LanczosKernel<S> {
     /// The Lanczos kernel with `lobes` lobes (2 and 3 are usual) on `span`.
     #[inline(always)]
@@ -147,6 +152,7 @@ impl<S> LanczosKernel<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for LanczosKernel<S> {
     jet_via_profile!();
 

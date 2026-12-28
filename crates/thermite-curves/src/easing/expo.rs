@@ -31,6 +31,7 @@ pub struct Expo<V> {
     dn: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Expo<V> {
     /// `k` doublings over the curve.
     #[inline(always)]
@@ -44,6 +45,7 @@ impl<V: TranscendentalMathWithPolicy> Expo<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Default for Expo<V> {
     /// `k = 10`.
     #[inline(always)]
@@ -52,6 +54,7 @@ impl<V: TranscendentalMathWithPolicy> Default for Expo<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: Copy> Easing<E, S> for Expo<S> {
     #[inline(always)]
     fn ease_in_p<P: Policy, T>(self, t: T) -> T

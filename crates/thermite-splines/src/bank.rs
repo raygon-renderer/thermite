@@ -25,6 +25,7 @@ pub struct SplineBank<'a, E, K, B> {
     _basis: PhantomData<B>,
 }
 
+#[thermite::no_panic_all]
 impl<E, K: Clone, B> Clone for SplineBank<'_, E, K, B> {
     fn clone(&self) -> Self {
         Self {
@@ -37,11 +38,13 @@ impl<E, K: Clone, B> Clone for SplineBank<'_, E, K, B> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     /// # Panics
     ///
     /// If `splines` is zero, `stride < splines`, `coeffs.len() != ((segments - 1) * STRIDE + WIDTH) * stride`,
     /// or `coeffs` is longer than `i32::MAX`.
+    #[may_panic]
     pub fn new(knots: K, coeffs: &'a [E], splines: usize, stride: usize) -> Self {
         assert!(splines > 0, "at least one spline");
         assert!(stride >= splines, "stride must cover every spline");
@@ -79,6 +82,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     ///
     /// If `out.len() != stride`, or `stride` is not a multiple of `V::LANES`.
     #[inline(always)]
+    #[may_panic]
     pub fn eval_at<V: SplineVector<Element = E>>(&self, x: E, out: &mut [E]) {
         self.check_rows::<V>(out.len(), 1);
         eval_at::<V, K, B>(self, x, out);
@@ -95,6 +99,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     /// If `out.len() != xs.len() * stride`, or `stride` is not a multiple of
     /// `V::LANES`.
     #[inline(always)]
+    #[may_panic]
     pub fn eval_grid<V: SplineVector<Element = E>>(&self, xs: &[E], out: &mut [E]) {
         self.check_rows::<V>(out.len(), xs.len());
         eval_grid::<V, K, B>(self, xs, out);
@@ -107,6 +112,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     /// a segment (sorted or dense `xs`). On random points it matches
     /// `eval_grid`. Same panics as `eval_grid`.
     #[inline(always)]
+    #[may_panic]
     pub fn eval_grid_tiled<V: SplineVector<Element = E>>(&self, xs: &[E], out: &mut [E]) {
         self.check_rows::<V>(out.len(), xs.len());
         eval_grid_tiled::<V, K, B>(self, xs, out);
@@ -120,8 +126,12 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     ///
     /// If `first + V::LANES > stride`.
     #[inline(always)]
+    #[may_panic]
     pub fn eval_lanes<V: SplineVector<Element = E>>(&self, first: usize, x: V) -> V {
-        assert!(first + V::LANES <= self.stride, "lanes run past the stride");
+        assert!(
+            crate::layout::lanes_fit(first, V::LANES, self.stride),
+            "lanes run past the stride"
+        );
         let (i, t) = self.knots.locate(x);
         let w = B::weights(t);
         let w = w.as_ref();
@@ -152,6 +162,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn check_rows<V: GenericVector>(&self, out_len: usize, points: usize) {
         assert_eq!(
             Some(out_len),
@@ -173,13 +184,19 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     fn eval_row_at<V: SplineVector<Element = E>>(&self, seg: usize, w: &[V], out: &mut [E]) {
         let stride = self.stride;
         let row0 = seg * B::STRIDE;
-        let rows = &self.coeffs[row0 * stride..(row0 + B::WIDTH) * stride];
+        // `locate` keeps seg < segments and `new` checked the table, so the
+        // rows exist. Same range check as indexing, without the panic.
+        let Some(rows) = self.coeffs.get(row0 * stride..(row0 + B::WIDTH) * stride) else {
+            return;
+        };
         let (src, dst) = (rows.as_ptr(), out.as_mut_ptr());
         let mut c = 0;
         if const { B::WIDTH == 4 } {
             // Literal indices: LLVM leaves the generic tap loop below rolled,
-            // with the weights spilled to the stack.
-            let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+            // with the weights spilled to the stack. `w` is B::weights, WIDTH long.
+            let &[w0, w1, w2, w3, ..] = w else {
+                return;
+            };
             // SAFETY: `rows` is exactly 4 * stride long.
             let (r0, r1, r2, r3) = unsafe { (src, src.add(stride), src.add(2 * stride), src.add(3 * stride)) };
             while c < stride {
@@ -230,11 +247,15 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
     ) {
         let stride = self.stride;
         let row0 = seg * B::STRIDE;
-        let rows = &self.coeffs[row0 * stride..(row0 + 4) * stride];
+        // As in `eval_row_at`: the rows exist and both weight sets are 4 long.
+        let Some(rows) = self.coeffs.get(row0 * stride..(row0 + 4) * stride) else {
+            return;
+        };
         let src = rows.as_ptr();
         let (da, db) = (out_a.as_mut_ptr(), out_b.as_mut_ptr());
-        let (a0, a1, a2, a3) = (wa[0], wa[1], wa[2], wa[3]);
-        let (b0, b1, b2, b3) = (wb[0], wb[1], wb[2], wb[3]);
+        let (&[a0, a1, a2, a3, ..], &[b0, b1, b2, b3, ..]) = (wa, wb) else {
+            return;
+        };
         // SAFETY: `rows` is exactly 4 * stride long.
         let (r0, r1, r2, r3) = unsafe { (src, src.add(stride), src.add(2 * stride), src.add(3 * stride)) };
         let mut c = 0;
@@ -273,6 +294,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> SplineBank<'a, E, K, B> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn eval_at<V: SplineVector, K: Knots<V::Element>, B: Basis>(
     bank: &SplineBank<'_, V::Element, K, B>,
     x: V::Element,
@@ -282,12 +304,15 @@ fn eval_at<V: SplineVector, K: Knots<V::Element>, B: Basis>(
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn eval_grid<V: SplineVector, K: Knots<V::Element>, B: Basis>(
     bank: &SplineBank<'_, V::Element, K, B>,
     xs: &[V::Element],
     out: &mut [V::Element],
 ) {
-    for (&x, o) in xs.iter().zip(out.chunks_exact_mut(bank.stride)) {
+    // `new` guarantees stride >= 1: the clamp never binds and removes the
+    // zero-size panic.
+    for (&x, o) in xs.iter().zip(out.chunks_exact_mut(bank.stride.max(1))) {
         bank.eval_row::<V>(x, o);
     }
 }

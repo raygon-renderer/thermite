@@ -25,6 +25,7 @@ pub(super) const DEEPEST: u32 = 10;
 /// `$q = e^{-2u}$`, `$x = (1 - q)/(1 + q)$`, `$1 - x = 2q/(1 + q)$`, `$w = 2\pi \cosh t\, q/(1 + q)^2$`.
 /// None of them overflows at any depth.
 #[inline(always)]
+#[thermite::no_panic]
 fn node_at<P: Policy, T: RealMath>(t: T) -> (T, T, T) {
     let q = (-(t.sinh_p::<P>() * T::PI)).exp_p::<P>();
     let rcp = T::ONE / (T::ONE + q);
@@ -196,6 +197,7 @@ pub(super) struct Running<V: GenericVector> {
     lost: V::Mask,
 }
 
+#[thermite::no_panic_all]
 impl<V: QuadratureVector> Running<V> {
     #[inline(always)]
     fn new(centre: (V, V), half: V, lost: V::Mask) -> Self {
@@ -212,6 +214,7 @@ impl<V: QuadratureVector> Running<V> {
     }
 
     /// The sums with the `t = 0` term on `g`, its nodes across the lanes.
+    #[may_panic]
     #[inline(always)]
     pub(super) fn lanes<F: FnMut(V, V, V) -> V>(f: &mut F, g: &Geometry<V>) -> Self {
         // Counted once, in lane 0.
@@ -272,8 +275,9 @@ where
     // t = 0: x = 0, w = pi/2.
     let (y0, lost) = g.centre_value(&mut f);
     let mut run = Running::new((y0 * V::FRAC_PI_2, y0.component_abs() * V::FRAC_PI_2), g.half, lost);
-    let mut lv =
-        Levels::<V, MIN, MAX, false, true>::new(tolerance::<Q, V>(), 0).trending(policy::trend_quiet::<Q, V>());
+    let mut lv = Levels::<V, MIN, MAX, false, true>::new(tolerance::<Q, V>(), 0)
+        .trending(policy::trend_quiet::<Q, V>())
+        .only(a.cmp_ne(b));
     while let Some(level) = lv.next() {
         lv.add(run.level(row::<QuadratureMath<Q>, V, F>(&mut f, level, &g)));
     }
@@ -295,8 +299,9 @@ where
     let mut f = f;
     let g = Geometry::whole(V::splat(a), V::splat(b));
     let mut run = Running::lanes(&mut f, &g);
-    let mut lv =
-        Levels::<V, MIN, MAX, false, true>::new(tolerance::<Q, V>(), 0).trending(policy::trend_quiet::<Q, V>());
+    let mut lv = Levels::<V, MIN, MAX, false, true>::new(tolerance::<Q, V>(), 0)
+        .trending(policy::trend_quiet::<Q, V>())
+        .only(g.a.cmp_ne(g.b));
     while let Some(level) = lv.next() {
         lv.add(run.level(row_lanes::<QuadratureMath<Q>, V, _>(&mut f, level, &g)));
     }

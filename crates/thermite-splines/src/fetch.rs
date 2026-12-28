@@ -33,6 +33,7 @@ use thermite_curves::util::index_splat;
 /// Every lane of `i` must satisfy `i + 4 <= coeffs.len()`, and
 /// `coeffs.len() <= i32::MAX`.
 #[inline(always)]
+#[thermite::no_panic]
 pub unsafe fn gather4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned) -> [V; 4] {
     let one = V::Unsigned::ONE;
     let (i1, i2) = (i + one, i + one + one);
@@ -50,6 +51,7 @@ pub unsafe fn gather4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned) ->
 ///
 /// As [`gather4`]. `V::LANES` must be 1, 2, or a multiple of 4.
 #[inline(always)]
+#[thermite::no_panic]
 pub unsafe fn transposed4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned) -> [V; 4] {
     unsafe { transposed4_at(coeffs, &lane_offsets::<V>(i)) }
 }
@@ -57,6 +59,7 @@ pub unsafe fn transposed4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned
 /// Each lane of `i` as a `usize`, for scalar addressing. Computed once, it
 /// serves every table indexed by the same `i` (the coordinates of a curve).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn lane_offsets<V: SplineVector>(i: V::Unsigned) -> GenericArray<usize, V::Lanes> {
     let mut idx = GenericArray::<<V::Unsigned as GenericVector>::Element, V::Lanes>::default();
     // SAFETY: `idx` holds exactly LANES elements.
@@ -76,6 +79,7 @@ pub fn lane_offsets<V: SplineVector>(i: V::Unsigned) -> GenericArray<usize, V::L
 ///
 /// As [`transposed4`], for the lanes the offsets came from.
 #[inline(always)]
+#[thermite::no_panic]
 pub unsafe fn transposed4_at<V: SplineVector>(coeffs: &[V::Element], idx: &GenericArray<usize, V::Lanes>) -> [V; 4] {
     let p = coeffs.as_ptr();
     #[inline(always)]
@@ -186,6 +190,7 @@ pub unsafe fn transposed4_at<V: SplineVector>(coeffs: &[V::Element], idx: &Gener
 ///
 /// As [`gather4`].
 #[inline(always)]
+#[thermite::no_panic]
 pub unsafe fn window4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned) -> Option<[V; 4]> {
     if const { V::LANES < 4 } {
         return None;
@@ -218,6 +223,7 @@ pub unsafe fn window4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned) ->
 ///
 /// As [`gather4`].
 #[inline(always)]
+#[thermite::no_panic]
 pub unsafe fn broadcast4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned) -> Option<[V; 4]> {
     if !i.cmp_eq(i.broadcast::<0>()).all() {
         return None;
@@ -239,6 +245,7 @@ pub unsafe fn broadcast4<V: SplineVector>(coeffs: &[V::Element], i: V::Unsigned)
 ///
 /// Reads go through a prepared form of the window starts, so tables indexed
 /// alike (a curve's coordinates) prepare once and read many times.
+#[thermite::no_panic_all]
 pub trait Fetch {
     /// The window starts in the form the reads want.
     type Prepared<V: SplineVector>;
@@ -275,6 +282,7 @@ pub struct Window;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Broadcast;
 
+#[thermite::no_panic_all]
 impl Fetch for Gather {
     type Prepared<V: SplineVector> = V::Unsigned;
 
@@ -289,6 +297,7 @@ impl Fetch for Gather {
     }
 }
 
+#[thermite::no_panic_all]
 impl Fetch for Transposed {
     type Prepared<V: SplineVector> = GenericArray<usize, V::Lanes>;
 
@@ -303,6 +312,7 @@ impl Fetch for Transposed {
     }
 }
 
+#[thermite::no_panic_all]
 impl Fetch for Window {
     type Prepared<V: SplineVector> = V::Unsigned;
 
@@ -323,6 +333,7 @@ impl Fetch for Window {
     }
 }
 
+#[thermite::no_panic_all]
 impl Fetch for Broadcast {
     type Prepared<V: SplineVector> = V::Unsigned;
 

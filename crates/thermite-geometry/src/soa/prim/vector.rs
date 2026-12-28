@@ -13,6 +13,7 @@ use thermite::{
 #[repr(transparent)]
 pub struct Vector<V: FloatVector, const N: usize>(pub [V; N]);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Vector<V, N> {
     pub const ZERO: Self = Self::splat(V::ZERO);
     pub const ONE: Self = Self::splat(V::ONE);
@@ -174,6 +175,7 @@ impl<V: FloatVector, const N: usize> Vector<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Vector<V, 2> {
     pub const X: Self = Self::basis::<0>();
     pub const Y: Self = Self::basis::<1>();
@@ -191,6 +193,7 @@ impl<V: FloatVector> Vector<V, 2> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Vector<V, 3> {
     pub const X: Self = Self::basis::<0>();
     pub const Y: Self = Self::basis::<1>();
@@ -214,6 +217,7 @@ impl<V: FloatVector> Vector<V, 4> {
     pub const W: Self = Self::basis::<3>();
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Neg for Vector<V, N> {
     type Output = Self;
 
@@ -229,6 +233,7 @@ impl<V: FloatVector, const N: usize> Neg for Vector<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Default for Vector<V, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -240,6 +245,7 @@ impl<V: FloatVector, const N: usize> Default for Vector<V, N> {
 /// component-wise expression, for both `Self` and scalar-`V` right-hand sides.
 macro_rules! impl_binop {
     ($($op:ident::$method:ident, $assign:ident::$assign_method:ident, $sym:tt;)*) => {$(
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> $assign<Self> for Vector<V, N> {
             #[inline(always)]
             fn $assign_method(&mut self, rhs: Self) {
@@ -251,6 +257,7 @@ macro_rules! impl_binop {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> $assign<V> for Vector<V, N> {
             #[inline(always)]
             fn $assign_method(&mut self, rhs: V) {
@@ -262,6 +269,7 @@ macro_rules! impl_binop {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> $op<Self> for Vector<V, N> {
             type Output = Self;
 
@@ -272,6 +280,7 @@ macro_rules! impl_binop {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> $op<V> for Vector<V, N> {
             type Output = Self;
 
@@ -291,6 +300,7 @@ impl_binop! {
     Div::div, DivAssign::div_assign, /;
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Vector<V, N> {
     #[inline(always)]
     pub fn scale(mut self, rhs: V::Element) -> Self {
@@ -387,6 +397,7 @@ pub trait VectorOpsWithPolicy<V: SpatialMathWithPolicy>: Sized {
     fn reciprocal_exact(&self) -> Self;
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 pub trait VectorOps<V: SpatialMathWithPolicy>: VectorOpsWithPolicy<V> {
     #[inline(always)] fn dot(&self, other: &Self) -> V { self.dot_p::<DefaultPolicy>(other) }
@@ -435,6 +446,7 @@ pub trait VectorOps<V: SpatialMathWithPolicy>: VectorOpsWithPolicy<V> {
 
 impl<T, V: SpatialMathWithPolicy> VectorOps<V> for T where T: VectorOpsWithPolicy<V> {}
 
+#[thermite::no_panic_all]
 impl<V: SpatialMathWithPolicy, const N: usize> VectorOpsWithPolicy<V> for Vector<V, N> {
     #[inline(always)]
     fn dot_p<P: Policy>(&self, other: &Self) -> V {
@@ -695,6 +707,7 @@ impl<V: SpatialMathWithPolicy, const N: usize> VectorOpsWithPolicy<V> for Vector
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> GenericSelectable for Vector<V, N> {
     type SelectableMask = V::Mask;
 

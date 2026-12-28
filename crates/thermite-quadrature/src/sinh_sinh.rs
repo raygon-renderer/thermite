@@ -2,7 +2,7 @@
 
 use thermite::{element::FloatElement, math::policy::Policy, prelude::*};
 
-use super::exp_sinh::{DEEPEST, Row, Trapezoid, diverges, outer_three, outermost, shift, signed, tail3};
+use super::exp_sinh::{DEEPEST, Row, Trapezoid, checked, diverges, outer_three, outermost, shift, signed, tail3};
 use super::*;
 
 /// Sinh-sinh quadrature on `$(-\infty, \infty)$`, levels `MIN..=MAX`: after
@@ -28,6 +28,7 @@ pub struct SinhSinh<const MIN: u32 = 3, const MAX: u32 = 10>;
 /// `$w = \tfrac{\pi}{2}\cosh t \cosh u$`. Below `T` neither overflows, and `sinh` keeps the small
 /// nodes accurate where `$(e^u - e^{-u})/2$` would cancel.
 #[inline(always)]
+#[thermite::no_panic]
 fn node_at<P: Policy, T: RealMath>(t: T) -> (T, T) {
     let (s, c) = t.sinh_cosh_p::<P>();
     let (x, cu) = (s * T::FRAC_PI_2).sinh_cosh_p::<P>();
@@ -37,6 +38,7 @@ fn node_at<P: Policy, T: RealMath>(t: T) -> (T, T) {
 /// The sign of `$\int_a^b$` relative to `$\int_{-\infty}^\infty$`: NaN unless the ends are
 /// both infinite and opposite.
 #[inline(always)]
+#[thermite::no_panic]
 fn line_sign<V: RealMath>(a: V, b: V) -> V {
     let up = a.cmp_eq(-V::INFINITY) & b.cmp_eq(V::INFINITY);
     let down = a.cmp_eq(V::INFINITY) & b.cmp_eq(-V::INFINITY);
@@ -173,8 +175,9 @@ where
     // Lanes without a whole line contribute nothing, so they do not drive the levels deeper.
     let valid = sign.is_finite();
     let mut run = Trapezoid::new(valid.select(finite(f(V::ZERO, V::ZERO, V::ZERO)), V::ZERO), false);
-    let mut lv =
-        Levels::<V, MIN, MAX, true>::new(tolerance::<Q, V>(), 0).predicting(policy::nested_tolerance::<Q, V>());
+    let mut lv = Levels::<V, MIN, MAX, true>::new(tolerance::<Q, V>(), 0)
+        .predicting(policy::nested_tolerance::<Q, V>())
+        .only(valid);
     while let Some(level) = lv.next() {
         lv.add(run.level(row::<QuadratureMath<Q>, V, F>(&mut f, level, valid)));
     }
@@ -202,7 +205,7 @@ where
     while let Some(level) = lv.next() {
         lv.add(run.level(row_lanes::<QuadratureMath<Q>, V, _>(&mut f, level)));
     }
-    lane0(signed(lv.finish(), sign))
+    checked(lane0(signed(lv.finish(), sign)), sign)
 }
 
 impl<const MIN: u32, const MAX: u32> Quadrature for SinhSinh<MIN, MAX> {
@@ -214,7 +217,7 @@ impl<const MIN: u32, const MAX: u32> Quadrature for SinhSinh<MIN, MAX> {
         F: FnMut(V, V, V) -> V,
     {
         const { assert!(MAX <= DEEPEST, "SinhSinh levels stop at 10") };
-        per_lane::<Q, V, F, MIN, MAX>(f, a, b)
+        checked(per_lane::<Q, V, F, MIN, MAX>(f, a, b), line_sign(a, b))
     }
 }
 

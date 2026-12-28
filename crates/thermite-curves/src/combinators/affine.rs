@@ -33,6 +33,7 @@ impl<K, S, const DI: usize, const DO: usize> Affine<K, S, DI, DO> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement, const DI: usize, const DO: usize> Affine<K, E, DI, DO> {
     /// Linear map only, no translation.
     #[inline(always)]
@@ -41,6 +42,7 @@ impl<K, E: FloatElement, const DI: usize, const DO: usize> Affine<K, E, DI, DO> 
     }
 }
 
+#[thermite::no_panic_all]
 impl<K, S: Copy, const DI: usize, const DO: usize> Affine<K, S, DI, DO> {
     /// `A p`, plus `t` when `translate` (points, while directions take none).
     #[inline(always)]

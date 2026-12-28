@@ -21,6 +21,7 @@ use crate::soa::prim as soa;
 
 /// Each component `0..N` of the register `a` broadcast to every lane of its own `W`.
 #[inline(always)]
+#[thermite::no_panic]
 fn broadcast_components<A: GenericVector, W: FloatVector<Element = A::Element>, const N: usize>(a: A) -> [W; N] {
     let mut out = [W::ZERO; N];
     let mut i = 0;
@@ -32,6 +33,7 @@ fn broadcast_components<A: GenericVector, W: FloatVector<Element = A::Element>, 
 }
 
 /// A register as an SoA point: the register is a bare position.
+#[thermite::no_panic_all]
 impl<R: Register, W: FloatVector<Element = <thermite::Vector<R> as GenericVector>::Element>, const N: usize>
     IntoVector<soa::Point<W, N>> for thermite::Vector<R>
 where
@@ -46,6 +48,7 @@ where
 }
 
 /// A register as an SoA vector: the register is a bare direction.
+#[thermite::no_panic_all]
 impl<R: Register, W: FloatVector<Element = <thermite::Vector<R> as GenericVector>::Element>, const N: usize>
     IntoVector<soa::Vector<W, N>> for thermite::Vector<R>
 where
@@ -59,6 +62,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> IntoVector<soa::Ray<W, D>> for Ray<V, D> {
     const IS_VECTOR: bool = false;
 
@@ -71,6 +75,7 @@ impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> Into
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> IntoVector<soa::RayError<W, D>>
     for RayError<V, D>
 {
@@ -87,6 +92,7 @@ impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> Into
 
 /// `[axis][min, max]` from the AoS `min`/`max` registers.
 #[inline(always)]
+#[thermite::no_panic]
 fn bounds_to_soa<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize>(
     b: &Bounds<V, D>,
 ) -> soa::Bounds<W, D> {
@@ -101,6 +107,7 @@ fn bounds_to_soa<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D:
     soa::Bounds(out)
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> IntoVector<soa::Bounds<W, D>>
     for Bounds<V, D>
 {
@@ -112,6 +119,7 @@ impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> Into
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> IntoVector<soa::UpSimplex<W, D>>
     for UpSimplex<V, D>
 {
@@ -126,6 +134,7 @@ impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> Into
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> IntoVector<soa::DownSimplex<W, D>>
     for DownSimplex<V, D>
 {
@@ -140,6 +149,7 @@ impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> Into
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> IntoVector<soa::Aabo<W, D>> for Aabo<V, D> {
     const IS_VECTOR: bool = false;
 
@@ -152,6 +162,7 @@ impl<V: AosVector<D>, W: FloatVector<Element = V::Element>, const D: usize> Into
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<soa::Quaternion<W>> for Quaternion<S, E> {
     const IS_VECTOR: bool = false;
 
@@ -163,6 +174,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<so
 
 /// Column `c`, row `r` of the AoS matrix is `[c][r]` of the SoA one.
 #[inline(always)]
+#[thermite::no_panic]
 fn matrix_to_soa<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>>(m: &Matrix4<S, E>) -> soa::Matrix<W, 4, 4> {
     let mut out = [[W::ZERO; 4]; 4];
     let mut c = 0;
@@ -173,6 +185,7 @@ fn matrix_to_soa<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>>(m
     soa::Matrix(out)
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<soa::Matrix<W, 4, 4>> for Matrix4<S, E> {
     const IS_VECTOR: bool = false;
 
@@ -182,6 +195,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<so
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<soa::Transform<W>> for Transform<S, E> {
     const IS_VECTOR: bool = false;
 
@@ -194,6 +208,7 @@ impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<so
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Simd3Vectors, E: AosFloat<S>, W: FloatVector<Element = E>> IntoVector<soa::TangentFrame<W>>
     for TangentFrame<S, E>
 {

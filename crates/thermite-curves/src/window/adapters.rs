@@ -43,6 +43,7 @@ pub struct Product<A, B> {
     b: B,
 }
 
+#[thermite::no_panic_all]
 impl<A, B> Product<A, B> {
     /// `a` times `b`, on `a`'s support.
     #[inline(always)]
@@ -137,6 +138,7 @@ pub struct Power<W, S> {
     p: S,
 }
 
+#[thermite::no_panic_all]
 impl<W, S> Power<W, S> {
     /// `w` to the power `p`.
     #[inline(always)]
@@ -208,6 +210,7 @@ pub struct Square<W> {
     w: W,
 }
 
+#[thermite::no_panic_all]
 impl<W> Square<W> {
     /// `w` squared.
     #[inline(always)]
@@ -259,6 +262,7 @@ pub struct Sqrt<W> {
     w: W,
 }
 
+#[thermite::no_panic_all]
 impl<W> Sqrt<W> {
     /// The square root of `w`.
     #[inline(always)]
@@ -329,6 +333,7 @@ pub struct Pedestal<W, S> {
     p: S,
 }
 
+#[thermite::no_panic_all]
 impl<W, S> Pedestal<W, S> {
     /// `w` raised onto a pedestal of height `p`.
     #[inline(always)]
@@ -388,6 +393,7 @@ pub struct PowerComplementary<W> {
     w: W,
 }
 
+#[thermite::no_panic_all]
 impl<W> PowerComplementary<W> {
     /// The power-complementary form of `w`.
     #[inline(always)]
@@ -449,6 +455,7 @@ pub struct Taper<W, S> {
     w: W,
 }
 
+#[thermite::no_panic_all]
 impl<W, S> Taper<W, S> {
     /// The taper over `span`, its edges `w`, whose own half-width is the taper length.
     #[inline(always)]
@@ -564,6 +571,7 @@ pub struct Normalized<W, S> {
     scale_lo: S,
 }
 
+#[thermite::no_panic_all]
 impl<W, S: Default> Normalized<W, S> {
     /// `w` times `scale`.
     #[inline(always)]
@@ -576,6 +584,7 @@ impl<W, S: Default> Normalized<W, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<W, S> Normalized<W, S> {
     /// `w` times the double word `scale + scale_lo`.
     #[inline(always)]
@@ -600,6 +609,7 @@ impl<W, S> Normalized<W, S> {
 
 /// `$1/x$` or `$1/\sqrt{x}$` (with `ROOT`) for a double word `x`, as a double word.
 #[inline(always)]
+#[thermite::no_panic]
 fn inverse_dw<V: RealMath, const ROOT: bool>((h, l): (V, V)) -> (V, V) {
     let (h, l) = if ROOT { sqrt_dw::<Precision, V>(h, l) } else { (h, l) };
     quot_dw::<Precision, V>(V::ONE, V::ZERO, h, l)
@@ -607,6 +617,7 @@ fn inverse_dw<V: RealMath, const ROOT: bool>((h, l): (V, V)) -> (V, V) {
 
 /// The sum of the lanes of `h + l`, in two words, in every lane.
 #[inline(always)]
+#[thermite::no_panic]
 fn lane_sum_dw<V: WindowQuadrature>(h: V, l: V) -> (V, V) {
     let (h, l) = (h.to_primal(), l.to_primal());
     let (mut acc, mut acc_lo) = (V::ZERO, V::ZERO);
@@ -672,6 +683,7 @@ fn support_integral<V: WindowQuadrature, S: IntoVector<V>, W: Profile<V, S>, con
 impl<W, E: FloatElement> Normalized<W, E> {
     /// Lane 0 of a scale formed in `V`.
     #[inline(always)]
+    #[thermite::no_panic]
     fn narrow<V: GenericVector<Element = E>>(w: W, (s, s_lo): (V, V)) -> Self {
         Normalized {
             w,
@@ -827,6 +839,7 @@ pub struct Asymmetric<L, R> {
 impl<L, R> Asymmetric<L, R> {
     /// `left` before the peak, `right` after.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn new(left: L, right: R) -> Self {
         Asymmetric { left, right }
     }
@@ -854,6 +867,7 @@ pub struct FadeIn<W> {
 impl<W> FadeIn<W> {
     /// The fade-in along the rising half of `w`.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn new(w: W) -> Self {
         FadeIn { w }
     }
@@ -878,6 +892,7 @@ pub struct FadeOut<W> {
 impl<W> FadeOut<W> {
     /// The fade-out along the falling half of `w`.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn new(w: W) -> Self {
         FadeOut { w }
     }
@@ -904,6 +919,7 @@ pub struct TimeWeighted<W> {
 impl<W> TimeWeighted<W> {
     /// `w` weighted by the offset from its centre.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn new(w: W) -> Self {
         TimeWeighted { w }
     }
@@ -932,6 +948,7 @@ pub struct CellAverage<W, S> {
 impl<W, S> CellAverage<W, S> {
     /// `w` averaged over cells of width `h`.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn new(w: W, h: S) -> Self {
         CellAverage { w, h }
     }

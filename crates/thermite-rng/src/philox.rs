@@ -25,6 +25,7 @@ pub const DEFAULT_ROUNDS: usize = 10;
 /// Philox4x32 with `ROUNDS` rounds: four output words per lane for counter
 /// words `ctr` and key words `key`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn philox4x32<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize>(mut ctr: [V; 4], mut key: [V; 2]) -> [V; 4] {
     let (m0, m1) = (V::splat(M[0]), V::splat(M[1]));
 
@@ -44,6 +45,7 @@ pub fn philox4x32<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize>(
 
 /// Splits a 128-bit counter into lane counters `base + i`, as four words.
 #[inline(always)]
+#[thermite::no_panic]
 fn lane_counters<V: UnsignedIntegerVector<Element = u32>>(base: u128) -> [V; 4] {
     let b = [base as u32, (base >> 32) as u32, (base >> 64) as u32, (base >> 96) as u32];
 
@@ -72,6 +74,7 @@ pub struct Philox4x32Rng<V, const ROUNDS: usize = DEFAULT_ROUNDS> {
     next: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize> Philox4x32Rng<V, ROUNDS> {
     /// Stream for `key` (low word first) starting at counter 0.
     #[inline(always)]
@@ -104,7 +107,8 @@ impl<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize> Philox4x32Rng
     /// Next output word vector.
     #[inline(always)]
     pub fn next_u32(&mut self) -> V {
-        if self.next == 4 {
+        // `>=` rather than `==`: it bounds the index below with no check.
+        if self.next >= 4 {
             self.buf = self.next_block();
             self.next = 0;
         }
@@ -114,6 +118,7 @@ impl<V: UnsignedIntegerVector<Element = u32>, const ROUNDS: usize> Philox4x32Rng
     }
 }
 
+#[thermite::no_panic_all]
 impl<Width: Lanes, S: FWS<Width>, const ROUNDS: usize> SimdRng<Width, S>
     for Philox4x32Rng<Vector<<S as FWS<Width>>::u32xN>, ROUNDS>
 {

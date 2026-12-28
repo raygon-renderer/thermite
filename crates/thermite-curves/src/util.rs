@@ -8,6 +8,7 @@ use crate::CurveVector;
 /// Lanes `start .. start + LANES` of `s`. Lanes outside `s` are 0 and never
 /// read (masked load, so `start` may be negative or run past the end).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn load_window<V: CurveVector>(s: &[V::Element], start: isize) -> V {
     let (len, l) = (s.len() as isize, V::LANES as isize);
     let skip = (-start).clamp(0, l) as usize;
@@ -18,12 +19,19 @@ pub fn load_window<V: CurveVector>(s: &[V::Element], start: isize) -> V {
     unsafe { V::load_z(mask, s.as_ptr().wrapping_offset(start)) }
 }
 
+/// Whether `count` elements from `start` fit in `len`: `start + count <= len`,
+/// without the sum, which could wrap.
+#[inline(always)]
+const fn lanes_fit(start: usize, count: usize, len: usize) -> bool {
+    count <= len && start <= len - count
+}
+
 /// Stores the first `count` lanes of `v` at `s[start..]`. A plain store when the
 /// whole vector fits: masked stores are microcoded on AMD.
 #[inline(always)]
 pub fn store_lanes<V: CurveVector>(v: V, s: &mut [V::Element], start: usize, count: usize) {
     let count = count.min(V::LANES);
-    assert!(start + count <= s.len(), "store_lanes out of bounds");
+    assert!(lanes_fit(start, count, s.len()), "store_lanes out of bounds");
     // SAFETY: lanes below `count` land inside `s` (checked above).
     unsafe {
         if count == V::LANES {
@@ -36,6 +44,7 @@ pub fn store_lanes<V: CurveVector>(v: V, s: &mut [V::Element], start: usize, cou
 
 /// `v[l - k]` in lane `l >= k`, `fill` below.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn shift_up<V: CurveVector>(v: V, k: usize, fill: V) -> V {
     let iota = V::Unsigned::indexed();
     let kk = index_splat::<V>(k);
@@ -51,6 +60,7 @@ pub fn shift_up<V: CurveVector>(v: V, k: usize, fill: V) -> V {
 /// Goes through the signed fast convert: one instruction for f32 on x86 (there
 /// is no unsigned one below AVX-512), and an add and subtract for f64 on AVX2.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn index_from_float<V: CurveVector>(i: V) -> V::Unsigned {
     i.fast_to_signed_integer().cast_unsigned()
 }

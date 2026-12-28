@@ -495,6 +495,25 @@ mod sample {
         }
     }
 
+    #[test]
+    fn box_area_keeps_partial_pixels() {
+        // 1920 -> 1080: output 2 covers source positions 3.0556 to 4.8333, so pixel 3
+        // (2.5 to 3.5) holds (4/9) / (16/9) of the weight.
+        let w = Rectangular::new(Span::<f64>::continuous(0.5));
+        let r = Resample::new::<V>(0.5, 1920, 1080, Weights::Area, Edge::Clamp);
+        let (s, wt, _, _) = bank!(&r, &w, Rectangular<f64>);
+        let k = 3 - s[2] as usize;
+        assert!((wt[k * 1080 + 2] - 0.25).abs() <= 1e-12, "{}", wt[k * 1080 + 2]);
+    }
+
+    #[test]
+    fn one_symmetric_sample_is_the_peak() {
+        let hann = Hann::new(Span::<f64>::discrete(1, Sampling::Symmetric));
+        let mut out = [f64::NAN];
+        fill::<V, DefaultPolicy, _>(&hann, &mut out);
+        assert_eq!(out[0], 1.0);
+    }
+
     /// The kernel at source pixel `i` for output `j`, as the filter defines it: centre
     /// `(j + 1/2) src/dst - 1/2`, kernel stretched by `max(src/dst, 1)`.
     fn raw<W: Window<f64> + Profile<V, f64>>(w: &W, src: usize, dst: usize, j: usize, i: f64) -> f64 {

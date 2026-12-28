@@ -38,6 +38,7 @@ use thermite::{
 ///
 /// See the [module docs](self) for the definition and the reference.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn gamma<V: FloatVector>(n: u16) -> V {
     // EPSILON is machine epsilon, and the unit roundoff is half of it.
     let nu = <V as FloatVector>::EPSILON * V::HALF * V::splat(Element::from_u16(n));
@@ -45,11 +46,20 @@ pub fn gamma<V: FloatVector>(n: u16) -> V {
     nu / (V::ONE - nu)
 }
 
+/// How many roundings the first product of an affine point transform goes through:
+/// three fused steps onto the translation, or its own multiply plus three adds
+/// where the multiply-adds are not known to fuse.
+#[inline(always)]
+pub(crate) const fn affine_point_roundings<V: FloatVector>() -> u16 {
+    if matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) { 3 } else { 4 }
+}
+
 /// `$\gamma_n$` at the element layer: a single scalar bound, for the AoS layout
 /// where one register is one object and the error is not per-lane.
 ///
 /// See the [module docs](self) for the definition and the reference.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn gamma_scalar<E: FloatElement + FloatConsts>(n: u16) -> E {
     let nu = E::EPSILON * E::from_ratio(1, 2) * E::from_int(n.into());
 

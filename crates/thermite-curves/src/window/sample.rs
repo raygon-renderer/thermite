@@ -31,6 +31,19 @@ pub enum Weights {
     Area,
 }
 
+impl Weights {
+    /// How far a pixel's own extent reaches past its centre, in source pixels: a pixel under
+    /// [`Area`](Self::Area) overlaps the kernel up to half a pixel outside its support.
+    #[inline(always)]
+    #[thermite::no_panic]
+    fn pad<E: FloatElement>(self) -> E {
+        match self {
+            Self::Point => E::ZERO,
+            Self::Area => E::from_ratio(1, 2),
+        }
+    }
+}
+
 /// What a resampling filter does with weight that falls outside the source. The names follow
 /// OpenCV's border modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +100,7 @@ pub struct Resample<E> {
     layout: Layout,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Resample<E> {
     /// `half_width` is the kernel window's (its span's [`half_width`](super::Span::half_width)).
     /// Tap-major (see [`with_layout`](Self::with_layout)). The geometry is formed in `V`.
@@ -95,6 +109,7 @@ impl<E: FloatElement> Resample<E> {
     ///
     /// If `src` or `dst` is zero.
     #[inline(always)]
+    #[may_panic]
     pub fn new<V: CurveVector<Element = E>>(half_width: E, src: u32, dst: u32, weights: Weights, edge: Edge) -> Self {
         assert!(src > 0 && dst > 0, "resampling needs pixels on both sides");
         let scale = int::<E>(src as usize) / int(dst as usize);
@@ -108,6 +123,7 @@ impl<E: FloatElement> Resample<E> {
     ///
     /// If `src` or `dst` is zero.
     #[inline(always)]
+    #[may_panic]
     pub fn warp<V: CurveVector<Element = E>>(half_width: E, src: u32, dst: u32, max_scale: E, weights: Weights, edge: Edge) -> Self {
         assert!(src > 0 && dst > 0, "resampling needs pixels on both sides");
         let scale = int::<E>(src as usize) / int(dst as usize);
@@ -115,6 +131,7 @@ impl<E: FloatElement> Resample<E> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn with_stretch<V: CurveVector<Element = E>>(
         half_width: E,
         src: u32,
@@ -125,16 +142,17 @@ impl<E: FloatElement> Resample<E> {
         edge: Edge,
     ) -> Self {
         let stretch = if widest > E::ONE { widest } else { E::ONE };
-        let support = half_width * stretch;
+        let support = half_width * stretch + weights.pad::<E>();
         // Pixels within `support` of a centre: at most `ceil(2 support) + 1`.
         let width = V::splat(support + support).ceil().max(V::ONE);
         let n: usize = width.cast::<V::Unsigned>().extract::<0>().try_into().ok().expect("filter support too wide");
         let n = u32::try_from(n).expect("filter support too wide");
+        let reach = n.checked_add(1).expect("filter support too wide");
         Self {
             src,
             dst,
-            taps: if edge == Edge::Wrap { n + 1 } else { (n + 1).min(src) },
-            reach: n + 1,
+            taps: if edge == Edge::Wrap { reach } else { reach.min(src) },
+            reach,
             half_width,
             scale,
             stretch,
@@ -148,6 +166,12 @@ impl<E: FloatElement> Resample<E> {
     pub fn with_layout(mut self, layout: Layout) -> Self {
         self.layout = layout;
         self
+    }
+
+    /// Weights in the bank, `taps * dst`, saturated to `usize::MAX` (which no slice holds).
+    #[inline(always)]
+    fn bank_len(&self) -> usize {
+        self.taps().saturating_mul(self.dst())
     }
 
     /// Source pixels read per output pixel.
@@ -176,6 +200,7 @@ impl<E: FloatElement> Resample<E> {
 
 /// `n` as a float.
 #[inline(always)]
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
@@ -198,6 +223,7 @@ fn tap_weight<V: CurveVector + WindowQuadrature, P: Policy, W: Window<V::Element
 }
 
 /// Tap `k` of outputs `j..j + lanes` (the rest zero).
+// Indexes the caller's buffer, checked.
 #[inline(always)]
 fn load_tap<E, V: GenericVector>(r: &Resample<E>, weights: &[V::Element], j: usize, k: usize, lanes: usize) -> V {
     let (dst, taps) = (r.dst as usize, r.taps as usize);
@@ -216,6 +242,7 @@ fn load_tap<E, V: GenericVector>(r: &Resample<E>, weights: &[V::Element], j: usi
 }
 
 /// Stores tap `k` of outputs `j..j + lanes`.
+// Indexes the caller's buffer, checked.
 #[inline(always)]
 fn store_tap<E, V: GenericVector>(r: &Resample<E>, weights: &mut [V::Element], j: usize, k: usize, lanes: usize, w: V) {
     let (dst, taps) = (r.dst as usize, r.taps as usize);
@@ -234,6 +261,7 @@ fn store_tap<E, V: GenericVector>(r: &Resample<E>, weights: &mut [V::Element], j
 /// The source pixel that out-of-range pixel `i` stands for under `edge` (only lanes outside
 /// `[0, src)` are read).
 #[inline(always)]
+#[thermite::no_panic]
 fn edge_pixel<V: CurveVector>(edge: Edge, i: V, src: usize) -> V {
     let n = V::splat(int(src));
     match edge {
@@ -269,7 +297,7 @@ fn bank_chunk<V, P: Policy, W>(
     let (src, taps) = (r.src as usize, r.taps as usize);
     let lanes = (r.dst as usize - j).min(V::LANES);
     let inv = V::ONE / stretch;
-    let first = (c - V::splat(r.half_width) * stretch).ceil();
+    let first = (c - V::splat(r.half_width) * stretch - V::splat(r.weights.pad())).ceil();
     // The first pixel each output keeps: the support's first pixel, moved into the source
     // (into the padded source, unmoved, for `Wrap`).
     let (lo, start) = if r.edge == Edge::Wrap {
@@ -341,8 +369,8 @@ pub fn resample_weights<V, P: Policy, W>(
     V: CurveVector + WindowQuadrature,
     W: Window<V::Element> + Profile<V, V::Element>,
 {
-    let (dst, taps) = (r.dst as usize, r.taps as usize);
-    assert!(starts.len() >= dst && weights.len() >= taps * dst, "buffers too short for the filter");
+    let dst = r.dst as usize;
+    assert!(starts.len() >= dst && weights.len() >= r.bank_len(), "buffers too short for the filter");
     let (scale, stretch) = (V::splat(r.scale), V::splat(r.stretch));
     let mut j = 0;
     while j < dst {
@@ -375,9 +403,9 @@ pub fn resample_weights_warp<V, P: Policy, W>(
     V: CurveVector + WindowQuadrature,
     W: Window<V::Element> + Profile<V, V::Element>,
 {
-    let (dst, taps) = (r.dst as usize, r.taps as usize);
+    let dst = r.dst as usize;
     assert!(centres.len() >= dst && scales.len() >= dst, "a centre and a scale per output");
-    assert!(starts.len() >= dst && weights.len() >= taps * dst, "buffers too short for the filter");
+    assert!(starts.len() >= dst && weights.len() >= r.bank_len(), "buffers too short for the filter");
     let widest = V::splat(r.stretch);
     let mut j = 0;
     while j < dst {
@@ -407,7 +435,8 @@ where
     V: CastVector<W>,
 {
     let (dst, taps) = (r.dst as usize, r.taps as usize);
-    assert!(weights.len() >= taps * dst && out.len() >= taps * dst, "buffers too short for the filter");
+    let bank = r.bank_len();
+    assert!(weights.len() >= bank && out.len() >= bank, "buffers too short for the filter");
     let scale = V::splat(int(1usize << frac));
     let one: W = scale.cast();
     let mut j = 0;
@@ -453,7 +482,7 @@ pub fn fill_radial<V: CurveVector, P: Policy, W: Window<V::Element> + Profile<V,
     step: V::Element,
     out: &mut [V::Element],
 ) {
-    assert!(out.len() >= width * height, "buffer too short for the image");
+    assert!(out.len() >= width.saturating_mul(height), "buffer too short for the image");
     let s = V::splat(step);
     let (cx, cy) = (V::splat(int(width.saturating_sub(1))) * V::HALF, V::splat(int(height.saturating_sub(1))) * V::HALF);
     let mut y = 0;

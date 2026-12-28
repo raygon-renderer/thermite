@@ -12,7 +12,6 @@ use thermite::prelude::*;
 use crate::fetch::{self, Fetch};
 use crate::spline::{dot, window};
 use crate::{Basis, Knots, SplineVector, coeff_count, segment_start};
-use thermite_curves::util::index_splat;
 
 /// A surface `f(x, y)` over a grid: knots `kx` along `x`, `ky` along `y`, and a
 /// row-major coefficient grid with `rows = coeff_count(ky)` rows of
@@ -29,6 +28,7 @@ pub struct SplineSurface<'a, E, KX, KY, B> {
     _basis: PhantomData<B>,
 }
 
+#[thermite::no_panic_all]
 impl<E, KX: Clone, KY: Clone, B> Clone for SplineSurface<'_, E, KX, KY, B> {
     fn clone(&self) -> Self {
         Self {
@@ -41,11 +41,13 @@ impl<E, KX: Clone, KY: Clone, B> Clone for SplineSurface<'_, E, KX, KY, B> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement, KX: Knots<E>, KY: Knots<E>, B: Basis> SplineSurface<'a, E, KX, KY, B> {
     /// # Panics
     ///
     /// If the basis is not width 4, `coeffs.len()` is not `rows * cols`, or it
     /// exceeds `i32::MAX`.
+    #[may_panic]
     pub fn new(kx: KX, ky: KY, coeffs: &'a [E]) -> Self {
         assert_eq!(B::WIDTH, 4, "surfaces take width-4 bases");
         let cols = coeff_count::<B>(kx.segments());
@@ -74,7 +76,9 @@ impl<'a, E: FloatElement, KX: Knots<E>, KY: Knots<E>, B: Basis> SplineSurface<'a
     /// grid row `iy * STRIDE + r`, starting at column `ix * STRIDE`.
     #[inline(always)]
     fn patch<V: SplineVector<Element = E>, F: Fetch>(&self, ix: V::Unsigned, iy: V::Unsigned) -> [B::Taps<V>; 4] {
-        let cols = index_splat::<V>(self.cols);
+        // `new` caps the table at i32::MAX, so `cols` fits the lane type. The
+        // fallback (0) is never taken and keeps every window in row 0.
+        let cols = V::Unsigned::splat(self.cols.try_into().unwrap_or_default());
         let start = segment_start::<V, B>(iy) * cols + segment_start::<V, B>(ix);
         // SAFETY: iy * STRIDE + 3 < rows and ix * STRIDE + 3 < cols, so each
         // window lies inside its row of `coeffs`.

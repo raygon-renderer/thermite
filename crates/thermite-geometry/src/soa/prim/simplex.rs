@@ -36,6 +36,7 @@ use super::{Bounds, Point};
 
 /// `x_0 + x_1 + ... + x_{N-1}`, the projection onto the diagonal axis.
 #[inline(always)]
+#[thermite::no_panic]
 fn diagonal_sum<V: FloatVector, const N: usize>(p: &[V; N]) -> V {
     reduce_array(*p, |a, b| a + b)
 }
@@ -44,6 +45,7 @@ fn diagonal_sum<V: FloatVector, const N: usize>(p: &[V; N]) -> V {
 /// the cube of half-extent `amount` has a corner at diagonal offset
 /// `N * amount`.
 #[inline(always)]
+#[thermite::no_panic]
 fn diagonal_pad<V: FloatVector, const N: usize>(amount: V) -> V {
     amount * V::splat(<V::Element as FloatElement>::from_int(N as LargeInt))
 }
@@ -94,6 +96,7 @@ pub struct Aabo<V: FloatVector, const N: usize> {
     pub sum: [V; 2],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> UpSimplex<V, N> {
     /// The inverted sentinel (`lo = +inf`, `sum_hi = -inf`): contains no
     /// points, overlaps nothing, and is the identity for union.
@@ -124,10 +127,11 @@ impl<V: FloatVector, const N: usize> UpSimplex<V, N> {
     /// The smallest up-simplex containing both `self` and `point`.
     #[inline(always)]
     pub fn union_point(mut self, point: Point<V, N>) -> Self {
+        // `self` second in every fold here, see `Bounds`' point union.
         for i in 0..N {
-            self.lo[i] = self.lo[i].min(point[i]);
+            self.lo[i] = point[i].min(self.lo[i]);
         }
-        self.sum_hi = self.sum_hi.max(diagonal_sum(&point.0));
+        self.sum_hi = diagonal_sum(&point.0).max(self.sum_hi);
         self
     }
 
@@ -135,15 +139,16 @@ impl<V: FloatVector, const N: usize> UpSimplex<V, N> {
     #[inline(always)]
     pub fn union(mut self, other: Self) -> Self {
         for i in 0..N {
-            self.lo[i] = self.lo[i].min(other.lo[i]);
+            self.lo[i] = other.lo[i].min(self.lo[i]);
         }
-        self.sum_hi = self.sum_hi.max(other.sum_hi);
+        self.sum_hi = other.sum_hi.max(self.sum_hi);
         self
     }
 
     /// The simplex bounding a stream of simplices, the same fold as
     /// `FromIterator<Self>`.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -193,6 +198,7 @@ impl<V: FloatVector, const N: usize> UpSimplex<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> DownSimplex<V, N> {
     /// The inverted sentinel (`hi = -inf`, `sum_lo = +inf`): contains no
     /// points, overlaps nothing, and is the identity for union.
@@ -224,9 +230,9 @@ impl<V: FloatVector, const N: usize> DownSimplex<V, N> {
     #[inline(always)]
     pub fn union_point(mut self, point: Point<V, N>) -> Self {
         for i in 0..N {
-            self.hi[i] = self.hi[i].max(point[i]);
+            self.hi[i] = point[i].max(self.hi[i]);
         }
-        self.sum_lo = self.sum_lo.min(diagonal_sum(&point.0));
+        self.sum_lo = diagonal_sum(&point.0).min(self.sum_lo);
         self
     }
 
@@ -234,15 +240,16 @@ impl<V: FloatVector, const N: usize> DownSimplex<V, N> {
     #[inline(always)]
     pub fn union(mut self, other: Self) -> Self {
         for i in 0..N {
-            self.hi[i] = self.hi[i].max(other.hi[i]);
+            self.hi[i] = other.hi[i].max(self.hi[i]);
         }
-        self.sum_lo = self.sum_lo.min(other.sum_lo);
+        self.sum_lo = other.sum_lo.min(self.sum_lo);
         self
     }
 
     /// The simplex bounding a stream of simplices, the same fold as
     /// `FromIterator<Self>`.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -277,6 +284,7 @@ impl<V: FloatVector, const N: usize> DownSimplex<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Aabo<V, N> {
     /// The inverted sentinel: contains no points and is the identity for union.
     pub const EMPTY: Self = Self {
@@ -330,8 +338,8 @@ impl<V: FloatVector, const N: usize> Aabo<V, N> {
     pub fn union_point(mut self, point: Point<V, N>) -> Self {
         let s = diagonal_sum(&point.0);
         self.bounds |= point;
-        self.sum[0] = self.sum[0].min(s);
-        self.sum[1] = self.sum[1].max(s);
+        self.sum[0] = s.min(self.sum[0]);
+        self.sum[1] = s.max(self.sum[1]);
         self
     }
 
@@ -339,14 +347,15 @@ impl<V: FloatVector, const N: usize> Aabo<V, N> {
     #[inline(always)]
     pub fn union(mut self, other: Self) -> Self {
         self.bounds |= other.bounds;
-        self.sum[0] = self.sum[0].min(other.sum[0]);
-        self.sum[1] = self.sum[1].max(other.sum[1]);
+        self.sum[0] = other.sum[0].min(self.sum[0]);
+        self.sum[1] = other.sum[1].max(self.sum[1]);
         self
     }
 
     /// The octahedron bounding a stream of octahedra, the same fold as
     /// `FromIterator<Self>`.
     #[inline(always)]
+    #[may_panic]
     pub fn union_all<I: IntoIterator<Item = Self>>(iter: I) -> Self {
         iter.into_iter().fold(Self::EMPTY, Self::union)
     }
@@ -389,6 +398,7 @@ impl<V: FloatVector, const N: usize> Aabo<V, N> {
 
 macro_rules! impl_fold_traits {
     ($($ty:ident),*) => {$(
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> Default for $ty<V, N> {
             /// [`EMPTY`](Self::EMPTY), so `default()` is a valid fold accumulator.
             #[inline(always)]
@@ -397,6 +407,7 @@ macro_rules! impl_fold_traits {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> From<Point<V, N>> for $ty<V, N> {
             #[inline(always)]
             fn from(point: Point<V, N>) -> Self {
@@ -404,15 +415,19 @@ macro_rules! impl_fold_traits {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> FromIterator<Point<V, N>> for $ty<V, N> {
             #[inline(always)]
+            #[may_panic]
             fn from_iter<I: IntoIterator<Item = Point<V, N>>>(iter: I) -> Self {
                 iter.into_iter().fold(Self::EMPTY, Self::union_point)
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: FloatVector, const N: usize> FromIterator<$ty<V, N>> for $ty<V, N> {
             #[inline(always)]
+            #[may_panic]
             fn from_iter<I: IntoIterator<Item = $ty<V, N>>>(iter: I) -> Self {
                 iter.into_iter().fold(Self::EMPTY, Self::union)
             }

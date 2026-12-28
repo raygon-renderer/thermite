@@ -162,6 +162,31 @@ fn quaternion_slerp() {
     assert_vec3(same.rotate_vector(vec3(1.0, 0.0, 0.0)), [0.0, 1.0, 0.0]);
 }
 
+/// Close orientations in f64: a rotation about +Z by `a` interpolated from the
+/// identity is a rotation by `t a`, whose z component is `sin(t a / 2)`.
+#[test]
+fn quaternion_slerp_keeps_f64_accuracy_for_close_orientations() {
+    type D = thermite::Vector<f64>;
+
+    let z = GVector::<D, 3>::Z;
+
+    for angle in [0.06f64, 1e-3, 1e-6, 1e-9] {
+        let b = Quaternion::from_axis_angle_raw(z, D::splat(angle));
+        let got = Quaternion::<D>::IDENTITY.slerp(b, D::splat(0.2)).z().extract::<0>();
+        let want = (0.1 * angle).sin();
+
+        assert!((got - want).abs() < 1e-15, "angle {angle}: {got} != {want}");
+    }
+}
+
+/// `q` and `-q` are the same rotation, so both give the same short vector.
+#[test]
+fn quaternion_log_takes_the_short_way() {
+    let q = Quaternion::from_axis_angle(vec3(0.1, -0.2, 0.3));
+
+    assert_vec3((-q).log(), [0.1, -0.2, 0.3]);
+}
+
 #[test]
 fn quaternion_rotation_arc() {
     let q = Quaternion::from_rotation_arc(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));

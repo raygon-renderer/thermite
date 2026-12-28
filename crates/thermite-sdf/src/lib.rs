@@ -24,15 +24,19 @@ use thermite_geometry::soa::prim::{Bounds, Vector};
 
 /// `v / len`, returning the zero vector instead of `NaN` when `len == 0`.
 ///
+/// `len` may be a signed distance, which turns the offset of an interior point
+/// around so the result points out of the shape.
+///
 /// Gradient normals are computed as `offset / distance`; the direction is
 /// genuinely undefined where the distance is zero (the medial axis, or a
 /// shape's center), which would otherwise produce `0/0 = NaN`. Those points are
 /// measure-zero but are routinely sampled (e.g. the center of a filled disk), so
 /// we return a finite zero vector there.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn unit_or_zero<V: SdfVector, const N: usize>(v: Vector<V, N>, len: V) -> Vector<V, N> {
-    // len >= 0 always (it is a length); divide by 1 when it is exactly 0.
-    v / len.cmp_gt(V::ZERO).select(len, V::ONE)
+    // Divide by 1 when it is exactly 0.
+    v / len.cmp_ne(V::ZERO).select(len, V::ONE)
 }
 
 pub mod consts;
@@ -182,6 +186,64 @@ mod tests {
 
         // Ellipsoid eval no longer NaN at the origin (was 1/sqrt(0))
         assert!(s((Ellipsoid3D { r: p3(1.0, 1.0, 1.0) }).eval(p3(0.0, 0.0, 0.0))).is_finite());
+    }
+
+    /// Interior gradients point out of the shape and have unit length.
+    #[test]
+    fn interior_gradients() {
+        // nearest face is the flat top at y = 1
+        let (d, g) = (Hexagon2D { r: v(1.0) }).eval_grad(p(0.1, 0.8));
+        check(d, g, -0.2);
+        assert!(s(g[1]) > 0.999);
+
+        let quad = Quad2D {
+            v: [p(-1.0, -1.0), p(1.0, -1.0), p(1.0, 1.0), p(-1.0, 1.0)],
+        };
+        let (d, g) = quad.eval_grad(p(0.75, 0.0));
+        check(d, g, -0.25);
+        assert!(s(g[0]) > 0.999);
+
+        // every face ties at the center
+        let (d, g) = (Box3D { b: p3(1.0, 1.0, 1.0), r: v(0.0) }).eval_grad(p3(0.0, 0.0, 0.0));
+        check3(d, g, -1.0);
+    }
+
+    /// Beside a rim the normal points away from it.
+    #[test]
+    fn capped_cone_rim_normal() {
+        let cone = CappedCone3D { he: v(1.0), r1: v(1.0), r2: v(1.0) };
+        let (d, g) = cone.eval_grad(p3(2.0, 2.0, 0.0));
+        check3(d, g, core::f32::consts::SQRT_2);
+        assert!((s(g[0]) - core::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        assert!((s(g[1]) - core::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+    }
+
+    /// Inputs where a closed form degenerates to 0/0.
+    #[test]
+    fn degenerate_distances() {
+        #[track_caller]
+        fn near(d: V, expected: f32) {
+            assert!((s(d) - expected).abs() < 1e-4, "{} != {expected}", s(d));
+        }
+
+        // evenly spaced control points on a line
+        near(QuadraticBezier2D::<V>::new(p(-1.0, 0.0), p(0.0, 0.0), p(1.0, 0.0)).eval(p(0.0, 1.0)), 1.0);
+        // the focal point of the parabola, nearest to its vertex
+        near(ParabolaSegment2D::<V>::new(v(1.0), v(1.0)).eval(p(0.0, 0.5)), -0.5);
+        // both ends of a capsule in one place
+        let a = p(0.0, 0.0);
+        near((Segment2D { a, b: a, r: v(1.0) }).eval(p(3.0, 4.0)), 4.0);
+        near((Ellipsoid3D { r: p3(3.0, 1.0, 2.0) }).eval(p3(0.0, 0.0, 0.0)), -1.0);
+
+        // a symmetric arch: the cubic term of y vanishes, and the apex is at 3/4
+        let bb = cubic_bezier_aabb(p(0.0, 0.0), p(0.0, 1.0), p(1.0, 1.0), p(1.0, 0.0));
+        near(bb.0[1][1], 0.75);
+
+        // a zero blend radius is the hard union
+        let (a, b) = (Circle2D { radius: v(1.0) }, Circle2D { radius: v(0.5) });
+        near((SmoothUnion { a, b, k: v(0.0) }).eval(p(2.0, 0.0)), 1.0);
+        let kernel = Cubic;
+        near((SmoothUnionK { a, b, k: v(0.0), kernel }).eval(p(2.0, 0.0)), 1.0);
     }
 
     #[test]
@@ -997,6 +1059,7 @@ mod tests {
             3.0,
         );
         aabb_contains_2d(&Vesica2D::from_circle(v(1.2), v(0.5)), 3.0);
+        aabb_contains_2d(&Vesica2D::from_size(v(2.0), v(1.0)), 3.0); // wider than tall
         aabb_contains_2d(
             &Trapezoid2D {
                 ra: v(1.0),

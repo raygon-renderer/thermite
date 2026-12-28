@@ -20,6 +20,7 @@ const DEEPEST: u32 = 6;
 /// The node index to evaluate up to before the estimate at `level`: all of the levels below
 /// `MIN` at once (no estimate before `MIN` is used), then one level at a time.
 #[inline(always)]
+#[thermite::no_panic]
 fn upto<E: QuadratureTables, const MIN: u32>(nest: &Nest<E>, level: u32, next: usize) -> usize {
     if level == 0 {
         nest.start[MIN as usize]
@@ -52,7 +53,8 @@ where
     let bail = if BAIL { Q::PARAMS.bail_ratio } else { 0 };
     let mut lv = Levels::<V, MIN, MAX, false, true>::new(rule_tolerance::<Q, V, SQUARED>(), bail)
         .trending(policy::trend_quiet::<Q, V>())
-        .trending_until(MIN);
+        .trending_until(MIN)
+        .only(a.cmp_ne(b));
     let mut lost = V::ZERO.cmp_lt(V::ZERO);
     while let Some(level) = lv.next() {
         let end = upto::<_, MIN>(&nest, level, next);
@@ -88,7 +90,8 @@ where
     let mut next = 0;
     let mut lv = Levels::<V, MIN, MAX, false, true>::new(tolerance::<Q, V>(), 0)
         .trending(policy::trend_quiet::<Q, V>())
-        .trending_until(MIN);
+        .trending_until(MIN)
+        .only(g.a.cmp_ne(g.b));
     let mut lost = false;
     while let Some(level) = lv.next() {
         let end = upto::<_, MIN>(&nest, level, next);

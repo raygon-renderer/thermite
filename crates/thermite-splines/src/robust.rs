@@ -29,6 +29,7 @@ pub enum Loss<E> {
     Tukey(E),
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Loss<E> {
     /// Huber with `k = 1.345` (95% efficiency under normal noise).
     pub fn huber() -> Self {
@@ -81,12 +82,14 @@ pub struct Robust<E, F> {
 }
 
 /// Smallest robustness weight: the penalized solver needs `1 / weight`.
+#[thermite::no_panic]
 fn floor<E: FloatElement>() -> E {
     E::ONE / E::from_int(1_000_000)
 }
 
 /// `$\Phi^{-1}(\tfrac34)$`, the MAD of a unit normal (mpmath:
 /// `$\sqrt{2}\,\mathrm{erfinv}(\tfrac12)$` = 0.674489750196081743...).
+#[thermite::no_panic]
 fn mad_normal<E: FloatElement>() -> E {
     // Seven digits per step: every integer stays exact in f32 too.
     let ten7 = E::from_int(10_000_000);
@@ -229,7 +232,9 @@ pub fn robust_smoothing_spline<V: SplineVector>(
 ///
 /// # Errors
 ///
-/// As [`smooth`].
+/// As [`smooth`], and also those of [`robust_smoothing_spline`], which is
+/// stricter: [`FitError::Unsorted`] for `x` not strictly increasing and
+/// [`FitError::BadWeight`] for a zero weight. Drop a sample to ignore it.
 ///
 /// # Panics
 ///

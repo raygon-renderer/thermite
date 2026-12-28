@@ -93,6 +93,7 @@ pub trait AnalyticCurve<E: FloatElement, const D: usize, S = E> {
 
 /// `x + epsilon` as a jet: value `x`, slope 1 (no slope when `C = 1`).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn variable<V: FloatVector, const C: usize>(x: V) -> TaylorJet<V, C> {
     let mut t = TaylorJet::from_coeffs([V::ZERO; C]);
     t.c[0] = x;
@@ -112,6 +113,7 @@ pub struct Analytic<K, S> {
     pub hi: S,
 }
 
+#[thermite::no_panic_all]
 impl<K, E: FloatElement> Analytic<K, E> {
     /// Over `[0, 1]`.
     #[inline(always)]
@@ -128,6 +130,7 @@ impl<K, S> Analytic<K, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<K, S: Copy, const D: usize> Curve<D, S> for Analytic<K, S> {
     #[inline(always)]
     fn segments(&self) -> usize {

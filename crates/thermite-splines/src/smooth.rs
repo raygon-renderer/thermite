@@ -31,9 +31,9 @@ pub enum SmoothStatus {
     /// The residual sum is within 0.1% of the budget (or under it, for a
     /// single cubic, which cannot be smoothed further).
     Converged,
-    /// The segment cap was reached with the residual sum still over the
-    /// budget: this is the least-squares fit at the cap, the closest the cap
-    /// allows.
+    /// The segment cap was reached, or repeated samples disagree, with the
+    /// residual sum still over the budget: this is the least-squares fit at
+    /// the last breakpoints, the closest they allow.
     Capped,
     /// The smoothing iteration did not reach the budget within its
     /// iteration limit, and the last iterate is returned.
@@ -52,6 +52,7 @@ pub struct Smoothed<E> {
     pub status: SmoothStatus,
 }
 
+#[thermite::no_panic_all]
 impl<E> Smoothed<E> {
     pub fn segments(&self) -> usize {
         self.breaks.len() - 1
@@ -59,6 +60,7 @@ impl<E> Smoothed<E> {
 }
 
 /// Relative tolerance on `|fp - s|`.
+#[thermite::no_panic]
 fn tol<E: FloatElement>() -> E {
     E::ONE / E::from_int(1000)
 }
@@ -79,7 +81,7 @@ const MAXIT: usize = 20;
 /// # Errors
 ///
 /// See [`FitError`], and also [`FitError::Underdetermined`] for fewer than four
-/// samples.
+/// distinct `x` with a positive weight.
 ///
 /// # Panics
 ///
@@ -99,19 +101,21 @@ pub fn smooth<V: SplineVector>(
     assert!(s >= V::Element::ZERO, "s must be non-negative");
     check_data(x, weights, V::LANES, ys.len(), stride, sets)?;
     let m = x.len();
-    if m < 4 {
+    let (xs, used) = distinct_samples(x, weights);
+    if xs.len() < 4 {
         return Err(FitError::Underdetermined);
     }
     let acc = s * tol::<V::Element>();
     let (xb, xe) = (x[0], x[m - 1]);
-    // Breakpoints for interpolation: not-a-knot, every sample but the
+    // Breakpoints for interpolation: not-a-knot, every distinct sample but the
     // second and second to last.
-    let max_breaks_interp = m - 2;
-    let max_breaks = max_segments + 1;
+    let max_breaks_interp = xs.len() - 2;
+    let max_breaks = max_segments.saturating_add(1);
 
     // Part 1: breakpoints.
     let mut breaks = vec![xb, xe];
     let mut res = vec![V::Element::ZERO; m];
+    let mut merged = vec![V::Element::ZERO; xs.len()];
     let mut fpold = V::Element::ZERO;
     let mut nplus = 1usize;
     let mut capped = false;
@@ -145,7 +149,8 @@ pub fn smooth<V: SplineVector>(
                 done = true;
                 break;
             }
-            let Some(knot) = new_knot(x, &breaks, &res) else {
+            merge_residuals(x, &res, &xs, &mut merged);
+            let Some(knot) = new_knot(&xs, &breaks, &merged) else {
                 capped = true;
                 done = true;
                 break;
@@ -153,10 +158,11 @@ pub fn smooth<V: SplineVector>(
             let at = breaks.partition_point(|&b| b < knot);
             breaks.insert(at, knot);
             if breaks.len() >= max_breaks_interp {
-                // Interpolation, if the cap and the samples allow it.
-                let ib = interpolation_breaks(x);
-                if ib.len() <= max_breaks && ib.windows(2).all(|w| w[0] < w[1]) {
-                    breaks = ib;
+                // Interpolation, if the cap allows it. No spline passes through
+                // repeated samples that disagree.
+                if max_breaks_interp <= max_breaks {
+                    breaks = interpolation_breaks(&xs, xb, xe);
+                    capped = xs.len() < used;
                 } else {
                     capped = true;
                 }
@@ -240,6 +246,7 @@ fn fit_lsq<V: SplineVector>(
 }
 
 /// A float count rounded toward zero, saturating.
+#[thermite::no_panic]
 fn to_count<E: FloatElement>(v: E) -> usize {
     let mut n = 0usize;
     let mut acc = E::ONE;
@@ -251,9 +258,39 @@ fn to_count<E: FloatElement>(v: E) -> usize {
     n
 }
 
+/// The distinct positions of the samples with a positive weight, which are the ones
+/// that can carry a breakpoint, and how many such samples there are.
+fn distinct_samples<E: FloatElement>(x: &[E], weights: Option<&[E]>) -> (Vec<E>, usize) {
+    let mut xs: Vec<E> = Vec::with_capacity(x.len());
+    let mut used = 0;
+    for (j, &xj) in x.iter().enumerate() {
+        if weights.is_some_and(|w| w[j] == E::ZERO) {
+            continue;
+        }
+        used += 1;
+        if xs.last().is_none_or(|&l| xj > l) {
+            xs.push(xj);
+        }
+    }
+    (xs, used)
+}
+
+/// The residuals `res` of the samples `x` summed per distinct sample `xs`
+/// (a zero-weight sample has none).
+fn merge_residuals<E: FloatElement>(x: &[E], res: &[E], xs: &[E], out: &mut [E]) {
+    out.fill(E::ZERO);
+    let mut g = 0;
+    for (&xj, &r) in x.iter().zip(res) {
+        while g + 1 < xs.len() && xs[g + 1] <= xj {
+            g += 1;
+        }
+        out[g] = out[g] + r;
+    }
+}
+
 /// Knot placement: sum the residuals per segment
 /// (a sample on a breakpoint split half and half), take the largest segment
-/// with interior samples, and split it at its middle sample.
+/// with interior samples, and split it at its middle sample. `x` strictly increases.
 fn new_knot<E: FloatElement>(x: &[E], breaks: &[E], res: &[E]) -> Option<E> {
     let m = x.len();
     let n = breaks.len() - 1;
@@ -278,20 +315,18 @@ fn new_knot<E: FloatElement>(x: &[E], breaks: &[E], res: &[E]) -> Option<E> {
         }
     }
     consider(part, start, m - 1);
-    let (lo, hi) = best?;
-    let knot = x[(lo + hi).div_ceil(2)];
-    // A repeated sample can land on an existing breakpoint.
-    if breaks.contains(&knot) { None } else { Some(knot) }
+    // Breakpoints are samples or ends, so the middle sample is a new one.
+    best.map(|(lo, hi)| x[(lo + hi).div_ceil(2)])
 }
 
-/// Not-a-knot breakpoints: every sample except the second and the second
-/// to last.
-fn interpolation_breaks<E: FloatElement>(x: &[E]) -> Vec<E> {
+/// Not-a-knot breakpoints: every sample of the strictly increasing `x` except
+/// the second and the second to last, with the ends at `xb` and `xe`.
+fn interpolation_breaks<E: FloatElement>(x: &[E], xb: E, xe: E) -> Vec<E> {
     let m = x.len();
     let mut b = Vec::with_capacity(m - 2);
-    b.push(x[0]);
+    b.push(xb);
     b.extend_from_slice(&x[2..m - 2]);
-    b.push(x[m - 1]);
+    b.push(xe);
     b
 }
 
@@ -338,6 +373,7 @@ fn penalize<V: SplineVector>(q: &mut Qr<V::Element>, disc: &[[V::Element; BAND]]
 
 /// The root of `r(p) = (u p + v) / (p + w)` through three points. `p3`
 /// may be infinite.
+#[thermite::no_panic]
 fn fprati<E: FloatElement>(p1: E, f1: E, p2: E, f2: E, p3: E, f3: E) -> E {
     let h1 = f1 * (f2 - f3);
     let h2 = f2 * (f3 - f1);
@@ -392,7 +428,7 @@ fn root_rati<E: FloatElement, F: FnMut(E) -> (E, Vec<E>)>(
                 // p too small.
                 (p1, f1) = (p2, f2);
                 p = p / con4;
-                if p3 != E::ORDER_MAX && p <= p3 {
+                if p3 != E::ORDER_MAX && p >= p3 {
                     p = p2 * con1 + p3 * con9;
                 }
                 continue;
@@ -415,6 +451,7 @@ fn root_rati<E: FloatElement, F: FnMut(E) -> (E, Vec<E>)>(
     (last.0, last.1, false)
 }
 
+#[thermite::no_panic]
 fn abs<E: FloatElement>(v: E) -> E {
     if v < E::ZERO { -v } else { v }
 }

@@ -7,6 +7,7 @@ use crate::soa::prim::{Point2, Vector, Vector2, vector::VectorOps};
 ///
 /// Based on https://github.com/0xfaded/ellipse_demo/issues/1
 #[inline(always)]
+#[thermite::no_panic]
 pub fn point_on_ellipse<V: FloatVector + SpatialMath>(p: Point2<V>, e: Vector2<V>) -> Point2<V> {
     let p_abs: Vector2<V> = p.abs().into();
     let ei = e.approx_reciprocal();
@@ -22,33 +23,40 @@ pub fn point_on_ellipse<V: FloatVector + SpatialMath>(p: Point2<V>, e: Vector2<V
         size_of::<<W::Bits as GenericVector>::Element>().ilog2() + 1
     });
 
+    // Other vectors test convergence, which is slow near the evolute, so it is
+    // capped as well.
+    const UNKNOWN_PRECISION_ITERS: u32 = 24;
+
+    let max_iters = precision.unwrap_or(UNKNOWN_PRECISION_ITERS);
+
     let mut i = 0;
 
     loop {
-        let prev_t = t;
+        // Center of curvature at the current guess, and the offsets from it to
+        // `p` and to the ellipse.
         let v = ve * t * t * t;
-        let u = (p_abs - v).normalize() * (e * t - v).l2_norm();
+        let to_p = p_abs - v;
+        let to_e = e * t - v;
+
+        // `p` on the center of curvature names no direction, so keep the guess.
+        let to_p = to_p.l1_norm().cmp_gt(V::ZERO).select(to_p, to_e);
+
+        let u = to_p.normalize() * to_e.l2_norm();
         let w = ei * (v + u);
         let nt = w.clamp(Vector::ZERO, Vector::ONE).normalize();
 
-        if let Some(max_iters) = precision {
-            i += 1;
+        let step = (nt - t).l1_norm();
 
-            if i >= max_iters {
-                break;
-            }
+        t = nt;
+        i += 1;
 
-            t = nt;
-        } else {
-            let mask = (t - prev_t).l1_norm().cmp_lt(<V as FloatVector>::EPSILON);
-
-            if mask.all() {
-                break;
-            }
-
-            t = mask.select(t, nt); // only update non-converged lanes
+        if i >= max_iters || (precision.is_none() && step.cmp_lt(<V as FloatVector>::EPSILON).all()) {
+            break;
         }
     }
 
-    Point2::from(t * e)
+    // Solved in the first quadrant, so put the signs of `p` back.
+    let q = t * e;
+
+    Point2::new([q[0].copysign(p[0]), q[1].copysign(p[1])])
 }

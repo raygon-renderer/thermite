@@ -405,6 +405,25 @@ fn length_matches_closed_forms() {
 }
 
 #[test]
+fn arc_length_speed_jump_at_a_join() {
+    // Speeds 1 then 2: each inverse piece is a line, x' = 1 / speed scaled by its length.
+    let curve = Chain::new::<S64, 2>(Line::new([0.0, 0.0], [1.0, 0.0]), Line::new([1.0, 0.0], [3.0, 0.0]));
+    let (mut k, mut c) = ([0.0; 3], [0.0; 8]);
+    arc_length::<S64, 2>(&curve, 1, &mut k, &mut c);
+    for (got, want) in c.iter().zip([0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1.0]) {
+        assert!((got - want).abs() <= 1e-14, "{c:?}");
+    }
+}
+
+#[test]
+fn length_past_the_domain_per_lane() {
+    let line = Line::new([0.0, 0.0], [1.0, 0.0]);
+    let scalar = lane0(CurveAt::<S64, 2, f64>::length_between(&line, -1.0, 2.0)).value;
+    let lanes = CurveAt::<S64, 2, f64>::length_between(&line, S64::splat(-1.0), S64::splat(2.0));
+    assert!((scalar - 3.0).abs() <= 1e-14 && (lane0(lanes).value - 3.0).abs() <= 1e-14);
+}
+
+#[test]
 fn length_wide_matches_closed_form() {
     let (r, c) = (1.0f64, 0.3f64);
     let w = (r * r + c * c).sqrt();

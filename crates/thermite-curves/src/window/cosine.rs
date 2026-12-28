@@ -26,6 +26,7 @@ pub struct Hann<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Hann<S> {
     /// The Hann window on `span`.
     #[inline(always)]
@@ -38,6 +39,7 @@ impl<S> Hann<S> {
 // sinc's `$\sin(\pi d/R)$`. PowerCosine's is its runtime `m`.
 stored_span!(Hann: 4, PowerCosine, BartlettHann: 2, Tukey: 4, Vorbis: 4, Lanczos: 2);
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Hann<S> {
     jet_via_profile!();
 
@@ -92,6 +94,7 @@ pub struct CosineSum<S, const K: usize> {
     edge_lo: [S; K],
 }
 
+#[thermite::no_panic_all]
 impl<F: WellFormedFloatElement, const K: usize> CosineSum<F, K> {
     /// The window with centred coefficients `coeffs` (`$a_0, a_1, \ldots$`, all positive in the
     /// usual tables). They should sum to 1 for a unit peak. The edge coefficients are formed in
@@ -122,7 +125,11 @@ impl<F: WellFormedFloatElement, const K: usize> CosineSum<F, K> {
 
     /// Taylor window, as [`taylor_v`](CosineSum::taylor_v), formed in the 1-lane register of
     /// ISA `S`.
+    // Exempt for an LLVM limitation, not a panic: the outlined body has no calls left
+    // after LTO inlines `exp` / `acosh`, but is never marked `nounwind`, so the guard
+    // around the call stays.
     #[inline(always)]
+    #[may_panic]
     pub fn taylor<S: FloatSimd<F>>(span: Span<F>, sll: F) -> Self
     where
         Fx1<S, F>: RealMath + GenericVector<Element = F>,
@@ -155,6 +162,7 @@ impl<F: WellFormedFloatElement, const K: usize> CosineSum<F, K> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, const K: usize> CosineSum<V, K> {
     /// As [`new`](CosineSum::new), from a span and coefficients that convert into `V`: per-lane
     /// coefficients put different windows of the family in different lanes.
@@ -194,7 +202,10 @@ impl<V: RealMath, const K: usize> CosineSum<V, K> {
     /// series has `$g_{n-2} = 2b_{n-1}$`, `$g_{j-1} = 2(b_j + g_j) - g_{j+1}$` down to `j = 2`, and
     /// `$g_0 = b_1 + g_1 - g_2/2$`, and each `$c_j$` is the sum (the edge value) of the `j`-th
     /// quotient. Only doublings, halvings and two-word sums, `$O(K^2)$` once.
+    // Exempt for the LLVM limitation noted on `taylor`: its constructors prove it where
+    // it inlines, but the outlined copy under `build_taylor` keeps the guard.
     #[inline(always)]
+    #[may_panic]
     fn build_dw(span: Span<V>, hi: &[V; K], lo: &[V; K]) -> Self {
         const { assert!(K >= 1, "a cosine-sum window needs a coefficient") };
         let mut g = [V::ZERO; K];
@@ -207,16 +218,16 @@ impl<V: RealMath, const K: usize> CosineSum<V, K> {
 
         let mut edge = [V::ZERO; K];
         let mut edge_lo = [V::ZERO; K];
-        let mut n = K;
-        let mut m = 0;
-        loop {
+        // `n` terms remain, quotient `K - n`. A range, so `n <= K` is visible to the
+        // bounds checks below.
+        for n in (1..=K).rev() {
             let (mut c, mut c_lo) = (V::ZERO, V::ZERO);
             k = n;
             while k > 0 {
                 k -= 1;
                 (c, c_lo) = add_dw(c, c_lo, g[k], g_lo[k]);
             }
-            (edge[m], edge_lo[m]) = (c, c_lo);
+            (edge[K - n], edge_lo[K - n]) = (c, c_lo);
             if n == 1 {
                 break;
             }
@@ -238,14 +249,15 @@ impl<V: RealMath, const K: usize> CosineSum<V, K> {
                 (q[0], q_lo[0]) = add_dw(s, s_lo, -q[2] * V::HALF, -q_lo[2] * V::HALF);
             }
             (g, g_lo) = (q, q_lo);
-            n -= 1;
-            m += 1;
         }
         CosineSum { span, edge, edge_lo }
     }
 
     /// The Taylor coefficients (see [`taylor_v`](CosineSum::taylor_v)), formed in `V`.
+    // Exempt for the LLVM limitation noted on `taylor`: no panic and no calls in the
+    // outlined body, yet the guard around the call stays.
     #[inline(always)]
+    #[may_panic]
     fn build_taylor(span: Span<V>, sll: V) -> Self {
         let b = (sll * V::LN_10 / count::<V>(20)).exp_p::<Precision>();
         let a = b.acosh_p::<Precision>() * V::FRAC_1_PI;
@@ -281,6 +293,7 @@ impl<V: RealMath, const K: usize> CosineSum<V, K> {
 
 /// Each entry of `a` converted into `V`.
 #[inline(always)]
+#[thermite::no_panic]
 fn each_into_vector<V: RealMath, C: IntoVector<V>, const K: usize>(a: &[C; K]) -> [V; K] {
     let mut out = [V::ZERO; K];
     let mut k = 0;
@@ -291,6 +304,7 @@ fn each_into_vector<V: RealMath, C: IntoVector<V>, const K: usize>(a: &[C; K]) -
     out
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Default, const K: usize> CosineSum<S, K> {
     /// Drops the rounding residue of the edge value `$\sum_k (-1)^k a_k$`, for a window that is
     /// zero at the edge in exact arithmetic, so it is exactly zero there. A [`CosineTable`]'s
@@ -303,6 +317,7 @@ impl<S: Copy + Default, const K: usize> CosineSum<S, K> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy, const K: usize> Window<S> for CosineSum<S, K> {
     #[inline(always)]
     fn span(&self) -> Span<S> {
@@ -310,6 +325,7 @@ impl<S: Copy, const K: usize> Window<S> for CosineSum<S, K> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>, const K: usize> Profile<V, S> for CosineSum<S, K> {
     jet_via_profile!();
 
@@ -355,6 +371,7 @@ impl<V: RealMath, S: IntoVector<V>, const K: usize> Profile<V, S> for CosineSum<
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn count<V: RealMath>(n: usize) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n as i64))
 }
@@ -369,6 +386,7 @@ pub struct PowerCosine<S> {
     m: S,
 }
 
+#[thermite::no_panic_all]
 impl<S> PowerCosine<S> {
     /// The power-of-cosine window with exponent `m` on `span`.
     #[inline(always)]
@@ -377,6 +395,7 @@ impl<S> PowerCosine<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for PowerCosine<S> {
     jet_via_profile!();
 
@@ -397,6 +416,7 @@ pub struct BartlettHann<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> BartlettHann<S> {
     /// The Bartlett-Hann window on `span`.
     #[inline(always)]
@@ -405,6 +425,7 @@ impl<S> BartlettHann<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for BartlettHann<S> {
     jet_via_profile!();
 
@@ -427,6 +448,7 @@ pub struct Tukey<S> {
     taper2: S,
 }
 
+#[thermite::no_panic_all]
 impl<S: Copy + Add<Output = S> + Mul<Output = S>> Tukey<S> {
     /// The Tukey window with taper fraction `r` in `[0, 1]` on `span`.
     #[inline(always)]
@@ -440,6 +462,7 @@ impl<S: Copy + Add<Output = S> + Mul<Output = S>> Tukey<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Tukey<S> {
     jet_via_profile!();
 
@@ -466,6 +489,7 @@ pub struct Vorbis<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Vorbis<S> {
     /// The Vorbis window on `span`.
     #[inline(always)]
@@ -474,6 +498,7 @@ impl<S> Vorbis<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Vorbis<S> {
     jet_via_profile!();
 
@@ -487,6 +512,7 @@ impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Vorbis<S> {
 /// `$\mathrm{sinc}(a/R) = \sin(\pi a/R)/(\pi a/R)$`. Past `a = R/2` the numerator is
 /// `$\sin(\pi d/R)$`, exact relative to the zero at the edge.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn sinc_window<P: Policy, V: RealMath>(r: &Reduced<V>, half: V) -> V {
     let u = r.a.approx_div_p::<P>(half);
     let near = u.sinc_pi_p::<P>();
@@ -501,6 +527,7 @@ pub struct Lanczos<S> {
     span: Span<S>,
 }
 
+#[thermite::no_panic_all]
 impl<S> Lanczos<S> {
     /// The Lanczos window on `span`.
     #[inline(always)]
@@ -509,6 +536,7 @@ impl<S> Lanczos<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealMath, S: IntoVector<V>> Profile<V, S> for Lanczos<S> {
     jet_via_profile!();
 

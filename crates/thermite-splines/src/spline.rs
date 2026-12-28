@@ -19,6 +19,7 @@ pub struct Spline<'a, E, K, B> {
     _basis: PhantomData<B>,
 }
 
+#[thermite::no_panic_all]
 impl<E, K: Clone, B> Clone for Spline<'_, E, K, B> {
     fn clone(&self) -> Self {
         Self {
@@ -29,11 +30,13 @@ impl<E, K: Clone, B> Clone for Spline<'_, E, K, B> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
     /// # Panics
     ///
     /// If `coeffs.len() != (knots.segments() - 1) * B::STRIDE + B::WIDTH`, or
     /// `coeffs` is longer than `i32::MAX`.
+    #[may_panic]
     pub fn new(knots: K, coeffs: &'a [E]) -> Self {
         assert_eq!(
             coeffs.len(),
@@ -73,9 +76,9 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
         let c = segment_coeffs::<V, K, B, F>(self.coeffs, i);
         if const { K::SINGLE_SEGMENT } {
             // The taps are loop-invariant: their power form hoists out of loops.
-            return B::combine_power(t, c.as_ref());
+            return B::combine_power(t, &c);
         }
-        B::combine(t, c.as_ref())
+        B::combine(t, &c)
     }
 
     /// Value and first derivative `$\frac{d}{dx}$` at each lane of `x`. The coefficients
@@ -91,7 +94,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
     pub fn eval_d_with<V: SplineVector<Element = E>, F: Fetch>(&self, x: V) -> (V, V) {
         let (i, t, dt) = self.knots.locate_scaled(x);
         let c = segment_coeffs::<V, K, B, F>(self.coeffs, i);
-        let [v, d, _] = B::combine_jet(t, c.as_ref());
+        let [v, d, _] = B::combine_jet(t, &c);
         (v, d * dt)
     }
 
@@ -107,7 +110,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
     pub fn eval_d2_with<V: SplineVector<Element = E>, F: Fetch>(&self, x: V) -> (V, V, V) {
         let (i, t, dt) = self.knots.locate_scaled(x);
         let c = segment_coeffs::<V, K, B, F>(self.coeffs, i);
-        let [v, d, d2] = B::combine_jet(t, c.as_ref());
+        let [v, d, d2] = B::combine_jet(t, &c);
         (v, d * dt, d2 * (dt * dt))
     }
 
@@ -118,6 +121,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
     ///
     /// If `xs` and `out` differ in length.
     #[inline(always)]
+    #[may_panic]
     pub fn eval_slice<V: SplineVector<Element = E>>(&self, xs: &[E], out: &mut [E]) {
         assert_eq!(xs.len(), out.len(), "xs and out must match");
         eval_points::<V, K, B, 0>(self, xs, out, E::ZERO);
@@ -151,7 +155,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
                 let c = segment_coeffs::<V, K, B, F>(self.coeffs, i);
                 // Unclamp t: the clamped part of x, in segment units.
                 let t = (x - x.clamp(lo, hi)).mul_adde(dt, t);
-                B::combine(t, c.as_ref())
+                B::combine(t, &c)
             }
         }
     }
@@ -167,8 +171,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
         let (lo, hi) = self.knots.domain();
         let (lo, hi) = (V::splat(lo), V::splat(hi));
         let (i, t, dt) = self.knots.locate_scaled(x);
-        let c = segment_coeffs::<V, K, B, fetch::Transposed>(self.coeffs, i);
-        let c = c.as_ref();
+        let c = &segment_coeffs::<V, K, B, fetch::Transposed>(self.coeffs, i);
         let outside = x.cmp_lt(lo) | x.cmp_gt(hi);
         match mode {
             Extrapolate::Clamp | Extrapolate::Fill(_) => {
@@ -201,6 +204,7 @@ impl<'a, E: FloatElement, K: Knots<E>, B: Basis> Spline<'a, E, K, B> {
     ///
     /// If `xs` and `out` differ in length.
     #[inline(always)]
+    #[may_panic]
     pub fn eval_slice_ext<V: SplineVector<Element = E>>(&self, xs: &[E], out: &mut [E], mode: Extrapolate<E>) {
         assert_eq!(xs.len(), out.len(), "xs and out must match");
         // One loop per mode: a match inside the loop is not unswitched.
@@ -231,6 +235,7 @@ pub enum Extrapolate<E> {
 /// A scalar spline as a parameter map, e.g. the arc-length inverse built by
 /// [`arc_length`](thermite_curves::arc_length) for
 /// [`frames_by_length`](thermite_curves::frames_by_length).
+#[thermite::no_panic_all]
 impl<E: FloatElement, K: Knots<E>, B: Basis> ParamMap<E> for Spline<'_, E, K, B> {
     #[inline(always)]
     fn map<V: SplineVector<Element = E>>(&self, s: V) -> V {
@@ -239,6 +244,7 @@ impl<E: FloatElement, K: Knots<E>, B: Basis> ParamMap<E> for Spline<'_, E, K, B>
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn eval_points<V: SplineVector, K: Knots<V::Element>, B: Basis, const MODE: u8>(
     spline: &Spline<'_, V::Element, K, B>,
     xs: &[V::Element],
@@ -277,6 +283,7 @@ fn eval_points<V: SplineVector, K: Knots<V::Element>, B: Basis, const MODE: u8>(
 /// (so every `i * STRIDE + WIDTH <= coeffs.len()`). The constructors that
 /// take a table check its length.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn segment_coeffs<V: SplineVector, K: Knots<V::Element>, B: Basis, F: Fetch>(
     coeffs: &[V::Element],
     i: V::Unsigned,
@@ -294,6 +301,7 @@ pub(crate) struct SegmentRef<V: SplineVector, F: Fetch> {
 /// The [`SegmentRef`] for segment indices `i`. Single-segment knots never
 /// read it, and the work is dropped as dead code.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn segment_ref<V: SplineVector, B: Basis, F: Fetch>(i: V::Unsigned) -> SegmentRef<V, F> {
     let start = segment_start::<V, B>(i);
     SegmentRef {
@@ -304,6 +312,7 @@ pub(crate) fn segment_ref<V: SplineVector, B: Basis, F: Fetch>(i: V::Unsigned) -
 
 /// [`segment_coeffs`] from a shared [`SegmentRef`].
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn segment_coeffs_at<V: SplineVector, K: Knots<V::Element>, B: Basis, F: Fetch>(
     coeffs: &[V::Element],
     seg: &SegmentRef<V, F>,
@@ -353,6 +362,7 @@ pub(crate) fn segment_coeffs_at<V: SplineVector, K: Knots<V::Element>, B: Basis,
 /// Every lane of `start` satisfies `start + B::WIDTH <= coeffs.len()`, and
 /// `coeffs.len() <= i32::MAX`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) unsafe fn window<V: SplineVector, B: Basis, F: Fetch>(
     coeffs: &[V::Element],
     start: V::Unsigned,
@@ -373,6 +383,8 @@ pub(crate) unsafe fn window<V: SplineVector, B: Basis, F: Fetch>(
 }
 
 /// `$\sum_k w_k c_k$` over `B::WIDTH` taps, as one FMA chain.
+// Unmarked: always inlined, and every caller passes `Taps`-length slices
+// (`Basis::combine*`, the curve and surface evaluators), proven in place.
 #[inline(always)]
 pub(crate) fn dot<V: FloatVector, B: Basis>(w: &[V], c: &[V]) -> V {
     if const { B::WIDTH == 4 } {

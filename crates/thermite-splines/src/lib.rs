@@ -58,7 +58,9 @@ pub mod fetch;
 pub mod fit;
 #[cfg(feature = "alloc")]
 pub mod gcv;
+mod knot_search;
 mod knots;
+mod layout;
 #[cfg(feature = "alloc")]
 pub mod lsq;
 #[cfg(feature = "alloc")]
@@ -85,15 +87,17 @@ pub use thermite_curves::{
     frames_closed, rotation_minimizing, rotation_minimizing_closed,
 };
 
-/// Coefficients needed for `segments` segments of basis `B`.
+/// Coefficients needed for `segments` segments of basis `B`, `usize::MAX` (which no
+/// slice length equals) when that does not fit or `segments` is zero.
 #[inline(always)]
 const fn coeff_count<B: Basis>(segments: usize) -> usize {
-    (segments - 1) * B::STRIDE + B::WIDTH
+    layout::coeff_count(segments, B::STRIDE, B::WIDTH)
 }
 
 /// First coefficient of each lane's segment, `i * B::STRIDE`. Adds instead of a
 /// multiply for the usual strides: AVX2 has no 64-bit lane multiply.
 #[inline(always)]
+#[thermite::no_panic]
 fn segment_start<V: SplineVector, B: Basis>(i: V::Unsigned) -> V::Unsigned {
     if const { B::STRIDE == 1 } {
         i

@@ -24,6 +24,7 @@ std = ["alloc", "thermite/std"]
 alloc = []                                       # Heap-allocating conveniences (adaptive quadrature scratch)
 wasm = ["thermite/wasm"]                         # wasm32/wasm64 SIMD128 backend (needed to name it in tests)
 disable_dispatch = ["thermite/disable_dispatch"] # Disable dispatch in thermite for maximum performance, but massive code bloat
+no-panic = ["thermite/no-panic"]                 # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 
 [dependencies]
 thermite = { workspace = true }

@@ -25,6 +25,7 @@ use thermite::{
 /// Implemented for every 2-lane float register (`D = 2`) and every
 /// `LinAlg3Vector` with three lanes (`D = 3`, so both `f32x3` and `f32x3A`).
 /// The const parameter keeps the two impls from overlapping.
+#[thermite::no_panic_all]
 pub trait AosVector<const D: usize>: FloatVector + SpatialMath + SwizzleVector {
     /// `[Self; 2^D]`, the corners of an axis-aligned box.
     type Corners: AsRef<[Self]> + AsMut<[Self]> + Copy;
@@ -77,6 +78,7 @@ pub trait AosVector<const D: usize>: FloatVector + SpatialMath + SwizzleVector {
 /// its negation), so one difference-of-products and two swizzles do it without
 /// ever extracting a component to a scalar.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn perp_dot<V: FloatVector + SpatialMath + SwizzleVector>(a: V, b: V) -> V::Element {
     let (swapped_a, swapped_b) = (thermite::swizzle!(a, [1, 0]), thermite::swizzle!(b, [1, 0]));
 
@@ -86,10 +88,12 @@ pub(crate) fn perp_dot<V: FloatVector + SpatialMath + SwizzleVector>(a: V, b: V)
 /// Corner `index` of `[min, max]`: the index is already a per-lane bitmask
 /// (bit `i` selects axis `i`), so it converts straight into a mask.
 #[inline(always)]
+#[thermite::no_panic]
 fn corner<V: FloatVector>(min: V, max: V, index: u64) -> V {
     V::Mask::from_native_bitmask(index).select(max, min)
 }
 
+#[thermite::no_panic_all]
 impl<V> AosVector<2> for V
 where
     V: FloatVector<Lanes = U2> + SpatialMath + SwizzleVector,
@@ -141,6 +145,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V> AosVector<3> for V
 where
     V: LinAlg3Vector<Lanes = U3> + SpatialMath + SwizzleVector,

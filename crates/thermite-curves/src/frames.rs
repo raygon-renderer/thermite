@@ -5,7 +5,7 @@ use thermite::prelude::*;
 use thermite_geometry::soa::prim::vector::VectorOps as _;
 
 use crate::{Point, Vector};
-use crate::util::{load_window, shift_up, store_lanes};
+use crate::util::{index_splat, load_window, shift_up, store_lanes};
 use crate::{CurveAt, CurveVector, ParamMap};
 
 // 3D curve algorithms built on `Curve`. Each writes one frame sequence for
@@ -167,11 +167,13 @@ pub fn frames_by_length_closed<V: CurveVector<Element = E>, E: FloatElement, M: 
     close_impl::<V, _, ByLength<'_, M, E>, true>(curve, &src, loop_, extra_turns, up_out, extra);
 }
 
+#[thermite::no_panic]
 fn reborrow3<'s, E>(a: &'s mut [&mut [E]; 3]) -> [&'s mut [E]; 3] {
     let [a0, a1, a2] = a;
     [a0, a1, a2]
 }
 
+#[thermite::no_panic]
 fn reborrow9<'s, E>(a: &'s mut [&mut [E]; 9]) -> [&'s mut [E]; 9] {
     let [a0, a1, a2, a3, a4, a5, a6, a7, a8] = a;
     [a0, a1, a2, a3, a4, a5, a6, a7, a8]
@@ -197,6 +199,7 @@ pub struct Frames<'b, E> {
     pub side: [&'b mut [E]; 3],
 }
 
+#[thermite::no_panic_all]
 impl<'b, E> Frames<'b, E> {
     fn all_len(&self, n: usize) -> bool {
         [&self.position, &self.forward, &self.up, &self.side]
@@ -222,6 +225,7 @@ trait SampleSource<E: FloatElement> {
     fn window<V: CurveVector<Element = E>>(&self, start: isize) -> V;
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> SampleSource<E> for &[E] {
     #[inline(always)]
     fn len(&self) -> usize {
@@ -240,6 +244,7 @@ struct ByLength<'s, M, E> {
     distances: &'s [E],
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, M: ParamMap<E>> SampleSource<E> for ByLength<'_, M, E> {
     #[inline(always)]
     fn len(&self) -> usize {
@@ -247,6 +252,7 @@ impl<E: FloatElement, M: ParamMap<E>> SampleSource<E> for ByLength<'_, M, E> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn window<V: CurveVector<Element = E>>(&self, start: isize) -> V {
         self.inverse.map(load_window::<V>(self.distances, start))
     }
@@ -254,6 +260,7 @@ impl<E: FloatElement, M: ParamMap<E>> SampleSource<E> for ByLength<'_, M, E> {
 
 /// `A B` for `3 x 3` matrices held row-major, one matrix per lane.
 #[inline(always)]
+#[thermite::no_panic]
 fn mat_mul<V: FloatVector>(a: &[V; 9], b: &[V; 9]) -> [V; 9] {
     let mut c = [V::ZERO; 9];
     for_each_coord!(@ [0, 1, 2], r => {
@@ -265,13 +272,26 @@ fn mat_mul<V: FloatVector>(a: &[V; 9], b: &[V; 9]) -> [V; 9] {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn splat3<V: FloatVector>(a: [V::Element; 3]) -> [V; 3] {
     [V::splat(a[0]), V::splat(a[1]), V::splat(a[2])]
 }
 
-/// One double-reflection step:the frame vector `ra` at `(pa, ta)` carried
+/// Lane `count - 1` of `v` in every lane, `1 <= count <= LANES`: the last sample of a
+/// vector that may be partly full.
+#[inline(always)]
+fn last_valid<V: CurveVector>(v: V, count: usize) -> V {
+    if count == V::LANES {
+        v.reverse().broadcast::<0>()
+    } else {
+        v.permutev(index_splat::<V>(count - 1))
+    }
+}
+
+/// One double-reflection step: the frame vector `ra` at `(pa, ta)` carried
 /// to the point `pb` with tangent `tb`.
 #[inline(always)]
+#[thermite::no_panic]
 fn reflect_step<V: CurveVector>(
     pa: Point<V, 3>,
     ta: Vector<V, 3>,
@@ -324,9 +344,11 @@ fn rmf_impl<
         up[1] - along * t0[1],
         up[2] - along * t0[2],
     ]);
+    // Rounding leaves a residue of a few ulps of `up` when the two are parallel.
+    let noise = up.dot(&up).sqrt() * V::splat(V::Element::EPSILON * V::Element::from_int(16));
     let len = r.dot(&r).sqrt();
     assert!(
-        len.extract::<0>() > V::Element::ZERO,
+        len.extract::<0>() > noise.extract::<0>(),
         "up is parallel to the first tangent"
     );
     r = r.normalize();
@@ -365,8 +387,8 @@ fn rmf_impl<
         for_each_coord!(@ [0, 1, 2], d => {
             pa[d] = shift_up(pb[d], 1, carry_p[d]);
             ta[d] = shift_up(tb[d], 1, carry_t[d]);
-            carry_p[d] = pb[d].reverse().broadcast::<0>();
-            carry_t[d] = tb[d].reverse().broadcast::<0>();
+            carry_p[d] = last_valid(pb[d], count);
+            carry_t[d] = last_valid(tb[d], count);
         });
         let v1 = pb - pa;
         let c1 = v1.dot(&v1);
@@ -426,7 +448,7 @@ fn rmf_impl<
                 store_lanes(tb[d], extra[3 + d], b + 1, count);
                 store_lanes(side[d], extra[6 + d], b + 1, count);
             }
-            r[d] = rn[d].reverse().broadcast::<0>();
+            r[d] = last_valid(rn[d], count);
         });
         b += V::LANES;
     }
