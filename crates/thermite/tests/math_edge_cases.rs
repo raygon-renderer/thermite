@@ -931,3 +931,232 @@ fn smooth_interpolator_inverse_midpoint_and_round_trip() {
         }
     }
 }
+
+mod inverse_trig_and_hyperbolics {
+    use super::*;
+
+    for_each_backend! {
+
+    /// `f64::asin`, `f64::acos`, and `f64::atan` across their reduction seams (`|x| = 0.5`,
+    /// `|x| = 2.0`), special values, and subnormals under `Performance`, `Precision`,
+    /// `AvoidBranching`, and `PreserveDenormals`.
+    fn f64_inverse_trig_seams_and_edges<S: Simd>() {
+        use thermite::math::policy::policies::{AvoidBranching, PreserveDenormals};
+
+        let name = harness::label::<S>("");
+        type V64<S> = Vector<<S as Simd>::f64x4>;
+
+        fn ulp_f64(got: f64, want: f64) -> f64 {
+            if got.to_bits() == want.to_bits() {
+                return 0.0;
+            }
+            let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
+            (got - want).abs() / ulp
+        }
+
+        let mut unit_pts: Vec<f64> = Vec::new();
+        for i in -200..=200 {
+            unit_pts.push(i as f64 / 200.0);
+        }
+        // Tightly bracket the |x| = 0.5 reduction seam and endpoints +-1.
+        for k in -16..=16 {
+            let d = (k as f64) * 1.0e-7;
+            unit_pts.push(0.5 + d);
+            unit_pts.push(-0.5 + d);
+        }
+        unit_pts.extend([
+            f64::from_bits(0.5f64.to_bits() - 1),
+            f64::from_bits(0.5f64.to_bits() + 1),
+            f64::from_bits(1.0f64.to_bits() - 1),
+            -f64::from_bits(1.0f64.to_bits() - 1),
+            1.0e-12,
+            -1.0e-12,
+        ]);
+
+        let mut atan_pts: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0e-12,
+            -1.0e-12,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            10.0,
+            -10.0,
+            1.0e8,
+            -1.0e8,
+            f64::MAX,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for k in -16..=16 {
+            let d = (k as f64) * 1.0e-4;
+            atan_pts.push(0.5 + d);
+            atan_pts.push(-0.5 - d);
+            atan_pts.push(2.0 + d);
+            atan_pts.push(-2.0 - d);
+        }
+
+        macro_rules! check_tier {
+            ($P:ty, $tier:literal) => {{
+                for &x in &unit_pts {
+                    let got_as = V64::<S>::splat(x).asin_p::<$P>().extract::<0>();
+                    let want_as = libm::asin(x);
+                    assert!(
+                        ulp_f64(got_as, want_as) <= 2.0,
+                        "[{name}] {} asin({x:?}) = {got_as:?}, want {want_as:?} ({:.2} ulp)",
+                        $tier,
+                        ulp_f64(got_as, want_as)
+                    );
+
+                    let got_ac = V64::<S>::splat(x).acos_p::<$P>().extract::<0>();
+                    let want_ac = libm::acos(x);
+                    assert!(
+                        ulp_f64(got_ac, want_ac) <= 2.0,
+                        "[{name}] {} acos({x:?}) = {got_ac:?}, want {want_ac:?} ({:.2} ulp)",
+                        $tier,
+                        ulp_f64(got_ac, want_ac)
+                    );
+                }
+
+                // Exact endpoints, signed zero, and out-of-domain NaN.
+                assert_eq!(V64::<S>::splat(0.0).asin_p::<$P>().extract::<0>().to_bits(), 0.0f64.to_bits());
+                assert_eq!(
+                    V64::<S>::splat(-0.0).asin_p::<$P>().extract::<0>().to_bits(),
+                    (-0.0f64).to_bits()
+                );
+                assert_eq!(
+                    V64::<S>::splat(1.0).asin_p::<$P>().extract::<0>(),
+                    core::f64::consts::FRAC_PI_2
+                );
+                assert_eq!(
+                    V64::<S>::splat(-1.0).asin_p::<$P>().extract::<0>(),
+                    -core::f64::consts::FRAC_PI_2
+                );
+                assert_eq!(V64::<S>::splat(1.0).acos_p::<$P>().extract::<0>(), 0.0);
+                assert_eq!(V64::<S>::splat(-1.0).acos_p::<$P>().extract::<0>(), core::f64::consts::PI);
+
+                for bad in [1.000_001, -1.000_001, 2.0, -2.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                    assert!(
+                        V64::<S>::splat(bad).asin_p::<$P>().extract::<0>().is_nan(),
+                        "[{name}] {} asin({bad}) should be NaN",
+                        $tier
+                    );
+                    assert!(
+                        V64::<S>::splat(bad).acos_p::<$P>().extract::<0>().is_nan(),
+                        "[{name}] {} acos({bad}) should be NaN",
+                        $tier
+                    );
+                }
+
+                for &x in &atan_pts {
+                    let got = V64::<S>::splat(x).atan_p::<$P>().extract::<0>();
+                    let want = libm::atan(x);
+                    assert!(
+                        ulp_f64(got, want) <= 2.0,
+                        "[{name}] {} atan({x:?}) = {got:?}, want {want:?} ({:.2} ulp)",
+                        $tier,
+                        ulp_f64(got, want)
+                    );
+                }
+                assert!(V64::<S>::splat(f64::NAN).atan_p::<$P>().extract::<0>().is_nan());
+            }};
+        }
+
+        check_tier!(Performance, "Performance");
+        check_tier!(Precision, "Precision");
+        check_tier!(AvoidBranching<Performance, true>, "AvoidBranching<Performance>");
+        check_tier!(AvoidBranching<Precision, true>, "AvoidBranching<Precision>");
+        check_tier!(PreserveDenormals<Precision>, "PreserveDenormals<Precision>");
+
+        // Subnormal preservation for f64 asin and atan under PreserveDenormals.
+        for sub in [
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+            -f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+        ] {
+            let got_as = V64::<S>::splat(sub).asin_p::<PreserveDenormals<Precision>>().extract::<0>();
+            assert_eq!(got_as.to_bits(), sub.to_bits(), "[{name}] Preserve asin({sub:e})");
+            let got_at = V64::<S>::splat(sub).atan_p::<PreserveDenormals<Precision>>().extract::<0>();
+            assert_eq!(got_at.to_bits(), sub.to_bits(), "[{name}] Preserve atan({sub:e})");
+        }
+    }
+
+    /// Mixed small-`x` and large-`x` lanes in `f64` hyperbolics under `Precision`: ensures the
+    /// direct rational evaluation on the small-`x` branch produces accurate, lane-independent
+    /// results even when sibling lanes hold large values (`x^2 > 1` or `x = 1e200`).
+    fn f64_hyperbolic_mixed_lanes_precision<S: Simd>() {
+        let name = harness::label::<S>("");
+        type V64<S> = Vector<<S as Simd>::f64x4>;
+
+        fn ulp_f64(got: f64, want: f64) -> f64 {
+            if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
+                return 0.0;
+            }
+            if !got.is_finite() || !want.is_finite() {
+                return f64::INFINITY;
+            }
+            let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
+            (got - want).abs() / ulp
+        }
+
+        let mixed = [0.25, -0.45, 3.5, 1.0e20];
+        let v = V64::<S>::new(mixed);
+
+        // sinh and sinh_cosh
+        let sinh_v = v.sinh_p::<Precision>().into_array();
+        let (sc_s, sc_c) = v.sinh_cosh_p::<Precision>();
+        let (sc_s, sc_c) = (sc_s.into_array(), sc_c.into_array());
+        for i in 0..4 {
+            let alone = V64::<S>::splat(mixed[i]).sinh_p::<Precision>().extract::<0>();
+            assert_eq!(sinh_v[i].to_bits(), alone.to_bits(), "[{name}] sinh lane {i}");
+            assert_eq!(sc_s[i].to_bits(), alone.to_bits(), "[{name}] sinh_cosh.0 lane {i}");
+            if mixed[i].abs() < 500.0 {
+                assert!(ulp_f64(sinh_v[i], libm::sinh(mixed[i])) <= 2.0);
+                assert!(ulp_f64(sc_c[i], libm::cosh(mixed[i])) <= 2.0);
+            }
+        }
+
+        // tanh
+        let tanh_v = v.tanh_p::<Precision>().into_array();
+        for i in 0..4 {
+            let alone = V64::<S>::splat(mixed[i]).tanh_p::<Precision>().extract::<0>();
+            assert_eq!(tanh_v[i].to_bits(), alone.to_bits(), "[{name}] tanh lane {i}");
+            assert!(ulp_f64(tanh_v[i], libm::tanh(mixed[i])) <= 2.0);
+        }
+
+        // asinh (including huge lane x = 1e200 whose x^2 overflows to +inf!)
+        let asinh_in = [0.2, -0.5, 4.0, 1.0e200];
+        let asinh_v = V64::<S>::new(asinh_in).asinh_p::<Precision>().into_array();
+        for i in 0..4 {
+            let alone = V64::<S>::splat(asinh_in[i]).asinh_p::<Precision>().extract::<0>();
+            assert_eq!(asinh_v[i].to_bits(), alone.to_bits(), "[{name}] asinh lane {i}");
+            assert!(ulp_f64(asinh_v[i], libm::asinh(asinh_in[i])) <= 2.0);
+        }
+
+        // acosh (including huge lane x = 1e200 and small lane x = 1.25)
+        let acosh_in = [1.0, 1.25, 4.0, 1.0e200];
+        let acosh_v = V64::<S>::new(acosh_in).acosh_p::<Precision>().into_array();
+        for i in 0..4 {
+            let alone = V64::<S>::splat(acosh_in[i]).acosh_p::<Precision>().extract::<0>();
+            assert_eq!(acosh_v[i].to_bits(), alone.to_bits(), "[{name}] acosh lane {i}");
+            assert!(ulp_f64(acosh_v[i], libm::acosh(acosh_in[i])) <= 2.0);
+        }
+
+        // atanh (small + large inside (-1, 1) + out-of-domain)
+        let atanh_in = [0.25, -0.49, 0.9, 1.0];
+        let atanh_v = V64::<S>::new(atanh_in).atanh_p::<Precision>().into_array();
+        for i in 0..4 {
+            let alone = V64::<S>::splat(atanh_in[i]).atanh_p::<Precision>().extract::<0>();
+            assert_eq!(atanh_v[i].to_bits(), alone.to_bits(), "[{name}] atanh lane {i}");
+            assert!(ulp_f64(atanh_v[i], libm::atanh(atanh_in[i])) <= 2.0);
+        }
+    }
+
+        }
+}

@@ -533,4 +533,141 @@ fn subnormal_pairs_every_tier() {
     });
 }
 
+/// Huge finite pairs where `|x| + |y|` would overflow without pre-scaling, octant-split
+/// boundary seams (`0.5` for f64, `sqrt(2) - 1` for f32), NaN propagation, and mixed
+/// normal/extreme packed-lane independence under branching, branchless, and
+/// `PreserveDenormals` policies.
+fn huge_magnitudes_seams_and_mixed_extremes() {
+    use thermite::math::policy::policies::{AvoidBranching, PreserveDenormals};
+
+    fn ulp_f64(got: f64, want: f64) -> f64 {
+        if got.to_bits() == want.to_bits() {
+            return 0.0;
+        }
+        let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
+        (got - want).abs() / ulp
+    }
+
+    fn ulp_f32(got: f32, want: f32) -> f64 {
+        if got.to_bits() == want.to_bits() {
+            return 0.0;
+        }
+        let ulp = f32::from_bits(want.abs().to_bits() + 1) - want.abs();
+        ((got - want).abs() / ulp) as f64
+    }
+
+    let huge64: [(f64, f64); 8] = [
+        (f64::MAX, f64::MAX),
+        (f64::MAX, 0.75 * f64::MAX),
+        (0.6 * f64::MAX, f64::MAX),
+        (2f64.powi(1020), 2f64.powi(1020)),
+        (2f64.powi(1023), 2f64.powi(1022)),
+        (f64::MAX, f64::MIN_POSITIVE),
+        (f64::MIN_POSITIVE, f64::MAX),
+        (f64::MAX, 0.0),
+    ];
+    let huge32: [(f32, f32); 7] = [
+        (f32::MAX, f32::MAX),
+        (f32::MAX, 0.75 * f32::MAX),
+        (0.6 * f32::MAX, f32::MAX),
+        (2f32.powi(124), 2f32.powi(124)),
+        (2f32.powi(127), 2f32.powi(126)),
+        (f32::MAX, f32::MIN_POSITIVE),
+        (f32::MAX, 0.0),
+    ];
+
+    macro_rules! check_policy {
+        ($P:ty, $name:literal) => {{
+            for &(y, x) in &huge64 {
+                for (a, b) in [(y, x), (-y, x), (y, -x), (-y, -x)] {
+                    let got = f64x4::splat(a).atan2_p::<$P>(f64x4::splat(b)).into_array()[0];
+                    let want = libm::atan2(a, b);
+                    assert!(
+                        got.is_finite() && ulp_f64(got, want) <= 2.0,
+                        "{} f64 huge atan2({a:e}, {b:e}) = {got}, want {want}",
+                        $name
+                    );
+                }
+            }
+            for &(y, x) in &huge32 {
+                for (a, b) in [(y, x), (-y, x), (y, -x), (-y, -x)] {
+                    let got = f32x8::splat(a).atan2_p::<$P>(f32x8::splat(b)).into_array()[0];
+                    let want = libm::atan2f(a, b);
+                    assert!(
+                        got.is_finite() && ulp_f32(got, want) <= 3.0,
+                        "{} f32 huge atan2({a:e}, {b:e}) = {got}, want {want}",
+                        $name
+                    );
+                }
+            }
+
+            // Tight ULP check across the octant-split seams (0.5 for f64, sqrt(2)-1 for f32).
+            for k in -64..=64 {
+                let r64 = 0.5 + (k as f64) * 1.0e-4;
+                for (a, b) in [(r64, 1.0), (1.0, r64), (-r64, -1.0), (r64 * 3.7, -3.7)] {
+                    let got = f64x4::splat(a).atan2_p::<$P>(f64x4::splat(b)).into_array()[0];
+                    let want = libm::atan2(a, b);
+                    assert!(
+                        ulp_f64(got, want) <= 2.0,
+                        "{} f64 seam atan2({a}, {b}) = {got}, want {want} ({:.2} ulp)",
+                        $name,
+                        ulp_f64(got, want)
+                    );
+                }
+
+                let r32 = (core::f32::consts::SQRT_2 - 1.0) + (k as f32) * 1.0e-4;
+                for (a, b) in [(r32, 1.0), (1.0, r32), (-r32, -1.0), (r32 * 3.7, -3.7)] {
+                    let got = f32x8::splat(a).atan2_p::<$P>(f32x8::splat(b)).into_array()[0];
+                    let want = libm::atan2f(a, b);
+                    assert!(
+                        ulp_f32(got, want) <= 3.0,
+                        "{} f32 seam atan2({a}, {b}) = {got}, want {want} ({:.2} ulp)",
+                        $name,
+                        ulp_f32(got, want)
+                    );
+                }
+            }
+
+            // NaN propagation for every combination with normal, zero, and infinite mates.
+            for &(a, b) in &[
+                (f64::NAN, 1.0),
+                (1.0, f64::NAN),
+                (f64::NAN, 0.0),
+                (0.0, f64::NAN),
+                (f64::NAN, f64::INFINITY),
+                (f64::INFINITY, f64::NAN),
+                (f64::NAN, f64::NAN),
+            ] {
+                let got = f64x4::splat(a).atan2_p::<$P>(f64x4::splat(b)).into_array()[0];
+                assert!(got.is_nan(), "{} f64 atan2({a}, {b}) should be NaN, got {got}", $name);
+                let g32 = f32x8::splat(a as f32).atan2_p::<$P>(f32x8::splat(b as f32)).into_array()[0];
+                assert!(g32.is_nan(), "{} f32 atan2({a}, {b}) should be NaN, got {g32}", $name);
+            }
+
+            // Packed lane independence when normal lanes share a vector with huge/subnormal/inf lanes.
+            let ys64 = [0.75, f64::MAX, f64::from_bits(1), f64::INFINITY];
+            let xs64 = [1.25, f64::MAX, f64::from_bits(2), -f64::INFINITY];
+            let packed64 = f64x4::new(ys64).atan2_p::<$P>(f64x4::new(xs64)).into_array();
+            for i in 0..4 {
+                let alone = f64x4::splat(ys64[i]).atan2_p::<$P>(f64x4::splat(xs64[i])).into_array()[0];
+                assert_eq!(
+                    packed64[i].to_bits(),
+                    alone.to_bits(),
+                    "{} f64 lane {i} independence failed: packed={} alone={}",
+                    $name,
+                    packed64[i],
+                    alone
+                );
+            }
+        }};
+    }
+
+    check_policy!(Performance, "Performance");
+    check_policy!(Precision, "Precision");
+    check_policy!(AvoidBranching<Performance, true>, "AvoidBranching<Performance>");
+    check_policy!(AvoidBranching<Precision, true>, "AvoidBranching<Precision>");
+    check_policy!(PreserveDenormals<Performance>, "PreserveDenormals<Performance>");
+    check_policy!(PreserveDenormals<Precision>, "PreserveDenormals<Precision>");
+}
+
 }

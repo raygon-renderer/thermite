@@ -1188,29 +1188,28 @@ impl<V: FloatVectorWithBits<Element = f32>> SpecializedRealMath<f32> for V {
         let neg_one = V::NEG_ONE;
         let zero = V::ZERO;
 
-        let (mut xa, mut ya) = (x.abs(), y.abs());
-        if const {
-            !matches!(
-                P::POLICY.denormal_behavior,
-                DenormalBehavior::Preserve | DenormalBehavior::Ignore
-            )
-        } {
-            // The angle depends only on the ratio, but flushing would turn a pair of
-            // subnormals into 0 / 0. Lift a pair whose larger part is below 2^-100 by
-            // 2^60 (exact) first: every subnormal becomes normal and nothing overflows.
-            let tiny = xa.max(ya).cmp_lt(crate::const_splat!(f32: hexf::hexf32!("0x1p-100")));
-            if crate::unlikely(tiny.any()) {
-                let lift: V = crate::const_splat!(f32: hexf::hexf32!("0x1p60"));
-                xa = tiny.select(xa * lift, xa);
-                ya = tiny.select(ya * lift, ya);
-            }
-        }
-        let x1 = xa.flush_denormals::<P>();
-        let y1 = ya.flush_denormals::<P>();
-
-        let swap_xy = y1.cmp_gt(x1);
-
         if const { P::POLICY.precision.le(PrecisionPolicy::Medium) } {
+            let (mut xa, mut ya) = (x.abs(), y.abs());
+            if const {
+                !matches!(
+                    P::POLICY.denormal_behavior,
+                    DenormalBehavior::Preserve | DenormalBehavior::Ignore
+                )
+            } {
+                // The angle depends only on the ratio, but flushing would turn a pair of
+                // subnormals into 0 / 0. Lift a pair whose larger part is below 2^-100 by
+                // 2^60 (exact) first: every subnormal becomes normal and nothing overflows.
+                let tiny = xa.max(ya).cmp_lt(crate::const_splat!(f32: hexf::hexf32!("0x1p-100")));
+                if crate::unlikely(tiny.any()) {
+                    let lift: V = crate::const_splat!(f32: hexf::hexf32!("0x1p60"));
+                    xa = tiny.select(xa * lift, xa);
+                    ya = tiny.select(ya * lift, ya);
+                }
+            }
+            let x1 = xa.flush_denormals::<P>();
+            let y1 = ya.flush_denormals::<P>();
+
+            let swap_xy = y1.cmp_gt(x1);
             let (a, b) = (x1, y1);
 
             let n = swap_xy.select(a, b);
@@ -1241,27 +1240,47 @@ impl<V: FloatVectorWithBits<Element = f32>> SpecializedRealMath<f32> for V {
             return r.copysign(y);
         }
 
-        let mut x2 = swap_xy.select(y1, x1);
-        let mut y2 = swap_xy.select(x1, y1);
+        let (xa, ya) = (x.abs(), y.abs());
+        let swap_xy = ya.cmp_gt(xa);
+        let mut x2 = swap_xy.select(ya, xa);
+        let mut y2 = swap_xy.select(xa, ya);
 
-        if const { P::POLICY.check_overflow } {
-            let both_infinite = x.is_infinite() & y.is_infinite();
+        // Single cold guard for all extreme magnitudes:
+        // - tiny (`x2 < 2^-100`): lift both by exact `2^60` so subnormal pairs stay normal
+        //   before flushing and keep full mantissa precision in `x2 * (sqrt(2) - 1)`.
+        // - non-finite (`inf`, `NaN`): map `(+-inf, +-inf)` to `(1.0, 1.0)` under `check_overflow`.
+        // - huge finite (`x2 >= 2^124`): halve both by exact `0.5` so `x2 + y2` never overflows.
+        let normal_x = x2.cmp_ge(crate::const_splat!(f32: hexf::hexf32!("0x1p-100")))
+            & x2.cmp_lt(crate::const_splat!(f32: hexf::hexf32!("0x1p124")));
 
-            //if crate::unlikely(both_infinite.any())
-            x2 = both_infinite.select(x2 & neg_one, x2); // get 1.0 with the sign of x
-            y2 = both_infinite.select(y2 & neg_one, y2); // get 1.0 with the sign of y
+        if const { P::POLICY.avoid_branching } || crate::unlikely(!normal_x.all()) {
+            let tiny = x2.cmp_lt(crate::const_splat!(f32: hexf::hexf32!("0x1p-100")));
+            let lift: V = crate::const_splat!(f32: hexf::hexf32!("0x1p60"));
+            x2 = tiny.select(x2 * lift, x2);
+            y2 = tiny.select(y2 * lift, y2);
+            x2 = x2.flush_denormals::<P>();
+
+            if const { P::POLICY.check_overflow } {
+                let both_infinite = x.is_infinite() & y.is_infinite();
+                x2 = both_infinite.select(x2 & neg_one, x2); // get 1.0 with the sign of x
+                y2 = both_infinite.select(y2 & neg_one, y2); // get 1.0 with the sign of y
+            }
+
+            let huge = x2.cmp_ge(crate::const_splat!(f32: hexf::hexf32!("0x1p124"))) & x2.is_finite();
+            x2 = huge.select(x2 * V::HALF, x2);
+            y2 = huge.select(y2 * V::HALF, y2);
         }
 
-        // x = y = 0 will produce NAN. No problem, fixed below
-        let t = y2 / x2;
+        // On the hot path `x2 >= 2^-100` is already normal; only `y2` can be subnormal.
+        y2 = y2.flush_denormals::<P>();
 
-        // small:  z = t / 1.0;
-        // medium: z = (t-1.0) / (t+1.0);
-        let not_small = t.cmp_ge(crate::const_splat!(f32: SQRT_2 - 1.0));
-
-        let a = t + neg_one.zz(not_small);
-        let b = V::ONE + t.zz(not_small);
-
+        // Direct octant split without first dividing `y2 / x2`:
+        // - small:  `z = y2 / x2`
+        // - medium: `z = (y2 - x2) / (x2 + y2)`
+        // x = y = 0 will produce NAN. No problem, fixed below.
+        let not_small = y2.cmp_ge(x2 * crate::const_splat!(f32: SQRT_2 - 1.0));
+        let a = y2.sub_c(not_small, x2);
+        let b = x2.add_c(not_small, y2);
         let s = V::FRAC_PI_4.zz(not_small);
 
         let z = a / b;

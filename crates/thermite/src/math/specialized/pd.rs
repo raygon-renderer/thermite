@@ -271,21 +271,20 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         if const { P::POLICY.avoid_branching } || x_small.any() {
             let x2 = x * x;
 
+            // `x2 <= 1` on every lane selected by `x_small`, so evaluate the rational
+            // directly without `poly_rational_n`'s `x > 1` inversion branch.
             #[rustfmt::skip]
-            let y1 = x2.poly_rational_n_p::<P, _, _>(
-                &[
-                    -3.51754964808151394800E5,
-                    -1.15614435765005216044E4,
-                    -1.63725857525983828727E2,
-                    -7.89474443963537015605E-1,
-                ],
-                &[
-                    -2.11052978884890840399E6,
-                    3.61578279834431989373E4,
-                    -2.77711081420602794433E2,
-                    1.0,
-                ],
-            ).mul_adde(x * x2, x);
+            let y1 = x2.poly_p::<P, _>(&[
+                -3.51754964808151394800E5,
+                -1.15614435765005216044E4,
+                -1.63725857525983828727E2,
+                -7.89474443963537015605E-1,
+            ]).approx_div_p::<P>(x2.poly_p::<P, _>(&[
+                -2.11052978884890840399E6,
+                3.61578279834431989373E4,
+                -2.77711081420602794433E2,
+                1.0,
+            ])).mul_adde(x * x2, x);
 
             sinh = x_small.select(y1, sinh);
         }
@@ -319,21 +318,19 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         if const { P::POLICY.avoid_branching } || x_small.any() {
             let x2 = x * x;
 
+            // `x2 <= 1` on every lane selected by `x_small`.
             #[rustfmt::skip]
-            let y1 = x2.poly_rational_n_p::<P, _, _>(
-                &[
-                    -3.51754964808151394800E5,
-                    -1.15614435765005216044E4,
-                    -1.63725857525983828727E2,
-                    -7.89474443963537015605E-1,
-                ],
-                &[
-                    -2.11052978884890840399E6,
-                    3.61578279834431989373E4,
-                    -2.77711081420602794433E2,
-                    1.0,
-                ],
-            ).mul_adde(x * x2, x);
+            let y1 = x2.poly_p::<P, _>(&[
+                -3.51754964808151394800E5,
+                -1.15614435765005216044E4,
+                -1.63725857525983828727E2,
+                -7.89474443963537015605E-1,
+            ]).approx_div_p::<P>(x2.poly_p::<P, _>(&[
+                -2.11052978884890840399E6,
+                3.61578279834431989373E4,
+                -2.77711081420602794433E2,
+                1.0,
+            ])).mul_adde(x * x2, x);
 
             y2 = x_small.select(y1, y2);
         }
@@ -380,20 +377,18 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         if const { P::POLICY.avoid_branching } || x_small.any() {
             let x2 = x * x;
 
+            // `x2 <= 0.625^2 < 1` on every lane selected by `x_small`.
             #[rustfmt::skip]
-            let y1 = x2.poly_rational_n_p::<P, _, _>(
-                &[
-                    -1.61468768441708447952E3,
-                    -9.92877231001918586564E1,
-                    -9.64399179425052238628E-1,
-                ],
-                &[
-                     4.84406305325125486048E3,
-                    2.23548839060100448583E3,
-                    1.12811678491632931402E2,
-                    1.0,
-                ],
-            ).mul_adde(x * x2, x);
+            let y1 = x2.poly_p::<P, _>(&[
+                -1.61468768441708447952E3,
+                -9.92877231001918586564E1,
+                -9.64399179425052238628E-1,
+            ]).approx_div_p::<P>(x2.poly_p::<P, _>(&[
+                 4.84406305325125486048E3,
+                2.23548839060100448583E3,
+                1.12811678491632931402E2,
+                1.0,
+            ])).mul_adde(x * x2, x);
 
             y2 = x_small.select(y1, y2);
         }
@@ -462,23 +457,22 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         }
 
         if const { P::POLICY.avoid_branching } || x_small.any() {
+            // `x2 <= 0.533^2 < 1` on every lane selected by `x_small`.
             let y1 = x2
-                .poly_rational_n_p::<P, _, _>(
-                    &[
-                        -5.56682227230859640450E0,
-                        -9.09030533308377316566E0,
-                        -4.37390226194356683570E0,
-                        -5.91750212056387121207E-1,
-                        -4.33231683752342103572E-3,
-                    ],
-                    &[
-                        3.34009336338516356383E1,
-                        6.95722521337257608734E1,
-                        4.86042483805291788324E1,
-                        1.28757002067426453537E1,
-                        1.0,
-                    ],
-                )
+                .poly_p::<P, _>(&[
+                    -5.56682227230859640450E0,
+                    -9.09030533308377316566E0,
+                    -4.37390226194356683570E0,
+                    -5.91750212056387121207E-1,
+                    -4.33231683752342103572E-3,
+                ])
+                .approx_div_p::<P>(x2.poly_p::<P, _>(&[
+                    3.34009336338516356383E1,
+                    6.95722521337257608734E1,
+                    4.86042483805291788324E1,
+                    1.28757002067426453537E1,
+                    1.0,
+                ]))
                 .mul_adde(x * x2, x);
 
             y2 = x_small.select(y1, y2);
@@ -523,24 +517,23 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         }
 
         if const { P::POLICY.avoid_branching } || x_small.any() {
+            // `x1 <= 0.49 < 1` on every lane selected by `x_small`.
             let mut y1 = x1.sqrt()
-                * x1.poly_rational_n_p::<P, _, _>(
-                    &[
-                        1.10855947270161294369E5,
-                        1.08102874834699867335E5,
-                        3.43989375926195455866E4,
-                        3.94726656571334401102E3,
-                        1.18801130533544501356E2,
-                    ],
-                    &[
-                        7.83869920495893927727E4,
-                        8.29725251988426222434E4,
-                        2.97683430363289370382E4,
-                        4.15352677227719831579E3,
-                        1.86145380837903397292E2,
-                        1.0,
-                    ],
-                );
+                * x1.poly_p::<P, _>(&[
+                    1.10855947270161294369E5,
+                    1.08102874834699867335E5,
+                    3.43989375926195455866E4,
+                    3.94726656571334401102E3,
+                    1.18801130533544501356E2,
+                ])
+                .approx_div_p::<P>(x1.poly_p::<P, _>(&[
+                    7.83869920495893927727E4,
+                    8.29725251988426222434E4,
+                    2.97683430363289370382E4,
+                    4.15352677227719831579E3,
+                    1.86145380837903397292E2,
+                    1.0,
+                ]));
 
             if const { P::POLICY.check_overflow } {
                 y1 = x0.cmp_lt(V::ONE).select(V::NAN, y1);
@@ -591,24 +584,23 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         if const { P::POLICY.avoid_branching } || x_small.any() {
             let x2 = x * x;
 
+            // `x2 <= 0.25 < 1` on every lane selected by `x_small`.
             let y1 = x2
-                .poly_rational_n_p::<P, _, _>(
-                    &[
-                        -3.09092539379866942570E1,
-                        6.54566728676544377376E1,
-                        -4.61252884198732692637E1,
-                        1.20426861384072379242E1,
-                        -8.54074331929669305196E-1,
-                    ],
-                    &[
-                        -9.27277618139601130017E1,
-                        2.52006675691344555838E2,
-                        -2.49839401325893582852E2,
-                        1.08938092147140262656E2,
-                        -1.95638849376911654834E1,
-                        1.0,
-                    ],
-                )
+                .poly_p::<P, _>(&[
+                    -3.09092539379866942570E1,
+                    6.54566728676544377376E1,
+                    -4.61252884198732692637E1,
+                    1.20426861384072379242E1,
+                    -8.54074331929669305196E-1,
+                ])
+                .approx_div_p::<P>(x2.poly_p::<P, _>(&[
+                    -9.27277618139601130017E1,
+                    2.52006675691344555838E2,
+                    -2.49839401325893582852E2,
+                    1.08938092147140262656E2,
+                    -1.95638849376911654834E1,
+                    1.0,
+                ]))
                 .mul_adde(x * x2, x);
 
             y2 = x_small.select(y1, y2);
@@ -1015,17 +1007,12 @@ fn fraction2<V: FloatVectorWithBits<Element = f64>>(x: V) -> V {
 }
 
 #[inline(always)]
-fn exponent<V: FloatVectorWithBits<Element = f64>>(x: V) -> V::SignedBits {
-    // shift out sign, extract exp, subtract bias
-    V::SignedBits::from_bits((V::Bits::from_bits(x) << 1) >> 53) - V::SignedBits::splat(0x3FF)
-}
-
-#[inline(always)]
 fn exponent_f<V: FloatVectorWithBits<Element = f64>>(x: V) -> V {
     let pow2_52: V = crate::const_splat!(f64: 4503599627370496.0);
     let bias: V = crate::const_splat!(f64: 1023.0);
 
-    V::from_bits((V::Bits::from_bits(x) >> 52) | pow2_52.into_bits()) - (pow2_52 + bias)
+    // Shift out the sign bit so negative inputs also decode cleanly before domain checks.
+    V::from_bits(((V::Bits::from_bits(x) << 1) >> 53) | pow2_52.into_bits()) - (pow2_52 + bias)
 }
 
 #[inline(always)]
@@ -1049,7 +1036,7 @@ fn ln_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const P1: boo
     }
 
     let mut x = fraction2::<V>(x1);
-    let mut fe = V::cast_from(exponent::<V>(x1));
+    let mut fe = exponent_f::<V>(x1);
 
     let blend = x.cmp_gt(crate::const_splat!(f64: SQRT_2 * 0.5));
 
@@ -1139,87 +1126,134 @@ fn ln_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const P1: boo
 fn atan_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ATAN2: bool>(y: V, x: V) -> V {
     let morebits: V = crate::const_splat!(f64: 6.123233995736765886130E-17);
     let morebitso2: V = crate::const_splat!(f64: 6.123233995736765886130E-17 * 0.5);
-    let t3po8: V = crate::const_splat!(f64: SQRT_2 + 1.0);
 
-    let mut swapxy = GenericMask::FALSY;
+    let (z, not_small, s, fac, swapxy) = if const { ATAN2 } {
+        let (xa, ya) = (x.abs(), y.abs());
+        let swapxy = ya.cmp_gt(xa);
+        let mut x2 = swapxy.select(ya, xa);
+        let mut y2 = swapxy.select(xa, ya);
 
-    let t = if ATAN2 {
-        let (mut xa, mut ya) = (x.abs(), y.abs());
-        if const {
-            !matches!(
-                P::POLICY.denormal_behavior,
-                DenormalBehavior::Preserve | DenormalBehavior::Ignore
-            )
-        } {
-            // The angle depends only on the ratio, but flushing would turn a pair of
-            // subnormals into 0 / 0. Lift a pair whose larger part is below 2^-900 by
-            // 2^200 (exact) first: every subnormal becomes normal and nothing overflows.
-            let tiny = xa.max(ya).cmp_lt(crate::const_splat!(f64: hexf::hexf64!("0x1p-900")));
-            if crate::unlikely(tiny.any()) {
-                let lift: V = crate::const_splat!(f64: hexf::hexf64!("0x1p200"));
-                xa = tiny.select(xa * lift, xa);
-                ya = tiny.select(ya * lift, ya);
-            }
-        }
-        let x1 = xa.flush_denormals::<P>();
-        let y1 = ya.flush_denormals::<P>();
+        // Single cold guard for all extreme magnitudes:
+        // - tiny (`x2 < 2^-900`): lift both by exact `2^200` so subnormal pairs stay normal
+        //   before flushing and keep full mantissa precision in `x2 * 0.5`.
+        // - non-finite (`inf`, `NaN`): map `(+-inf, +-inf)` to `(1.0, 1.0)` under `check_overflow`.
+        // - huge finite (`x2 >= 2^1020`): halve both by exact `0.5` so `x2 + y2` never overflows.
+        let normal_x = x2.cmp_ge(crate::const_splat!(f64: hexf::hexf64!("0x1p-900")))
+            & x2.cmp_lt(crate::const_splat!(f64: hexf::hexf64!("0x1p1020")));
 
-        swapxy = y1.cmp_gt(x1);
+        if const { P::POLICY.avoid_branching } || crate::unlikely(!normal_x.all()) {
+            let tiny = x2.cmp_lt(crate::const_splat!(f64: hexf::hexf64!("0x1p-900")));
+            let lift: V = crate::const_splat!(f64: hexf::hexf64!("0x1p200"));
+            x2 = tiny.select(x2 * lift, x2);
+            y2 = tiny.select(y2 * lift, y2);
+            x2 = x2.flush_denormals::<P>();
 
-        let mut x2 = swapxy.select(y1, x1);
-        let mut y2 = swapxy.select(x1, y1);
-
-        if const { P::POLICY.check_overflow } {
-            let both_inf = x.is_infinite() & y.is_infinite();
-
-            // TODO: Benchmark this branch
-            if crate::unlikely(both_inf.any()) {
+            if const { P::POLICY.check_overflow } {
+                let both_inf = x.is_infinite() & y.is_infinite();
                 x2 = both_inf.select(x2 & V::NEG_ONE, x2);
                 y2 = both_inf.select(y2 & V::NEG_ONE, y2);
             }
+
+            let huge = x2.cmp_ge(crate::const_splat!(f64: hexf::hexf64!("0x1p1020"))) & x2.is_finite();
+            x2 = huge.select(x2 * V::HALF, x2);
+            y2 = huge.select(y2 * V::HALF, y2);
         }
 
-        y2 / x2
+        // On the hot path `x2 >= 2^-900` is already normal; only `y2` can be subnormal.
+        y2 = y2.flush_denormals::<P>();
+
+        // Direct octant split at `y2 / x2 >= 0.5` without first dividing `y2 / x2`:
+        // - small (`y2 < 0.5 * x2`):   `z = y2 / x2` in `[0, 0.5)`
+        // - medium (`0.5 * x2 <= y2 <= x2`): `z = (y2 - x2) / (x2 + y2)` in `[-1/3, 0]`,
+        //   where `y2 - x2` is exact by Sterbenz's lemma and `|z| <= 0.5`.
+        let not_small = y2.cmp_ge(x2 * V::HALF);
+        let a = y2.sub_c(not_small, x2);
+        let b = x2.add_c(not_small, y2);
+        let z = a / b;
+
+        (z, not_small, V::FRAC_PI_4, morebitso2, swapxy)
+    } else if const { matches!(V::HAS_NATIVE_FMA, tribool::True) } {
+        let t = y.abs().flush_denormals::<P>();
+
+        // Split at exact powers of two (`0.5` and `2.0`): `|z| <= 0.5` in every region,
+        // and `t - 1.0` is exact by Sterbenz's lemma on `[0.5, 2.0]`.
+        let not_small = t.cmp_ge(V::HALF);
+        let not_big = t.cmp_le(V::TWO);
+
+        let s = not_big.select(V::FRAC_PI_4, V::FRAC_PI_2);
+        let fac = not_big.select(morebitso2, morebits);
+
+        let a = V::NEG_ONE.zz(not_small).add_c(not_big, t);
+        let b = V::ONE.zz(not_big).add_c(not_small, t);
+        let z = a / b;
+
+        (z, not_small, s, fac, GenericMask::FALSY)
     } else {
-        y.abs()
+        let t = y.abs().flush_denormals::<P>();
+        let t3po8: V = crate::const_splat!(f64: SQRT_2 + 1.0);
+
+        let not_big = t.cmp_le(t3po8);
+        let not_small = t.cmp_ge(crate::const_splat!(f64: 0.66));
+
+        let s = not_big.select(V::FRAC_PI_4, V::FRAC_PI_2);
+        let fac = not_big.select(morebitso2, morebits);
+
+        let a = V::NEG_ONE.zz(not_small).add_c(not_big, t);
+        let b = V::ONE.zz(not_big).add_c(not_small, t);
+        let z = a / b;
+
+        (z, not_small, s, fac, GenericMask::FALSY)
     };
-
-    let t = t.flush_denormals::<P>();
-
-    let not_big = t.cmp_le(t3po8);
-    let not_small = t.cmp_ge(crate::const_splat!(f64: 0.66));
-
-    let s = not_big.select(V::FRAC_PI_4, V::FRAC_PI_2);
-    let fac = not_big.select(morebitso2, morebits);
-
-    // lightweight select logic using zeroing and conditional adds
-    let a = V::NEG_ONE.zz(not_small).add_c(not_big, t);
-    let b = V::ONE.zz(not_big).add_c(not_small, t);
-
-    let z = a / b;
 
     let zz = z * z;
 
-    let re0 = zz.poly_p::<P, _>(&[
-        -6.485021904942025371773E1,
-        -1.228866684490136173410E2,
-        -7.500855792314704667340E1,
-        -1.615753718733365076637E1,
-        -8.750608600031904122785E-1,
-    ]) / zz.poly_p::<P, _>(&[
-        1.945506571482613964425E2,
-        4.853903996359136964868E2,
-        4.328810604912902668951E2,
-        1.650270098316988542046E2,
-        2.485846490142306297962E1,
-        1.0,
-    ]);
+    // Use the division-free minimax polynomial for `atan2` on every backend (eliminating
+    // 2 of 3 divisions) and for `atan` when native FMA is available. Non-FMA `atan` keeps
+    // the Cephes rational, which avoids extra mul/add pairs on narrow SSE registers.
+    let re0 = if const { ATAN2 || matches!(V::HAS_NATIVE_FMA, tribool::True) } {
+        // Weighted Remez minimax polynomial for `(atan(z) / z - 1) / z^2` on `z^2 in [0, 0.25]`
+        // (max relative error `4.55e-18`, ~0.041 ulp in f64), split into balanced 6+6 even/odd
+        // chains for ILP under both Estrin (`Performance`) and Horner (`Precision`).
+        let zz2 = zz * zz;
+        let even = zz2.poly_rev_p::<P, _>(&[
+            -0.027435417276040895,
+            -0.051220175891313606,
+            -0.06663811072598859,
+            -0.09090896248127524,
+            -0.1428571427638965,
+            -0.3333333333333298,
+        ]);
+        let odd = zz2.poly_rev_p::<P, _>(&[
+            0.010117156914143523,
+            0.04186535290100478,
+            0.05858301768249857,
+            0.07692073961075874,
+            0.1111111065978523,
+            0.19999999999903156,
+        ]);
+        odd.mul_adde(zz, even)
+    } else {
+        zz.poly_p::<P, _>(&[
+            -6.485021904942025371773E1,
+            -1.228866684490136173410E2,
+            -7.500855792314704667340E1,
+            -1.615753718733365076637E1,
+            -8.750608600031904122785E-1,
+        ]) / zz.poly_p::<P, _>(&[
+            1.945506571482613964425E2,
+            4.853903996359136964868E2,
+            4.328810604912902668951E2,
+            1.650270098316988542046E2,
+            2.485846490142306297962E1,
+            1.0,
+        ])
+    };
 
     // place additions before mul_add to lessen dependency chain
     // also use conditional adds to avoid branching
     let mut re = re0.mul_adde(z * zz, z.add_c(not_small, s).add_c(not_small, fac));
 
-    if ATAN2 {
+    if const { ATAN2 } {
         re = swapxy.select(V::FRAC_PI_2 - re, re);
         re = (x | y).cmp_eq(V::ZERO).select(V::ZERO, re); // atan2(0,0) = 0 by convention
         // also for x = -0.
@@ -1232,6 +1266,48 @@ fn atan_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ATAN2: 
 #[inline(always)]
 fn asin_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ACOS: bool>(x: V) -> V {
     let xa = x.abs().flush_denormals::<P>();
+
+    // On FMA backends, unify both branches at `|x| > 0.5` into a single branchless,
+    // division-free minimax polynomial on `u in [0, 0.25]`, overlapping its FMAs with `sqrt`.
+    if const { matches!(V::HAS_NATIVE_FMA, tribool::True) } {
+        let is_big = xa.cmp_gt(V::HALF);
+        let x1 = V::HALF * (V::ONE - xa);
+        let u = is_big.select(x1, xa * xa);
+        let r = is_big.select(x1.sqrt(), xa);
+
+        // Weighted Remez minimax polynomial for `(asin(sqrt(u)) / sqrt(u) - 1) / u`
+        // on `u in [0, 0.25]` (max relative error `1.45e-18`, ~0.013 ulp in f64),
+        // split into even/odd chains for ILP under both Estrin and Horner.
+        let u2 = u * u;
+        let even = u2.poly_rev_p::<P, _>(&[
+            0.032628641055542536,
+            0.021707475461348474,
+            0.010780257577310865,
+            0.013980820727531857,
+            0.02237221498909803,
+            0.0446428571746136,
+            0.1666666666666676,
+        ]);
+        let odd = u2.poly_rev_p::<P, _>(&[
+            -0.020999095663493,
+            0.0037063943855481177,
+            0.01139891111513931,
+            0.017351611993685623,
+            0.03038194270771771,
+            0.07499999999970798,
+        ]);
+        let z = odd.mul_adde(u, even).mul_adde(u * r, r);
+
+        let z1 = z + z;
+        return if const { ACOS } {
+            let z1 = x.select_negative(V::PI - z1, z1);
+            let z2 = V::FRAC_PI_2 - z.mul_sign(x);
+            is_big.select(z1, z2)
+        } else {
+            let z1 = V::FRAC_PI_2 - z1;
+            is_big.select(z1, z).mul_sign(x)
+        };
+    }
 
     let is_big = xa.cmp_ge(crate::const_splat!(f64: 0.625));
 
