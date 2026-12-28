@@ -972,3 +972,29 @@ macro_rules! bitcast_diff {
         }
     }};
 }
+
+/// ULP error of `got` relative to `want` for `f64`. Bit-equal values and matching NaNs
+/// return `0.0`; mismatched non-finite values return `f64::INFINITY`.
+pub fn ulp_f64(got: f64, want: f64) -> f64 {
+    if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
+        return 0.0;
+    }
+    if !got.is_finite() || !want.is_finite() {
+        return f64::INFINITY;
+    }
+    let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
+    (got - want).abs() / ulp
+}
+
+/// ULP error of `got` relative to `want` for `f32`. Bit-equal values and matching NaNs
+/// return `0.0`; mismatched non-finite values return `f64::INFINITY`.
+pub fn ulp_f32(got: f32, want: f32) -> f64 {
+    if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
+        return 0.0;
+    }
+    if !got.is_finite() || !want.is_finite() {
+        return f64::INFINITY;
+    }
+    let ulp = f32::from_bits(want.abs().to_bits() + 1) - want.abs();
+    ((got - want).abs() / ulp) as f64
+}

@@ -540,22 +540,6 @@ fn subnormal_pairs_every_tier() {
 fn huge_magnitudes_seams_and_mixed_extremes() {
     use thermite::math::policy::policies::{AvoidBranching, PreserveDenormals};
 
-    fn ulp_f64(got: f64, want: f64) -> f64 {
-        if got.to_bits() == want.to_bits() {
-            return 0.0;
-        }
-        let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
-        (got - want).abs() / ulp
-    }
-
-    fn ulp_f32(got: f32, want: f32) -> f64 {
-        if got.to_bits() == want.to_bits() {
-            return 0.0;
-        }
-        let ulp = f32::from_bits(want.abs().to_bits() + 1) - want.abs();
-        ((got - want).abs() / ulp) as f64
-    }
-
     let huge64: [(f64, f64); 8] = [
         (f64::MAX, f64::MAX),
         (f64::MAX, 0.75 * f64::MAX),
@@ -583,7 +567,7 @@ fn huge_magnitudes_seams_and_mixed_extremes() {
                     let got = f64x4::splat(a).atan2_p::<$P>(f64x4::splat(b)).into_array()[0];
                     let want = libm::atan2(a, b);
                     assert!(
-                        got.is_finite() && ulp_f64(got, want) <= 2.0,
+                        got.is_finite() && harness::ulp_f64(got, want) <= 2.0,
                         "{} f64 huge atan2({a:e}, {b:e}) = {got}, want {want}",
                         $name
                     );
@@ -594,7 +578,7 @@ fn huge_magnitudes_seams_and_mixed_extremes() {
                     let got = f32x8::splat(a).atan2_p::<$P>(f32x8::splat(b)).into_array()[0];
                     let want = libm::atan2f(a, b);
                     assert!(
-                        got.is_finite() && ulp_f32(got, want) <= 3.0,
+                        got.is_finite() && harness::ulp_f32(got, want) <= 3.0,
                         "{} f32 huge atan2({a:e}, {b:e}) = {got}, want {want}",
                         $name
                     );
@@ -607,11 +591,11 @@ fn huge_magnitudes_seams_and_mixed_extremes() {
                 for (a, b) in [(r64, 1.0), (1.0, r64), (-r64, -1.0), (r64 * 3.7, -3.7)] {
                     let got = f64x4::splat(a).atan2_p::<$P>(f64x4::splat(b)).into_array()[0];
                     let want = libm::atan2(a, b);
+                    let u = harness::ulp_f64(got, want);
                     assert!(
-                        ulp_f64(got, want) <= 2.0,
-                        "{} f64 seam atan2({a}, {b}) = {got}, want {want} ({:.2} ulp)",
+                        u <= 2.0,
+                        "{} f64 seam atan2({a}, {b}) = {got}, want {want} ({u:.2} ulp)",
                         $name,
-                        ulp_f64(got, want)
                     );
                 }
 
@@ -619,11 +603,11 @@ fn huge_magnitudes_seams_and_mixed_extremes() {
                 for (a, b) in [(r32, 1.0), (1.0, r32), (-r32, -1.0), (r32 * 3.7, -3.7)] {
                     let got = f32x8::splat(a).atan2_p::<$P>(f32x8::splat(b)).into_array()[0];
                     let want = libm::atan2f(a, b);
+                    let u = harness::ulp_f32(got, want);
                     assert!(
-                        ulp_f32(got, want) <= 3.0,
-                        "{} f32 seam atan2({a}, {b}) = {got}, want {want} ({:.2} ulp)",
+                        u <= 3.0,
+                        "{} f32 seam atan2({a}, {b}) = {got}, want {want} ({u:.2} ulp)",
                         $name,
-                        ulp_f32(got, want)
                     );
                 }
             }

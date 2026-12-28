@@ -269,24 +269,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
 
         // if any are small, use a polynomial approximation
         if const { P::POLICY.avoid_branching } || x_small.any() {
-            let x2 = x * x;
-
-            // `x2 <= 1` on every lane selected by `x_small`, so evaluate the rational
-            // directly without `poly_rational_n`'s `x > 1` inversion branch.
-            #[rustfmt::skip]
-            let y1 = x2.poly_p::<P, _>(&[
-                -3.51754964808151394800E5,
-                -1.15614435765005216044E4,
-                -1.63725857525983828727E2,
-                -7.89474443963537015605E-1,
-            ]).approx_div_p::<P>(x2.poly_p::<P, _>(&[
-                -2.11052978884890840399E6,
-                3.61578279834431989373E4,
-                -2.77711081420602794433E2,
-                1.0,
-            ])).mul_adde(x * x2, x);
-
-            sinh = x_small.select(y1, sinh);
+            sinh = x_small.select(sinh_small_d::<Self, P>(x), sinh);
         }
 
         (sinh.mul_sign(x0), cosh)
@@ -316,23 +299,7 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         }
 
         if const { P::POLICY.avoid_branching } || x_small.any() {
-            let x2 = x * x;
-
-            // `x2 <= 1` on every lane selected by `x_small`.
-            #[rustfmt::skip]
-            let y1 = x2.poly_p::<P, _>(&[
-                -3.51754964808151394800E5,
-                -1.15614435765005216044E4,
-                -1.63725857525983828727E2,
-                -7.89474443963537015605E-1,
-            ]).approx_div_p::<P>(x2.poly_p::<P, _>(&[
-                -2.11052978884890840399E6,
-                3.61578279834431989373E4,
-                -2.77711081420602794433E2,
-                1.0,
-            ])).mul_adde(x * x2, x);
-
-            y2 = x_small.select(y1, y2);
+            y2 = x_small.select(sinh_small_d::<Self, P>(x), y2);
         }
 
         y2.mul_sign(x0)
@@ -1007,6 +974,27 @@ fn fraction2<V: FloatVectorWithBits<Element = f64>>(x: V) -> V {
 }
 
 #[inline(always)]
+fn sinh_small_d<V: FloatVectorWithBits<Element = f64>, P: Policy>(x: V) -> V {
+    let x2 = x * x;
+
+    // `x2 <= 1` on every lane selected by `x_small`, so evaluate the rational
+    // directly without `poly_rational_n`'s `x > 1` inversion branch.
+    #[rustfmt::skip]
+    let y = x2.poly_p::<P, _>(&[
+        -3.51754964808151394800E5,
+        -1.15614435765005216044E4,
+        -1.63725857525983828727E2,
+        -7.89474443963537015605E-1,
+    ]).approx_div_p::<P>(x2.poly_p::<P, _>(&[
+        -2.11052978884890840399E6,
+        3.61578279834431989373E4,
+        -2.77711081420602794433E2,
+        1.0,
+    ])).mul_adde(x * x2, x);
+    y
+}
+
+#[inline(always)]
 fn exponent_f<V: FloatVectorWithBits<Element = f64>>(x: V) -> V {
     let pow2_52: V = crate::const_splat!(f64: 4503599627370496.0);
     let bias: V = crate::const_splat!(f64: 1023.0);
@@ -1172,28 +1160,19 @@ fn atan_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ATAN2: 
         let z = a / b;
 
         (z, not_small, V::FRAC_PI_4, morebitso2, swapxy)
-    } else if const { matches!(V::HAS_NATIVE_FMA, tribool::True) } {
-        let t = y.abs().flush_denormals::<P>();
-
-        // Split at exact powers of two (`0.5` and `2.0`): `|z| <= 0.5` in every region,
-        // and `t - 1.0` is exact by Sterbenz's lemma on `[0.5, 2.0]`.
-        let not_small = t.cmp_ge(V::HALF);
-        let not_big = t.cmp_le(V::TWO);
-
-        let s = not_big.select(V::FRAC_PI_4, V::FRAC_PI_2);
-        let fac = not_big.select(morebitso2, morebits);
-
-        let a = V::NEG_ONE.zz(not_small).add_c(not_big, t);
-        let b = V::ONE.zz(not_big).add_c(not_small, t);
-        let z = a / b;
-
-        (z, not_small, s, fac, GenericMask::FALSY)
     } else {
         let t = y.abs().flush_denormals::<P>();
-        let t3po8: V = crate::const_splat!(f64: SQRT_2 + 1.0);
 
-        let not_big = t.cmp_le(t3po8);
-        let not_small = t.cmp_ge(crate::const_splat!(f64: 0.66));
+        // On FMA backends, split at exact powers of two (`0.5` and `2.0`) so `|z| <= 0.5`
+        // everywhere and `t - 1.0` is exact by Sterbenz's lemma on `[0.5, 2.0]`.
+        let (not_small, not_big) = if const { matches!(V::HAS_NATIVE_FMA, tribool::True) } {
+            (t.cmp_ge(V::HALF), t.cmp_le(V::TWO))
+        } else {
+            (
+                t.cmp_ge(crate::const_splat!(f64: 0.66)),
+                t.cmp_le(crate::const_splat!(f64: SQRT_2 + 1.0)),
+            )
+        };
 
         let s = not_big.select(V::FRAC_PI_4, V::FRAC_PI_2);
         let fac = not_big.select(morebitso2, morebits);
@@ -1212,24 +1191,24 @@ fn atan_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ATAN2: 
     // the Cephes rational, which avoids extra mul/add pairs on narrow SSE registers.
     let re0 = if const { ATAN2 || matches!(V::HAS_NATIVE_FMA, tribool::True) } {
         // Weighted Remez minimax polynomial for `(atan(z) / z - 1) / z^2` on `z^2 in [0, 0.25]`
-        // (max relative error `4.55e-18`, ~0.041 ulp in f64), split into balanced 6+6 even/odd
-        // chains for ILP under both Estrin (`Performance`) and Horner (`Precision`).
+        // (max relative error `4.19e-18`, ~0.038 half-ulp in f64), split into balanced 6+6
+        // even/odd chains for ILP under both Estrin (`Performance`) and Horner (`Precision`).
         let zz2 = zz * zz;
         let even = zz2.poly_rev_p::<P, _>(&[
-            -0.027435417276040895,
-            -0.051220175891313606,
-            -0.06663811072598859,
-            -0.09090896248127524,
-            -0.1428571427638965,
+            -0.027435430569637542,
+            -0.05122018074382191,
+            -0.06663811098355436,
+            -0.09090896248388883,
+            -0.14285714276390069,
             -0.3333333333333298,
         ]);
         let odd = zz2.poly_rev_p::<P, _>(&[
-            0.010117156914143523,
-            0.04186535290100478,
-            0.05858301768249857,
-            0.07692073961075874,
-            0.1111111065978523,
-            0.19999999999903156,
+            0.010117163951225677,
+            0.04186536359339236,
+            0.058583019062846214,
+            0.07692073964272632,
+            0.11111110659798829,
+            0.19999999999903162,
         ]);
         odd.mul_adde(zz, even)
     } else {
@@ -1276,25 +1255,24 @@ fn asin_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const ACOS: b
         let r = is_big.select(x1.sqrt(), xa);
 
         // Weighted Remez minimax polynomial for `(asin(sqrt(u)) / sqrt(u) - 1) / u`
-        // on `u in [0, 0.25]` (max relative error `1.45e-18`, ~0.013 ulp in f64),
-        // split into even/odd chains for ILP under both Estrin and Horner.
+        // on `u in [0, 0.25]` (max relative error `1.64e-17`, ~0.15 half-ulp in f64),
+        // split into balanced 6+6 even/odd chains for ILP under both Estrin and Horner.
         let u2 = u * u;
         let even = u2.poly_rev_p::<P, _>(&[
-            0.032628641055542536,
-            0.021707475461348474,
-            0.010780257577310865,
-            0.013980820727531857,
-            0.02237221498909803,
-            0.0446428571746136,
-            0.1666666666666676,
+            -0.01622415910550496,
+            0.006527995938264611,
+            0.013885236128837547,
+            0.022371758054628335,
+            0.04464285682833281,
+            0.16666666666665408,
         ]);
         let odd = u2.poly_rev_p::<P, _>(&[
-            -0.020999095663493,
-            0.0037063943855481177,
-            0.01139891111513931,
-            0.017351611993685623,
-            0.03038194270771771,
-            0.07499999999970798,
+            0.03191220476089676,
+            0.01952820677199644,
+            0.01216920706762239,
+            0.01735970469890208,
+            0.030381959136790454,
+            0.07500000000337008,
         ]);
         let z = odd.mul_adde(u, even).mul_adde(u * r, r);
 

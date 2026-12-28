@@ -946,14 +946,6 @@ mod inverse_trig_and_hyperbolics {
         let name = harness::label::<S>("");
         type V64<S> = Vector<<S as Simd>::f64x4>;
 
-        fn ulp_f64(got: f64, want: f64) -> f64 {
-            if got.to_bits() == want.to_bits() {
-                return 0.0;
-            }
-            let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
-            (got - want).abs() / ulp
-        }
-
         let mut unit_pts: Vec<f64> = Vec::new();
         for i in -200..=200 {
             unit_pts.push(i as f64 / 200.0);
@@ -1006,20 +998,20 @@ mod inverse_trig_and_hyperbolics {
                 for &x in &unit_pts {
                     let got_as = V64::<S>::splat(x).asin_p::<$P>().extract::<0>();
                     let want_as = libm::asin(x);
+                    let u_as = harness::ulp_f64(got_as, want_as);
                     assert!(
-                        ulp_f64(got_as, want_as) <= 2.0,
-                        "[{name}] {} asin({x:?}) = {got_as:?}, want {want_as:?} ({:.2} ulp)",
+                        u_as <= 2.0,
+                        "[{name}] {} asin({x:?}) = {got_as:?}, want {want_as:?} ({u_as:.2} ulp)",
                         $tier,
-                        ulp_f64(got_as, want_as)
                     );
 
                     let got_ac = V64::<S>::splat(x).acos_p::<$P>().extract::<0>();
                     let want_ac = libm::acos(x);
+                    let u_ac = harness::ulp_f64(got_ac, want_ac);
                     assert!(
-                        ulp_f64(got_ac, want_ac) <= 2.0,
-                        "[{name}] {} acos({x:?}) = {got_ac:?}, want {want_ac:?} ({:.2} ulp)",
+                        u_ac <= 2.0,
+                        "[{name}] {} acos({x:?}) = {got_ac:?}, want {want_ac:?} ({u_ac:.2} ulp)",
                         $tier,
-                        ulp_f64(got_ac, want_ac)
                     );
                 }
 
@@ -1056,11 +1048,11 @@ mod inverse_trig_and_hyperbolics {
                 for &x in &atan_pts {
                     let got = V64::<S>::splat(x).atan_p::<$P>().extract::<0>();
                     let want = libm::atan(x);
+                    let u = harness::ulp_f64(got, want);
                     assert!(
-                        ulp_f64(got, want) <= 2.0,
-                        "[{name}] {} atan({x:?}) = {got:?}, want {want:?} ({:.2} ulp)",
+                        u <= 2.0,
+                        "[{name}] {} atan({x:?}) = {got:?}, want {want:?} ({u:.2} ulp)",
                         $tier,
-                        ulp_f64(got, want)
                     );
                 }
                 assert!(V64::<S>::splat(f64::NAN).atan_p::<$P>().extract::<0>().is_nan());
@@ -1094,17 +1086,6 @@ mod inverse_trig_and_hyperbolics {
         let name = harness::label::<S>("");
         type V64<S> = Vector<<S as Simd>::f64x4>;
 
-        fn ulp_f64(got: f64, want: f64) -> f64 {
-            if got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()) {
-                return 0.0;
-            }
-            if !got.is_finite() || !want.is_finite() {
-                return f64::INFINITY;
-            }
-            let ulp = f64::from_bits(want.abs().to_bits() + 1) - want.abs();
-            (got - want).abs() / ulp
-        }
-
         let mixed = [0.25, -0.45, 3.5, 1.0e20];
         let v = V64::<S>::new(mixed);
 
@@ -1117,8 +1098,8 @@ mod inverse_trig_and_hyperbolics {
             assert_eq!(sinh_v[i].to_bits(), alone.to_bits(), "[{name}] sinh lane {i}");
             assert_eq!(sc_s[i].to_bits(), alone.to_bits(), "[{name}] sinh_cosh.0 lane {i}");
             if mixed[i].abs() < 500.0 {
-                assert!(ulp_f64(sinh_v[i], libm::sinh(mixed[i])) <= 2.0);
-                assert!(ulp_f64(sc_c[i], libm::cosh(mixed[i])) <= 2.0);
+                assert!(harness::ulp_f64(sinh_v[i], libm::sinh(mixed[i])) <= 2.0);
+                assert!(harness::ulp_f64(sc_c[i], libm::cosh(mixed[i])) <= 2.0);
             }
         }
 
@@ -1127,7 +1108,7 @@ mod inverse_trig_and_hyperbolics {
         for i in 0..4 {
             let alone = V64::<S>::splat(mixed[i]).tanh_p::<Precision>().extract::<0>();
             assert_eq!(tanh_v[i].to_bits(), alone.to_bits(), "[{name}] tanh lane {i}");
-            assert!(ulp_f64(tanh_v[i], libm::tanh(mixed[i])) <= 2.0);
+            assert!(harness::ulp_f64(tanh_v[i], libm::tanh(mixed[i])) <= 2.0);
         }
 
         // asinh (including huge lane x = 1e200 whose x^2 overflows to +inf!)
@@ -1136,7 +1117,7 @@ mod inverse_trig_and_hyperbolics {
         for i in 0..4 {
             let alone = V64::<S>::splat(asinh_in[i]).asinh_p::<Precision>().extract::<0>();
             assert_eq!(asinh_v[i].to_bits(), alone.to_bits(), "[{name}] asinh lane {i}");
-            assert!(ulp_f64(asinh_v[i], libm::asinh(asinh_in[i])) <= 2.0);
+            assert!(harness::ulp_f64(asinh_v[i], libm::asinh(asinh_in[i])) <= 2.0);
         }
 
         // acosh (including huge lane x = 1e200 and small lane x = 1.25)
@@ -1145,7 +1126,7 @@ mod inverse_trig_and_hyperbolics {
         for i in 0..4 {
             let alone = V64::<S>::splat(acosh_in[i]).acosh_p::<Precision>().extract::<0>();
             assert_eq!(acosh_v[i].to_bits(), alone.to_bits(), "[{name}] acosh lane {i}");
-            assert!(ulp_f64(acosh_v[i], libm::acosh(acosh_in[i])) <= 2.0);
+            assert!(harness::ulp_f64(acosh_v[i], libm::acosh(acosh_in[i])) <= 2.0);
         }
 
         // atanh (small + large inside (-1, 1) + out-of-domain)
@@ -1154,9 +1135,9 @@ mod inverse_trig_and_hyperbolics {
         for i in 0..4 {
             let alone = V64::<S>::splat(atanh_in[i]).atanh_p::<Precision>().extract::<0>();
             assert_eq!(atanh_v[i].to_bits(), alone.to_bits(), "[{name}] atanh lane {i}");
-            assert!(ulp_f64(atanh_v[i], libm::atanh(atanh_in[i])) <= 2.0);
+            assert!(harness::ulp_f64(atanh_v[i], libm::atanh(atanh_in[i])) <= 2.0);
         }
     }
 
-        }
+    }
 }
