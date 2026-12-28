@@ -473,9 +473,9 @@ fn approx_div_denormal_divisor_follows_strict_ieee754() {
         "test constant must be subnormal"
     );
 
-    // Not gated on `HAS_APPROX_RCP`: an exact-rcp backend under a flushing policy
-    // still flushes the divisor to zero and lands in the second branch.
-    if cfg!(feature = "strict_ieee754") {
+    // Backends without a hardware reciprocal estimate take `self / rhs` directly
+    // instead of `self * (1 / rhs)`, so they get exact IEEE division here too.
+    if cfg!(feature = "strict_ieee754") || !f32x8::HAS_APPROX_RCP {
         // The real divide: IEEE everywhere, including the denormal divisor.
         assert_eq!(f(0.0, denormal), 0.0, "strict: 0/denormal");
         let q = f(1e-3, denormal);

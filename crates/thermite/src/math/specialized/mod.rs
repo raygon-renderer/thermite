@@ -644,16 +644,13 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         // be a divide AND a multiply for a doubly-rounded answer. The divide below is
         // cheaper and more accurate.
         //
-        // `strict_ieee754` takes the escape outright rather than patching the estimate
-        // the way `approx_reciprocal` does, because a select cannot fix this path. The
-        // estimate treats a DENORMAL `rhs` as zero (regardless of MXCSR), so `0 / 2e-39`
-        // gives `0 * inf = NaN` and `x / 2e-39` a wrong infinity. The correct answer to
-        // the second is a huge _finite_ quotient that only a real divide can produce.
-        // Unlike `approx_reciprocal`, `HAS_APPROX_RCP = false` does not solve this under
-        // strict: even the exact `1/rhs` OVERFLOWS to infinity for `rhs` below
-        // ~2^-126-ish, so `0 * inf = NaN` survives an exact reciprocal and only
-        // `self / rhs` avoids it. Compiled out, not policy-gated, so a hand-built flush
-        // policy cannot reintroduce it under the strict build.
+        // `strict_ieee754` also takes the escape outright (in addition to setting
+        // `HAS_APPROX_RCP = false` on every backend), because a select cannot fix the
+        // hardware estimate path: `rcp` treats a DENORMAL `rhs` as zero (regardless of
+        // MXCSR), so `0 / 2e-39` gives `0 * inf = NaN` and `x / 2e-39` a wrong infinity,
+        // where only a real divide produces the huge finite quotient. Compiled out here,
+        // not policy-gated, so a hand-built flush policy cannot reintroduce it under
+        // the strict build.
         if const {
             P::POLICY.precision.gt(PrecisionPolicy::Worst)
                 || !Self::HAS_APPROX_RCP
