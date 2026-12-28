@@ -13,6 +13,11 @@ resources/
 notes/
 probes/
 .cache/
+# Creusot (`cargo creusot` reads and writes these at the workspace root)
+/why3find.json
+/verif/
+.why3find/
+why3find.proofs/
 # thermite-ffi build outputs (cbindgen header, example binaries)
 /crates/thermite-ffi/thermite.h
 /crates/thermite-ffi/*.exe
