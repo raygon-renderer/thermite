@@ -8,7 +8,8 @@
 //!
 //! As with the core math module, only the handful of _required_ primitives are
 //! written by hand (value from the inner primitive, derivative via the chain
-//! rule). Every default (`logistic_sigmoid`, `softplus`,
+//! rule), plus the functions whose default selects around a limit point and would drop the
+//! slope there (`softplus`, the Box-Cox family). Every other default (`logistic_sigmoid`,
 //! `hermite`, `chebyshev`, `jacobi`, `legendre`, `gaussian`, `gelu`, `swish`,
 //! `algebraic_*`, `gaussian_integral`, ...) composes out of dual arithmetic and
 //! is therefore differentiated automatically.
@@ -28,7 +29,16 @@
 //! ## Not implemented (`todo!()`)
 //!
 //! The runtime-order Bessel entries `bessel_iv` / `bessel_kv` / `bessel_jv` /
-//! `bessel_yv`, which inherit the composite defaults. Nothing else here panics.
+//! `bessel_yv`, which inherit the composite defaults.
+//!
+//! On a composite inner vector the gaps of that type show through as well:
+//!
+//! - On a nested `Dual`, the const-order Bessel functions, the spherical Bessel functions and
+//!   `zeta`/`zetac` panic. They read a value-and-derivative pair from the inner vector,
+//!   which `Dual` itself does not provide, so these stop at first derivatives.
+//! - On `Compensated`, everything it has no double-double kernel for panics: the Bessel and
+//!   Airy families, `fresnel`, `sici`, `zeta`/`zetac`, `polylog`, and `polygamma` from order
+//!   2 up, which is also what `trigamma` differentiates through.
 
 use thermite::into_vector::Promote;
 use thermite::math::PrimalProjection;
@@ -42,7 +52,7 @@ use thermite_special::{RealSpecialMathWithPolicy, SpecialMathWithPolicy};
 use thermite::prelude::*;
 
 use crate::Dual;
-use crate::math::DualMathVector;
+use crate::math::{DualMathVector, all_components_zero, exponent_is_constant};
 
 // --- Spherical harmonics: seeding-aware fast paths ---
 //
@@ -93,6 +103,7 @@ impl<E: crate::DualValue + thermite::element::FloatElement + EllipticConsts, con
 // because a bound that mentions `V`'s own associated type while computing `V`'s
 // bounds is a cycle, the same reason the generic kernels upstream are written
 // `V: FloatVector<Element = E> + SpecializedSpecialMath<E>`.
+#[thermite::no_panic_all]
 impl<V, E, const N: usize> SpecializedSpecialMath<Dual<E, N>> for Dual<V, N>
 where
     V: DualSpecialVector + FloatVector<Element = E> + SpecializedSpecialMath<E>,
@@ -266,8 +277,38 @@ where
         Dual { re: v, dual }
     }
 
+    /// The value is `max(x, 0) + rcp_k ln(1 + e^{-|kx|})`, and its slopes are `sigma(kx)`,
+    /// `-rcp_k |x| sigma(-|kx|)` in `k` and the log itself in `rcp_k`. Differentiating the
+    /// formula instead would take the two halves on different sides of `x = 0`.
     #[inline(always)]
-    fn trigamma<P: Policy>(self) -> Self {
+    fn softplus<P: Policy>(self, k: Self, rcp_k: Self) -> Self {
+        let v = self.re.softplus_p::<P>(k.re, rcp_k.re);
+        let kx = self.re * k.re;
+
+        // sigma(-|kx|) and its complement, from one exponential that cannot overflow
+        let e = kx.abs().neg().exp_p::<P>();
+        let hi = V::ONE / (V::ONE + e);
+        let lo = e * hi;
+
+        // `rcp_k` is taken to be `1/k`, as the function requires.
+        let mut r = self.chain(v, kx.cmp_lt(V::ZERO).select(lo, hi));
+
+        if !(exponent_is_constant(k.dual) & exponent_is_constant(rcp_k.dual)) {
+            let dk = -(rcp_k.re * self.re.abs() * lo);
+            let dr = e.ln_1p_p::<P>();
+
+            let mut i = 0;
+            while i < N {
+                r.dual[i] += dk.mul_adde(k.dual[i], dr * rcp_k.dual[i]);
+                i += 1;
+            }
+        }
+        r
+    }
+
+    #[inline(always)]
+    #[may_panic]
+    fn trigamma<P:Policy>(self) -> Self {
         // Reached through the specialized trait, like `digamma`'s derivative above.
         let v = SpecializedSpecialMath::trigamma::<P>(self.re);
         // psi_1' = psi_2, reachable because `polygamma` takes its order at runtime.
@@ -281,13 +322,15 @@ where
     ///
     /// The two functions differ by a constant, so one derivative serves both.
     #[inline(always)]
-    fn zeta<P: Policy>(self) -> Self {
+    #[may_panic]
+    fn zeta<P:Policy>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::zeta_with_deriv::<P, false>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
-    fn zetac<P: Policy>(self) -> Self {
+    #[may_panic]
+    fn zetac<P:Policy>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::zeta_with_deriv::<P, true>(self.re);
         self.chain(v, d)
     }
@@ -310,37 +353,43 @@ where
     // N-1 alongside N for free), so this is one evaluation, not two.
 
     #[inline(always)]
-    fn bessel_i<P: Policy, const M: i32>(self) -> Self {
+    #[may_panic]
+    fn bessel_i<P:Policy, const M: i32>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::bessel_i_with_deriv::<P, M, false>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
-    fn bessel_i_scaled<P: Policy, const M: i32>(self) -> Self {
+    #[may_panic]
+    fn bessel_i_scaled<P:Policy, const M: i32>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::bessel_i_with_deriv::<P, M, true>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
-    fn bessel_k<P: Policy, const M: i32>(self) -> Self {
+    #[may_panic]
+    fn bessel_k<P:Policy, const M: i32>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::bessel_k_with_deriv::<P, M, false>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
-    fn bessel_k_scaled<P: Policy, const M: i32>(self) -> Self {
+    #[may_panic]
+    fn bessel_k_scaled<P:Policy, const M: i32>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::bessel_k_with_deriv::<P, M, true>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
-    fn bessel_j<P: Policy, const M: i32>(self) -> Self {
+    #[may_panic]
+    fn bessel_j<P:Policy, const M: i32>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::bessel_j_with_deriv::<P, M>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
-    fn bessel_y<P: Policy, const M: i32>(self) -> Self {
+    #[may_panic]
+    fn bessel_y<P:Policy, const M: i32>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::bessel_y_with_deriv::<P, M>(self.re);
         self.chain(v, d)
     }
@@ -356,36 +405,42 @@ where
     // relates the two normalizations contributes the extra half.
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_j_n<P: Policy, const M: usize>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_j_with_deriv_n::<P, M>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_y_n<P: Policy, const M: usize>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_y_with_deriv_n::<P, M>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_i_n<P: Policy, const M: usize>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_i_with_deriv_n::<P, M, false>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_i_scaled_n<P: Policy, const M: usize>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_i_with_deriv_n::<P, M, true>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_k_n<P: Policy, const M: usize>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_k_with_deriv_n::<P, M, false>(self.re);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_k_scaled_n<P: Policy, const M: usize>(self) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_k_with_deriv_n::<P, M, true>(self.re);
         self.chain(v, d)
@@ -394,36 +449,42 @@ where
     // The runtime-order twins: the same pairs, from the runtime-order kernels.
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_j<P: Policy>(self, n: u32) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_j_with_deriv::<P>(self.re, n);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_y<P: Policy>(self, n: u32) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_y_with_deriv::<P>(self.re, n);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_i<P: Policy>(self, n: u32) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_i_with_deriv::<P, false>(self.re, n);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_i_scaled<P: Policy>(self, n: u32) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_i_with_deriv::<P, true>(self.re, n);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_k<P: Policy>(self, n: u32) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_k_with_deriv::<P, false>(self.re, n);
         self.chain(v, d)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn sph_bessel_k_scaled<P: Policy>(self, n: u32) -> Self {
         let (v, d) = <V as SpecializedSpecialMath<E>>::sph_bessel_k_with_deriv::<P, true>(self.re, n);
         self.chain(v, d)
@@ -448,6 +509,7 @@ where
     // are then dropped. `airy` itself is one call, because there it is all four.
 
     #[inline(always)]
+    #[may_panic]
     fn airy_tuple<P: Policy>(self) -> (Self, Self, Self, Self) {
         let (ai, aip, bi, bip) = <V as SpecializedSpecialMath<E>>::airy_tuple::<P>(self.re);
         let x = self.re;
@@ -461,6 +523,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_ai<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_ai::<P>(self.re);
         let d = <V as SpecializedSpecialMath<E>>::airy_ai_prime::<P>(self.re);
@@ -468,6 +531,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_ai_prime<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_ai_prime::<P>(self.re);
         let ai = <V as SpecializedSpecialMath<E>>::airy_ai::<P>(self.re);
@@ -475,6 +539,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_bi<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_bi::<P>(self.re);
         let d = <V as SpecializedSpecialMath<E>>::airy_bi_prime::<P>(self.re);
@@ -482,6 +547,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_bi_prime<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_bi_prime::<P>(self.re);
         let bi = <V as SpecializedSpecialMath<E>>::airy_bi::<P>(self.re);
@@ -502,6 +568,7 @@ where
     // form is also the one that is correct on both sides.
 
     #[inline(always)]
+    #[may_panic]
     fn airy_tuple_scaled<P: Policy>(self) -> (Self, Self, Self, Self) {
         let (ai, aip, bi, bip) = <V as SpecializedSpecialMath<E>>::airy_tuple_scaled::<P>(self.re);
         let x = self.re;
@@ -516,6 +583,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_ai_scaled<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_ai_scaled::<P>(self.re);
         let p = <V as SpecializedSpecialMath<E>>::airy_ai_prime_scaled::<P>(self.re);
@@ -524,6 +592,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_ai_prime_scaled<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_ai_prime_scaled::<P>(self.re);
         let a = <V as SpecializedSpecialMath<E>>::airy_ai_scaled::<P>(self.re);
@@ -532,6 +601,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_bi_scaled<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_bi_scaled::<P>(self.re);
         let q = <V as SpecializedSpecialMath<E>>::airy_bi_prime_scaled::<P>(self.re);
@@ -540,6 +610,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn airy_bi_prime_scaled<P: Policy>(self) -> Self {
         let v = <V as SpecializedSpecialMath<E>>::airy_bi_prime_scaled::<P>(self.re);
         let b = <V as SpecializedSpecialMath<E>>::airy_bi_scaled::<P>(self.re);
@@ -548,7 +619,8 @@ where
     }
 
     #[inline(always)]
-    fn polygamma<P: Policy>(self, n: u32) -> Self {
+    #[may_panic]
+    fn polygamma<P:Policy>(self, n: u32) -> Self {
         let v = self.re.polygamma_p::<P>(n);
         // The whole reason polygamma's order is a runtime scalar: psi_n' = psi_{n+1},
         // so the chain rule needs only n + 1 and the family closes at every depth.
@@ -598,6 +670,7 @@ where
     /// series, like `zeta'`) is not implemented, so a payload carrying a non-zero dual part
     /// is refused loudly rather than silently dropped.
     #[inline(always)]
+    #[may_panic]
     fn polylog<P: Policy>(
         self,
         order: thermite_special::PolylogOrder<Dual<E, N>, <<Self as GenericVector>::Signed as GenericVector>::Element>,
@@ -637,6 +710,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl Seeding {
     /// The input does not vary: every component is zero.
     #[inline(always)]
@@ -655,6 +729,7 @@ impl Seeding {
 
 // Same bound as the `SpecializedSpecialMath` impl above, which this one requires, plus the
 // real-only specialized trait for the `_with_deriv` forms the overrides below read.
+#[thermite::no_panic_all]
 impl<V, E, const N: usize> SpecializedRealSpecialMath<Dual<E, N>> for Dual<V, N>
 where
     V: DualSpecialVector + FloatVector<Element = E> + SpecializedSpecialMath<E> + SpecializedRealSpecialMath<E>,
@@ -668,6 +743,7 @@ where
     /// values is not accurate enough here. At `x = 98765` the naive phase is 5.3e-6 off,
     /// and the derivative carries that error at full amplitude.
     #[inline(always)]
+    #[may_panic]
     fn fresnel<P: Policy>(self) -> (Self, Self) {
         let (s, c) = self.re.fresnel_p::<P>();
         let (sin_t, cos_t) = thermite_special::specialized::fresnel_phase::<P, E, V>(self.re.abs())
@@ -683,6 +759,7 @@ where
     /// rule wants `sign(x) cos(|x|)/|x|`, and `cos` being even that is exactly
     /// `cos(x)/x`.
     #[inline(always)]
+    #[may_panic]
     fn sici<P: Policy>(self) -> (Self, Self) {
         // Si' = sinc x, Ci' = cos x / x (on the negative axis too, since the kernel takes
         // Ci at |x|). `sinc` rather than `sin x / x` with a select at the origin: a nested
@@ -707,7 +784,9 @@ where
     /// Evaluates from a prebuilt primal table, with the same seeding shortcuts as
     /// [`spherical_harmonics`](Self::spherical_harmonics), but reusing the caller's
     /// cached table instead of rebuilding one.
+    // Indexes the dual parts by a seed slot found at run time.
     #[inline(always)]
+    #[may_panic]
     fn spherical_harmonics_with<P: Policy, const L: usize, const M: usize>(
         table: &ShTable<<V as PrimalProjection>::Primal, M>,
         x: Self,
@@ -789,6 +868,7 @@ where
     /// on the real vector directly. Identity-seeding a dual to recover it works, and
     /// takes this path, but wraps the result in a dual it does not need.
     #[inline(always)]
+    #[may_panic]
     fn spherical_harmonics<P: Policy, const L: usize, const M: usize, const CS: bool>(
         x: Self,
         y: Self,
@@ -897,8 +977,85 @@ where
     #[inline(always)]
     fn bessel_i_ratio_1m<P: Policy>(self, nu: Self) -> Self {
         let c = <V as SpecializedRealSpecialMath<E>>::bessel_i_ratio_1m::<P>(self.re, nu.re);
-        let da = thermite_special::specialized::bessel_i_ratio_deriv_1m::<P, E, V>(c, self.re, nu.re);
+        let mut da = thermite_special::specialized::bessel_i_ratio_deriv_1m::<P, E, V>(c, self.re, nu.re);
+
+        // `1 - c` has lost `A ~ x / (2 nu)` near the origin, where `A / x` is what carries
+        // the slope, so the ratio is evaluated on its own there, as in `langevin_1m`.
+        let small = self.re.abs().cmp_le(V::ONE);
+        if small.any() {
+            let a = <V as SpecializedRealSpecialMath<E>>::bessel_i_ratio::<P>(self.re, nu.re);
+            let near = thermite_special::specialized::bessel_i_ratio_deriv::<P, E, V>(a, self.re, nu.re);
+            da = small.select(near, da);
+        }
+
         self.chain(c, -da)
+    }
+
+    /// `d/dx = x^(lambda - 1)`, and `d/dlambda` from [`boxcox_lambda_slope`], which keeps its
+    /// value at `lambda = 0` where the default's `ln x` has none.
+    #[inline(always)]
+    fn boxcox<P: Policy>(self, lambda: Self) -> Self {
+        let v = self.re.boxcox_p::<P>(lambda.re);
+        let mut r = self.chain_singular(v, self.re.powf_p::<P>(lambda.re - V::ONE));
+
+        if !exponent_is_constant(lambda.dual) {
+            let dl = boxcox_lambda_slope::<P, V>(self.re.ln_p::<P>(), lambda.re);
+            let mut i = 0;
+            while i < N {
+                r.dual[i] = dl.mul_adde(lambda.dual[i], r.dual[i]);
+                i += 1;
+            }
+        }
+        r
+    }
+
+    /// [`boxcox`](Self::boxcox) at `1 + x`, with the log from `ln_1p`.
+    #[inline(always)]
+    fn boxcox_1p<P: Policy>(self, lambda: Self) -> Self {
+        let v = self.re.boxcox_1p_p::<P>(lambda.re);
+        let mut r = self.chain_singular(v, (self.re + V::ONE).powf_p::<P>(lambda.re - V::ONE));
+
+        if !exponent_is_constant(lambda.dual) {
+            let dl = boxcox_lambda_slope::<P, V>(self.re.ln_1p_p::<P>(), lambda.re);
+            let mut i = 0;
+            while i < N {
+                r.dual[i] = dl.mul_adde(lambda.dual[i], r.dual[i]);
+                i += 1;
+            }
+        }
+        r
+    }
+
+    /// See [`inv_boxcox_slopes`].
+    #[inline(always)]
+    fn inv_boxcox<P: Policy>(self, lambda: Self) -> Self {
+        let v = self.re.inv_boxcox_p::<P>(lambda.re);
+        let (dy, dl) = inv_boxcox_slopes::<P, V>(self.re, lambda.re, v);
+
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            dual[i] = dy.mul_adde(self.dual[i], dl * lambda.dual[i]);
+            i += 1;
+        }
+        Dual { re: v, dual }
+    }
+
+    /// The same slopes as [`inv_boxcox`](Self::inv_boxcox), which differs by a constant. They
+    /// need that value on its own, since `v + 1` cancels as `v` tends to -1.
+    #[inline(always)]
+    fn inv_boxcox_1p<P: Policy>(self, lambda: Self) -> Self {
+        let v = self.re.inv_boxcox_1p_p::<P>(lambda.re);
+        let w = self.re.inv_boxcox_p::<P>(lambda.re);
+        let (dy, dl) = inv_boxcox_slopes::<P, V>(self.re, lambda.re, w);
+
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            dual[i] = dy.mul_adde(self.dual[i], dl * lambda.dual[i]);
+            i += 1;
+        }
+        Dual { re: v, dual }
     }
 
     /// `d kappa / d t = -1 / A'(kappa)`, with `1 - A(kappa) = t` by construction.
@@ -961,14 +1118,7 @@ where
     /// most common case: `k` is normally a fixed material or geometric parameter.
     #[inline(always)]
     fn jacobi_elliptic<P: Policy>(u: Self, k: Self) -> (Self, Self, Self) {
-        let mut k_is_constant = true;
-        let mut i = 0;
-        while i < N {
-            k_is_constant &= k.dual[i].is_zero().all();
-            i += 1;
-        }
-
-        if !k_is_constant {
+        if !exponent_is_constant(k.dual) {
             return thermite_special::specialized::jacobi_elliptic_impl::<P, Dual<E, N>, Self>(u, k);
         }
 
@@ -1043,6 +1193,7 @@ impl<V, E: 'static, const N: usize> thermite_special::specialized::ExpIntDetails
 /// Each comparison is over all lanes, so a partially seeded register (some lanes a
 /// variable, some not) correctly lands in `other` and takes the general path.
 #[inline(always)]
+#[thermite::no_panic]
 fn classify<V: FloatVector, const N: usize>(dual: &[V; N]) -> Seeding {
     let mut other = 0;
     let mut ones = 0;
@@ -1050,8 +1201,10 @@ fn classify<V: FloatVector, const N: usize>(dual: &[V; N]) -> Seeding {
 
     let mut i = 0;
     while i < N {
-        let is_zero = dual[i].cmp_eq(V::ZERO).all() as u32;
-        let is_one = dual[i].cmp_eq(V::ONE).all() as u32;
+        // Every component counts: a comparison on a nested dual reads only its value, and a
+        // seed that varies again inside is neither a constant nor a basis vector.
+        let is_zero = all_components_zero(dual[i]) as u32;
+        let is_one = all_components_zero(dual[i] - V::ONE) as u32;
 
         // A component cannot be both, so the two flags are disjoint and `1 - (a | b)`
         // is exactly "neither".
@@ -1074,6 +1227,7 @@ fn classify<V: FloatVector, const N: usize>(dual: &[V; N]) -> Seeding {
 /// where `L -> 1` and the identity cancels to nothing, `1/x^2 - csch^2(x)` with
 /// `csch^2 = 4q/(1-q)^2`, `q = e^{-2|x|}`, the same form the real kernel uses.
 #[inline(always)]
+#[thermite::no_panic]
 fn langevin_deriv<P: Policy, V: DualMathVector>(x: V, l: V) -> V {
     let ax = x.abs();
     let is_small = ax.cmp_le(V::ONE);
@@ -1104,6 +1258,37 @@ fn langevin_deriv<P: Policy, V: DualMathVector>(x: V, l: V) -> V {
     dl
 }
 
+/// `d/dlambda [(e^{lambda l} - 1) / lambda]` for `l = ln x`, the parameter slope of both
+/// Box-Cox transforms. The transform is `l phi_1(lambda l)`, so this is
+/// `l^2 phi_1'(lambda l)`, smooth through `lambda = 0` where it is `l^2 / 2`.
+#[inline(always)]
+#[thermite::no_panic]
+fn boxcox_lambda_slope<P: Policy, V: DualSpecialVector>(l: V, lambda: V) -> V {
+    let t = lambda * l;
+    let d = l * l * phi1_deriv::<P, V>(t, t.phi_n_p::<P, 1>());
+
+    // At a zero base the transform is `-1/lambda`.
+    l.cmp_eq(V::NEG_INFINITY).select(V::ONE / (lambda * lambda), d)
+}
+
+/// `(d/dy, d/dlambda)` of `w = e^u`, `u = ln(1 + lambda y) / lambda`, given `w`.
+///
+/// With `s = lambda y` they are `w / (1 + s)` and `w y^2 h(s)`, where
+/// `h(s) = (s/(1 + s) - ln(1 + s)) / s^2 = -(log1pmx(s) / s^2 + 1/(1 + s))`. The second form
+/// has no cancellation, and near the origin `h = -1/2 + 2s/3 + O(s^2)`.
+#[inline(always)]
+#[thermite::no_panic]
+fn inv_boxcox_slopes<P: Policy, V: DualSpecialVector>(y: V, lambda: V, w: V) -> (V, V) {
+    let s = lambda * y;
+    let rcp = V::ONE / (V::ONE + s);
+
+    let series = s.mul_adde(V::FRAC_2_3, -<V as FloatVector>::HALF);
+    let direct = -(s.log1pmx_p::<P>() / (s * s) + rcp);
+    let h = s.abs().cmp_lt(V::SQRT_EPSILON).select(series, direct);
+
+    (w * rcp, w * y * y * h)
+}
+
 /// `phi_1'(z)` from its neighbours, given `v = phi_1(z)`.
 ///
 /// Two exact identities, each well conditioned on its own side of `z = -1`:
@@ -1117,6 +1302,7 @@ fn langevin_deriv<P: Policy, V: DualMathVector>(x: V, l: V) -> V {
 /// series. The same pair generalises (`phi_k - k phi_{k+1}`, `(phi_{k-1} - k phi_k)/z`),
 /// but for `k >= 2` its cancellation (about `2k`) is worse than the kernel's own path.
 #[inline(always)]
+#[thermite::no_panic]
 fn phi1_deriv<P: Policy, V: DualSpecialVector>(z: V, v: V) -> V {
     let far = z.cmp_lt(-V::ONE);
     let mut d = V::ZERO;

@@ -48,6 +48,16 @@ fn erfc_tail_is_finite_and_accurate() {
     }
 }
 
+/// `d/dx [x Phi(x)]` at `x = 3`, from mpmath at 50 digits.
+#[test]
+fn gelu_slope_through_erfc() {
+    use thermite_special::RealPrimalMath;
+
+    let (_, slope) = c(3.0).gelu_d(C::ONE);
+    let err = dd_err(slope, 1.011945647204184, 3.130470454215203e-17);
+    assert!(err <= 1e-27, "gelu'(3): rel err {err:e}");
+}
+
 #[test]
 fn erf_and_erfc_sum_to_one_across_the_regime_split() {
     // erf + erfc == 1 exactly. Spanning x = 3 puts the two branches either side of the

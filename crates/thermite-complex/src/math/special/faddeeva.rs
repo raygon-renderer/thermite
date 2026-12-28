@@ -67,6 +67,7 @@ use thermite::prelude::*;
 use thermite::register::FloatElement;
 
 use crate::Complex;
+use crate::math::ComplexMathWithPolicy as _;
 use crate::vector::RealFloatVector;
 
 // The coefficients, their generator (`weideman.py`) and the precision ladder live in
@@ -91,6 +92,7 @@ pub use thermite_special::tables::weideman::{Weideman, WeidemanTables, weideman_
 /// one of 8/16/24/32/40), which is what lets the trip count and the coefficient loads
 /// fold.
 #[inline(always)]
+#[thermite::no_panic]
 fn horner_real<P: Policy, E, PE, V, const N: usize>(z: Complex<V>, a: &[PE; N]) -> Complex<V>
 where
     E: FloatElement,
@@ -139,6 +141,7 @@ where
 /// coefficients stay byte-identical to `cef.m`'s output for review. Doubling is exact,
 /// and a complex add costs the same as a complex scale.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn weideman_with<P: Policy, E, PE, V, const N: usize>(z: Complex<V>, l: PE, a: &[PE; N]) -> Complex<V>
 where
     E: FloatElement,
@@ -161,6 +164,7 @@ where
 
 /// [`weideman_with`], taking the table from the element's own [`Weideman`] impl.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn weideman<P: Policy, E, PE, V, const N: usize>(z: Complex<V>) -> Complex<V>
 where
     E: FloatElement,
@@ -212,6 +216,7 @@ where
 /// `$(x, y)$` evaluation already in hand drifts by about `$0.02y$` relative, which is fine
 /// at `$y = 10^{-8}$` and useless by `$y = 10^{-2}$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn real_axis_w<P: Policy, E, PE, V, const N: usize>(x: V, y: V, l: PE, a: &[PE; N]) -> Complex<V>
 where
     E: FloatElement,
@@ -286,6 +291,7 @@ where
 ///   the argument is not. Accuracy in the lower half-plane at large `$|xy|$` is bounded
 ///   by the underlying `sincos` reduction, not by `N`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn faddeeva_w_with<P: Policy, E, PE, V, const N: usize>(
     z: Complex<V>,
     l: PE,
@@ -319,6 +325,19 @@ where
         }
     }
 
+    if const { P::POLICY.check_overflow } {
+        // Past sqrt(MAX) the reciprocal's (L+y)^2 + x^2 overflows even though
+        // w(z) ~ i/(sqrt(pi) z) is representable. One leading convergent covers it, with
+        // the scaled reciprocal. Before the reflection, which adds the exponential.
+        let h = V::splat(huge);
+        let big = zu.re.abs().cmp_gt(h) | zu.im.abs().cmp_gt(h);
+
+        if thermite::unlikely(big.any()) {
+            let r = zu.finv_p::<P>() * V::FRAC_1_SQRT_PI;
+            w = big.select(Complex::new(-r.im, r.re), w);
+        }
+    }
+
     let mut res = w;
 
     if thermite::unlikely(lower.any()) {
@@ -330,23 +349,12 @@ where
         res = lower.select(refl + refl - w, w);
     }
 
-    if const { P::POLICY.check_overflow } {
-        // Past sqrt(MAX) the reciprocal's (L+y)^2 + x^2 overflows even though
-        // w(z) ~ i/(sqrt(pi) z) is representable. One leading convergent covers it.
-        let h = V::splat(huge);
-        let big = z.re.abs().cmp_gt(h) | z.im.abs().cmp_gt(h);
-
-        if thermite::unlikely(big.any()) {
-            let asym = Complex::new(V::ZERO, V::FRAC_1_SQRT_PI) * z.approx_reciprocal_p::<P>();
-            res = big.select(asym, res);
-        }
-    }
-
     res
 }
 
 /// [`faddeeva_w_with`], with `N` and the table chosen by the precision policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn faddeeva_w<P: Policy, E, PE, V>(z: Complex<V>) -> Complex<V>
 where
     E: FloatElement + WeidemanTables,

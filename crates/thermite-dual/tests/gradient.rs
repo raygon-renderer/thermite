@@ -236,9 +236,52 @@ fn hypot_gradient() {
     assert!(close(h.dual[1].extract::<0>(), 0.8, 1e-9));
 }
 
-/// The log-domain sum/difference reach `Dual` through the generic `RealMath`
-/// defaults (no override), so this pins that those defaults are differentiable:
-/// the max/select and mask work inside them must not sever the dual part.
+/// Points where a slope is infinite, or where the real-valued form takes a limit by a select.
+#[test]
+fn limit_point_gradients() {
+    let var = |x: f64, i: usize| D::variable(V::splat(x), i);
+    let grad = |d: D| [d.dual[0].extract::<0>(), d.dual[1].extract::<0>()];
+
+    // A constant on a singular point has no gradient.
+    for d in [D::ONE.asin(), D::ONE.acosh(), D::ZERO.ln(), D::ZERO.cbrt(), D::ZERO.nth_root(5)] {
+        assert_eq!(grad(d), [0.0, 0.0]);
+    }
+
+    // Ties share the weight.
+    assert_eq!(grad(var(1.0, 0).logaddexp(var(1.0, 1))), [0.5, 0.5]);
+    let s = grad(D::logsumexp_n([var(1.0, 0), var(1.0, 1), D::constant(V::NEG_INFINITY)]));
+    assert!(close(s[0], 0.5, 1e-15) && close(s[1], 0.5, 1e-15));
+    let m = grad(var(2.0, 0).logmean(var(2.0, 1)));
+    assert!(close(m[0], 0.5, 1e-15) && close(m[1], 0.5, 1e-15));
+
+    // x^0 = 1, and d/dy 0^y = 0 for y > 0 with a constant base.
+    assert_eq!(grad(var(0.0, 0).powf(D::constant(V::ZERO))), [0.0, 0.0]);
+    assert_eq!(grad(D::ZERO.powf(var(0.5, 1))), [0.0, 0.0]);
+
+    // d expm1(-40) = e^-40, and d tanh(20) = 4 e^-40 to first order.
+    let e = (-40.0f64).exp();
+    assert!(close(grad(var(-40.0, 0).exp_m1())[0] / e, 1.0, 1e-13));
+    assert!(close(grad(var(20.0, 0).tanh())[0] / (4.0 * e), 1.0, 1e-13));
+
+    // d/dx atan2(y, x) = -y/(x^2 + y^2), and d/dy = x/(x^2 + y^2).
+    let g = grad(var(1e-200, 0).atan2(var(1e-200, 1)));
+    assert!(close(g[0] / 5e199, 1.0, 1e-13) && close(g[1] / -5e199, 1.0, 1e-13));
+}
+
+/// A stationary exponent still carries its second derivative: `f(t) = x^(t^2)` has
+/// `f''(0) = 2 ln x`.
+#[test]
+fn stationary_exponent_on_a_nested_dual() {
+    type D1 = Dual<V, 1>;
+    type D2 = Dual<D1, 1>;
+
+    let t = D2::variable(D1::variable(V::ZERO, 0), 0);
+    let f = D2::constant(D1::constant(V::splat(3.0))).powf(t * t);
+    assert!(close(f.dual[0].dual[0].extract::<0>(), 2.0 * 3.0f64.ln(), 1e-12));
+}
+
+/// The max/select and mask work inside the log-domain sum/difference must not sever the
+/// dual part.
 #[test]
 fn log_domain_gradients() {
     // d/dx_i logsumexp = softmax_i, so the partials sum to 1.
@@ -382,6 +425,38 @@ fn slice_hypot_gradient_over_a_long_slice() {
             let want = (count as f64 * 2.0) / (2.0 * (n as f64).sqrt());
             let got = h.dual[k].extract::<0>();
             assert!(close(got, want, 1e-12), "n = {n}, k = {k}: {got} vs {want}");
+        }
+    }
+}
+
+/// The value of a dual slice norm is the inner vector's own `hypot_s` / `inv_hypot_s`, bit for
+/// bit, at every length and scale.
+#[test]
+fn slice_hypot_value_is_the_plain_one() {
+    // Mantissas with no pattern to them, over exponents where the unscaled squares overflow,
+    // underflow and stay in range.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        1.0 + (state >> 12) as f64 * f64::EPSILON
+    };
+
+    for exp in [-1040, -600, -1, 0, 3, 600, 1020] {
+        // In two exact halves, since `2^1040` has no `f64`.
+        let (lo, hi) = (2f64.powi(exp / 2), 2f64.powi(exp - exp / 2));
+        for n in 1..=9usize {
+            for _ in 0..50 {
+                let re: Vec<V> = (0..n).map(|_| V::splat(next() * lo * hi)).collect();
+                let duals: Vec<D> = re.iter().map(|&x| D::variable(x, 0)).collect();
+
+                let (got, want) = (D::hypot_s(&duals).re.extract::<0>(), V::hypot_s(&re).extract::<0>());
+                assert_eq!(got.to_bits(), want.to_bits(), "hypot_s {re:?}: {got:e} vs {want:e}");
+
+                let (got, want) = (D::inv_hypot_s(&duals).re.extract::<0>(), V::inv_hypot_s(&re).extract::<0>());
+                assert_eq!(got.to_bits(), want.to_bits(), "inv_hypot_s {re:?}: {got:e} vs {want:e}");
+            }
         }
     }
 }

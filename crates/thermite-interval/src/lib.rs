@@ -3,8 +3,17 @@
 //! An [`Interval<V, W>`] carries a closed interval `[lo, hi]` per lane, and
 //! every operation returns an enclosure of the exact real result
 //! (_containment_). Because `Interval` implements the same vector traits as
-//! every other Thermite composite, generic kernels written against
+//! every other Thermite composite, branch-free generic kernels written against
 //! `FloatVector` bounds compute verified enclosures with no changes.
+//!
+//! # Kernels that branch on comparisons
+//!
+//! Comparisons are true only where they hold for _every_ point of the operands.
+//! A lane where the answer depends on the point takes the "false" side of a
+//! `select` alone, and that is NOT an enclosure of both outcomes:
+//! `x.cmp_lt(ZERO).select(-x, x)` over `[-3, 1]` returns `[-3, 1]`, which misses
+//! `|-3|`. Use `abs`, `min`, `max`, `clamp`, and `copysign`, which are set
+//! operations, or take the [`hull`](Interval::hull) of both branches.
 //!
 //! # Two orthogonal policies
 //!
@@ -49,8 +58,8 @@
 //! - Several `GenericVector` plumbing methods (memory loads/stores, lookup)
 //!   are `todo!()` until the interleaved memory layout is settled, so slice
 //!   iteration does not work yet.
-//! - Functions without a hand-written interval form (`tan`, `sin_pi`,
-//!   `smoothstep_derivative`, `logsumexp_n`, ...) fall back to the trait defaults.
+//! - Functions without a hand-written interval form (`sin_pi`, `wrap_angle`,
+//!   `smooth_interpolator`, ...) fall back to the trait defaults.
 //!   Those compose out of the enclosing arithmetic, so they are _valid_ but
 //!   can be very wide (the dependency problem). They are the next targets.
 //! - `Interval` deliberately does not implement `FloatVectorWithBits` (no
@@ -125,6 +134,7 @@ pub struct Interval<V, W = Balanced> {
 
 /// `max(|lo|, |hi|)`, NaN from a NaN end.
 #[inline(always)]
+#[thermite::no_panic]
 fn error_mag<V: FloatVector>(lo: V, hi: V) -> V {
     let m = lo.abs().max(hi.abs());
     (lo.is_nan() | hi.is_nan()).select(V::NAN, m)
@@ -134,6 +144,7 @@ fn error_mag<V: FloatVector>(lo: V, hi: V) -> V {
 // largest error it admits. Not its width: the width of a difference of two enclosures
 // is at least the sum of their widths, so it never shrinks and a convergence test on it
 // would never pass. The scale is measured the same way.
+#[thermite::no_panic_all]
 impl<V, W> thermite::math::ErrorNorm for Interval<V, W>
 where
     V: FloatVector + thermite::vector::ComponentVector<Component = V>,
@@ -184,6 +195,7 @@ where
 
 // Manual impls: derives would demand the bounds on `W` through PhantomData in
 // awkward ways. These are exactly the component impls.
+#[thermite::no_panic_all]
 impl<V: Clone, W> Clone for Interval<V, W> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -205,6 +217,7 @@ impl<V: core::fmt::Debug, W> core::fmt::Debug for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: Default, W> Default for Interval<V, W> {
     #[inline(always)]
     fn default() -> Self {
@@ -219,6 +232,7 @@ impl<V: Default, W> Default for Interval<V, W> {
 /// Structural equality of the representation (both bounds bitwise-compare
 /// equal per the inner vector's `PartialEq`). Set equality of empty lanes
 /// with different encodings is NOT collapsed.
+#[thermite::no_panic_all]
 impl<V: PartialEq, W> PartialEq for Interval<V, W> {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
@@ -226,6 +240,7 @@ impl<V: PartialEq, W> PartialEq for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V, W> Interval<V, W> {
     /// Constructs from raw bounds without checking `lo <= hi`.
     ///
@@ -271,6 +286,7 @@ impl<V, W> Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     /// The degenerate interval `[v, v]`: an exactly-known value.
     #[inline(always)]
@@ -304,10 +320,11 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         Self::from_bounds_unchecked((mid - rad).next_down(), (mid + rad).next_up())
     }
 
-    /// Per-lane mask of empty lanes.
+    /// Per-lane mask of empty lanes: every lane without `lo <= hi`, so a NaN bound counts as
+    /// empty.
     #[inline(always)]
     pub fn is_empty(self) -> V::Mask {
-        self.lo.cmp_gt(self.hi)
+        !self.lo.cmp_le(self.hi)
     }
 
     /// `hi - lo`, rounded up (an upper bound on the true width). Empty lanes
@@ -375,10 +392,33 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         Self::from_bounds_unchecked(self.lo.min(other.lo), self.hi.max(other.hi))
     }
 
-    /// Splits at the midpoint: `([lo, m], [m, hi])`, for subdivision drivers.
+    /// A finite point with `lo <= m <= hi` in every non-empty lane: the midpoint, or for an
+    /// unbounded lane `0` where that lies inside, else twice the finite end stepped away
+    /// from zero (saturating). Meaningless for empty lanes.
+    #[inline(always)]
+    pub(crate) fn pivot(self) -> V {
+        let lo_inf = self.lo.cmp_eq(V::NEG_INFINITY);
+        let hi_inf = self.hi.cmp_eq(V::INFINITY);
+
+        // Zero clamped into the lane covers the lanes that contain it.
+        let above = (self.lo + self.lo + V::ONE).min(V::MAX);
+        let below = (self.hi + self.hi - V::ONE).max(V::MIN);
+
+        let m = self.midpoint();
+        let m = (hi_inf & self.lo.cmp_ge(V::ZERO)).select(above, m);
+        let m = (lo_inf & self.hi.cmp_le(V::ZERO)).select(below, m);
+        let has_zero = self.lo.cmp_lt(V::ZERO) & self.hi.cmp_gt(V::ZERO);
+        let m = ((lo_inf | hi_inf) & has_zero).select(V::ZERO, m);
+
+        // The midpoint of a very narrow lane can round past an end.
+        m.max(self.lo).min(self.hi)
+    }
+
+    /// Splits near the midpoint: `([lo, m], [m, hi])`, for subdivision drivers. Unbounded
+    /// lanes split at a finite point, so the halves always cover the whole lane.
     #[inline(always)]
     pub fn bisect(self) -> (Self, Self) {
-        let m = self.midpoint();
+        let m = self.pivot();
         (
             Self::from_bounds_unchecked(self.lo, m),
             Self::from_bounds_unchecked(m, self.hi),
@@ -397,6 +437,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> thermite::const_default::ConstDe
 // An interval is a wide composite: a constant's interval is degenerate
 // (hi == lo, so the augmentation carries no information), which means constants
 // and coefficient tables live in the inner vector's primal, recursively.
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector + PrimalProjection, W: WideningPolicy> PrimalProjection for Interval<V, W> {
     type Primal = V::Primal;
 

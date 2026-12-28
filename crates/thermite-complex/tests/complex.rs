@@ -321,6 +321,19 @@ fn lanes_and_memory() {
     }
     assert_eq!(&raw[1..], unsafe { core::slice::from_raw_parts(elems.as_ptr().cast::<u8>(), bytes) }, "byte-misaligned store_unaligned");
 
+    // lookup gathers both components of element `i` (floats `2i`, `2i + 1`); an
+    // out-of-bounds index reads the first element.
+    type U = <CW as GenericVector>::Unsigned;
+    let table: Vec<Complex<f64>> = (0..5).map(|i| Complex::new(10.0 * i as f64 + 0.5, -(i as f64) - 0.25)).collect();
+    for start in [1u64, 4, 7] {
+        let idx: Vec<u64> = (0..U::LANES as u64).map(|i| start + 3 * i).collect();
+        let got = CW::lookup(&table, unsafe { U::load_unaligned(idx.as_ptr()) });
+        for i in 0..CW::LANES {
+            let want = table.get(idx[i] as usize).copied().unwrap_or(table[0]);
+            assert_eq!(got.extractv(i), want, "lookup lane {i}, index {}", idx[i]);
+        }
+    }
+
     // sum_elements is componentwise, while prod_elements needs real complex multiplies.
     let sum = z.sum_elements();
     let want: Complex<f64> = elems.iter().copied().fold(Complex::new(0.0, 0.0), |a, b| a + b);
@@ -953,6 +966,76 @@ mod blocks {
     block_suite!(f32x16_v2, thermite::backend::x86_v2::f32x16, f32, Complex<V>, perm: [3, 0, 2, 1], shuf: [0, 5, 7, 2]);
     block_suite!(f64x4_v2, thermite::backend::x86_v2::f64x4, f64, Complex<V>, perm: [1, 0], shuf: [3, 0]);
     block_suite!(f32x8_v1, thermite::backend::x86_v1::f32x8, f32, Complex<V>, perm: [2, 2, 0, 1], shuf: [4, 1, 6, 3]);
+}
+
+/// Relative error below `tol`, for values far from 1. References are mpmath at 30 digits.
+#[track_caller]
+fn assert_rel(what: &str, got: C, want: (f64, f64), tol: f64) {
+    let (re, im) = parts(got);
+    // Scaled first, so the comparison itself stays in range.
+    let m = want.0.abs().max(want.1.abs());
+    let e = ((re - want.0) / m).hypot((im - want.1) / m);
+    assert!(e <= tol, "{what}: got {re:e} + {im:e}i, want {want:?}, rel {e:e}");
+}
+
+#[test]
+fn extreme_magnitudes() {
+    assert_rel("asinh", c(1e200, 0.0).asinh(), (461.21016577936908, 0.0), 1e-14);
+    assert_rel("asinh", c(-1e200, 1e200).asinh(), (-461.5567393696491, core::f64::consts::FRAC_PI_4), 1e-14);
+    assert_rel("acos", c(1e200, 1e200).acos(), (core::f64::consts::FRAC_PI_4, -461.5567393696491), 1e-14);
+    assert_rel("ln_1p", c(1e200, 0.0).ln_1p(), (460.51701859880914, 0.0), 1e-14);
+    assert_rel("sqrt", c(1.5e308, 1.5e308).sqrt(), (1.345607733249115e154, 5.573689727459013e153), 1e-14);
+    assert_rel("tan_pi", c(0.3, 120.0).tan_pi(), (0.0, 1.0), 1e-14);
+    assert_rel("tan", c(1.5707963, 0.0).tan(), (37320539.634354817, 0.0), 1e-7);
+
+    let xs = [c(1e200, 0.0), c(0.0, 1e200)];
+    assert_rel("hypot_s", C::hypot_s(&xs), (core::f64::consts::SQRT_2 * 1e200, 0.0), 1e-14);
+    assert_rel("inv_hypot_s", C::inv_hypot_s(&xs), (core::f64::consts::FRAC_1_SQRT_2 * 1e-200, 0.0), 1e-14);
+
+    let p = c(-1e-200, 0.0).powf_p::<Precision>(c(2.0, -220.0));
+    // The angle is 220 ln(1e200), about 101314 radians, and `ln r` is one word, so its last bit
+    // is worth 101314 EPSILON of phase.
+    let tol = 101314.0 * f64::EPSILON;
+    assert_rel("powf", p, (-1.2605993824237061919e-100, -7.2613989447262627004e-101), tol);
+}
+
+#[test]
+fn tiny_arguments_keep_their_digits() {
+    for z in [c(1e-200, 0.0), c(1e-9, -2e-9)] {
+        for (name, got) in [("sinc", z.sinc()), ("sinhc", z.sinhc()), ("atanhc", z.atanhc()), ("sinc_pi", z.sinc_pi())] {
+            assert_rel(name, got, (1.0, 0.0), 1e-15);
+        }
+    }
+    assert_rel("atanh", c(1e-10, 0.0).atanh(), (1e-10, 0.0), 1e-15);
+    assert_rel("atan", c(0.0, 1e-10).atan(), (0.0, 1e-10), 1e-15);
+    assert_rel("ln1m_expnx", c(1e-17, 0.0).ln1m_expnx(), (-39.143946580898777, 0.0), 1e-14);
+}
+
+/// An overflow on an axis leaves the other part zero (C99), and base 1 is infinite.
+#[test]
+fn overflow_on_the_axes_is_not_nan() {
+    let inf = f64::INFINITY;
+    assert_eq!(parts(c(800.0, 0.0).exp()), (inf, 0.0));
+    assert_eq!(parts(c(800.0, 0.0).exp_m1()), (inf, 0.0));
+    assert_eq!(parts(c(800.0, 0.0).sinh()), (inf, 0.0));
+    assert_eq!(parts(c(800.0, 0.0).cosh()), (inf, 0.0));
+    assert_eq!(parts(c(0.0, 800.0).sin()), (0.0, inf));
+    assert_eq!(parts(c(0.0, 0.0).powf_m1(c(2.0, 0.0))), (-1.0, 0.0));
+    assert_eq!(parts(c(1.0, inf).sqrt()), (inf, inf));
+    assert_eq!(parts(c(2.0, 0.0).log_n(1)), (inf, 0.0));
+    assert_eq!(parts(c(1.0, 0.0).log_n_n::<1>()), (inf, 0.0));
+}
+
+#[test]
+fn element_sqrt_and_abs_are_scaled() {
+    use thermite::element::{FloatElement, SignedElement};
+
+    let e = |re: f64, im: f64| Complex::<f64> { re, im };
+    let near = |x: f64, want: f64| (x - want).abs() <= 4.0 * f64::EPSILON * want;
+    assert!(near(FloatElement::sqrt(e(1e200, 0.0)).re, 1e100));
+    assert!(near(FloatElement::sqrt(e(1e-200, 0.0)).re, 1e-100));
+    assert!(near(SignedElement::abs(e(3e200, -4e200)).re, 5e200));
+    assert_eq!(FloatElement::sqrt(e(-1.0, -0.0)).im, -1.0);
 }
 
 /// The error of a complex value is its modulus, judged against the scale's modulus.

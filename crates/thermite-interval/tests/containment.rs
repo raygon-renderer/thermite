@@ -320,6 +320,74 @@ fn empty_plus_infinite_endpoint_stays_empty() {
     check::<Tightest>();
 }
 
+/// Where the error-free residual underflows to zero the result is still inexact.
+#[test]
+fn tiny_results_are_not_exact_points() {
+    fn check<W: WideningPolicy>() {
+        // 1e-200^2 = 1e-400 is positive and below every subnormal.
+        let x: I<W> = iv(1e-200, 1e-200);
+        for r in [x * x, x.square_interval()] {
+            let (lo, hi) = bounds(r);
+            assert!(lo <= 0.0 && hi > 0.0, "[{lo:e}, {hi:e}]");
+        }
+        let (lo, _) = bounds(x * x.negate());
+        assert!(lo < 0.0, "-1e-400 is below {lo:e}");
+
+        // 1e-320 is 2024 * 2^-1074, whose root is irrational.
+        let (lo, hi) = bounds(iv::<W>(1e-320, 1e-320).sqrt_interval());
+        assert!(lo < hi, "[{lo:e}, {hi:e}]");
+    }
+    check::<Fastest>();
+    check::<Balanced>();
+    check::<Tightest>();
+}
+
+/// A lane with a NaN bound is empty and stays so through arithmetic.
+#[test]
+fn nan_bounds_are_empty() {
+    let n: I<Tightest> = Interval::degenerate(V1::splat(f64::NAN));
+    let x: I<Tightest> = iv(5.0, 6.0);
+    let (min, max) = (n.min_interval(x), n.max_interval(x));
+    for r in [n, n * x, x / n, n + x, n.square_interval(), n.sqrt_interval(), min, max] {
+        assert!(r.is_empty().all(), "{:?}", bounds(r));
+    }
+}
+
+/// The halves of any non-empty interval meet at a point inside it.
+#[test]
+fn bisect_covers_unbounded_intervals() {
+    let inf = f64::INFINITY;
+    let cases = [
+        (-inf, inf),
+        (-inf, -3.0),
+        (-inf, 0.0),
+        (0.0, inf),
+        (7.0, inf),
+        (f64::MAX, inf),
+        (-1.0, inf),
+        (1.0, 2.0),
+        (5e-324, 5e-324),
+    ];
+    for (lo, hi) in cases {
+        let (a, b) = iv::<Balanced>(lo, hi).bisect();
+        let ((al, ah), (bl, bh)) = (bounds(a), bounds(b));
+        assert_eq!((al, bh, ah), (lo, hi, bl));
+        assert!(lo <= ah && ah <= hi && ah.is_finite(), "[{lo}, {hi}] cut at {ah}");
+    }
+}
+
+/// `2^53 + 1` is not representable, so its interval must have width.
+#[test]
+fn large_integers_are_enclosed() {
+    type S = <V1 as GenericVector>::Signed;
+    let i: I<Balanced> = NumericVector::from_signed_integer(S::splat((1 << 53) + 1));
+    let (lo, hi) = bounds(i);
+    assert!(lo as i128 <= (1 << 53) + 1 && hi as i128 >= (1 << 53) + 1, "[{lo}, {hi}]");
+
+    let i: I<Balanced> = NumericVector::from_signed_integer(S::splat(-7));
+    assert_eq!(bounds(i), (-7.0, -7.0));
+}
+
 /// Division by a zero-containing interval is the entire line.
 #[test]
 fn zero_divisor_is_entire() {

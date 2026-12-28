@@ -24,6 +24,7 @@ std = ["thermite/std"]
 # Lets a `Dual` be the value of a jet, i.e. `TaylorJet<Dual<V, M>, C>`:
 # order C-1 in one parameter, carrying a gradient in M others.
 dual = ["dep:thermite-dual"]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 
 [dependencies]
 thermite = { workspace = true }

@@ -92,6 +92,7 @@ const DIRECT_ERFC_LIMIT: i64 = 6;
 /// fraction is never selected. Measured against a 50-digit oracle, that form is wrong by 36
 /// orders of magnitude at `erfc(0.1 + 10i)`, where this one is good to 1e-13.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn erf_erfc_positive<P: Policy, E, V, const NEED_ERFC: bool>(z: Complex<V>) -> (Complex<V>, Complex<V>)
 where
     V: RealFloatVector<Element = E>,

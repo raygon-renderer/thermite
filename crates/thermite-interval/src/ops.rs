@@ -18,13 +18,15 @@ use thermite::tribool::{self, Tribool};
 use thermite::vector::ops::{AddSubExt, MulAddExt, Square};
 
 use crate::round::{
-    bump_down, bump_up, residual_down, residual_up, scale_down, scale_up, two_prod, two_quot, two_square, two_sum,
+    bump_down, bump_up, residual_down, residual_underflows, residual_up, scale_down, scale_up, two_prod, two_quot,
+    two_square, two_sum,
 };
 use crate::widen::{WideningPolicy, WideningTier};
 use crate::{Interval, IntervalFloatVector};
 
 // --- the widening-policy-driven core ops --------------------------------------
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     /// Exact: `-[lo, hi] = [-hi, -lo]`, no rounding, no widening.
     #[inline(always)]
@@ -81,15 +83,27 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
 
             let (p0, p1, p2, p3) = (unpoison(p0), unpoison(p1), unpoison(p2), unpoison(p3));
 
+            let lo = residual_down(p0, r0)
+                .min(residual_down(p1, r1))
+                .min(residual_down(p2, r2))
+                .min(residual_down(p3, r3));
+            let hi = residual_up(p0, r0)
+                .max(residual_up(p1, r1))
+                .max(residual_up(p2, r2))
+                .max(residual_up(p3, r3));
+
+            // A tiny product's residual underflows, so a tiny bound steps regardless.
+            // Checking the final bound is enough: a tiny candidate can only be below it
+            // if the bound is tiny too. A zero bound stays zero when no product has the
+            // sign that could lie beyond it, which keeps non-negative results so.
+            let (a_neg, a_pos) = (self.lo.cmp_lt(V::ZERO), self.hi.cmp_gt(V::ZERO));
+            let (b_neg, b_pos) = (rhs.lo.cmp_lt(V::ZERO), rhs.hi.cmp_gt(V::ZERO));
+            let any_neg = (a_neg & b_pos) | (a_pos & b_neg);
+            let any_pos = (a_pos & b_pos) | (a_neg & b_neg);
+
             Self::from_bounds_unchecked(
-                residual_down(p0, r0)
-                    .min(residual_down(p1, r1))
-                    .min(residual_down(p2, r2))
-                    .min(residual_down(p3, r3)),
-                residual_up(p0, r0)
-                    .max(residual_up(p1, r1))
-                    .max(residual_up(p2, r2))
-                    .max(residual_up(p3, r3)),
+                lo.next_down_c(residual_underflows(lo) & (any_neg | !lo.is_zero())),
+                hi.next_up_c(residual_underflows(hi) & (any_pos | !hi.is_zero())),
             )
         } else {
             let p0 = unpoison(self.lo * rhs.lo);
@@ -215,6 +229,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         let x_neg = self.hi.cmp_lt(V::ZERO);
 
         #[inline(always)]
+        #[thermite::no_panic]
         fn widen_dn<V: IntervalFloatVector, W: WideningPolicy>(v: V) -> V {
             if const { is_fastest::<W>() } {
                 scale_down(v)
@@ -224,6 +239,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         }
 
         #[inline(always)]
+        #[thermite::no_panic]
         fn widen_up<V: IntervalFloatVector, W: WideningPolicy>(v: V) -> V {
             if const { is_fastest::<W>() } {
                 scale_up(v)
@@ -233,10 +249,11 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         }
 
         // For y = [0, yu] the finite bound is x?/yu, and for y = [yl, 0] it is x?/yl.
-        let lo = (zero_div & y_zero_lo & x_pos).select(widen_dn::<V, W>(self.lo / rhs.hi), lo);
-        let hi = (zero_div & y_zero_lo & x_neg).select(widen_up::<V, W>(self.hi / rhs.hi), hi);
-        let hi = (zero_div & y_zero_hi & x_pos).select(widen_up::<V, W>(self.lo / rhs.lo), hi);
-        let lo = (zero_div & y_zero_hi & x_neg).select(widen_dn::<V, W>(self.hi / rhs.lo), lo);
+        // These are q1, q3, q0 and q2 above.
+        let lo = (zero_div & y_zero_lo & x_pos).select(widen_dn::<V, W>(q1), lo);
+        let hi = (zero_div & y_zero_lo & x_neg).select(widen_up::<V, W>(q3), hi);
+        let hi = (zero_div & y_zero_hi & x_pos).select(widen_up::<V, W>(q0), hi);
+        let lo = (zero_div & y_zero_hi & x_neg).select(widen_dn::<V, W>(q2), lo);
 
         Self::from_bounds_unchecked(poison.select(V::INFINITY, lo), poison.select(V::NEG_INFINITY, hi))
     }
@@ -256,10 +273,12 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
         let res = if const { residual_mul::<W>(matches!(V::HAS_NATIVE_FMA, tribool::True)) } {
             let (pl, rl) = two_square(mig);
             let (ph, rh) = two_square(mag);
+            // The residual of a tiny square underflows, so those step regardless.
+            let (lo, hi) = (residual_down(pl, rl), residual_up(ph, rh));
             Self::from_bounds_unchecked(
                 // mig^2 is never negative, so the widened bound clamps at 0.
-                residual_down(pl, rl).max(V::ZERO),
-                residual_up(ph, rh),
+                lo.next_down_c(residual_underflows(pl)).max(V::ZERO),
+                hi.next_up_c(residual_underflows(ph) & !mag.is_zero()),
             )
         } else if const { is_fastest::<W>() } {
             Self::from_bounds_unchecked(scale_down(mig * mig).max(V::ZERO), scale_up(mag * mag))
@@ -297,9 +316,16 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
             // containment hole, which the generic-kernel test catches.
             let (pl, el) = two_square(sl);
             let (ph, eh) = two_square(sh);
-            let rl = (pl - lo_in) + el;
-            let rh = (ph - self.hi) + eh;
-            Self::from_bounds_unchecked(residual_down(sl, -rl).max(V::ZERO), residual_up(sh, -rh))
+            // `two_sum(..).0` keeps both steps strict under `algebraic-scalar`.
+            let rl = two_sum(two_sum(pl, -lo_in).0, el).0;
+            let rh = two_sum(two_sum(ph, -self.hi).0, eh).0;
+
+            // `el` and `eh` underflow for a tiny input, so those step regardless.
+            let (lo, hi) = (residual_down(sl, -rl), residual_up(sh, -rh));
+            Self::from_bounds_unchecked(
+                lo.next_down_c(residual_underflows(lo_in)).max(V::ZERO),
+                hi.next_up_c(residual_underflows(self.hi) & !self.hi.is_zero()),
+            )
         } else if const { is_fastest::<W>() } {
             Self::from_bounds_unchecked(scale_down(sl).max(V::ZERO), scale_up(sh))
         } else {
@@ -330,21 +356,31 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     }
 
     /// Endpoint-wise minimum (the set `{min(a, b) : a in self, b in rhs}`).
-    /// Exact, since `min` is monotone in both arguments.
+    /// Exact, since `min` is monotone in both arguments. Empty if either operand is.
     #[inline(always)]
     pub fn min_interval(self, rhs: Self) -> Self {
-        Self::from_bounds_unchecked(self.lo.min(rhs.lo), self.hi.min(rhs.hi))
+        // A vector `min` may drop a NaN bound in favour of the other operand.
+        let poison = self.is_empty() | rhs.is_empty();
+        Self::from_bounds_unchecked(
+            poison.select(V::INFINITY, self.lo.min(rhs.lo)),
+            poison.select(V::NEG_INFINITY, self.hi.min(rhs.hi)),
+        )
     }
 
-    /// Endpoint-wise maximum. Exact.
+    /// Endpoint-wise maximum. Exact. Empty if either operand is.
     #[inline(always)]
     pub fn max_interval(self, rhs: Self) -> Self {
-        Self::from_bounds_unchecked(self.lo.max(rhs.lo), self.hi.max(rhs.hi))
+        let poison = self.is_empty() | rhs.is_empty();
+        Self::from_bounds_unchecked(
+            poison.select(V::INFINITY, self.lo.max(rhs.lo)),
+            poison.select(V::NEG_INFINITY, self.hi.max(rhs.hi)),
+        )
     }
 }
 
 // --- core::ops operators ------------------------------------------------------
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Neg for Interval<V, W> {
     type Output = Self;
     #[inline(always)]
@@ -353,6 +389,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Neg for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Add for Interval<V, W> {
     type Output = Self;
     #[inline(always)]
@@ -361,6 +398,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Add for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Sub for Interval<V, W> {
     type Output = Self;
     #[inline(always)]
@@ -369,6 +407,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Sub for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Mul for Interval<V, W> {
     type Output = Self;
     #[inline(always)]
@@ -377,6 +416,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Mul for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Div for Interval<V, W> {
     type Output = Self;
     #[inline(always)]
@@ -387,6 +427,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Div for Interval<V, W> {
 
 /// Containment-valid but wide: `a - trunc(a/b) * b`, composed from the enclosing
 /// ops. Exists because `NumOps` requires it. Do not expect tight remainders.
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Rem for Interval<V, W> {
     type Output = Self;
     #[inline(always)]
@@ -397,6 +438,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Rem for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy, T> AddAssign<T> for Interval<V, W>
 where
     Self: Add<T, Output = Self>,
@@ -406,6 +448,7 @@ where
         *self = *self + rhs;
     }
 }
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy, T> SubAssign<T> for Interval<V, W>
 where
     Self: Sub<T, Output = Self>,
@@ -415,6 +458,7 @@ where
         *self = *self - rhs;
     }
 }
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy, T> MulAssign<T> for Interval<V, W>
 where
     Self: Mul<T, Output = Self>,
@@ -424,6 +468,7 @@ where
         *self = *self * rhs;
     }
 }
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy, T> DivAssign<T> for Interval<V, W>
 where
     Self: Div<T, Output = Self>,
@@ -433,6 +478,7 @@ where
         *self = *self / rhs;
     }
 }
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy, T> RemAssign<T> for Interval<V, W>
 where
     Self: Rem<T, Output = Self>,
@@ -456,6 +502,7 @@ where
 // `mul_add` gains anything, so it forwards `V` for the tiers that fuse and is
 // `False` at `Tightest`, which multiplies and adds whatever the hardware offers.
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: IntervalFloatVector, W: WideningPolicy> MulAddExt<Self, Self> for Interval<V, W> {
     type Output = Self;
@@ -477,6 +524,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> MulAddExt<Self, Self> for Interv
 
 // --- Square: the dependency-correct interval square --------------------------
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Square for Interval<V, W> {
     type Output = Self;
 
@@ -486,6 +534,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Square for Interval<V, W> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> AddSubExt for Interval<V, W> {
     type Output = Self;
 
@@ -556,6 +605,7 @@ const fn fuses_fma<V: IntervalFloatVector, W: WideningPolicy>() -> bool {
 /// makes of it through `unpoison`. The same patch covers `inf + -inf`, where the
 /// infinite endpoint of `a` is the true bound.
 #[inline(always)]
+#[thermite::no_panic]
 fn fma_corner<V: IntervalFloatVector>(x: V, m: V, alo: V, ahi: V) -> (V, V) {
     let (l, h) = (x.mul_add(m, alo), x.mul_add(m, ahi));
 
@@ -566,6 +616,7 @@ fn fma_corner<V: IntervalFloatVector>(x: V, m: V, alo: V, ahi: V) -> (V, V) {
 /// combinations: the set-limit value is 0, so NaN products are patched to
 /// zero. Invalid inputs are handled by the callers' empty masks instead.
 #[inline(always)]
+#[thermite::no_panic]
 fn unpoison<V: IntervalFloatVector>(p: V) -> V {
     p.is_nan().select(V::ZERO, p)
 }
@@ -574,6 +625,7 @@ fn unpoison<V: IntervalFloatVector>(p: V) -> V {
 
 /// Negates the _even lanes_ as whole intervals: those lanes get `[-hi, -lo]`.
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_even_interval<V: IntervalFloatVector, W: WideningPolicy>(x: Interval<V, W>) -> Interval<V, W> {
     // addsub(0, w) = [-w0, w1, -w2, ...]: even lanes negative -> even mask.
     let even = thermite::vector::ops::AddSubExt::addsub(V::ZERO, V::ONE).cmp_lt(V::ZERO);

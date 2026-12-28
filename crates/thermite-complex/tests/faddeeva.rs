@@ -224,6 +224,17 @@ fn faddeeva_w_reference_ultra_performance() {
     }
 }
 
+/// `i / (sqrt(pi) z)` past the square root of the range (mpmath), and the exponential of the
+/// reflection dominating deep in the lower half-plane.
+#[test]
+fn huge_arguments() {
+    let e = rel(c(1e200, 1e200).faddeeva_w() * V::splat(1e200), (0.28209479177387814, 0.28209479177387814));
+    assert!(e < 1e-14, "rel {e:e}");
+
+    let (re, _) = parts(c(0.0, -1e160).faddeeva_w());
+    assert_eq!(re, f64::INFINITY);
+}
+
 #[test]
 fn w_of_zero_is_one() {
     // Not exact, since the origin is an ordinary point of the approximation rather than a

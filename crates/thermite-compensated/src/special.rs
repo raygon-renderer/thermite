@@ -45,6 +45,7 @@ impl thermite_special::elliptic::EllipticConsts for Compensated<f32> {
 
 // Compensated is a single-value real, so it belongs in the "primal" tier and gains the
 // value-and-derivative (`_d`) activation forms (via the trait defaults).
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SpecializedRealPrimalMath<Compensated<V::Element>> for Compensated<V>
 where
     V: SpecialMathWithPolicy + RealSpecialMathWithPolicy + RealMathWithPolicy,
@@ -56,6 +57,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> Compensated<V>
 where
     V: RealMathWithPolicy,
@@ -105,7 +107,16 @@ where
 
         // --- Init Series (erf) ---
         // erf(x) = 2/sqrt(pi) * (x - x^3/3 + x^5/10 ...)
-        let x2 = -x.square(); // -x^2 for alternating series
+        //
+        // The square is of a clamped |x|: exp(-64^2) is 0 and exp(64^2) infinite at either
+        // width, while an x^2 that overflows would be NaN. NaN stays NaN.
+        let square_max = V::splat(<V::Element as FloatElement>::ConstInt::<64>::VALUE);
+        let x_sqr = abs_x
+            .value
+            .cmp_gt(square_max)
+            .select(Self::new(square_max), abs_x)
+            .square();
+        let x2 = -x_sqr; // -x^2 for alternating series
         let mut sum_s = abs_x;
         let mut term_s = abs_x;
 
@@ -122,14 +133,22 @@ where
         // NaN, making erf and erfc NaN for every |x| at or above the split, which is the
         // only regime that reaches this code.
         //
-        // sqrt(MIN_POSITIVE)/EPSILON keeps both the sentinel and its reciprocal well inside
-        // the splitter's range, and is still negligible as a floor.
-        let tiny = Self::new(V::MIN_POSITIVE.sqrt() / <V as FloatVector>::EPSILON);
+        // sqrt(MIN_POSITIVE) keeps both the sentinel and its reciprocal well inside the
+        // splitter's range. It is also added into the result as the starting `f`, so it has
+        // to stay below the low word's last bit, which rules out anything much larger at
+        // f32 width.
+        let tiny = Self::new(V::MIN_POSITIVE.sqrt());
         let mut f = tiny;
         let mut a = Self::ONE; // a_1 = 1
         let mut c = tiny;
         let mut d = Self::ZERO;
-        let b = abs_x; // `b` in Lentz's method is |x|
+        // `b` in Lentz's method is |x|. Infinity would turn into NaN, so those lanes run on a
+        // dummy and take the limit f = 0 afterwards.
+        let is_inf = abs_x.value.is_infinite();
+        let b = is_inf.select(Self::ONE, abs_x);
+
+        // NaN lanes never compare equal, so they count as converged.
+        let is_nan = x.is_nan();
 
         let shift = if P::POLICY.unroll_loops { 2 } else { 0 };
         let mut i = 1;
@@ -188,7 +207,7 @@ where
                     f *= c * d;
                 }
 
-                if prev_f.cmp_eq(f).all() {
+                if (is_nan | prev_f.cmp_eq(f)).all() {
                     // println!("erfc converged at i={}", next_i - 1);
                     break;
                 }
@@ -232,8 +251,8 @@ where
                     f = use_series.select(f, f * c * d);
                 }
 
-                let series_converged = use_only_cf || prev_s.cmp_eq(sum_s).all();
-                let cf_converged = use_only_series || prev_f.cmp_eq(f).all();
+                let series_converged = use_only_cf || (is_nan | prev_s.cmp_eq(sum_s)).all();
+                let cf_converged = use_only_series || (is_nan | prev_f.cmp_eq(f)).all();
 
                 if series_converged && cf_converged {
                     // println!("erf converged at i={}", next_i - 1);
@@ -251,11 +270,11 @@ where
 
         // 2. Result from CF (if used)
         // erfc = e^(-x^2)/sqrt(pi) * f, so f/sqrt(pi) is erfcx(|x|) with no exp at all
-        let res_erfcx_c = f * Self::FRAC_1_SQRT_PI;
+        let res_erfcx_c = f.nz(is_inf) * Self::FRAC_1_SQRT_PI;
         let res_erfc_c = if use_only_series {
             Self::ZERO // avoid doing exp if not needed
         } else {
-            res_erfcx_c * (-x.square()).exp_p::<P>()
+            res_erfcx_c * x2.exp_p::<P>()
         };
 
         // 3. Select based on Method
@@ -280,7 +299,7 @@ where
         let final_erfcx = if use_only_cf && !is_neg.any() {
             res_erfcx_c
         } else {
-            let ex2 = x.square().exp_p::<P>();
+            let ex2 = x_sqr.exp_p::<P>();
             let left = ex2 * Self::TWO - res_erfcx_c;
             // double-double arithmetic on inf is NaN, so overflow is selected explicitly
             let overflows = ex2.value().cmp_gt(V::MAX * V::HALF);
@@ -293,6 +312,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SpecializedRealSpecialMath<Compensated<V::Element>> for Compensated<V>
 where
     V: SpecialMathWithPolicy + RealSpecialMathWithPolicy + RealMathWithPolicy,
@@ -504,6 +524,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> Compensated<V>
 where
     V: SpecialMathWithPolicy + RealSpecialMathWithPolicy + RealMathWithPolicy,
@@ -542,6 +563,7 @@ where
 // same way `SpecialMath` is blanket-implemented over *this* trait. Adding a gamma method
 // therefore touches only the lower rung; see `crate::specialized` for why that rung has
 // to exist at all (the two Compensated widths need different coefficients).
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SpecializedSpecialMath<Compensated<V::Element>> for Compensated<V>
 where
     V: SpecialMathWithPolicy + RealSpecialMathWithPolicy + RealMathWithPolicy,
@@ -591,6 +613,7 @@ where
 
         // One compensated Halley step per branch
         #[inline(always)]
+        #[thermite::no_panic]
         fn halley_refine<P: Policy, W>(w: Compensated<W>, x: Compensated<W>) -> Compensated<W>
         where
             W: CompensatedFloatVector + RealMathWithPolicy,
@@ -608,16 +631,31 @@ where
 
         // Edge cases
         let x_val = x.value();
-        let at_branch = x_val.cmp_eq(FloatConsts::FRAC_NEG_1_E);
+        let near_branch = x_val.cmp_eq(FloatConsts::FRAC_NEG_1_E);
         let at_zero = x_val.is_zero();
 
-        w0 = at_branch.select(Self::NEG_ONE, w0);
+        if const { P::POLICY.avoid_branching } || near_branch.any() {
+            // The seed is exactly -1 in these lanes, where the Halley step is stuck. With
+            // p = sqrt(2 (e x + 1)), W = -1 +- p - p^2/3 +- 11/72 p^3 (Corless et al. 1996),
+            // and p is so small here that the next term is below the low word. Below the
+            // branch point the root makes it NaN.
+            let q = (x - Self::FRAC_NEG_1_E) * Self::E;
+            let p2 = q + q;
+            let p = p2.sqrt();
+
+            let odd = p + p * p2 * V::splat(<V::Element as FloatElement>::ConstRatio::<11, 72>::VALUE);
+            let even = p2 * Self::FRAC_1_3;
+
+            w0 = near_branch.select(odd - even - V::ONE, w0);
+            wm1 = near_branch.select(-(odd + even) - V::ONE, wm1);
+        }
+
         w0 = at_zero.select(Self::ZERO, w0);
-        wm1 = at_branch.select(Self::NEG_ONE, wm1);
         wm1 = at_zero.select(Self::new(V::NEG_INFINITY), wm1);
 
         if const { P::POLICY.check_overflow } {
-            let in_domain = x_val.cmp_ge(FloatConsts::FRAC_NEG_1_E);
+            // both words, since the branch point itself is a pair
+            let in_domain = x.cmp_ge(Self::FRAC_NEG_1_E);
 
             w0 = in_domain.select(w0, Self::NAN);
             w0 = x_val.cmp_eq(V::INFINITY).select(Self::INFINITY, w0);
@@ -649,6 +687,7 @@ where
     /// container, which is the same reason `Compensated` refuses the shared Lanczos
     /// tables.
     #[inline(always)]
+    #[may_panic]
     fn polygamma<P: Policy>(self, n: u32) -> Self {
         match n {
             0 => SpecializedSpecialMath::digamma::<P>(self),
@@ -663,6 +702,7 @@ where
 
 /// Double-double is still real arithmetic, so the regime and domain rules apply
 /// unchanged. The Lentz sentinel does not.
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> thermite_special::specialized::ExpIntDetails<Compensated<V::Element>, Compensated<V>>
     for Compensated<V>
 where
@@ -673,10 +713,10 @@ where
     /// Dekker 2^27+1 splitter overflows to infinity. Every continued-fraction lane would
     /// come back NaN, and `expint` takes the fraction for every x >= 1.
     ///
-    /// `Complex` and this crate's `erf`/`erfc` tail use the same sentinel. It only has
-    /// to be negligible as a _floor_, but it also has to survive being inverted.
+    /// This crate's `erf`/`erfc` tail uses the same sentinel. It has to survive being
+    /// inverted, and to be negligible against the low word, since the fraction starts from it.
     #[inline(always)]
     fn cf_tiny() -> Compensated<V> {
-        Compensated::new(V::MIN_POSITIVE.sqrt() / <V as FloatVector>::EPSILON)
+        Compensated::new(V::MIN_POSITIVE.sqrt())
     }
 }

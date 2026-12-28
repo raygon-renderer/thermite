@@ -65,6 +65,7 @@ impl<E> IntervalElem<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> Neg for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -76,6 +77,7 @@ impl<E: ScalarFloat> Neg for IntervalElem<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> Add for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -87,6 +89,7 @@ impl<E: ScalarFloat> Add for IntervalElem<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> Sub for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -95,6 +98,7 @@ impl<E: ScalarFloat> Sub for IntervalElem<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> Mul for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -111,6 +115,7 @@ impl<E: ScalarFloat> Mul for IntervalElem<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> Div for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -136,6 +141,7 @@ impl<E: ScalarFloat> Div for IntervalElem<E> {
 
 macro_rules! elem_assign {
     ($($trait:ident::$method:ident, $op:tt;)*) => {$(
+        #[thermite::no_panic_all]
         impl<E: ScalarFloat> $trait for IntervalElem<E> {
             #[inline(always)]
             fn $method(&mut self, rhs: Self) {
@@ -145,6 +151,7 @@ macro_rules! elem_assign {
     )*};
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> Rem for IntervalElem<E> {
     type Output = Self;
     #[inline(always)]
@@ -166,6 +173,7 @@ elem_assign! {
     RemAssign::rem_assign, %;
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: ScalarFloat> Element for IntervalElem<E> {
     type Signed = <E as Element>::Signed;
@@ -184,6 +192,7 @@ impl<E: ScalarFloat> Element for IntervalElem<E> {
     fn from_u16(value: u16) -> Self { Self::degenerate(E::from_u16(value)) }
 }
 
+#[thermite::no_panic_all]
 impl<E: ScalarFloat> SignedElement for IntervalElem<E> {
     #[inline(always)]
     fn abs(self) -> Self {
@@ -212,6 +221,7 @@ impl<E: ScalarFloat> SignedElement for IntervalElem<E> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: ScalarFloat> FloatElement for IntervalElem<E> {
     #[inline(always)]
@@ -254,6 +264,7 @@ impl<E: ScalarFloat> FloatElement for IntervalElem<E> {
     const HAS_INFINITY: bool = E::HAS_INFINITY;
     const HAS_SIGNED_ZERO: bool = E::HAS_SIGNED_ZERO;
     const HAS_SUBNORMALS: bool = E::HAS_SUBNORMALS;
+    const MAX_LARGE_UINT: thermite::LargeUInt = E::MAX_LARGE_UINT;
 
     // CAVEAT (mirrors the FloatConsts limitation in the crate docs): const
     // ratio seeds are degenerate at the element's rounded value, NOT
@@ -272,6 +283,7 @@ where
 
 // FloatElement supertraits: a scalar interval "FMA" is mul-then-add, both
 // bump-widened. There is no fused form to be more accurate than.
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: ScalarFloat> thermite::vector::ops::MulAddExt<Self, Self> for IntervalElem<E> {
     type Output = Self;
@@ -291,17 +303,20 @@ impl<E: ScalarFloat> thermite::vector::ops::MulAddExt<Self, Self> for IntervalEl
 
 thermite::for_each_float_const!(elem_degenerate_consts);
 #[inline(always)]
+#[thermite::no_panic]
 fn smin<E: PartialOrd>(a: E, b: E) -> E {
     if b < a { b } else { a }
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn smax<E: PartialOrd>(a: E, b: E) -> E {
     if b > a { b } else { a }
 }
 
 /// NaN artifacts from `0 * inf` endpoint combinations: set limit is 0.
 #[inline(always)]
+#[thermite::no_panic]
 fn unpoison_s<E: ScalarFloat>(p: E) -> E {
     if p.partial_cmp(&p).is_none() { E::ZERO } else { p }
 }

@@ -23,6 +23,7 @@ use crate::vector::RealFloatVector;
 /// branches exchange values and a guess can land in the wrong basin, so results there
 /// follow whichever branch the iteration converged to, not the principal labelling.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn lambert_w_impl<P: Policy, V: RealFloatVector>(
     z: Complex<V>,
     c: &[V::Element; 2],
@@ -67,10 +68,13 @@ pub(crate) fn lambert_w_impl<P: Policy, V: RealFloatVector>(
     // --- Region selection ---
     let d = Complex::new(z.re + <V as FloatConsts>::FRAC_NEG_1_E.abs(), z.im);
     let near_branch = d.norm_sqr().cmp_lt(V::splat(c[1]));
-    let far = z.norm_sqr().cmp_gt(e * e);
+    // The middle guess is real for a real z, and Halley keeps it so, but `W_0` is not real
+    // left of -1/e. The logarithmic one carries the imaginary part there.
+    let far = z.norm_sqr().cmp_gt(e * e) | z.re.cmp_lt(-<V as FloatVector>::HALF);
 
     let mut w0 = near_branch.select(w0_branch, far.select(w0_log, w0_mid));
-    let mut wm1 = near_branch.select(wm1_branch, wm1_log);
+    // `W_{-1}` meets the branch point from above only. Below the axis the series is `W_1`.
+    let mut wm1 = (near_branch & z.im.cmp_ge(V::ZERO)).select(wm1_branch, wm1_log);
 
     // --- Halley ---
     let mut n = 0;
@@ -102,6 +106,7 @@ pub(crate) fn lambert_w_impl<P: Policy, V: RealFloatVector>(
 /// w' = w - 2(w + 1) g / d
 /// ```
 #[inline(always)]
+#[thermite::no_panic]
 fn halley<P: Policy, V: RealFloatVector>(w: Complex<V>, z: Complex<V>) -> Complex<V> {
     let enw = (-w).exp_p::<P>();
     let wp1 = w + Complex::ONE;

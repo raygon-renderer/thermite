@@ -25,6 +25,7 @@ special = ["dep:thermite-special"]
 compensated = ["dep:thermite-compensated"]
 std = ["thermite/std"]
 wasm = ["thermite/wasm"]                   # wasm32/wasm64 SIMD128 backend (needed to name it in tests)
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 
 [dependencies]
 thermite = { workspace = true }

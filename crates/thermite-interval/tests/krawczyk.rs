@@ -188,3 +188,34 @@ fn refinement_preserves_containment() {
     }
     assert!(last_w < 1e-12, "converged: width {last_w}");
 }
+
+/// A midpoint outside the domain of `f` proves nothing: `ln` is empty at -0.75, but the
+/// root at 1 is inside the box.
+#[test]
+fn undefined_midpoint_is_not_an_exclusion() {
+    let cert = certify_roots::<V1, Tightest, _>(|x: D<Tightest>| x.ln(), -3.0, 1.5, 1e-9, 10_000);
+    let found = cert.roots.iter().chain(&cert.unresolved);
+    assert!(found.into_iter().any(|r| contains(r.lo, r.hi, 1.0)), "lost the root: {cert:?}");
+}
+
+/// No box is dropped when the budget runs out, or when `tol` is below one ulp.
+#[test]
+fn every_leftover_box_is_reported() {
+    for (tol, budget) in [(1e-6, 4), (0.0, 2_000)] {
+        let cert = certify_roots::<V1, Tightest, _>(double_root::<Tightest>, 0.0, 2.0, tol, budget);
+        assert!(
+            cert.unresolved.iter().any(|r| contains(r.lo, r.hi, 1.0)),
+            "tol {tol}, budget {budget}: {cert:?}"
+        );
+    }
+}
+
+#[test]
+fn infinite_search_range() {
+    let (a, b) = (f64::NEG_INFINITY, f64::INFINITY);
+    let cert = certify_roots::<V1, Tightest, _>(cubic::<Tightest>, a, b, 1e-9, 10_000);
+    for t in [1.0, 2.0, 3.0] {
+        let mut found = cert.roots.iter().chain(&cert.unresolved);
+        assert!(found.any(|r| contains(r.lo, r.hi, t)), "lost {t}: {cert:?}");
+    }
+}

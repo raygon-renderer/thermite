@@ -15,6 +15,7 @@ use thermite::prelude::*;
 use super::SpecializedCompensatedSpecialMath;
 use crate::Compensated;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector<Element = f64>> SpecializedCompensatedSpecialMath<f64> for V {
     const INV_LANGEVIN_STEPS: usize = 1;
 

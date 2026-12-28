@@ -7,8 +7,11 @@ Rigorous SIMD interval arithmetic for
 `Interval<V, W>` carries a closed interval `[lo, hi]` per lane, and every
 operation returns an enclosure of the exact real result (containment). Because
 `Interval` implements the same vector traits as every other Thermite composite,
-a generic kernel written against `FloatVector` bounds computes verified
-enclosures with no changes to the kernel.
+a branch-free generic kernel written against `FloatVector` bounds computes
+verified enclosures with no changes to the kernel. A kernel that chooses with
+`select` on a comparison does not: where the comparison depends on the point, only
+the `false` side is taken. Use `min`, `max`, `clamp` or `abs` there, or the hull
+of both branches.
 
 The two policies are independent of each other:
 

@@ -16,6 +16,7 @@ include = ["/src", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 [features]
 std = ["thermite/std"]
 wasm = ["thermite/wasm"]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 # `Dual<Interval<V>, N>`: derivative enclosures by the chain rule, and the
 # `verify` module built on them (Krawczyk root certification).
 dual = ["dep:thermite-dual"]

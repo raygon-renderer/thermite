@@ -25,25 +25,30 @@ use thermite_special::specialized::{
 };
 
 use crate::Complex;
+use crate::math::ComplexMathWithPolicy as _;
 use crate::vector::RealFloatVector;
 
 #[inline(always)]
+#[thermite::no_panic]
 fn real<V: RealFloatVector>(x: V::Element) -> Complex<V> {
     Complex::real(V::splat(x))
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn scale<V: RealFloatVector>(c: Complex<V>, r: V::Element) -> Complex<V> {
     scale_v::<V>(c, V::splat(r))
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn scale_v<V: RealFloatVector>(c: Complex<V>, r: V) -> Complex<V> {
     Complex::new(c.re * r, c.im * r)
 }
 
 /// `w^k` by repeated multiplication. `k` is a small scalar.
 #[inline(always)]
+#[thermite::no_panic]
 fn powi<V: RealFloatVector>(w: Complex<V>, k: usize) -> Complex<V> {
     let mut acc = Complex::real(V::ONE);
     for _ in 0..k {
@@ -54,30 +59,32 @@ fn powi<V: RealFloatVector>(w: Complex<V>, k: usize) -> Complex<V> {
 
 /// `sum_{k=1}^{terms} d_k z^k`, Horner.
 #[inline(always)]
+#[thermite::no_panic]
 fn series<V: RealFloatVector>(z: Complex<V>, d: &[V::Element; KMAX], terms: usize) -> Complex<V> {
-    let mut acc = real::<V>(d[terms - 1]);
-    let mut k = terms - 1;
-    while k > 0 {
+    // One length test for the whole series, as the real kernel's: a plan never holds `terms`
+    // past the array or at 0.
+    let mut coeffs = d.get(..terms).unwrap_or(d).iter().rev();
+    let mut acc = real::<V>(coeffs.next().copied().unwrap_or(V::Element::ZERO));
+    for &dk in coeffs {
         V::_loop_hint();
-        k -= 1;
-        acc = acc * z + real::<V>(d[k]);
+        acc = acc * z + real::<V>(dk);
     }
     acc * z
 }
 
 /// The unity series at `mu`, including the fused or plain lead term.
 #[inline(always)]
+#[thermite::no_panic]
 fn unity<P: Policy, V: RealFloatVector>(mu: Complex<V>, plan: &PolylogPlan<V::Element>) -> Complex<V>
 where
     V::Element: FloatElement,
 {
-    let k = plan.k2;
-    let mut acc = real::<V>(plan.c[k - 1]);
-    let mut j = k - 1;
-    while j > 0 {
+    // One length test, as in `series`.
+    let mut coeffs = plan.c.get(..plan.k2).unwrap_or(&plan.c).iter().rev();
+    let mut acc = real::<V>(coeffs.next().copied().unwrap_or(V::Element::ZERO));
+    for &cj in coeffs {
         V::_loop_hint();
-        j -= 1;
-        acc = acc * mu + real::<V>(plan.c[j]);
+        acc = acc * mu + real::<V>(cj);
     }
 
     let l = (-mu).ln_p::<P>();
@@ -106,6 +113,7 @@ where
 
 /// `Li_s(z)` over the whole plane.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn polylog_impl<P, V, S>(z_in: Complex<V>, order: PolylogOrder<Complex<V::Element>, S>) -> Complex<V>
 where
     P: Policy,
@@ -140,7 +148,8 @@ where
             return small.select(-(-z_in).ln_1p_p::<P>(), -(one - z_in).ln_p::<P>());
         }
         if k == S::ZERO {
-            return z_in / (one - z_in);
+            // Scaled: the modulus squared inside `/` overflows for a large z.
+            return z_in.fdiv_p::<P>(one - z_in);
         }
     }
 
@@ -195,12 +204,12 @@ where
 
                 // x = mu / (2 pi i) = -i mu / 2 pi
                 let x = Complex::new(mu.im / tau, -(mu.re / tau));
-                let mut bpoly = real::<V>(plan.bp[nu]);
-                let mut j = nu;
-                while j > 0 {
+                // One length test: an inversion plan's `n` indexes `bp`.
+                let mut coeffs = plan.bp.get(..=nu).unwrap_or(&plan.bp).iter().rev();
+                let mut bpoly = real::<V>(coeffs.next().copied().unwrap_or(V::Element::ZERO));
+                for &bj in coeffs {
                     V::_loop_hint();
-                    j -= 1;
-                    bpoly = bpoly * x + real::<V>(plan.bp[j]);
+                    bpoly = bpoly * x + real::<V>(bj);
                 }
                 let bterm = bpoly * Complex::new(V::splat(plan.bp_scale.0), V::splat(plan.bp_scale.1));
 

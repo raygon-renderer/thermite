@@ -98,6 +98,7 @@ impl<V> JetFloatVector for V where V: JetValue + FloatVector<Element: JetValue> 
 // `x % y = x - trunc(x/y) * y`. Treating the integer quotient `k = trunc(x/y)`
 // as locally constant gives the correct one-sided derivatives away from the
 // jump points, so every coefficient takes the same affine combination.
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> Rem for TaylorJet<V, C> {
     type Output = Self;
 
@@ -139,6 +140,7 @@ macro_rules! jet_fma {
     ($($name:ident => $neg_b:literal, $prod:ident);* $(;)?) => {
         $(
             #[inline(always)]
+            #[thermite::no_panic]
             fn $name(self, a: Self, b: Self) -> Self {
                 // Chain order, NOT the outer-product order `Mul` uses. With a
                 // loaded addend seeding every accumulator, the outer-product
@@ -165,6 +167,7 @@ macro_rules! jet_fma {
     };
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> RemAssign for TaylorJet<V, C> {
     #[inline(always)]
     fn rem_assign(&mut self, rhs: Self) {
@@ -172,6 +175,7 @@ impl<V: JetValue, const C: usize> RemAssign for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetValue, const C: usize> MulAddExt<Self, Self> for TaylorJet<V, C> {
     type Output = Self;
@@ -190,6 +194,7 @@ impl<V: JetValue, const C: usize> MulAddExt<Self, Self> for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetValue, const C: usize, A, B> MulAddAssignExt<A, B> for TaylorJet<V, C>
 where
@@ -205,6 +210,7 @@ where
     #[inline(always)] fn nmul_sube_assign(&mut self, a: A, b: B) { *self = self.nmul_sube(a, b); }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> Square for TaylorJet<V, C> {
     type Output = Self;
 
@@ -216,6 +222,7 @@ impl<V: JetValue, const C: usize> Square for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> Default for TaylorJet<V, C> {
     #[inline(always)]
     fn default() -> Self {
@@ -262,6 +269,7 @@ impl<V: JetValue, const C: usize> core::iter::Product for TaylorJet<V, C> {
 // the same permutation, so a swizzled jet is the jet of the swizzled inputs.
 // (The dynamic forms live on `GenericVector`. This impl is the const-index
 // surface.)
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> Swizzle<V::Lanes> for TaylorJet<V, C> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<V::Lanes>>(self, other: Self) -> Self {
@@ -282,6 +290,7 @@ impl<V: JetFloatVector, const C: usize> Swizzle<V::Lanes> for TaylorJet<V, C> {
 // Element stack: TaylorJet<E, C> as a scalar element
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: JetValue + Element, const C: usize> Element for TaylorJet<E, C> {
     type Signed = <E as Element>::Signed;
@@ -303,11 +312,15 @@ impl<E: JetValue + Element, const C: usize> Element for TaylorJet<E, C> {
     #[inline(always)] fn from_u16(value: u16) -> Self { Self::constant(E::from_u16(value)) }
 }
 
+#[thermite::no_panic_all]
 impl<E: JetValue + SignedElement, const C: usize> SignedElement for TaylorJet<E, C> {
     /// `|x| = sign(x) * x`, so a negative primal negates the whole expansion.
     #[inline(always)]
     fn abs(self) -> Self {
-        if self.c[0] < E::ZERO { -self } else { self }
+        let mut out = if self.c[0] < E::ZERO { -self } else { self };
+        // the inner `abs` also clears the sign of `-0.0`
+        out.c[0] = self.c[0].abs();
+        out
     }
 
     /// Piecewise constant: the derivative is zero everywhere it exists.
@@ -329,6 +342,7 @@ impl<E: JetValue + FloatElement, const JC: usize, const NUM: LargeInt, const DEN
     const VALUE: TaylorJet<E, JC> = TaylorJet::constant(<E::ConstRatio<NUM, DEN> as SplatConst<E>>::VALUE);
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: JetValue + FloatElement, const C: usize> FloatElement for TaylorJet<E, C> {
     /// The exact `sqrt` recurrence, not a chain rule.
@@ -379,6 +393,7 @@ impl<E: JetValue + FloatElement, const C: usize> FloatElement for TaylorJet<E, C
     const HAS_INFINITY: bool = E::HAS_INFINITY;
     const HAS_SIGNED_ZERO: bool = E::HAS_SIGNED_ZERO;
     const HAS_SUBNORMALS: bool = E::HAS_SUBNORMALS;
+    const MAX_LARGE_UINT: thermite::LargeUInt = E::MAX_LARGE_UINT;
 
     type ConstInt<const VAL: LargeInt> = JetIntConst<E, C, VAL>;
     type ConstRatio<const NUM: LargeInt, const DEN: LargeInt> = JetRatioConst<E, C, NUM, DEN>;
@@ -400,6 +415,7 @@ unsafe impl<V: thermite::simd::HasIsa, const C: usize> thermite::simd::HasIsa fo
     const ISA: thermite::isa::InstructionSet = V::ISA;
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> GenericSelectable for TaylorJet<V, C> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -417,6 +433,7 @@ impl<V: JetFloatVector, const C: usize> GenericSelectable for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> Interleave for TaylorJet<V, C> {
     #[inline(always)]
     fn interleave(self, other: Self) -> (Self, Self) {
@@ -471,6 +488,7 @@ macro_rules! map_coeffs {
 
 // Block ops apply to every coefficient alike, so a block of a jet is the jet of
 // the coefficients' blocks.
+#[thermite::no_panic_all]
 impl<V, const C: usize> BlockVector for TaylorJet<V, C>
 where
     V: JetFloatVector + BlockVector<Block: JetFloatVector>,
@@ -576,6 +594,7 @@ where
 /// The lane-sort key: strictly-before by the primal alone. See
 /// `thermite::sort::SortKey` for why this is a static trait method and not a
 /// closure.
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> thermite::sort::SortKey<Self> for TaylorJet<V, C> {
     #[inline(always)]
     fn key_lt(a: Self, b: Self) -> V::Mask {
@@ -634,6 +653,7 @@ impl<V: JetFloatVector, const C: usize> NewVector<TaylorJet<V::Element, C>, V::L
 // CastVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<FROM, TO, const C: usize> CastVector<TaylorJet<FROM, C>> for TaylorJet<TO, C>
 where
     FROM: JetFloatVector + CastVector<TO>,
@@ -658,6 +678,7 @@ where
 
 /// Component-wise: every coefficient lifts alike, so `TaylorJet<f64, C>` broadcasts into
 /// `TaylorJet<f64x4, C>` and a `TaylorJet<V, C>` passes through.
+#[thermite::no_panic_all]
 impl<V, U: Copy, const C: usize> thermite::into_vector::IntoVector<TaylorJet<U, C>> for TaylorJet<V, C>
 where
     V: thermite::into_vector::IntoVector<U>,
@@ -678,6 +699,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> GenericVector for TaylorJet<V, C> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
     /// kernel traced through this type would lose its loop structure.
@@ -992,6 +1014,7 @@ impl<V: JetFloatVector, const C: usize> GenericVector for TaylorJet<V, C> {
     }
 
     #[inline(always)]
+    #[may_panic]
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self {
         let mut res = Self::EMPTY;
         for i in 0..Self::LANES {
@@ -1131,6 +1154,7 @@ impl<V: JetFloatVector, const C: usize> GenericVector for TaylorJet<V, C> {
     const HAS_NATIVE_ALIGN: bool = V::HAS_NATIVE_ALIGN;
 
     #[inline(always)]
+    #[may_panic]
     fn map<F>(mut self, f: F) -> Self
     where
         F: Fn(Self::Element) -> Self::Element,
@@ -1142,6 +1166,7 @@ impl<V: JetFloatVector, const C: usize> GenericVector for TaylorJet<V, C> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn fold<F>(self, mut init: Self::Element, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -1153,6 +1178,7 @@ impl<V: JetFloatVector, const C: usize> GenericVector for TaylorJet<V, C> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -1228,6 +1254,7 @@ impl<V: JetFloatVector, const C: usize> GenericVector for TaylorJet<V, C> {
 
 macro_rules! impl_masked_fma {
     ($($m:ident, $c:ident, $mm:ident, $z:ident, $ac:ident, $am:ident, $az:ident;)*) => {
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const C: usize, A, B> thermite::vector::ops::MulAddExtMasked<V::Mask, A, B>
             for TaylorJet<V, C>
         where
@@ -1243,6 +1270,7 @@ macro_rules! impl_masked_fma {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const C: usize, A, B> thermite::vector::ops::MulAddAssignExtMasked<V::Mask, A, B>
             for TaylorJet<V, C>
         where
@@ -1264,6 +1292,7 @@ macro_rules! impl_masked_fma {
 // PartialOrdVector: compare by primal value
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const C: usize> PartialOrdVector for TaylorJet<V, C> {
     #[inline(always)] fn cmp_eq(self, other: Self) -> Self::Mask { self.c[0].cmp_eq(other.c[0]) }
@@ -1277,6 +1306,7 @@ impl<V: JetFloatVector, const C: usize> PartialOrdVector for TaylorJet<V, C> {
 macro_rules! impl_masked_binop {
     ($($trait:ident, $assign:ident, $masked:ident, $assign_masked:ident, $m:ident, $c:ident, $mm:ident, $z:ident,
        $ac:ident, $am:ident, $az:ident;)*) => {$(
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const C: usize, Rhs> thermite::vector::ops::$masked<V::Mask, Rhs> for TaylorJet<V, C>
         where
             TaylorJet<V, C>: core::ops::$trait<Rhs, Output = Self>,
@@ -1289,6 +1319,7 @@ macro_rules! impl_masked_binop {
             fn $z(self, mask: V::Mask, rhs: Rhs) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
         }
 
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const C: usize, Rhs> thermite::vector::ops::$assign_masked<V::Mask, Rhs>
             for TaylorJet<V, C>
         where
@@ -1323,6 +1354,7 @@ impl_masked_binop! {
     Rem, RemAssign, RemMasked, RemAssignMasked, rem, rem_c, rem_m, rem_z, rem_assign_c, rem_assign_m, rem_assign_z;
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> SquareMasked<V::Mask> for TaylorJet<V, C> {
     #[inline(always)]
     fn square_c(self, mask: V::Mask) -> Self::Output {
@@ -1340,6 +1372,7 @@ impl<V: JetFloatVector, const C: usize> SquareMasked<V::Mask> for TaylorJet<V, C
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> AddSubExt for TaylorJet<V, C> {
     type Output = Self;
 
@@ -1362,17 +1395,18 @@ impl<V: JetFloatVector, const C: usize> AddSubExt for TaylorJet<V, C> {
 // the relevant trait impls below.
 macro_rules! jet_masked {
     (unary: $($m:ident, $c:ident, $mm:ident, $z:ident;)*) => {$(
-        #[inline(always)] fn $c(self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-        #[inline(always)] fn $mm(self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-        #[inline(always)] fn $z(self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
+        #[inline(always)] #[thermite::no_panic] fn $c(self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+        #[inline(always)] #[thermite::no_panic] fn $mm(self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+        #[inline(always)] #[thermite::no_panic] fn $z(self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
     )*};
     (binary: $($m:ident, $c:ident, $mm:ident, $z:ident;)*) => {$(
-        #[inline(always)] fn $c(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-        #[inline(always)] fn $mm(self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-        #[inline(always)] fn $z(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
+        #[inline(always)] #[thermite::no_panic] fn $c(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+        #[inline(always)] #[thermite::no_panic] fn $mm(self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+        #[inline(always)] #[thermite::no_panic] fn $z(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
     )*};
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> AddSubExtMasked<V::Mask> for TaylorJet<V, C> {
     #[inline(always)]
     fn addsub_c(self, mask: V::Mask, b: Self) -> Self {
@@ -1418,6 +1452,7 @@ impl<V: JetFloatVector, const C: usize> AddSubExtMasked<V::Mask> for TaylorJet<V
 // NumericVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const C: usize> NumericVector for TaylorJet<V, C> {
     // The integer conversions are primal-only in both directions: an integer has no
@@ -1616,6 +1651,7 @@ impl<V: JetFloatVector, const C: usize> NumericVector for TaylorJet<V, C> {
 // SignedVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const C: usize> NegMasked<V::Mask> for TaylorJet<V, C> {
     // Blend the negation per coefficient in a single pass, rather than
     // `select(-self, src)` which first builds the whole negated jet and then
@@ -1642,6 +1678,7 @@ impl<V: JetFloatVector, const C: usize> NegMasked<V::Mask> for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const C: usize> SignedVector for TaylorJet<V, C> {
     const NEG_ONE: Self = Self::constant(V::NEG_ONE);
@@ -1651,7 +1688,10 @@ impl<V: JetFloatVector, const C: usize> SignedVector for TaylorJet<V, C> {
     /// just the primal.
     #[inline(always)]
     fn abs(self) -> Self {
-        self.neg_c(self.c[0].cmp_lt(V::ZERO))
+        let mut out = self.neg_c(self.c[0].cmp_lt(V::ZERO));
+        // the inner `abs` also clears the sign of `-0.0`
+        out.c[0] = <V as SignedVector>::abs(self.c[0]);
+        out
     }
 
     /// Piecewise constant: the derivative is zero everywhere it exists.
@@ -1674,6 +1714,7 @@ impl<V: JetFloatVector, const C: usize> SignedVector for TaylorJet<V, C> {
 // FloatVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const C: usize> FloatVector for TaylorJet<V, C> {
     const HALF: Self = Self::constant(<V as FloatVector>::HALF);
@@ -1800,6 +1841,7 @@ impl<V: JetFloatVector, const C: usize> FloatVector for TaylorJet<V, C> {
 // JetValue for the jet itself, so towers like TaylorJet<TaylorJet<V, C>, D> typecheck
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> JetValue for TaylorJet<V, C> {
     const VAL_ZERO: Self = Self::ZERO;
     const VAL_ONE: Self = Self::one();
@@ -1823,6 +1865,7 @@ impl<V: JetValue, const C: usize> JetValue for TaylorJet<V, C> {
 // =====================================================================================
 
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_even_jet<V: JetFloatVector, const C: usize>(x: TaylorJet<V, C>) -> TaylorJet<V, C> {
     TaylorJet {
         c: array_each!([V::ZERO; C], |k| V::ZERO.addsub(x.c[k])),

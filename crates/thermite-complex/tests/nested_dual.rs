@@ -113,6 +113,14 @@ fn holomorphic_derivatives() {
     assert!((d.0 - 0.2).abs() < 1e-12 && (d.1 + 0.1).abs() < 1e-12, "got {d:?}");
 }
 
+/// `d/dz z^(z - 2) = ln z` at `z = 2`, where the exponent is zero but its derivative is not.
+#[test]
+fn powf_keeps_the_derivative_of_a_zero_exponent() {
+    let z = seeded(2.0, 0.0);
+    let two = Complex::new(Dual::constant(Vector::splat(2.0)), Dual::constant(Vector::splat(0.0)));
+    assert_deriv("z^(z-2)", z.powf(z - two), (1.0, 0.0), (core::f64::consts::LN_2, 0.0), 1e-12);
+}
+
 /// The `ComplexMath` family threads through the nesting: `norm` returns the real
 /// type, here a `Dual`, so the modulus arrives with its own derivative,
 /// d|z|/dx = re/|z|.

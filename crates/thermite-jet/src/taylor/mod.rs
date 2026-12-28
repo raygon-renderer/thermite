@@ -130,6 +130,7 @@ macro_rules! impl_scalar_derivative {
 
 impl_scalar_derivative!(f32, f64);
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> TaylorJet<V, C> {
     /// The zero jet.
     pub const ZERO: Self = Self { c: [V::VAL_ZERO; C] };
@@ -153,12 +154,14 @@ impl<V: JetValue, const C: usize> TaylorJet<V, C> {
     /// Seeds the independent variable: primal `re`, first derivative one.
     ///
     /// There is only one variable, so unlike a multidual there is no index to
-    /// pass.
+    /// pass. An order-zero jet (`C == 1`) has nowhere to put the seed and holds the value alone.
     #[inline(always)]
     pub const fn variable(re: V) -> Self {
         let mut c = [V::VAL_ZERO; C];
         c[0] = re;
-        c[1] = V::VAL_ONE;
+        if C > 1 {
+            c[1] = V::VAL_ONE;
+        }
         Self { c }
     }
 
@@ -223,6 +226,7 @@ impl<V: JetValue, const C: usize> TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> Neg for TaylorJet<V, C> {
     type Output = Self;
 
@@ -239,6 +243,7 @@ impl<V: JetValue, const C: usize> Neg for TaylorJet<V, C> {
 
 macro_rules! impl_componentwise {
     ($trait:ident, $method:ident, $op:tt) => {
+        #[thermite::no_panic_all]
         impl<V: JetValue, const C: usize> $trait for TaylorJet<V, C> {
             type Output = Self;
 
@@ -258,6 +263,7 @@ macro_rules! impl_componentwise {
 impl_componentwise!(Add, add, +);
 impl_componentwise!(Sub, sub, -);
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> Mul for TaylorJet<V, C> {
     type Output = Self;
 
@@ -292,6 +298,7 @@ impl<V: JetValue, const C: usize> Mul for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const C: usize> Div for TaylorJet<V, C> {
     type Output = Self;
 
@@ -303,11 +310,12 @@ impl<V: JetValue, const C: usize> Div for TaylorJet<V, C> {
     #[allow(clippy::suspicious_arithmetic_impl)]
     #[inline(always)]
     fn div(self, rhs: Self) -> Self {
-        // One reciprocal instead of C divisions.
+        // One reciprocal for all the higher coefficients. The primal divides directly, so it
+        // is the plain quotient.
         let inv = V::VAL_ONE / rhs.c[0];
 
         let mut out = Self::ZERO;
-        out.c[0] = self.c[0] * inv;
+        out.c[0] = self.c[0] / rhs.c[0];
 
         let mut k = 1;
         while k < C {
@@ -327,6 +335,7 @@ impl<V: JetValue, const C: usize> Div for TaylorJet<V, C> {
 
 macro_rules! impl_assign {
     ($($trait:ident, $method:ident, $base:ident, $base_method:ident;)*) => {$(
+        #[thermite::no_panic_all]
         impl<V: JetValue, const C: usize> $trait for TaylorJet<V, C> {
             #[inline(always)]
             fn $method(&mut self, rhs: Self) {

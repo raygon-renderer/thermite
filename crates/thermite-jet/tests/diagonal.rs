@@ -266,6 +266,13 @@ fn columns_match_taylor_for_binary_functions() {
         let t = T::variable(S::splat(x)).powf(T::constant(S::splat(y)));
         check_univariate("powf base", x, axis, d, t);
 
+        // powf at a zero base, where the logarithm form has no derivative: x^2 is 0, 0, 2.
+        let d = dvar(0.0, axis).powf(dconst(2.0));
+        let t = T::variable(S::splat(0.0)).powf(T::constant(S::splat(2.0)));
+        check_univariate("powf zero base", 0.0, axis, d, t);
+        assert_eq!(d.coefficient(1, axis).extract::<0>(), 0.0);
+        assert_eq!(d.coefficient(2, axis).extract::<0>(), 1.0);
+
         // powf: constant base, seeded exponent.
         let d = dconst(x).powf(dvar(y, axis));
         let t = T::constant(S::splat(x)).powf(T::variable(S::splat(y)));

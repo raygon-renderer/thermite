@@ -73,6 +73,7 @@ pub trait JetValue:
     fn val_trunc(self) -> Self;
 }
 
+#[thermite::no_panic_all]
 impl JetValue for f32 {
     const VAL_ZERO: Self = 0.0;
     const VAL_ONE: Self = 1.0;
@@ -88,6 +89,7 @@ impl JetValue for f32 {
     }
 }
 
+#[thermite::no_panic_all]
 impl JetValue for f64 {
     const VAL_ZERO: Self = 0.0;
     const VAL_ONE: Self = 1.0;
@@ -103,6 +105,7 @@ impl JetValue for f64 {
     }
 }
 
+#[thermite::no_panic_all]
 impl<R: thermite::register::FloatRegister> JetValue for thermite::prelude::Vector<R> {
     const VAL_ZERO: Self = <Self as thermite::prelude::NumericVector>::ZERO;
     const VAL_ONE: Self = <Self as thermite::prelude::NumericVector>::ONE;
@@ -122,8 +125,7 @@ impl<R: thermite::register::FloatRegister> JetValue for thermite::prelude::Vecto
 /// derivative.
 ///
 /// A table lookup, not a loop. `const fn` only folds when the argument is
-/// itself const, and the callers that matter (`derivative(k)` and
-/// `Expansion::partial`, the latter once per variable) pass a runtime `k`.
+/// itself const, and the caller that matters (`derivative(k)`) passes a runtime `k`.
 ///
 /// # Panics
 /// If `k > 20`, where the result would not fit a `u64`. Reachable only from a

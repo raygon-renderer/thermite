@@ -10,9 +10,10 @@
 //!   component-wise, exactly like `Compensated`.
 //! - _Comparisons_: **certainly** semantics, so `a.cmp_lt(b)` is true iff
 //!   every point of `a` is below every point of `b` (`a.hi < b.lo`).
-//!   Conservative for select-based generic code: a clamp that fails to
-//!   trigger widens, it never lies. The possibly-forms are inherent methods
-//!   on `Interval`.
+//!   NOT enough for select-based generic code: a lane where the comparison is
+//!   uncertain takes the `false` side alone, which does not enclose both
+//!   outcomes. Such a kernel needs `min`/`max`/`clamp`/`abs`, or the hull of
+//!   both branches. The possibly-forms are inherent methods on `Interval`.
 //! - _Memory_ (`load`/`store` family, `lookup`): `todo!()` until the
 //!   interleaved layout is settled. Slice iteration depends on it.
 
@@ -64,6 +65,7 @@ pub struct IntervalVectorConst<Inner>(PhantomData<Inner>);
 
 // --- lane movement ------------------------------------------------------------
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Swizzle<V::Lanes> for Interval<V, W> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<V::Lanes>>(self, other: Self) -> Self {
@@ -79,6 +81,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Swizzle<V::Lanes> for Interval<V
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Interleave for Interval<V, W> {
     #[inline(always)]
     fn interleave(self, other: Self) -> (Self, Self) {
@@ -103,6 +106,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interleave for Interval<V, W> {
 
 // Block ops move `lo` and `hi` through the same lane movement, so every lane
 // keeps its bounds together and `lo <= hi` survives.
+#[thermite::no_panic_all]
 impl<V, W: WideningPolicy> BlockVector for Interval<V, W>
 where
     V: IntervalFloatVector + BlockVector<Block: IntervalFloatVector>,
@@ -212,6 +216,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> GenericSelectable for Interval<V, W> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -325,6 +330,7 @@ where
 
 macro_rules! impl_masked {
     (MUL_ADD: $($method:ident),*) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: IntervalFloatVector, W: WideningPolicy, A, B> thermite::vector::ops::MulAddExtMasked<V::Mask, A, B> for Interval<V, W>
         where
             Interval<V, W>: thermite::vector::ops::MulAddExt<A, B, Output = Self>,
@@ -347,6 +353,7 @@ macro_rules! impl_masked {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: IntervalFloatVector, W: WideningPolicy, A, B> thermite::vector::ops::MulAddAssignExtMasked<V::Mask, A, B> for Interval<V, W>
         where
             Interval<V, W>: thermite::vector::ops::MulAddExt<A, B, Output = Self>,
@@ -371,6 +378,7 @@ macro_rules! impl_masked {
     }};
 
     ($trait:ident::$method:ident) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: IntervalFloatVector, W: WideningPolicy, Rhs> thermite::vector::ops::[<$trait Masked>]<V::Mask, Rhs> for Interval<V, W>
         where
             Interval<V, W>: core::ops::$trait<Rhs, Output = Self>,
@@ -391,6 +399,7 @@ macro_rules! impl_masked {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: IntervalFloatVector, W: WideningPolicy, Rhs> thermite::vector::ops::[<$trait AssignMasked>]<V::Mask, Rhs> for Interval<V, W>
         where
             Interval<V, W>: core::ops::$trait<Rhs, Output = Self>,
@@ -424,6 +433,7 @@ impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> thermite::vector::ops::SquareMasked<V::Mask> for Interval<V, W> {
     #[inline(always)]
     fn square_c(self, mask: V::Mask) -> Self {
@@ -439,6 +449,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> thermite::vector::ops::SquareMas
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> thermite::vector::ops::AddSubExtMasked<V::Mask> for Interval<V, W> {
     #[inline(always)]
     fn addsub_c(self, mask: V::Mask, b: Self) -> Self {
@@ -480,6 +491,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> thermite::vector::ops::AddSubExt
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: IntervalFloatVector, W: WideningPolicy, A, B> thermite::vector::ops::MulAddAssignExt<A, B> for Interval<V, W>
 where
@@ -511,6 +523,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> core::iter::Product for Interval
 
 /// Component-wise: both ends lift alike, so `Interval<f64, W>` broadcasts into
 /// `Interval<f64x4, W>` and an `Interval<V, W>` passes through. The widening policy is kept.
+#[thermite::no_panic_all]
 impl<V, U, W> IntoVector<Interval<U, W>> for Interval<V, W>
 where
     V: IntoVector<U>,
@@ -527,6 +540,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
@@ -638,16 +652,16 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
 
     // Memory layout (interleaved [lo, hi] pairs vs split planes) is not
     // settled, so every raw-memory entry point is deferred with it.
-    unsafe fn load(_ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
-    unsafe fn load_m(_src: Self, _mask: Self::Mask, _ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
-    unsafe fn load_z(_mask: Self::Mask, _ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
-    unsafe fn load_unaligned(_ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
-    unsafe fn load_streaming(_ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
-    unsafe fn store(self, _ptr: *mut Self::Element) { todo!("interval memory layout") }
-    unsafe fn store_masked(self, _mask: Self::Mask, _ptr: *mut Self::Element) { todo!("interval memory layout") }
-    unsafe fn store_unaligned(self, _ptr: *mut Self::Element) { todo!("interval memory layout") }
-    unsafe fn store_streaming(self, _ptr: *mut Self::Element) { todo!("interval memory layout") }
-    unsafe fn lookup_unchecked(_values: &[Self::Element], _indices: Self::Unsigned) -> Self { todo!("interval memory layout") }
+    #[may_panic] unsafe fn load(_ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
+    #[may_panic] unsafe fn load_m(_src: Self, _mask: Self::Mask, _ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
+    #[may_panic] unsafe fn load_z(_mask: Self::Mask, _ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
+    #[may_panic] unsafe fn load_unaligned(_ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
+    #[may_panic] unsafe fn load_streaming(_ptr: *const Self::Element) -> Self { todo!("interval memory layout") }
+    #[may_panic] unsafe fn store(self, _ptr: *mut Self::Element) { todo!("interval memory layout") }
+    #[may_panic] unsafe fn store_masked(self, _mask: Self::Mask, _ptr: *mut Self::Element) { todo!("interval memory layout") }
+    #[may_panic] unsafe fn store_unaligned(self, _ptr: *mut Self::Element) { todo!("interval memory layout") }
+    #[may_panic] unsafe fn store_streaming(self, _ptr: *mut Self::Element) { todo!("interval memory layout") }
+    #[may_panic] unsafe fn lookup_unchecked(_values: &[Self::Element], _indices: Self::Unsigned) -> Self { todo!("interval memory layout") }
 
     #[inline(always)]
     fn interleave_by<const GROUP: usize>(self, other: Self) -> (Self, Self) {
@@ -814,6 +828,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
 
     const HAS_NATIVE_ALIGN: bool = V::HAS_NATIVE_ALIGN;
 
+    #[may_panic]
     fn map<F>(mut self, f: F) -> Self
     where
         F: Fn(Self::Element) -> Self::Element,
@@ -824,6 +839,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
         self
     }
 
+    #[may_panic]
     fn fold<F>(self, mut init: Self::Element, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -834,6 +850,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
         init
     }
 
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -845,8 +862,8 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
         result
     }
 
-    unsafe fn load_deinterleaved<const M: usize>(_ptr: *const Self::Element) -> [Self; M] { todo!("interval memory layout") }
-    unsafe fn store_interleaved<const M: usize>(_ptr: *mut Self::Element, _values: [Self; M]) { todo!("interval memory layout") }
+    #[may_panic] unsafe fn load_deinterleaved<const M: usize>(_ptr: *const Self::Element) -> [Self; M] { todo!("interval memory layout") }
+    #[may_panic] unsafe fn store_interleaved<const M: usize>(_ptr: *mut Self::Element, _values: [Self; M]) { todo!("interval memory layout") }
 
     #[inline(always)] fn splat_m(src: Self, mask: Self::Mask, value: Self::Element) -> Self { mask.select(Self::splat(value), src) }
     #[inline(always)] fn splat_z(mask: Self::Mask, value: Self::Element) -> Self { mask.select(Self::splat(value), Self::EMPTY) }
@@ -866,6 +883,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> GenericVector for Interval<V, W>
 
 // --- comparisons: certainly semantics -----------------------------------------
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: IntervalFloatVector, W: WideningPolicy> PartialOrdVector for Interval<V, W> {
     /// Certainly equal: both sides are the same single point.
@@ -902,6 +920,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> PartialOrdVector for Interval<V,
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
     /// Possibly less: some point of `self` is below some point of `other`.
     /// The negation of `other.cmp_le(self)` on non-empty lanes.
@@ -922,30 +941,42 @@ impl<V: IntervalFloatVector, W: WideningPolicy> Interval<V, W> {
 macro_rules! interval_masked {
     (unary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
         )*
     }};
     (binary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
         )*
     }};
 }
 
 // --- numeric tower ------------------------------------------------------------
 
+/// The interval of an integer converted to `f` by rounding to nearest: exact below `2^p`
+/// for a `p`-bit significand (`2 / EPSILON`), one ulp each way from there on.
+#[inline(always)]
+#[thermite::no_panic]
+fn from_rounded_integer<V: IntervalFloatVector, W: WideningPolicy>(f: V) -> Interval<V, W> {
+    let inexact = f.abs().cmp_ge(V::TWO / <V as FloatVector>::EPSILON);
+    Interval::from_bounds_unchecked(f.next_down_c(inexact), f.next_up_c(inexact))
+}
+
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: IntervalFloatVector, W: WideningPolicy> num_traits::Bounded for Interval<V, W> {
     #[inline(always)] fn min_value() -> Self { Self::from_bounds_unchecked(V::MIN, V::MIN) }
     #[inline(always)] fn max_value() -> Self { Self::from_bounds_unchecked(V::MAX, V::MAX) }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> NumericVector for Interval<V, W> {
-    // Integer conversions: in = exact degenerate constant, out = midpoint.
+    // Integer conversions: in = degenerate where exact, else one ulp each way (see
+    // `from_rounded_integer`), out = midpoint.
     #[inline(always)]
     fn to_signed_integer(self) -> Self::Signed {
         self.midpoint().to_signed_integer()
@@ -953,7 +984,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> NumericVector for Interval<V, W>
 
     #[inline(always)]
     fn from_signed_integer(v: Self::Signed) -> Self {
-        Self::degenerate(V::from_signed_integer(v))
+        from_rounded_integer(V::from_signed_integer(v))
     }
 
     #[inline(always)]
@@ -963,7 +994,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> NumericVector for Interval<V, W>
 
     #[inline(always)]
     fn from_unsigned_integer(v: Self::Unsigned) -> Self {
-        Self::degenerate(V::from_unsigned_integer(v))
+        from_rounded_integer(V::from_unsigned_integer(v))
     }
 
     const ZERO: Self = Interval {
@@ -992,10 +1023,12 @@ impl<V: IntervalFloatVector, W: WideningPolicy> NumericVector for Interval<V, W>
         _widen: PhantomData,
     };
 
+    #[may_panic]
     fn sort_by<O: thermite::sort::SortOrder>(self) -> Self {
         todo!("lane sort keyed on interval order is deferred with the SortKey work")
     }
 
+    #[may_panic]
     fn bitonic_clean_by<O: thermite::sort::SortOrder>(self) -> Self {
         todo!("lane sort keyed on interval order is deferred with the SortKey work")
     }
@@ -1146,6 +1179,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> NumericVector for Interval<V, W>
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> thermite::vector::ops::NegMasked<V::Mask> for Interval<V, W> {
     // Interval negation swaps the bounds, so this cannot delegate `neg_c`
     // component-wise. It selects between the negated and original intervals.
@@ -1165,6 +1199,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> thermite::vector::ops::NegMasked
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: IntervalFloatVector, W: WideningPolicy> SignedVector for Interval<V, W> {
     const NEG_ONE: Self = Interval {
         lo: V::NEG_ONE,
@@ -1245,6 +1280,7 @@ impl<V: IntervalFloatVector, W: WideningPolicy> SignedVector for Interval<V, W> 
 
 // One generic form, like Compensated: covers Self -> Self (required by
 // GenericVector) and cross-width casts.
+#[thermite::no_panic_all]
 impl<FROM, TO, W> CastVector<Interval<FROM, W>> for Interval<TO, W>
 where
     FROM: IntervalFloatVector + CastVector<TO>,
@@ -1269,6 +1305,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: IntervalFloatVector + BoundedFloatConsts<V>, W: WideningPolicy> FloatVector for Interval<V, W> {
     const HALF: Self = Interval { lo: V::HALF, hi: V::HALF, _widen: PhantomData };

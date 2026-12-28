@@ -124,6 +124,7 @@ pub struct Compensated<V> {
 ///
 /// If the type has native FMA support, as indicated by `MulAddExt::HAS_NATIVE_FMA`,
 /// the splitting constant is never used, so it can be a dummy value in that case.
+#[thermite::no_panic_all]
 pub trait ScalarValue:
     Copy + NumOps + NumAssignOps + MulAddExt<Output = Self> + Neg<Output = Self> + consts::SplitFloatConsts<Self>
 {
@@ -181,6 +182,12 @@ pub trait ScalarValue:
     ///
     /// Named this way to avoid conflicts. Required for the `Rem` implementation.
     fn scalar_trunc(self) -> Self;
+
+    /// Truncates the double-double `value + error`, returning the two words of the integer.
+    ///
+    /// Truncating the folded sum is not enough: a high word that is already an integer
+    /// leaves the fractional part, and part of the integer above `2^mantissa`, in the low word.
+    fn scalar_trunc_pair(value: Self, error: Self) -> (Self, Self);
 
     /// Marker type for splatting a compile-time integer constant as `Compensated<Self>`.
     ///
@@ -373,6 +380,7 @@ trait PrettyPrintScalar: ScalarValue {
     fn fmt(value: Self, error: Self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
 }
 
+#[thermite::no_panic_all]
 impl ScalarValue for f32 {
     const SPLITTER: Self = ((1u64 << 12) + 1) as f32; // 2^12 + 1
     const SPLIT_THRESH: Self = 4.153_837_5e34; // 2^115
@@ -409,10 +417,16 @@ impl ScalarValue for f32 {
         FloatElement::trunc(self)
     }
 
+    #[inline(always)]
+    fn scalar_trunc_pair(value: Self, error: Self) -> (Self, Self) {
+        trunc_pair_element(value, error)
+    }
+
     type CompensatedConstInt<const N: LargeInt> = F32CompensatedIntConst<N>;
     type CompensatedConstRatio<const N: LargeInt, const D: LargeInt> = F32CompensatedRatioConst<N, D>;
 }
 
+#[thermite::no_panic_all]
 impl ScalarValue for f64 {
     const SPLITTER: Self = ((1u64 << 27) + 1) as f64; // 2^27 + 1
     const SPLIT_THRESH: Self = 6.69692879491417e299; // largest f64 below 2^996
@@ -447,6 +461,11 @@ impl ScalarValue for f64 {
         FloatElement::trunc(self)
     }
 
+    #[inline(always)]
+    fn scalar_trunc_pair(value: Self, error: Self) -> (Self, Self) {
+        trunc_pair_element(value, error)
+    }
+
     type CompensatedConstInt<const N: LargeInt> = F64CompensatedIntConst<N>;
     type CompensatedConstRatio<const N: LargeInt, const D: LargeInt> = F64CompensatedRatioConst<N, D>;
 }
@@ -475,6 +494,7 @@ impl<E: ScalarValue> SplatConst<E> for ErfCfSplitValue<E> {
     const VALUE: E = <E as ScalarValue>::ERF_CF_SPLIT;
 }
 
+#[thermite::no_panic_all]
 impl<R: thermite::register::FloatRegister> ScalarValue for Vector<R>
 where
     R::Element: ScalarValue,
@@ -543,11 +563,63 @@ where
         self.trunc()
     }
 
+    #[inline(always)]
+    fn scalar_trunc_pair(value: Self, error: Self) -> (Self, Self) {
+        let (s, e) = <Self as ScalarValue>::two_sum(value, error);
+
+        let hi = s.trunc();
+        // toward zero as seen from the high word's sign
+        let lo = e.mul_sign(s).floor().mul_sign(s);
+
+        join_rounded(s, e, hi, lo)
+    }
+
     type CompensatedConstInt<const N: LargeInt> =
         CompensatedVectorConst<<R::Element as ScalarValue>::CompensatedConstInt<N>>;
 
     type CompensatedConstRatio<const N: LargeInt, const D: LargeInt> =
         CompensatedVectorConst<<R::Element as ScalarValue>::CompensatedConstRatio<N, D>>;
+}
+
+/// Joins the rounded words `hi`, `lo` of a normalized pair `s + e`. `lo` only counts where
+/// `s` is already an integer, which is where the low word decides the result.
+///
+/// The low word is ignored where it is NaN, so an infinite `s` keeps a zero error word.
+#[inline(always)]
+#[thermite::no_panic]
+fn join_rounded<V: ScalarValue + FloatVector>(s: V, e: V, hi: V, lo: V) -> (V, V) {
+    let carry = hi.cmp_eq(s) & e.abs().cmp_gt(<V as NumericVector>::ZERO);
+
+    let (sum, err) = <V as ScalarValue>::two_sum(hi, lo);
+
+    (carry.select(sum, hi), err.zz(carry))
+}
+
+/// Element form of [`join_rounded`].
+#[inline(always)]
+#[thermite::no_panic]
+fn join_rounded_element<E: ScalarValue + FloatElement>(s: E, e: E, hi: E, lo: E) -> (E, E) {
+    if hi == s && (e > E::SCALAR_ZERO || e < E::SCALAR_ZERO) {
+        <E as ScalarValue>::two_sum(hi, lo)
+    } else {
+        (hi, E::SCALAR_ZERO)
+    }
+}
+
+/// [`ScalarValue::scalar_trunc_pair`] for a single element.
+#[inline(always)]
+#[thermite::no_panic]
+fn trunc_pair_element<E: ScalarValue + FloatElement>(value: E, error: E) -> (E, E) {
+    let (s, e) = <E as ScalarValue>::two_sum(value, error);
+
+    let hi = <E as FloatElement>::trunc(s);
+    let lo = if s < E::SCALAR_ZERO {
+        <E as FloatElement>::ceil(e)
+    } else {
+        <E as FloatElement>::floor(e)
+    };
+
+    join_rounded_element(s, e, hi, lo)
 }
 
 impl<V> CompensatedFloatVector for V where
@@ -558,6 +630,7 @@ impl<V> CompensatedFloatVector for V where
 // Lane swizzles apply to both components: value and error move through the
 // same permutation, so a swizzled compensated number stays a valid
 // (value, error) pair.
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> Swizzle<V::Lanes> for Compensated<V> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<V::Lanes>>(self, other: Self) -> Self {
@@ -578,6 +651,7 @@ impl<V: CompensatedFloatVector> Swizzle<V::Lanes> for Compensated<V> {
 
 // Block ops apply to `value` and `error` alike, so each block stays a valid
 // (value, error) pair.
+#[thermite::no_panic_all]
 impl<V> BlockVector for Compensated<V>
 where
     V: CompensatedFloatVector + BlockVector<Block: CompensatedFloatVector>,
@@ -698,6 +772,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: ScalarValue + Element> Element for Compensated<E> {
     type Signed = <E as Element>::Signed;
@@ -718,14 +793,15 @@ impl<E: ScalarValue + Element> Element for Compensated<E> {
     fn from_u16(value: u16) -> Self { Self { value: E::from_u16(value), error: E::ZERO } }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: ScalarValue + SignedElement> SignedElement for Compensated<E> {
     #[inline(always)]
     fn abs(self) -> Self {
-        if self.value() < E::ZERO {
-            -self
-        } else {
-            self
+        // The high word goes through the inner `abs`, so `-0.0` comes out positive.
+        Self {
+            value: SignedElement::abs(self.value),
+            error: if self.value < E::ZERO { -self.error } else { self.error },
         }
     }
 
@@ -862,6 +938,7 @@ where
     const VALUE: Compensated<V> = <Compensated<V> as VectorValue<Inner, Compensated<V>>>::VALUE;
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: ScalarValue + FloatElement> FloatElement for Compensated<E> {
     #[inline(always)]
@@ -876,16 +953,56 @@ impl<E: ScalarValue + FloatElement> FloatElement for Compensated<E> {
         let (d_error, _) = E::two_diff(this.error, e);
         let remainder = d_value + d_error;
 
-        // correction term
-        let corr = remainder / (s + s);
+        // denominator of the correction term
+        let s2 = s + s;
 
-        Self::renormalized(s, corr)
+        // Only 0 and infinity are their own double. The correction is NaN there, and the
+        // root is already exact.
+        if s2 == s {
+            return Self::new(s);
+        }
+
+        Self::renormalized(s, remainder / s2)
     }
 
-    #[inline(always)] fn floor(this: Self) -> Self { Self::new(E::floor(this.value())) }
-    #[inline(always)] fn ceil(this: Self) -> Self { Self::new(E::ceil(this.value())) }
-    #[inline(always)] fn round(this: Self) -> Self { Self::new(E::round(this.value())) }
-    #[inline(always)] fn trunc(this: Self) -> Self { Self::new(E::trunc(this.value())) }
+    #[inline(always)]
+    fn floor(this: Self) -> Self {
+        let (s, e) = E::two_sum(this.value, this.error);
+        let (value, error) = join_rounded_element(s, e, E::floor(s), E::floor(e));
+        Self { value, error }
+    }
+
+    #[inline(always)]
+    fn ceil(this: Self) -> Self {
+        let (s, e) = E::two_sum(this.value, this.error);
+        let (value, error) = join_rounded_element(s, e, E::ceil(s), E::ceil(e));
+        Self { value, error }
+    }
+
+    #[inline(always)]
+    fn round(this: Self) -> Self {
+        let (s, e) = E::two_sum(this.value, this.error);
+        let mut hi = E::round(s);
+
+        // A tie in the high word is broken by the low word.
+        let frac = s - hi;
+        if frac + frac == E::ONE || frac + frac == -E::ONE {
+            if e > E::ZERO {
+                hi = E::ceil(s);
+            } else if e < E::ZERO {
+                hi = E::floor(s);
+            }
+        }
+
+        let (value, error) = join_rounded_element(s, e, hi, E::round(e));
+        Self { value, error }
+    }
+
+    #[inline(always)]
+    fn trunc(this: Self) -> Self {
+        let (value, error) = E::scalar_trunc_pair(this.value, this.error);
+        Self { value, error }
+    }
 
     // for these two, we rely on `renormalized` to avoid infinite error values
     #[inline(always)] fn next_up(this: Self) -> Self { Self::renormalized(this.value, E::next_up(this.error)) }
@@ -910,7 +1027,8 @@ impl<E: ScalarValue + FloatElement> FloatElement for Compensated<E> {
             return Some(Self::from_fraction(n, df));
         }
 
-        let (q, r) = (n / d, n % d);
+        // `LargeInt::MIN / -1` does not fit
+        let (q, r) = (n.checked_div(d)?, n.checked_rem(d)?);
 
         let mut result = Self::try_from_int(q)?;
 
@@ -926,6 +1044,7 @@ impl<E: ScalarValue + FloatElement> FloatElement for Compensated<E> {
     const HAS_INFINITY: bool = E::HAS_INFINITY;
     const HAS_SIGNED_ZERO: bool = E::HAS_SIGNED_ZERO;
     const HAS_SUBNORMALS: bool = E::HAS_SUBNORMALS;
+    const MAX_LARGE_UINT: thermite::LargeUInt = E::MAX_LARGE_UINT;
 
     type ConstInt<const N: thermite::LargeInt> = E::CompensatedConstInt<N>;
 
@@ -939,6 +1058,7 @@ impl<V: ScalarValue> thermite::const_default::ConstDefault for Compensated<V> {
     };
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Compensated<V> {
     /// Creates a new compensated number with zero error term.
     #[inline(always)]
@@ -988,6 +1108,7 @@ impl<V: ScalarValue> Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> Compensated<V> {
     pub fn splat_value(value: V::Element) -> Self {
         Self {
@@ -997,6 +1118,7 @@ impl<V: CompensatedFloatVector> Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Compensated<V> {
     /// Accumulate rhs into self without renormalization.
     ///
@@ -1035,6 +1157,7 @@ impl<V: ScalarValue> Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: ScalarValue> Neg for Compensated<V> {
     type Output = Self;
@@ -1045,6 +1168,7 @@ impl<V: ScalarValue> Neg for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Add<Self> for Compensated<V> {
     type Output = Self;
 
@@ -1060,6 +1184,7 @@ impl<V: ScalarValue> Add<Self> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Add<V> for Compensated<V> {
     type Output = Self;
 
@@ -1071,6 +1196,7 @@ impl<V: ScalarValue> Add<V> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Sub<Self> for Compensated<V> {
     type Output = Self;
 
@@ -1088,6 +1214,7 @@ impl<V: ScalarValue> Sub<Self> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 #[allow(clippy::suspicious_arithmetic_impl)]
 impl<V: ScalarValue> Sub<V> for Compensated<V> {
     type Output = Self;
@@ -1100,6 +1227,7 @@ impl<V: ScalarValue> Sub<V> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Square for Compensated<V> {
     type Output = Self;
 
@@ -1117,6 +1245,7 @@ impl<V: ScalarValue> Square for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SquareMasked<V::Mask> for Compensated<V> {
     #[inline(always)]
     fn square_c(self, mask: V::Mask) -> Self::Output {
@@ -1134,6 +1263,7 @@ impl<V: CompensatedFloatVector> SquareMasked<V::Mask> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Mul<Self> for Compensated<V> {
     type Output = Self;
 
@@ -1147,6 +1277,7 @@ impl<V: ScalarValue> Mul<Self> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Mul<V> for Compensated<V> {
     type Output = Self;
 
@@ -1159,6 +1290,7 @@ impl<V: ScalarValue> Mul<V> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Div<Self> for Compensated<V> {
     type Output = Self;
 
@@ -1182,6 +1314,7 @@ impl<V: ScalarValue> Div<Self> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Compensated<V> {
     pub fn div_scalar(num: V, denom: Self) -> Self {
         let q1 = V::two_quot(num, denom.value).0;
@@ -1196,6 +1329,7 @@ impl<V: ScalarValue> Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Compensated<V> {
     /// Creates a compensated number from a fraction `numerator / denominator`,
     /// dividing with compensation.
@@ -1218,6 +1352,13 @@ impl Compensated<f32> {
     #[inline(always)]
     pub const fn from_f64(v: f64) -> Self {
         let v_f32 = v as f32;
+        // Out of `f32` range (or not finite to begin with): there is no residual to carry.
+        if !v_f32.is_finite() {
+            return Self {
+                value: v_f32,
+                error: 0.0,
+            };
+        }
         let err = v - (v_f32 as f64);
         Self {
             value: v_f32,
@@ -1226,6 +1367,7 @@ impl Compensated<f32> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Div<V> for Compensated<V> {
     type Output = Self;
 
@@ -1246,28 +1388,33 @@ impl<V: ScalarValue> Div<V> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Rem<Self> for Compensated<V> {
     type Output = Self;
 
     #[inline(always)]
     fn rem(self, rhs: Self) -> Self {
         let q = self / rhs;
-        let n = Compensated::new(-q.value.scalar_trunc());
+        let (value, error) = V::scalar_trunc_pair(q.value, q.error);
+        let n = -Compensated { value, error };
         rhs.mul_add(n, self)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: ScalarValue> Rem<V> for Compensated<V> {
     type Output = Self;
 
     #[inline(always)]
     fn rem(self, rhs: V) -> Self {
         let q = self / rhs;
-        let n = Compensated::new(-q.value.scalar_trunc());
+        let (value, error) = V::scalar_trunc_pair(q.value, q.error);
+        let n = -Compensated { value, error };
         MulAddExt::mul_add(n, rhs, self)
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: ScalarValue> MulAddExt<Self, Self> for Compensated<V> {
     type Output = Self;
@@ -1306,6 +1453,7 @@ impl<V: ScalarValue> MulAddExt<Self, Self> for Compensated<V> {
     #[inline(always)] fn nmul_sube(self, a: Self, b: Self) -> Self::Output { self.nmul_sub(a, b) }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: ScalarValue> MulAddExt<V, Self> for Compensated<V> {
     type Output = Self;
@@ -1340,6 +1488,7 @@ impl<V: ScalarValue> MulAddExt<V, Self> for Compensated<V> {
     #[inline(always)] fn nmul_sube(self, a: V, b: Self) -> Self::Output { self.nmul_sub(a, b) }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: ScalarValue> MulAddExt<Self, V> for Compensated<V> {
     type Output = Self;
@@ -1377,6 +1526,7 @@ impl<V: ScalarValue> MulAddExt<Self, V> for Compensated<V> {
     #[inline(always)] fn nmul_sube(self, a: Self, b: V) -> Self::Output { self.nmul_sub(a, b) }
 }
 
+#[thermite::no_panic_all]
 impl<V: Copy, T> AddAssign<T> for Compensated<V>
 where
     Self: Add<T, Output = Self>,
@@ -1387,6 +1537,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: Copy, T> SubAssign<T> for Compensated<V>
 where
     Self: Sub<T, Output = Self>,
@@ -1397,6 +1548,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: Copy, T> MulAssign<T> for Compensated<V>
 where
     Self: Mul<T, Output = Self>,
@@ -1407,6 +1559,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: Copy, T> DivAssign<T> for Compensated<V>
 where
     Self: Div<T, Output = Self>,
@@ -1417,6 +1570,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: Copy, T> RemAssign<T> for Compensated<V>
 where
     Self: Rem<T, Output = Self>,
@@ -1427,6 +1581,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: Copy, A, B> MulAddAssignExt<A, B> for Compensated<V>
 where
@@ -1444,6 +1599,7 @@ where
 
 macro_rules! impl_masked {
     (MUL_ADD: $($method:ident),*) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: CompensatedFloatVector, A, B> thermite::vector::ops::MulAddExtMasked<V::Mask, A, B> for Compensated<V>
         where
             Compensated<V>: MulAddExt<A, B, Output = Self>,
@@ -1466,6 +1622,7 @@ macro_rules! impl_masked {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: CompensatedFloatVector, A, B> thermite::vector::ops::MulAddAssignExtMasked<V::Mask, A, B> for Compensated<V>
         where
             Compensated<V>: MulAddExt<A, B, Output = Self>,
@@ -1490,6 +1647,7 @@ macro_rules! impl_masked {
     }};
 
     ($trait:ident::$method:ident) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: CompensatedFloatVector, Rhs> thermite::vector::ops::[<$trait Masked>]<V::Mask, Rhs> for Compensated<V>
         where
             Compensated<V>: $trait<Rhs, Output = Self>,
@@ -1510,6 +1668,7 @@ macro_rules! impl_masked {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: CompensatedFloatVector, Rhs> thermite::vector::ops::[<$trait AssignMasked>]<V::Mask, Rhs> for Compensated<V>
         where
             Compensated<V>: $trait<Rhs, Output = Self>,
@@ -1539,6 +1698,7 @@ impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> AddSubExt for Compensated<V> {
     type Output = Self;
 
@@ -1556,6 +1716,7 @@ impl<V: CompensatedFloatVector> AddSubExt for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> AddSubExtMasked<V::Mask> for Compensated<V> {
     #[inline(always)]
     fn addsub_c(self, mask: V::Mask, b: Self) -> Self {
@@ -1597,6 +1758,7 @@ impl<V: CompensatedFloatVector> AddSubExtMasked<V::Mask> for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> GenericSelectable for Compensated<V> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -1648,6 +1810,7 @@ impl<V: CompensatedFloatVector, E: SplatConst<Compensated<V::Element>>> VectorVa
 /// The lane-sort key: strictly-before under the lexicographic (value, error)
 /// order, i.e. `cmp_lt`. See `thermite::sort::SortKey` for why this is a
 /// static trait method and not a closure.
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> thermite::sort::SortKey<Self> for Compensated<V> {
     #[inline(always)]
     fn key_lt(a: Self, b: Self) -> V::Mask {
@@ -1655,6 +1818,7 @@ impl<V: CompensatedFloatVector> thermite::sort::SortKey<Self> for Compensated<V>
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> Interleave for Compensated<V> {
     #[inline(always)]
     fn interleave(self, other: Self) -> (Self, Self) {
@@ -1693,6 +1857,7 @@ impl<V: CompensatedFloatVector> Interleave for Compensated<V> {
 
 /// Component-wise: value and error lift alike, so `Compensated<f64>` broadcasts into
 /// `Compensated<f64x4>` and a `Compensated<V>` passes through.
+#[thermite::no_panic_all]
 impl<V, W> thermite::into_vector::IntoVector<Compensated<W>> for Compensated<V>
 where
     V: thermite::into_vector::IntoVector<W>,
@@ -1708,6 +1873,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
@@ -1824,7 +1990,10 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
 
     #[inline(always)]
     fn single(value: Self::Element) -> Self {
-        Self::new(V::single(value.value))
+        Self {
+            value: V::single(value.value),
+            error: V::single(value.error),
+        }
     }
 
     #[inline(always)]
@@ -2060,6 +2229,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self {
         if values.len() > Self::LANES * 2 {
             // for large lookup tables just fallback to scalar
@@ -2114,6 +2284,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn extractv(self, idx: usize) -> Self::Element {
         let value = V::extractv(self.value, idx);
         let error = V::extractv(self.error, idx);
@@ -2132,6 +2303,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn insertv(self, idx: usize, value: Self::Element) -> Self {
         let Compensated { value, error } = value;
 
@@ -2237,6 +2409,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     const HAS_NATIVE_ALIGN: bool = V::HAS_NATIVE_ALIGN;
 
 
+    #[may_panic]
     fn map<F>(mut self, f: F) -> Self
     where
         F: Fn(Self::Element) -> Self::Element,
@@ -2248,6 +2421,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         self
     }
 
+    #[may_panic]
     fn fold<F>(self, mut init: Self::Element, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -2259,6 +2433,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
         init
     }
 
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -2288,6 +2463,7 @@ impl<V: CompensatedFloatVector> GenericVector for Compensated<V> {
     #[inline(always)] fn swap_bytes_z(self, mask: Self::Mask) -> Self { mask.select(self.swap_bytes(), Self::EMPTY) }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: CompensatedFloatVector> PartialOrdVector for Compensated<V> {
     #[inline(always)]
@@ -2377,12 +2553,12 @@ impl<V: ScalarValue> core::iter::Product for Compensated<V> {
     }
 }
 
-// These are odd in that (value + error) can exceed the bounds of V,
-// but this is the most sensible implementation.
+// A zero error word, since `MAX + MAX` overflows and any arithmetic on it is NaN.
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: CompensatedFloatVector> num_traits::Bounded for Compensated<V> {
-    #[inline(always)] fn min_value() -> Self { Self { value: V::MIN, error: V::MIN } }
-    #[inline(always)] fn max_value() -> Self { Self { value: V::MAX, error: V::MAX } }
+    #[inline(always)] fn min_value() -> Self { Self::new(V::MIN) }
+    #[inline(always)] fn max_value() -> Self { Self::new(V::MAX) }
 }
 
 // `_c`/`_m`/`_z` masked variants of the inherent unary (`fn m(self) -> Self`) and
@@ -2392,27 +2568,29 @@ impl<V: CompensatedFloatVector> num_traits::Bounded for Compensated<V> {
 macro_rules! compensated_masked {
     (unary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::EMPTY) }
         )*
     }};
     (binary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
         )*
     }};
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     // The integer conversions are real/value-only in both directions: an integer has no
     // derivative, no imaginary part and no error term, so converting one in yields a
     // constant, and converting out is the value part alone.
     #[inline(always)]
     fn to_signed_integer(self) -> Self::Signed {
-        self.value().to_signed_integer()
+        // truncate as a pair, so a value just beside an integer goes the right way
+        self.trunc().value().to_signed_integer()
     }
 
     #[inline(always)]
@@ -2422,7 +2600,7 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
 
     #[inline(always)]
     fn to_unsigned_integer(self) -> Self::Unsigned {
-        self.value().to_unsigned_integer()
+        self.trunc().value().to_unsigned_integer()
     }
 
     #[inline(always)]
@@ -2434,15 +2612,8 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     const ONE: Self = Self::new(V::ONE);
     const TWO: Self = Self::new(V::TWO);
 
-    const MIN: Self = Self {
-        value: V::MIN,
-        error: V::MIN,
-    };
-
-    const MAX: Self = Self {
-        value: V::MAX,
-        error: V::MAX,
-    };
+    const MIN: Self = Self::new(V::MIN);
+    const MAX: Self = Self::new(V::MAX);
 
     /// Lane sorts are keyed on the lexicographic (value, error) order, which
     /// is what `cmp_lt` computes here. The key is the comparison itself, so ties
@@ -2492,12 +2663,8 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
 
     #[inline(always)]
     fn clamp(self, min: Self, max: Self) -> Self {
-        let x = self.value();
-        let min_value = min.value();
-        let max_value = max.value();
-
-        let is_lt = x.cmp_lt(min_value);
-        let is_gt = x.cmp_gt(max_value);
+        let is_lt = self.cmp_lt(min);
+        let is_gt = self.cmp_gt(max);
 
         let value = is_lt.select(min.value, is_gt.select(max.value, self.value));
         let error = is_lt.select(min.error, is_gt.select(max.error, self.error));
@@ -2508,15 +2675,12 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     #[inline(always)]
     fn min_element(self) -> Self::Element {
         let mut min_elem = self.extractv(0);
-        let mut min_value = min_elem.value();
 
         for i in 1..Self::LANES {
             let elem = self.extractv(i);
-            let value = elem.value();
 
-            if value < min_value {
+            if elem < min_elem {
                 min_elem = elem;
-                min_value = value;
             }
         }
 
@@ -2526,15 +2690,12 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     #[inline(always)]
     fn max_element(self) -> Self::Element {
         let mut max_elem = self.extractv(0);
-        let mut max_value = max_elem.value();
 
         for i in 1..Self::LANES {
             let elem = self.extractv(i);
-            let value = elem.value();
 
-            if value > max_value {
+            if elem > max_elem {
                 max_elem = elem;
-                max_value = value;
             }
         }
 
@@ -2651,6 +2812,7 @@ impl<V: CompensatedFloatVector> NumericVector for Compensated<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> thermite::vector::ops::NegMasked<V::Mask> for Compensated<V> {
     #[inline(always)]
     fn neg_c(mut self, mask: V::Mask) -> Self {
@@ -2679,6 +2841,7 @@ impl<V: CompensatedFloatVector> thermite::vector::ops::NegMasked<V::Mask> for Co
 
 // One number, not its two words: the error is the `abs` of the whole value, compared as a
 // whole. The low word alone has no meaningful scale of its own.
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector + thermite::vector::ComponentVector<Component = V>> thermite::math::ErrorNorm
     for Compensated<V>
 {
@@ -2721,13 +2884,15 @@ impl<V: CompensatedFloatVector + thermite::vector::ComponentVector<Component = V
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SignedVector for Compensated<V> {
     const NEG_ONE: Self = Self::new(V::NEG_ONE);
     const MIN_POSITIVE: Self = Self::new(V::MIN_POSITIVE);
 
     #[inline(always)]
     fn abs(self) -> Self {
-        self.neg_c(self.value().cmp_lt(V::ZERO))
+        // by the sign bit, so `-0.0` comes out positive
+        self.neg_c(self.value.is_negative())
     }
 
     #[inline(always)]
@@ -2763,7 +2928,7 @@ impl<V: CompensatedFloatVector> SignedVector for Compensated<V> {
     // computing a full `abs` and re-blending it. Same for `copysign`.
     #[inline(always)]
     fn abs_c(self, mask: Self::Mask) -> Self {
-        self.neg_c(mask & self.value().cmp_lt(V::ZERO))
+        self.neg_c(mask & self.value.is_negative())
     }
 
     #[inline(always)]
@@ -2794,6 +2959,7 @@ impl<V: CompensatedFloatVector> SignedVector for Compensated<V> {
 
 // We need a single generic form of this since Rust only allows one
 // implementation of this given the nested generic parameters.
+#[thermite::no_panic_all]
 impl<FROM, TO> CastVector<Compensated<FROM>> for Compensated<TO>
 where
     FROM: CompensatedFloatVector + CastVector<TO>,
@@ -2825,8 +2991,9 @@ where
 
             Self {
                 value,
-                // Accumulate total error (new lost bits + old error)
-                error: TO::cast_from(delta),
+                // Accumulate total error (new lost bits + old error). A value that does
+                // not fit the target has no residual, only an opposite infinity or NaN.
+                error: TO::cast_from(delta).zz(value.is_finite()),
             }
         } else if from_size < to_size {
             // --- Upsampling (f32-like -> f64-like) ---
@@ -2854,6 +3021,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: CompensatedFloatVector> FloatVector for Compensated<V> {
     const HALF: Self = Self::new(<V as FloatVector>::HALF);
@@ -2862,10 +3030,8 @@ impl<V: CompensatedFloatVector> FloatVector for Compensated<V> {
     const NEG_INFINITY: Self = Self::new(<V as FloatVector>::NEG_INFINITY);
     const NAN: Self = Self::new(<V as FloatVector>::NAN);
 
-    const EPSILON: Self = Compensated {
-        value: V::ZERO,
-        error: <V as FloatVector>::EPSILON, // lower order bits get the epsilon
-    };
+    // A normalized pair, since comparisons read the high word first.
+    const EPSILON: Self = <Self as FloatConsts>::EPSILON;
 
     /// Don't use Compensated if you need to go higher precision than it provides.
     ///
@@ -2897,18 +3063,52 @@ impl<V: CompensatedFloatVector> FloatVector for Compensated<V> {
         let (remainder, _) = V::two_sum(d_value, d_error);
 
         // correction term
-        let corr = remainder / (s + s);
+        let s2 = s + s;
+        let corr = remainder / s2;
 
-        Self::renormalized(s, corr)
+        // Only 0 and infinity are their own double. The correction is NaN there, and the
+        // root is already exact.
+        s2.cmp_eq(s).select(Self::new(s), Self::renormalized(s, corr))
     }
 
     #[inline(always)] fn rsqrt(self) -> Self { Self::div_scalar(V::ONE, self.sqrt()) }
     #[inline(always)] fn rcp(self) -> Self { Self::div_scalar(V::ONE, self) }
 
-    #[inline(always)] fn floor(self) -> Self { Self::new(self.value().floor()) }
-    #[inline(always)] fn ceil(self) -> Self { Self::new(self.value().ceil()) }
-    #[inline(always)] fn round(self) -> Self { Self::new(self.value().round()) }
-    #[inline(always)] fn trunc(self) -> Self { Self::new(self.value().trunc()) }
+    // The high word decides unless it is already an integer, then the low word does.
+    #[inline(always)]
+    fn floor(self) -> Self {
+        let (s, e) = <V as ScalarValue>::two_sum(self.value, self.error);
+        let (value, error) = join_rounded(s, e, s.floor(), e.floor());
+        Self { value, error }
+    }
+
+    #[inline(always)]
+    fn ceil(self) -> Self {
+        let (s, e) = <V as ScalarValue>::two_sum(self.value, self.error);
+        let (value, error) = join_rounded(s, e, s.ceil(), e.ceil());
+        Self { value, error }
+    }
+
+    #[inline(always)]
+    fn round(self) -> Self {
+        let (s, e) = <V as ScalarValue>::two_sum(self.value, self.error);
+
+        // A tie in the high word is broken by the low word.
+        let hi = s.round();
+        let half = <V as FloatVector>::HALF;
+        let tie = (s - hi).abs().cmp_eq(half) & e.cmp_ne(V::ZERO);
+        let hi = tie.select(s + half.copysign(e), hi);
+
+        let (value, error) = join_rounded(s, e, hi, e.round());
+        Self { value, error }
+    }
+
+    #[inline(always)]
+    fn trunc(self) -> Self {
+        let (value, error) = V::scalar_trunc_pair(self.value, self.error);
+        Self { value, error }
+    }
+
     #[inline(always)] fn fract(self) -> Self { self - self.trunc() }
 
     #[inline(always)]
@@ -2966,6 +3166,10 @@ impl PrettyPrintScalar for f64 {
             return write!(f, "{value}");
         };
 
+        if !value.is_finite() || !error.is_finite() {
+            return write!(f, "{}", value + error);
+        }
+
         if value < 0.0 {
             write!(f, "-")?;
 
@@ -2975,10 +3179,16 @@ impl PrettyPrintScalar for f64 {
 
         let c = Compensated { value, error };
 
-        let int_part = Compensated::new(FloatElement::trunc(c.value()));
+        let int_part = <Compensated<f64> as FloatElement>::trunc(c);
         let mut frac_part = c - int_part;
 
-        write!(f, "{}", int_part.value as u64)?;
+        // Past 2^126 the sum of the words may not fit the integer, so only the high word
+        // is printed, which is exact on its own.
+        if int_part.value >= (1u128 << 126) as f64 {
+            return write!(f, "{}", int_part.value);
+        }
+
+        write!(f, "{}", int_part.value as i128 + int_part.error as i128)?;
 
         if frac_part.value() == 0.0 {
             return Ok(());
@@ -2991,7 +3201,8 @@ impl PrettyPrintScalar for f64 {
         for _ in 0..p {
             frac_part *= 10.0;
 
-            let digit = FloatElement::trunc(frac_part.value());
+            // both words, so a value just below a digit does not round up into it
+            let digit = <Compensated<f64> as FloatElement>::trunc(frac_part).value;
 
             write!(f, "{}", digit as u64)?;
 
@@ -3012,6 +3223,7 @@ impl PrettyPrintScalar for f64 {
 /// lanes under the threshold come out bit-identical to the unguarded path.
 #[cold]
 #[inline(never)]
+#[thermite::no_panic]
 fn rebalance_split_cold<R: thermite::register::FloatRegister>(a: Vector<R>, b: Vector<R>) -> (Vector<R>, Vector<R>)
 where
     R::Element: ScalarValue,
@@ -3070,6 +3282,7 @@ const fn two_product_f64(a: f64, b: f64) -> (f64, f64) {
 /// The residuals are discarded. Carrying them would be more accurate, but changes the
 /// results at every call site.
 #[inline(always)]
+#[thermite::no_panic]
 fn division_remainder<V: ScalarValue>(x: V, p_hi: V, p_lo: V) -> V {
     let (t, _) = V::two_diff(x, p_hi);
     let (t, _) = V::two_diff(t, p_lo);
@@ -3087,6 +3300,7 @@ fn division_remainder<V: ScalarValue>(x: V, p_hi: V, p_lo: V) -> V {
 // =====================================================================================
 
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_even_compensated<V: CompensatedFloatVector>(x: Compensated<V>) -> Compensated<V> {
     // `addsub(0, w) = [-w0, w1, -w2, ...]` flips the even lanes exactly.
     Compensated {
@@ -3099,6 +3313,7 @@ fn neg_even_compensated<V: CompensatedFloatVector>(x: Compensated<V>) -> Compens
 /// Quadratic, like core's `sort_any`. Compares composite elements through
 /// `PartialOrd` (lexicographic, matching the vector comparisons).
 #[inline(always)]
+#[thermite::no_panic]
 fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
 where
     V::Element: PartialOrd,

@@ -51,6 +51,7 @@ use crate::vector::RealFloatVector;
 /// `$\sim 2n\,\pi|\operatorname{Im} z|\,\varepsilon$` (the exponentials amplify
 /// their argument's rounding), which the tests' tolerance scaling mirrors.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn polygamma_impl<P: Policy, V: RealFloatVector>(z: Complex<V>, n: u32, shift_base: u32) -> Complex<V>
 where
     V::Element: FloatElementWithBits + BernoulliNumbers + CotPiDerivatives + Factorials,
@@ -78,7 +79,8 @@ where
     while active.any() {
         V::_loop_hint();
 
-        let t = w.powi_p::<P>(n as i32 + 1).finv_p::<P>();
+        // Inverted first: the power itself can overflow, and `1 / inf` is NaN over C.
+        let t = w.finv_p::<P>().powi_p::<P>(n as i32 + 1);
         rec = active.select(rec + t, rec);
         w = active.select(w + Complex::ONE, w);
         active = w.re.cmp_lt(shift);
@@ -89,7 +91,7 @@ where
     let u2 = u * u;
 
     // lead = (n-1)! / w^n. The first two terms fold into lead * (1 + n/(2w)).
-    let lead = w.powi_p::<P>(n as i32).finv_p::<P>() * V::splat(fac_nm1);
+    let lead = u.powi_p::<P>(n as i32) * V::splat(fac_nm1);
     let n_half = V::splat(<V::Element as thermite::element::FloatElement>::from_ratio(
         n as LargeInt,
         2,
@@ -106,7 +108,9 @@ where
     loop {
         V::_loop_hint();
 
-        let term = part * V::splat(b2n[k - 1]);
+        // The table is never empty, and `k <= len` (the test below stops at `len`).
+        let Some(&b) = b2n.get(k - 1) else { break };
+        let term = part * V::splat(b);
         asum += term;
 
         if k >= b2n.len() || term.norm_sqr().cmp_le(asum.norm_sqr() * eps2).all() {
@@ -132,9 +136,8 @@ where
     // --- Reflection: psi_n(z) = (-1)^n [psi_n(1 - z) + pi cot^(n)(pi (1 - z))] ---
     if const { P::POLICY.avoid_branching } || reflect.any() {
         let rows = <V::Element as CotPiDerivatives>::COT_PI_ROWS;
-        if (n as usize) <= rows.len() {
-            let row = rows[n as usize - 1];
-
+        // `n >= 1` here (`n = 0` returned at the factorial lookup), so this is `n <= rows.len()`.
+        if let Some(&row) = rows.get((n as usize).wrapping_sub(1)) {
             let s = z.sin_pi_p::<P>();
             let c = -z.cos_pi_p::<P>();
 
@@ -155,14 +158,13 @@ where
             let u = t * t;
             let v = sr * sr;
 
-            let mut acc = Complex::real(V::splat(row[row.len() - 1]));
+            // Every row is non-empty.
+            let mut coeffs = row.iter().rev();
+            let mut acc = Complex::real(V::splat(coeffs.next().copied().unwrap_or(V::Element::ZERO)));
             let mut vk = Complex::<V>::ONE;
-            let mut j = row.len() - 1;
-            while j > 0 {
-                j -= 1;
-
+            for &rj in coeffs {
                 vk *= v;
-                acc = acc * u + vk * V::splat(row[j]);
+                acc = acc * u + vk * V::splat(rj);
             }
 
             // total = pi^(n+1) * t^off * v * acc. pi^(n+1) is finite in-format for

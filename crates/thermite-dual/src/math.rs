@@ -21,7 +21,7 @@ use thermite::math::base::{Base, Base2, Base10, BaseE, Dynamic, Fixed, OnePlus, 
 use thermite::math::policy::{Policy, PrecisionPolicy};
 use thermite::math::specialized::{
     SpecializedCoreMath, SpecializedExperimentalMath, SpecializedRealMath, SpecializedSpatialMath,
-    SpecializedTranscendentalMath,
+    SpecializedTranscendentalMath, pow2_scales,
 };
 use thermite::math::{PrimalProjection, RealMathWithPolicy};
 use thermite::prelude::*;
@@ -35,6 +35,7 @@ use crate::vector::DualFloatVector;
 pub trait DualMathVector: DualFloatVector + RealMathWithPolicy + FloatConsts {}
 impl<V> DualMathVector for V where V: DualFloatVector + RealMathWithPolicy + FloatConsts {}
 
+#[thermite::no_panic_all]
 impl<V: DualMathVector, const N: usize> PrimalProjection for Dual<V, N> {
     // A constant's derivative parts are identically zero, so tables and cached
     // coefficients live in the inner vector's primal, recursively.
@@ -51,6 +52,7 @@ impl<V: DualMathVector, const N: usize> PrimalProjection for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualMathVector, const N: usize> SpecializedCoreMath<Dual<V::Element, N>> for Dual<V, N> {
     /// `$ab - cd$`, with the compensation on the inner real vector.
     ///
@@ -158,10 +160,11 @@ impl<V: DualMathVector, const N: usize> SpecializedCoreMath<Dual<V::Element, N>>
     fn inverse_sqrt<P: Policy>(self) -> Self {
         let r = self.re.inverse_sqrt_p::<P>();
         // d/dx x^(-1/2) = -1/2 x^(-3/2) = -1/2 * r^3
-        self.chain(r, (V::HALF * r * r * r).neg())
+        self.chain_singular(r, (V::HALF * r * r * r).neg())
     }
 }
 
+#[thermite::no_panic_all]
 impl<V, E, const N: usize> SpecializedTranscendentalMath<Dual<E, N>> for Dual<V, N>
 where
     V: DualMathVector + FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
@@ -211,49 +214,64 @@ where
     fn tanh<P: Policy>(self) -> Self {
         let v = self.re.tanh_p::<P>();
         // d/dx tanh = 1 - tanh^2
-        self.chain(v, v.nmul_adde(v, V::ONE))
+        let mut factor = v.nmul_adde(v, V::ONE);
+
+        // That cancels as |tanh| rounds to 1. Take sech^2 = 4q / (1 + q)^2, q = e^(-2|x|),
+        // once four bits are gone (|x| past about 2).
+        let tail = factor.cmp_lt(thermite::const_splat!(ratio <V::Element>: 1 / 16));
+        if tail.any() {
+            let a = self.re.abs();
+            let q = (-(a + a)).exp_p::<P>();
+            let d = V::ONE + q;
+            let r = V::TWO / d;
+            factor = tail.select(q * r * r, factor);
+        }
+
+        self.chain(v, factor)
     }
 
     #[inline(always)]
     fn asin<P: Policy>(self) -> Self {
         let v = self.re.asin_p::<P>();
         // 1 / sqrt(1 - x^2) = inverse_sqrt(1 - x^2)
-        self.chain(v, self.re.nmul_adde(self.re, V::ONE).inverse_sqrt_p::<P>())
+        self.chain_singular(v, self.re.nmul_adde(self.re, V::ONE).inverse_sqrt_p::<P>())
     }
 
     #[inline(always)]
     fn acos<P: Policy>(self) -> Self {
         let v = self.re.acos_p::<P>();
         // -1 / sqrt(1 - x^2) = -inverse_sqrt(1 - x^2)
-        self.chain(v, self.re.nmul_adde(self.re, V::ONE).inverse_sqrt_p::<P>().neg())
+        self.chain_singular(v, self.re.nmul_adde(self.re, V::ONE).inverse_sqrt_p::<P>().neg())
     }
 
     #[inline(always)]
     fn atan<P: Policy>(self) -> Self {
         let v = self.re.atan_p::<P>();
-        // 1 / (1 + x^2)
-        self.chain(v, self.re.mul_adde(self.re, V::ONE).approx_reciprocal_p::<P>())
+        // 1 / (1 + x^2). Once x^2 overflows the slope is below the smallest normal, and the
+        // approximate reciprocal of an infinity would be NaN.
+        let d = self.re.mul_adde(self.re, V::ONE);
+        self.chain(v, d.approx_reciprocal_p::<P>().nz(d.is_infinite()))
     }
 
     #[inline(always)]
     fn asinh<P: Policy>(self) -> Self {
         let v = self.re.asinh_p::<P>();
         // 1 / sqrt(x^2 + 1) = inverse_sqrt(x^2 + 1)
-        self.chain(v, self.re.mul_adde(self.re, V::ONE).inverse_sqrt_p::<P>())
+        self.chain(v, inverse_sqrt_square::<V, P>(self.re.mul_adde(self.re, V::ONE), self.re))
     }
 
     #[inline(always)]
     fn acosh<P: Policy>(self) -> Self {
         let v = self.re.acosh_p::<P>();
         // 1 / sqrt(x^2 - 1) = inverse_sqrt(x^2 - 1)
-        self.chain(v, self.re.mul_sube(self.re, V::ONE).inverse_sqrt_p::<P>())
+        self.chain_singular(v, inverse_sqrt_square::<V, P>(self.re.mul_sube(self.re, V::ONE), self.re))
     }
 
     #[inline(always)]
     fn atanh<P: Policy>(self) -> Self {
         let v = self.re.atanh_p::<P>();
         // 1 / (1 - x^2)
-        self.chain(v, self.re.nmul_adde(self.re, V::ONE).approx_reciprocal_p::<P>())
+        self.chain_singular(v, self.re.nmul_adde(self.re, V::ONE).approx_reciprocal_p::<P>())
     }
 
     #[inline(always)]
@@ -286,22 +304,37 @@ where
     #[inline(always)]
     fn exp_m1<P: Policy>(self) -> Self {
         let v = self.re.exp_m1_p::<P>();
-        // d/dx (e^x - 1) = e^x = v + 1
-        self.chain(v, v + V::ONE)
+        // d/dx (e^x - 1) = e^x = v + 1, which cancels as v tends to -1
+        let mut factor = v + V::ONE;
+        let tail = v.cmp_lt(-<V as FloatVector>::HALF);
+        if tail.any() {
+            factor = tail.select(self.re.exp_p::<P>(), factor);
+        }
+        self.chain(v, factor)
     }
 
     #[inline(always)]
     fn exp2_m1<P: Policy>(self) -> Self {
         let v = self.re.exp2_m1_p::<P>();
-        // d/dx (2^x - 1) = ln(2) 2^x = ln(2) (v + 1)
-        self.chain(v, v.mul_adde(V::LN_2, V::LN_2))
+        // d/dx (2^x - 1) = ln(2) 2^x = ln(2) (v + 1), as in `exp_m1`
+        let mut factor = v.mul_adde(V::LN_2, V::LN_2);
+        let tail = v.cmp_lt(-<V as FloatVector>::HALF);
+        if tail.any() {
+            factor = tail.select(self.re.exp2_p::<P>() * V::LN_2, factor);
+        }
+        self.chain(v, factor)
     }
 
     #[inline(always)]
     fn exp10_m1<P: Policy>(self) -> Self {
         let v = self.re.exp10_m1_p::<P>();
-        // d/dx (10^x - 1) = ln(10) 10^x = ln(10) (v + 1)
-        self.chain(v, v.mul_adde(V::LN_10, V::LN_10))
+        // d/dx (10^x - 1) = ln(10) 10^x = ln(10) (v + 1), as in `exp_m1`
+        let mut factor = v.mul_adde(V::LN_10, V::LN_10);
+        let tail = v.cmp_lt(-<V as FloatVector>::HALF);
+        if tail.any() {
+            factor = tail.select(self.re.exp10_p::<P>() * V::LN_10, factor);
+        }
+        self.chain(v, factor)
     }
 
     #[inline(always)]
@@ -315,6 +348,8 @@ where
         let zero = self.re.is_zero();
         if thermite::unlikely(zero.any()) {
             a = zero.select(e.re * self.re.powf_p::<P>(e.re - V::ONE), a);
+            // x^0 is 1 for every x, so its slope is 0, not the `0 * inf` above.
+            a = (zero & e.re.is_zero()).select(e.re, a);
         }
 
         // The d/dy term (x^y ln x) needs a `ln` (a full transcendental) and its
@@ -323,20 +358,8 @@ where
         // so detect that and skip the whole d/dy term, falling back to the plain
         // base-direction chain rule.
         if thermite::likely(exponent_is_constant(e.dual)) {
-            // `a` is infinite at the origin for 0 < y < 1. As in `sqrt`, a zero tangent there
-            // stays zero rather than becoming `inf * 0`.
-            let singular = a.is_infinite();
-            if thermite::unlikely(singular.any()) {
-                let mut dual = self.dual;
-                let mut i = 0;
-                while i < N {
-                    let d = dual[i];
-                    dual[i] = (singular & d.is_zero()).select(d, a * d);
-                    i += 1;
-                }
-                return Dual { re: v, dual };
-            }
-            return self.chain(v, a);
+            // `a` is infinite at the origin for 0 < y < 1
+            return self.chain_singular(v, a);
         }
 
         // ln(x) is -inf/NaN for x <= 0. Zero the d/dy contribution there so a
@@ -344,8 +367,18 @@ where
         // NaN-poisoned by `b * 0`. Where the exponent varies and x <= 0 the result
         // is already NaN via `v`/`a`, so this is safe.
         let b = (v * self.re.ln_p::<P>()).nz(self.re.cmp_le(V::ZERO));
-        let mut dual = self.dual;
         let mut i = 0;
+
+        if thermite::unlikely(!a.is_finite().all()) {
+            let mut r = self.chain_singular(v, a);
+            while i < N {
+                r.dual[i] = r.dual[i] + b * e.dual[i];
+                i += 1;
+            }
+            return r;
+        }
+
+        let mut dual = self.dual;
         while i < N {
             // a*x' + b*y'  =  fma(a, x', b*y')
             dual[i] = a.mul_adde(self.dual[i], b * e.dual[i]);
@@ -365,17 +398,20 @@ where
         let (k, f, f_lo) = <V as SpecializedTranscendentalMath<E>>::pow_reduce::<P, ONE_PLUS>(self.re, y.re);
 
         let b = if const { ONE_PLUS } { self.re + V::ONE } else { self.re };
-        let a = y.re / (b * V::LN_2);
+        let mut a = y.re / (b * V::LN_2);
 
-        let mut dual = self.dual;
+        let zero = b.is_zero();
+        if thermite::unlikely(zero.any()) {
+            // The power's own slope at a zero base is 0 for y = 0 and y > 1. The value that
+            // multiplies `a` later is finite there, so a zero here says the same thing where
+            // the infinite `a` would give `0 * inf`.
+            a = a.nz(zero & (y.re.is_zero() | y.re.cmp_gt(V::ONE)));
+        }
+
+        let mut dual = self.chain_singular(f, a).dual;
         let mut i = 0;
 
-        if thermite::likely(exponent_is_constant(y.dual)) {
-            while i < N {
-                dual[i] = a * dual[i];
-                i += 1;
-            }
-        } else {
+        if thermite::unlikely(!exponent_is_constant(y.dual)) {
             let l2 = if const { ONE_PLUS } {
                 self.re.ln_1p_p::<P>() * V::LOG2_E
             } else {
@@ -384,7 +420,7 @@ where
             let l2 = l2.nz(b.cmp_le(V::ZERO));
 
             while i < N {
-                dual[i] = a.mul_adde(dual[i], l2 * y.dual[i]);
+                dual[i] = l2.mul_adde(y.dual[i], dual[i]);
                 i += 1;
             }
         }
@@ -402,7 +438,7 @@ where
         let b = if const { ONE_PLUS } { self.re + V::ONE } else { self.re };
         // `d/dy ln b = 1 / b`, `d/dy log2 b = log2(e) / b`.
         let factor = if const { NATURAL } { V::ONE / b } else { V::LOG2_E / b };
-        (Self::constant(k), self.chain(f, factor))
+        (Self::constant(k), self.chain_singular(f, factor))
     }
 
     #[inline(always)]
@@ -410,7 +446,7 @@ where
         let v = self.re.cbrt_p::<P>();
         // d/dx x^(1/3) = 1 / (3 x^(2/3)) = 1 / (3 v^2)
         let three: V = thermite::const_splat!(int <V::Element>: 3);
-        self.chain(v, (three * v * v).approx_reciprocal_p::<P>())
+        self.chain_singular(v, (three * v * v).approx_reciprocal_p::<P>())
     }
 
     // The default `nth_root` runs a dual `powf` plus a Halley iteration with dual
@@ -420,27 +456,31 @@ where
     fn nth_root_n<P: Policy, const M: usize>(self) -> Self {
         let v = self.re.nth_root_n_p::<P, M>();
         let m_v = V::splat(<V::Element as FloatElement>::from_int(M as thermite::LargeInt));
-        self.chain(v, v / (m_v * self.re))
+        // 0/0 at the origin, where the slope is 1 for the first root and infinite above it.
+        let at_zero = if const { M == 1 } { V::ONE } else { V::INFINITY };
+        self.chain_singular(v, self.re.is_zero().select(at_zero, v / (m_v * self.re)))
     }
 
     #[inline(always)]
     fn nth_root<P: Policy>(self, n: u32) -> Self {
         let v = self.re.nth_root_p::<P>(n);
         let n_v = V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt));
-        self.chain(v, v / (n_v * self.re))
+        // The origin as in `nth_root_n`
+        let at_zero = if n == 1 { V::ONE } else { V::INFINITY };
+        self.chain_singular(v, self.re.is_zero().select(at_zero, v / (n_v * self.re)))
     }
 
     #[inline(always)]
     fn ln<P: Policy>(self) -> Self {
         let v = self.re.ln_p::<P>();
-        self.chain(v, self.re.approx_reciprocal_p::<P>())
+        self.chain_singular(v, self.re.approx_reciprocal_p::<P>())
     }
 
     #[inline(always)]
     fn ln_1p<P: Policy>(self) -> Self {
         let v = self.re.ln_1p_p::<P>();
         // 1 / (1 + x)
-        self.chain(v, (V::ONE + self.re).approx_reciprocal_p::<P>())
+        self.chain_singular(v, (V::ONE + self.re).approx_reciprocal_p::<P>())
     }
 
     #[inline(always)]
@@ -448,35 +488,35 @@ where
         let v = self.re.log1pmx_p::<P>();
         // d/dx [ln(1 + x) - x] = 1/(1 + x) - 1 = -x/(1 + x), taken in that closed form so
         // the derivative never forms the cancelling difference the primal exists to avoid.
-        self.chain(v, -self.re / (V::ONE + self.re))
+        self.chain_singular(v, -self.re / (V::ONE + self.re))
     }
 
     #[inline(always)]
     fn log2<P: Policy>(self) -> Self {
         let v = self.re.log2_p::<P>();
         // d/dx log2(x) = 1 / (x ln 2) = log2(e) / x
-        self.chain(v, self.re.approx_reciprocal_p::<P>() * V::LOG2_E)
+        self.chain_singular(v, self.re.approx_reciprocal_p::<P>() * V::LOG2_E)
     }
 
     #[inline(always)]
     fn log10<P: Policy>(self) -> Self {
         let v = self.re.log10_p::<P>();
         // d/dx log10(x) = 1 / (x ln 10) = log10(e) / x
-        self.chain(v, self.re.approx_reciprocal_p::<P>() * V::LOG10_E)
+        self.chain_singular(v, self.re.approx_reciprocal_p::<P>() * V::LOG10_E)
     }
 
     #[inline(always)]
     fn log2_p1<P: Policy>(self) -> Self {
         let v = self.re.log2_p1_p::<P>();
         // d/dx log2(1 + x) = 1 / ((1 + x) ln 2) = log2(e) / (1 + x)
-        self.chain(v, (V::ONE + self.re).approx_reciprocal_p::<P>() * V::LOG2_E)
+        self.chain_singular(v, (V::ONE + self.re).approx_reciprocal_p::<P>() * V::LOG2_E)
     }
 
     #[inline(always)]
     fn log10_p1<P: Policy>(self) -> Self {
         let v = self.re.log10_p1_p::<P>();
         // d/dx log10(1 + x) = 1 / ((1 + x) ln 10) = log10(e) / (1 + x)
-        self.chain(v, (V::ONE + self.re).approx_reciprocal_p::<P>() * V::LOG10_E)
+        self.chain_singular(v, (V::ONE + self.re).approx_reciprocal_p::<P>() * V::LOG10_E)
     }
 
     #[inline(always)]
@@ -484,14 +524,14 @@ where
         let v = self.re.log_n_n_p::<P, M>();
         // d/dx log_M(x) = 1 / (x ln M)
         let ln_m = V::splat(<V::Element as FloatElement>::from_int(M as thermite::LargeInt)).ln_p::<P>();
-        self.chain(v, (self.re * ln_m).approx_reciprocal_p::<P>())
+        self.chain_singular(v, (self.re * ln_m).approx_reciprocal_p::<P>())
     }
 
     #[inline(always)]
     fn log_n<P: Policy>(self, n: u32) -> Self {
         let v = self.re.log_n_p::<P>(n);
         let ln_n = V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt)).ln_p::<P>();
-        self.chain(v, (self.re * ln_n).approx_reciprocal_p::<P>())
+        self.chain_singular(v, (self.re * ln_n).approx_reciprocal_p::<P>())
     }
 
     #[inline(always)]
@@ -553,16 +593,7 @@ where
     #[inline(always)]
     fn atanhc<P: Policy>(self) -> Self {
         let v = self.re.atanhc_p::<P>();
-        // f(x) = atanh(x)/x, f'(x) = (1/(1-x^2) - atanhc(x)) / x. Both terms tend to 1 and
-        // differ by 2x^2/3, so near the origin the series takes over, as in `sinc`. Its terms
-        // only fall as x^2, hence the smaller radius.
-        let d = (V::ONE - self.re.square()).approx_reciprocal_p::<P>();
-        let quotient = (d - v) / self.re;
-        let factor = match near_origin(self.re, V::HALF) {
-            Some(near) => near.select(atanhc_deriv_series(self.re), quotient),
-            None => quotient,
-        };
-        self.chain(v, factor)
+        self.chain(v, atanhc_slope::<V, P>(self.re, v))
     }
 
     #[inline(always)]
@@ -599,7 +630,7 @@ where
     #[inline(always)]
     fn ln1m_expnx<P: Policy>(self) -> Self {
         let v = self.re.ln1m_expnx_p::<P>();
-        self.chain(v, self.re.exp_m1_p::<P>().approx_reciprocal_p::<P>())
+        self.chain_singular(v, self.re.exp_m1_p::<P>().approx_reciprocal_p::<P>())
     }
 
     #[inline(always)]
@@ -608,7 +639,7 @@ where
         // g(x) = ln(1 - e^(-x)),  g'(x) = 1 / (e^x - 1).
         // Use exp_m1 (= e^x - 1) instead of exp(x) - 1: same cost, but it avoids
         // catastrophic cancellation near x = 0, where the derivative blows up to 1/x.
-        self.chain(v, self.re.exp_m1_p::<P>().approx_reciprocal_p::<P>())
+        self.chain_singular(v, self.re.exp_m1_p::<P>().approx_reciprocal_p::<P>())
     }
 }
 
@@ -618,6 +649,7 @@ where
 /// and chain: `d/df` of `2^(k - shift) 2^f` (or `e^f`) is the value itself, times `ln 2`
 /// in log2 units. For `M1` the value is `(b^y - 1) 2^-shift`, so `2^-shift` is put back
 /// before it becomes the derivative factor.
+#[thermite::no_panic_all]
 impl<V, E, const N: usize> SpecializedExperimentalMath<Dual<E, N>> for Dual<V, N>
 where
     E: FloatElement,
@@ -656,6 +688,7 @@ where
 
 /// The power kinds over a dual element: as over a real one (the core impls are
 /// real-only), in dual arithmetic, so the base word carries its derivative.
+#[thermite::no_panic_all]
 impl<E, const N: usize> PowerBase<Dual<E, N>> for Dynamic
 where
     Dual<E, N>: FloatElement,
@@ -682,6 +715,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, const N: usize> PowerBase<Dual<E, N>> for OnePlus
 where
     Dual<E, N>: FloatElement,
@@ -717,6 +751,7 @@ where
 /// as the real impl forms them, so the value is the real kernel's bit for bit.
 macro_rules! impl_dual_base {
     ($($base:ident for $elem:ty { log_factor: $lf:expr, fast_max: $fm:expr, log2_base: $l2b:expr, hi: $hi:expr, lo: $lo:expr, post: $post:expr, split: $split:ident })*) => {$(
+        #[thermite::no_panic_all]
         impl<const N: usize> Base<Dual<$elem, N>> for $base {
             const LOG_FACTOR: Dual<$elem, N> = Dual::constant($lf);
             const FAST_MAX_EXP: Dual<$elem, N> = Dual::constant($fm);
@@ -764,6 +799,7 @@ impl_dual_base! {
 /// Base 2 needs no constants: `x - round(x)` is exact, handed on in log2 units.
 macro_rules! impl_dual_base2 {
     ($($elem:ty: $lf:expr, $fm:expr;)*) => {$(
+        #[thermite::no_panic_all]
         impl<const N: usize> Base<Dual<$elem, N>> for Base2 {
             const LOG_FACTOR: Dual<$elem, N> = Dual::constant($lf);
             const FAST_MAX_EXP: Dual<$elem, N> = Dual::constant($fm);
@@ -785,6 +821,7 @@ impl_dual_base2! {
     f64: core::f64::consts::LOG2_E, 1022.0;
 }
 
+#[thermite::no_panic_all]
 impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, N>> for Dual<V, N> {
     #[inline(always)]
     fn l1_norm<P: Policy>(self) -> Self {
@@ -849,11 +886,10 @@ impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, 
         }
 
         let ih = <V as thermite::math::SpatialMathWithPolicy>::inv_hypot_n_p::<P, K>(re);
-        // -1/||v||^3, undefined at the origin (ih = inf there, and the cube can
-        // overflow near it). Zero the gradient wherever the factor isn't finite so
-        // it can't poison `factor * acc` into a NaN.
-        let factor = (ih * ih * ih).neg();
-        let factor = factor.zz(factor.is_finite());
+        // -1/||v||^3, undefined at the origin, where ih is infinite: pin the gradient to 0
+        // there. The three factors go in one at a time, since the cube overflows long
+        // before the gradient does.
+        let r = ih.nz(ih.is_infinite());
 
         let mut dual = [V::ZERO; N];
         let mut i = 0;
@@ -864,7 +900,7 @@ impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, 
                 acc = re[k].mul_adde(values[k].dual[i], acc);
                 k += 1;
             }
-            dual[i] = factor * acc;
+            dual[i] = (acc * r * r * r).neg();
             i += 1;
         }
 
@@ -889,6 +925,7 @@ impl<V: DualMathVector, const N: usize> SpecializedSpatialMath<Dual<V::Element, 
     }
 }
 
+#[thermite::no_panic_all]
 impl<V, E, const N: usize> SpecializedRealMath<Dual<E, N>> for Dual<V, N>
 where
     V: DualMathVector + FloatVector<Element = E> + SpecializedTranscendentalMath<E>,
@@ -897,16 +934,153 @@ where
     fn atan2<P: Policy>(self, x: Self) -> Self {
         let v = self.re.atan2_p::<P>(x.re);
         // d/da atan2(a,b) = b/(a^2+b^2); d/db = -a/(a^2+b^2)
-        let denom = self.re.mul_adde(self.re, x.re * x.re);
-        let inv = denom.approx_reciprocal_p::<P>();
+        //
+        // Scaled by the larger magnitude, since the squares leave the exponent range long
+        // before the gradient does. It is undefined at the origin and pinned to 0 there, as
+        // in `hypot_n`, and it is 0 at infinity.
+        let m = self.re.abs().max(x.re.abs());
+        let degenerate = m.is_zero() | m.is_infinite();
+        let s = (V::ONE / m).nz(degenerate);
+
+        let a = self.re.nz(degenerate) * s;
+        let b = x.re.nz(degenerate) * s;
+        let denom = degenerate.select(V::ONE, a.mul_adde(a, b * b));
+        let inv = denom.approx_reciprocal_p::<P>() * s;
+
         let mut dual = self.dual;
         let mut i = 0;
         while i < N {
             // (b*a' - a*b') / denom  =  fnma(a, b', b*a') * (1/denom)
-            dual[i] = self.re.nmul_adde(x.dual[i], x.re * self.dual[i]) * inv;
+            dual[i] = a.nmul_adde(x.dual[i], b * self.dual[i]) * inv;
             i += 1;
         }
         Dual { re: v, dual }
+    }
+
+    // The defaults below select or compare their way around a limit point, which drops the
+    // slope there. Each takes the inner value and its closed-form gradient instead.
+
+    /// `d/dx (-x ln x) = -(ln x + 1)`, `+inf` at the origin and 0 where the value is the
+    /// constant `-inf`.
+    #[inline(always)]
+    fn entr<P: Policy>(self) -> Self {
+        let v = self.re.entr_p::<P>();
+        let factor = -(self.re.ln_p::<P>() + V::ONE);
+        self.chain_singular(v, factor.nz(self.re.cmp_lt(V::ZERO)))
+    }
+
+    /// `d/dx = ln(x/y) + 1`, `d/dy = -x/y`, and 0 where the value is the constant `+inf`.
+    #[inline(always)]
+    fn rel_entr<P: Policy>(self, y: Self) -> Self {
+        let v = self.re.rel_entr_p::<P>(y.re);
+        let (ln_ratio, ratio, outside) = entropy_slopes::<V, P>(self.re, y.re, v);
+
+        let mut r = self.chain_singular(v, (ln_ratio + V::ONE).nz(outside));
+        let dy = ratio.neg().nz(outside);
+        let mut i = 0;
+        while i < N {
+            r.dual[i] = dy.mul_adde(y.dual[i], r.dual[i]);
+            i += 1;
+        }
+        r
+    }
+
+    /// `d/dx = ln(x/y)`, `d/dy = 1 - x/y`, and 0 where the value is the constant `+inf`.
+    #[inline(always)]
+    fn kl_div<P: Policy>(self, y: Self) -> Self {
+        let v = self.re.kl_div_p::<P>(y.re);
+        let rel = self.re.rel_entr_p::<P>(y.re);
+        let (ln_ratio, ratio, outside) = entropy_slopes::<V, P>(self.re, y.re, rel);
+
+        let mut r = self.chain_singular(v, ln_ratio.nz(outside));
+        let dy = (V::ONE - ratio).nz(outside);
+        let mut i = 0;
+        while i < N {
+            r.dual[i] = dy.mul_adde(y.dual[i], r.dual[i]);
+            i += 1;
+        }
+        r
+    }
+
+    /// From `L = (x + y) / (2 A(f))` with `A = atanhc` and `f = (x - y)/(x + y)`:
+    /// `dL/dx = (1 - (1 - f) A'/A) / (2 A)` and `dL/dy = (1 + (1 + f) A'/A) / (2 A)`, both
+    /// 1/2 on the diagonal.
+    #[inline(always)]
+    fn logmean<P: Policy>(self, other: Self) -> Self {
+        let v = self.re.logmean_p::<P>(other.re);
+
+        let s = self.re + other.re;
+        let f = (self.re - other.re) / s.is_zero().select(V::ONE, s);
+
+        let a = f.atanhc_p::<P>();
+        let ratio = atanhc_slope::<V, P>(f, a) / a;
+        let half_rcp = <V as FloatVector>::HALF / a;
+
+        let dx = (V::ONE - f).nmul_adde(ratio, V::ONE) * half_rcp;
+        let dy = (V::ONE + f).mul_adde(ratio, V::ONE) * half_rcp;
+
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            dual[i] = dx.mul_adde(self.dual[i], dy * other.dual[i]);
+            i += 1;
+        }
+        Dual { re: v, dual }
+    }
+
+    /// The weights are the logistic sigmoids of `+-(a - b)`, from one `e^{-|a - b|}`.
+    #[inline(always)]
+    fn logaddexp<P: Policy>(self, other: Self) -> Self {
+        let v = self.re.logaddexp_p::<P>(other.re);
+
+        // Two equal infinities share the weight like any other tie.
+        let d = self.re - other.re;
+        let d = d.nz(self.re.is_infinite() & self.re.cmp_eq(other.re));
+
+        let e = d.abs().neg().exp_p::<P>();
+        let hi = V::ONE / (V::ONE + e);
+        let lo = e * hi;
+
+        let swap = d.cmp_lt(V::ZERO);
+        let wa = swap.select(lo, hi);
+        let wb = swap.select(hi, lo);
+
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            dual[i] = wa.mul_adde(self.dual[i], wb * other.dual[i]);
+            i += 1;
+        }
+        Dual { re: v, dual }
+    }
+
+    #[inline(always)]
+    fn logsumexp<P: Policy>(values: &[Self]) -> Self {
+        match values {
+            [x] => *x,
+            [a, b] => <Self as SpecializedRealMath<Dual<E, N>>>::logaddexp::<P>(*a, *b),
+            _ => logsumexp_softmax::<V, N, P>(values),
+        }
+    }
+
+    #[inline(always)]
+    fn logsumexp_n<P: Policy, const M: usize>(values: [Self; M]) -> Self {
+        if const { M == 2 } {
+            return <Self as SpecializedRealMath<Dual<E, N>>>::logaddexp::<P>(values[0], values[1]);
+        }
+
+        let mut re = [V::ZERO; M];
+        let mut k = 0;
+        while k < M {
+            re[k] = values[k].re;
+            k += 1;
+        }
+
+        // The value is the inner vector's own, the gradient the shared one.
+        Dual {
+            re: V::logsumexp_n_p::<P, M>(re),
+            dual: logsumexp_softmax::<V, N, P>(&values).dual,
+        }
     }
 
     // For N >= 3 the default runs a Newton iteration (with a derivative-damping clamp and
@@ -925,15 +1099,22 @@ where
 }
 /// Whether every derivative component of an exponent is zero, i.e. the exponent is a
 /// constant. Bit-capable backends do it as one OR-reduce of the partials' bits. Types
-/// without bit access (e.g. `Compensated`) take the numeric `is_all_zero` per partial.
+/// without bit access (`Compensated`, a nested dual) test every component of each partial.
 #[inline(always)]
-fn exponent_is_constant<V: DualMathVector, const N: usize>(dual: [V; N]) -> bool {
+#[thermite::no_panic]
+pub(crate) fn exponent_is_constant<V: DualMathVector, const N: usize>(dual: [V; N]) -> bool {
+    // The kernel below reads `v[0]`.
+    if const { N == 0 } {
+        return true;
+    }
+
     /// Kernel for [`FloatVector::with_bits`]: bitwise-OR all `N` exponent-derivative
     /// components into one accumulator (a [`FloatVectorWithBits`] is a
     /// [`BitwiseVector`], so `|` applies directly to the floats) and report whether
     /// it is all-zero. Returns `None` on backends without bit access.
     struct ExpIsConstKernel;
 
+    #[thermite::no_panic_all]
     impl<O: FloatVector, const N: usize> AsFloatVectorWithBitsKernel<O, N> for ExpIsConstKernel {
         type Output = bool;
 
@@ -962,7 +1143,7 @@ fn exponent_is_constant<V: DualMathVector, const N: usize>(dual: [V; N]) -> bool
             let mut is_const = true;
             let mut i = 0;
             while i < N {
-                is_const &= dual[i].is_all_zero();
+                is_const &= all_components_zero(dual[i]);
                 i += 1;
             }
             is_const
@@ -977,8 +1158,11 @@ fn exponent_is_constant<V: DualMathVector, const N: usize>(dual: [V; N]) -> bool
 /// computed inline rather than by calling `V::hypot_s`, because the `re` parts of a
 /// `&[Dual]` are not a contiguous `&[V]` and there is no buffer to make them one. That
 /// inline form is `generic::hypot_slice_pow2_scaled`'s: max, scale, sum of scaled squares,
-/// root, with `INV` fused into `inverse_sqrt` so the norm is never formed.
+/// root, with `INV` fused into `inverse_sqrt` so the norm is never formed. Where `V` has bit
+/// access the value is bit-identical to `V::hypot_s`. Other inner types (`Compensated`, a
+/// nested dual) scale by dividing by the largest magnitude.
 #[inline(always)]
+#[thermite::no_panic]
 fn slice_hypot<V: DualMathVector, const N: usize, P: Policy, const INV: bool>(values: &[Dual<V, N>]) -> Dual<V, N> {
     let Some((&first, rest)) = values.split_first() else {
         // The empty norm is 0 (and 1/0 is infinity), with a zero gradient either way.
@@ -991,10 +1175,19 @@ fn slice_hypot<V: DualMathVector, const N: usize, P: Policy, const INV: bool>(va
         max_abs = max_abs.max(v.re.abs());
     }
 
-    // A zero max would make every term 0/0; scaling by 1 gives a zero sum instead.
-    let scale = max_abs
-        .cmp_eq(V::ZERO)
-        .select(V::ONE, max_abs.approx_reciprocal_p::<P>());
+    // An exact power of two near `1 / max_abs`, and its inverse.
+    let pow2 = thermite::with_bits!([max_abs]: [V; 1] as fn(v: [W; _]) -> [V; 2] {
+        let [m] = v;
+        let (s, is) = pow2_scales::<W, W::Element>(m);
+        [W::cast_into(s), W::cast_into(is)]
+    });
+
+    let (scale, unscale) = match pow2 {
+        Some([s, is]) => (s, is),
+        // A zero max would make every term 0/0; scaling by 1 gives a zero sum instead. A true
+        // division, since the estimate flushes to 0 for the largest magnitudes.
+        None => (max_abs.cmp_eq(V::ZERO).select(V::ONE, V::ONE / max_abs), max_abs),
+    };
 
     let mut acc = V::ZERO;
     for &v in values {
@@ -1005,21 +1198,35 @@ fn slice_hypot<V: DualMathVector, const N: usize, P: Policy, const INV: bool>(va
     // `h` is the norm and `ih` its inverse, exactly one of which is ever formed: the
     // inverse direction keeps the scaling and the root fused, so it stays representable at
     // magnitudes where the norm itself would overflow.
-    let (re, factor) = if INV {
-        let ih = scale.approx_div_sqrt_p::<P>(acc);
+    let (mut re, factor) = if INV {
+        // One element is a plain reciprocal, as in `V::inv_hypot_s`.
+        let ih = if rest.is_empty() {
+            max_abs.approx_reciprocal_p::<P>()
+        } else {
+            scale.approx_div_sqrt_p::<P>(acc)
+        };
 
         // d/dt (1/||v||) = -||v||^-3 (sum_k v_k v_k'). Undefined at the origin, where `ih`
-        // is infinite and the cube overflows near it, so zero the gradient wherever the
-        // factor is not finite rather than letting it poison the dot product into a NaN.
-        let factor = (ih * ih * ih).neg();
-        (ih, factor.zz(factor.is_finite()))
+        // is infinite, so the gradient is pinned to 0 there. The loop below puts the other
+        // two factors in one at a time, since the cube overflows long before the gradient.
+        (ih, ih.nz(ih.is_infinite()))
     } else {
-        let h = max_abs * acc.sqrt();
+        let h = acc.sqrt() * unscale;
 
         // d||v|| is undefined at the origin: 1/h is infinite there and the numerator is
         // zero, so pin the gradient to 0 instead of taking 0 * inf.
         (h, h.approx_reciprocal_p::<P>().nz(h.is_zero()))
     };
+
+    if const { P::POLICY.check_overflow } {
+        // Scaling an infinite element is `inf * 0`, but the norm is infinite whatever the
+        // other elements are.
+        let mut any_inf = first.re.is_infinite();
+        for &v in rest {
+            any_inf |= v.re.is_infinite();
+        }
+        re = any_inf.select(if INV { V::ZERO } else { V::INFINITY }, re);
+    }
 
     let mut dual = [V::ZERO; N];
     let mut i = 0;
@@ -1029,20 +1236,153 @@ fn slice_hypot<V: DualMathVector, const N: usize, P: Policy, const INV: bool>(va
             dot = v.re.mul_adde(v.dual[i], dot);
         }
 
-        dual[i] = factor * dot;
+        dual[i] = if INV {
+            (dot * factor * factor * factor).neg()
+        } else {
+            factor * dot
+        };
         i += 1;
     }
 
     Dual { re, dual }
 }
 
+/// `1 / sqrt(d)` for `d = x^2 +- 1`, through `1 / |x|` where the square overflowed.
+#[inline(always)]
+#[thermite::no_panic]
+fn inverse_sqrt_square<V: DualMathVector, P: Policy>(d: V, x: V) -> V {
+    let r = d.inverse_sqrt_p::<P>();
+    let big = d.is_infinite();
+    if thermite::unlikely(big.any()) {
+        return big.select(V::ONE / x.abs(), r);
+    }
+    r
+}
+
+/// Whether every component of `v` is zero in every lane. `is_all_zero` reads only the value
+/// of a nested dual, so on its own it would call a stationary tangent constant and drop the
+/// higher derivatives it carries. Element equality compares every part.
+#[inline(always)]
+#[thermite::no_panic]
+pub(crate) fn all_components_zero<V: FloatVector>(v: V) -> bool {
+    if !v.is_all_zero() {
+        return false;
+    }
+
+    if const { V::IS_COMPOSITE } {
+        let mut lane = 0;
+        while lane < V::LANES {
+            if v.extractv(lane) != <V::Element as Element>::ZERO {
+                return false;
+            }
+            lane += 1;
+        }
+    }
+
+    true
+}
+
+/// `$\ln \sum e^{x_i}$` with the softmax gradient `$\sum w_i x_i'$`,
+/// `$w_i = e^{x_i} / \sum e^{x_j}$`.
+///
+/// The shift by the largest value is taken as a constant. The identity holds for any shift,
+/// and a constant one leaves nothing to differentiate where two terms tie for the maximum.
+#[inline(always)]
+#[thermite::no_panic]
+fn logsumexp_softmax<V: DualMathVector, const N: usize, P: Policy>(values: &[Dual<V, N>]) -> Dual<V, N> {
+    let Some((&first, rest)) = values.split_first() else {
+        return Dual::constant(V::NEG_INFINITY);
+    };
+
+    let mut m = first.re;
+    for &v in rest {
+        m = m.max(v.re);
+    }
+    let m = V::from_primal(m.to_primal());
+
+    let finite = m.is_finite();
+    let mut used = <V::Mask as GenericMask>::FALSY;
+    let mut acc = V::ZERO;
+    let mut dual = [V::ZERO; N];
+
+    for &v in values {
+        let d = v.re - m;
+        let e = d.exp_p::<P>();
+
+        // The first term at the maximum is left out of the sum and put back by `ln_1p`. A
+        // composite inner vector still has that term's slopes, which are `e - 1`.
+        let dominant = d.is_zero().bitandnot(used);
+        used |= dominant;
+        acc += if const { V::IS_COMPOSITE } {
+            dominant.select(d.exp_m1_p::<P>(), e)
+        } else {
+            e.nz(dominant)
+        };
+
+        // An infinite maximum makes every difference NaN. All the weight is on the terms
+        // equal to it.
+        let w = finite.select(e, V::ONE.zz(v.re.cmp_eq(m)));
+
+        let mut i = 0;
+        while i < N {
+            dual[i] = w.mul_adde(v.dual[i], dual[i]);
+            i += 1;
+        }
+    }
+
+    let scale = finite.select(V::ONE / (V::ONE + acc), V::ONE);
+    let mut i = 0;
+    while i < N {
+        dual[i] = dual[i] * scale;
+        i += 1;
+    }
+
+    Dual {
+        re: finite.select(m + acc.ln_1p_p::<P>(), m),
+        dual,
+    }
+}
+
 
 /// The lanes of `x` within `radius` of the origin, or `None` when there are none, so the
 /// series below is only paid for when some lane needs it.
 #[inline(always)]
+#[thermite::no_panic]
 fn near_origin<V: FloatVector>(x: V, radius: V) -> Option<V::Mask> {
     let near = x.abs().cmp_le(radius);
     if near.any() { Some(near) } else { None }
+}
+
+/// `atanhc'(x) = (1/(1-x^2) - atanhc(x)) / x`, given `v = atanhc(x)`. Both terms tend to 1
+/// and differ by `2x^2/3`, so near the origin the series takes over, as in `sinc`. Its terms
+/// only fall as `x^2`, hence the smaller radius.
+#[inline(always)]
+#[thermite::no_panic]
+fn atanhc_slope<V: DualMathVector, P: Policy>(x: V, v: V) -> V {
+    let d = (V::ONE - x.square()).approx_reciprocal_p::<P>();
+    let quotient = (d - v) / x;
+    match near_origin(x, <V as FloatVector>::HALF) {
+        Some(near) => near.select(atanhc_deriv_series(x), quotient),
+        None => quotient,
+    }
+}
+
+/// `(ln(x/y), x/y, outside)` for the gradients of `rel_entr` and `kl_div`, given
+/// `rel = x ln(x/y)`. The log is `-inf` at `x = 0`, and `outside` marks the lanes where both
+/// functions are the constant `+inf`.
+#[inline(always)]
+#[thermite::no_panic]
+fn entropy_slopes<V: DualMathVector, P: Policy>(x: V, y: V, rel: V) -> (V, V, V::Mask) {
+    let x_zero = x.is_zero();
+    let y_zero = y.is_zero();
+
+    let ln_ratio = x_zero.select(V::NEG_INFINITY, rel / x);
+    // 0/0 at the corner, where the slope along the y axis is that of x = 0
+    let ratio = (x / y).nz(x_zero & y_zero);
+
+    let outside = x.cmp_lt(V::ZERO) | y.cmp_lt(V::ZERO) | y_zero.bitandnot(x_zero);
+
+    (ln_ratio, ratio, outside)
 }
 
 /// `sinc'(x)` (or `sinhc'` when `HYPERBOLIC`) as its Taylor series, for `|x| <= 1`.
@@ -1055,6 +1395,7 @@ fn near_origin<V: FloatVector>(x: V, radius: V) -> Option<V::Mask> {
 /// would substitute. Horner runs on the term ratios `c_k / c_{k-1} = -+1 / ((2k-2)(2k+1))`,
 /// small integers exact at every width. Ten terms: the tenth is below `2^-60` at `|x| = 1`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sinc_deriv_series<V: FloatVector, const HYPERBOLIC: bool>(x: V) -> V {
     let sign: thermite::LargeInt = if HYPERBOLIC { 1 } else { -1 };
     let u = x * x;
@@ -1071,6 +1412,7 @@ fn sinc_deriv_series<V: FloatVector, const HYPERBOLIC: bool>(x: V) -> V {
 /// `atanhc'(x) = x sum_{k>=1} (2k / (2k+1)) x^{2k-2}` for `|x| <= 1/2`, for the reasons
 /// given at [`sinc_deriv_series`]. The terms fall only as `x^2`: thirty reach `2^-60` at 1/2.
 #[inline(always)]
+#[thermite::no_panic]
 fn atanhc_deriv_series<V: FloatVector>(x: V) -> V {
     let u = x * x;
     let mut acc = V::splat(<V::Element as FloatElement>::from_ratio(60, 61));

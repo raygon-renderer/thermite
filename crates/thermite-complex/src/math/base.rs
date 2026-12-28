@@ -81,6 +81,7 @@ macro_rules! impl_complex_base {
             is_real: $is_real:expr,
         }
     )*) => {$(
+        #[thermite::no_panic_all]
         impl Base<Complex<$elem>> for $base {
             const LOG_FACTOR: Complex<$elem> = Complex { re: $lf_re, im: $lf_im };
             const FAST_MAX_EXP: Complex<$elem> = Complex { re: $fast_max, im: 0.0 };
@@ -132,6 +133,7 @@ impl_complex_base! {
 
 /// The power kinds over a complex element. `z` and `1 + z` as they are: no "invalid
 /// below -1", every complex number has a principal power.
+#[thermite::no_panic_all]
 impl<E: RealValue> PowerBase<Complex<E>> for Dynamic
 where
     Complex<E>: FloatElement,
@@ -158,6 +160,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: RealValue> PowerBase<Complex<E>> for OnePlus
 where
     Complex<E>: FloatElement,
@@ -184,6 +187,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<E, V> SpecializedExperimentalMath<Complex<E>> for Complex<V>
 where
     E: RealValue,
@@ -239,17 +243,26 @@ where
             (k.re, f.re, <V as FloatVector>::NEG_ZERO)
         };
 
-        // The base as one word for the real tail's special cases is its modulus, and the
-        // exponent's real part carries the `y == 0`, infinite and NaN rules. A NaN in
+        // The base as one word for the real tail's special cases is its modulus. A NaN in
         // the exponent's imaginary part reaches the angle and propagates from there.
         let x0 = x0.abs().re;
+
+        // The real tail's exponent carries the sign, `y == 0`, infinite and NaN rules. A
+        // fixed base is finished as base `e`, so its exponent is the natural one. For the
+        // power kinds it is `Re y`, except that the real `x^0 = 1` holds only where the
+        // whole exponent is zero: an imaginary one still has the modulus `e^{-d theta}`.
+        let y_re = if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
+            f.re
+        } else {
+            (y.re.is_zero() & !y.im.is_zero()).select(V::ONE, y.re)
+        };
 
         macro_rules! real_tail {
             ($m1:expr) => {
                 if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
-                    V::power_reduced::<P, Fixed<BaseE>, $m1>(x0, y.re, k_re, f_re, f_re_lo, shift.re)
+                    V::power_reduced::<P, Fixed<BaseE>, $m1>(x0, y_re, k_re, f_re, f_re_lo, shift.re)
                 } else {
-                    V::power_reduced::<P, K, $m1>(x0, y.re, k_re, f_re, f_re_lo, shift.re)
+                    V::power_reduced::<P, K, $m1>(x0, y_re, k_re, f_re, f_re_lo, shift.re)
                 }
             };
         }

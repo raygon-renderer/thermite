@@ -14,11 +14,13 @@ use thermite::math::policy::Policy;
 use thermite::prelude::*;
 
 use crate::Complex;
+use crate::math::mul_keep_zero;
 use crate::vector::RealFloatVector;
 
 /// `-z^2` as `(hi, lo)` with `hi + lo == -z^2` to second order, or `None` on a
 /// composite real type.
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_square_words<V: FloatVector>(re: V, im: V) -> Option<[V; 4]> {
     thermite::with_bits!([re, im]: [V; 2] as fn(v: [W; _]) -> [V; 4] {
         let [re, im] = v;
@@ -40,20 +42,33 @@ fn neg_square_words<V: FloatVector>(re: V, im: V) -> Option<[V; 4]> {
 /// answer is, and `inf - inf` is not it. Non-finite low words (a square past the
 /// format, where `hi` is already the right infinity or zero) are dropped.
 #[inline(always)]
+#[thermite::no_panic]
 fn exp_two_word<P: Policy, V: RealFloatVector>(hi_re: V, hi_im: V, lo_re: V, lo_im: V) -> Complex<V> {
     let lo_re = lo_re.is_finite().select(lo_re, V::ZERO);
     let lo_im = lo_im.is_finite().select(lo_im, V::ZERO);
 
     let m = hi_re.exp_p::<P>() * (V::ONE + lo_re);
+
+    // A collapsed modulus is the origin whatever the angle, as in `from_polar`.
+    let hi_im = if const { P::POLICY.check_overflow } {
+        hi_im.nz(m.is_zero().bitandnot(hi_im.is_finite()))
+    } else {
+        hi_im
+    };
+
     let (s, c) = hi_im.sin_cos_p::<P>();
 
     // e^{i(t + d)} = (c - s d) + i (s + c d) + O(d^2)
-    Complex::new(m * s.nmul_adde(lo_im, c), m * c.mul_adde(lo_im, s))
+    Complex::new(
+        mul_keep_zero::<P, V>(m, s.nmul_adde(lo_im, c)),
+        mul_keep_zero::<P, V>(m, c.mul_adde(lo_im, s)),
+    )
 }
 
 /// `e^{-z^2}` with the square's rounding carried. Falls back to `exp(-fallback)` on a
 /// composite real type, where `fallback` is the caller's already-formed `z^2`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn exp_neg_square<P: Policy, V: RealFloatVector>(z: Complex<V>, fallback: Complex<V>) -> Complex<V> {
     match neg_square_words::<V>(z.re, z.im) {
         Some([hr, lr, hi, li]) => exp_two_word::<P, V>(hr, hi, lr, li),
@@ -64,6 +79,7 @@ pub(crate) fn exp_neg_square<P: Policy, V: RealFloatVector>(z: Complex<V>, fallb
 /// Real `e^{-x^2}` with the square's rounding carried: `e^{-h} (1 - l)` for
 /// `x^2 = h + l`. Falls back to the plain form on a composite.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn exp_neg_square_real<P: Policy, V: RealFloatVector>(x: V) -> V {
     let words = thermite::with_bits!([x]: [V; 1] as fn(v: [W; _]) -> [V; 2] {
         let (h, l) = v[0].two_square();

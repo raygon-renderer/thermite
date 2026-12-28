@@ -60,6 +60,7 @@ pub trait DualValue:
     fn val_trunc(self) -> Self;
 }
 
+#[thermite::no_panic_all]
 impl DualValue for f32 {
     const VAL_ZERO: Self = 0.0;
     const VAL_ONE: Self = 1.0;
@@ -70,6 +71,7 @@ impl DualValue for f32 {
     }
 }
 
+#[thermite::no_panic_all]
 impl DualValue for f64 {
     const VAL_ZERO: Self = 0.0;
     const VAL_ONE: Self = 1.0;
@@ -80,6 +82,7 @@ impl DualValue for f64 {
     }
 }
 
+#[thermite::no_panic_all]
 impl<R: thermite::register::FloatRegister> DualValue for thermite::prelude::Vector<R> {
     const VAL_ZERO: Self = <Self as thermite::prelude::NumericVector>::ZERO;
     const VAL_ONE: Self = <Self as thermite::prelude::NumericVector>::ONE;
@@ -98,8 +101,8 @@ impl<R: thermite::register::FloatRegister> DualValue for thermite::prelude::Vect
 /// one impl covers both layers of a dual vector, mirroring the split between
 /// the `f32`/`f64` and `Vector<R>` impls above.
 ///
-/// `val_trunc` matches `Compensated`'s own `trunc`: truncate the value half and
-/// drop the error term.
+/// `val_trunc` matches `Compensated`'s own `trunc`, which reads both words.
+#[thermite::no_panic_all]
 #[cfg(feature = "compensated")]
 #[cfg_attr(docsrs, doc(cfg(feature = "compensated")))]
 impl<V: thermite_compensated::ScalarValue> DualValue for thermite_compensated::Compensated<V> {
@@ -108,10 +111,12 @@ impl<V: thermite_compensated::ScalarValue> DualValue for thermite_compensated::C
 
     #[inline(always)]
     fn val_trunc(self) -> Self {
-        Self::new(self.value().scalar_trunc())
+        let (value, error) = V::scalar_trunc_pair(self.value, self.error);
+        Self { value, error }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Default for Dual<V, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -119,6 +124,7 @@ impl<V: DualValue, const N: usize> Default for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Dual<V, N> {
     /// A dual whose value and all derivatives are zero.
     pub const ZERO: Self = Self {
@@ -160,6 +166,7 @@ impl<V: DualValue, const N: usize> Dual<V, N> {
     /// # Panics
     /// If `i >= N`.
     #[inline(always)]
+    #[may_panic]
     pub fn variable(re: V, i: usize) -> Self {
         assert!(i < N, "dual variable index {i} out of range for N = {N}");
         let mut dual = [V::VAL_ZERO; N];
@@ -196,6 +203,7 @@ impl<V: DualValue, const N: usize> Dual<V, N> {
 
 // --- Arithmetic: Dual op Dual ---
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Neg for Dual<V, N> {
     type Output = Self;
 
@@ -211,6 +219,7 @@ impl<V: DualValue, const N: usize> Neg for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Add for Dual<V, N> {
     type Output = Self;
 
@@ -229,6 +238,7 @@ impl<V: DualValue, const N: usize> Add for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Sub for Dual<V, N> {
     type Output = Self;
 
@@ -247,6 +257,7 @@ impl<V: DualValue, const N: usize> Sub for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Mul for Dual<V, N> {
     type Output = Self;
 
@@ -268,6 +279,7 @@ impl<V: DualValue, const N: usize> Mul for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Div for Dual<V, N> {
     type Output = Self;
 
@@ -291,6 +303,7 @@ impl<V: DualValue, const N: usize> Div for Dual<V, N> {
 
 // --- Arithmetic: Dual op scalar value (constant, no derivative) ---
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Add<V> for Dual<V, N> {
     type Output = Self;
 
@@ -303,6 +316,7 @@ impl<V: DualValue, const N: usize> Add<V> for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Sub<V> for Dual<V, N> {
     type Output = Self;
 
@@ -315,6 +329,7 @@ impl<V: DualValue, const N: usize> Sub<V> for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Mul<V> for Dual<V, N> {
     type Output = Self;
 
@@ -333,6 +348,7 @@ impl<V: DualValue, const N: usize> Mul<V> for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Div<V> for Dual<V, N> {
     type Output = Self;
 
@@ -355,6 +371,7 @@ impl<V: DualValue, const N: usize> Div<V> for Dual<V, N> {
 
 // --- Assignment variants ---
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize, T> AddAssign<T> for Dual<V, N>
 where
     Self: Add<T, Output = Self>,
@@ -365,6 +382,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize, T> SubAssign<T> for Dual<V, N>
 where
     Self: Sub<T, Output = Self>,
@@ -375,6 +393,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize, T> MulAssign<T> for Dual<V, N>
 where
     Self: Mul<T, Output = Self>,
@@ -385,6 +404,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize, T> DivAssign<T> for Dual<V, N>
 where
     Self: Div<T, Output = Self>,
@@ -401,6 +421,7 @@ where
 // as locally constant gives the correct one-sided derivatives away from the
 // jump points: d/dx (x % y) = 1, d/dy (x % y) = -k.
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Rem for Dual<V, N> {
     type Output = Self;
 
@@ -422,6 +443,7 @@ impl<V: DualValue, const N: usize> Rem for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 #[allow(clippy::suspicious_arithmetic_impl)]
 impl<V: DualValue, const N: usize> Rem<V> for Dual<V, N> {
     type Output = Self;
@@ -436,6 +458,7 @@ impl<V: DualValue, const N: usize> Rem<V> for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize, T> RemAssign<T> for Dual<V, N>
 where
     Self: Rem<T, Output = Self>,
@@ -467,6 +490,7 @@ macro_rules! dual_fma {
     ($($name:ident => $re_op:ident, $outer:ident, $inner:ident);* $(;)?) => {
         $(
             #[inline(always)]
+            #[thermite::no_panic]
             fn $name(self, a: Self, b: Self) -> Self {
                 let re = self.re.$re_op(a.re, b.re);
                 let mut dual = self.dual;
@@ -499,6 +523,7 @@ impl<V: DualValue, const N: usize> MulAddExt<Self, Self> for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualValue, const N: usize, A, B> MulAddAssignExt<A, B> for Dual<V, N>
 where
@@ -514,6 +539,7 @@ where
     #[inline(always)] fn nmul_sube_assign(&mut self, a: A, b: B) { *self = self.nmul_sube(a, b); }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> Square for Dual<V, N> {
     type Output = Self;
 
@@ -537,15 +563,14 @@ impl<V: DualValue, const N: usize> Square for Dual<V, N> {
 
 // --- Nesting: a Dual can itself be the storage type of another Dual ---
 
+#[thermite::no_panic_all]
 impl<V: DualValue, const N: usize> DualValue for Dual<V, N> {
     const VAL_ZERO: Self = Self::ZERO;
     const VAL_ONE: Self = Self::ONE;
 
     #[inline(always)]
     fn val_trunc(self) -> Self {
-        Self {
-            re: self.re.val_trunc(),
-            dual: self.dual,
-        }
+        // Locally constant, so no derivative.
+        Self::constant(self.re.val_trunc())
     }
 }

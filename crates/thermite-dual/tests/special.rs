@@ -178,13 +178,38 @@ fn lgamma_r_matches_lgamma_and_sign_is_constant() {
     let x = D::variable(V::splat(-2.5), 0);
     let (v, sign) = x.lgamma_r();
 
-    // Gamma(-2.5) > 0, and the sign carries no derivative at all.
-    assert!(close(sign.re.extract::<0>(), 1.0, 1e-12));
-    assert!(close(sign.dual[0].extract::<0>(), 0.0, 1e-12));
+    // Gamma(-2.5) = -0.945.. (mpmath), and the sign carries no derivative at all.
+    assert_eq!(sign.re.extract::<0>(), -1.0);
+    assert_eq!(sign.dual[0].extract::<0>(), 0.0);
+
+    // One pole over it flips: Gamma(-1.5) = 2.363..
+    let (_, sign) = D::variable(V::splat(-1.5), 0).lgamma_r();
+    assert_eq!(sign.re.extract::<0>(), 1.0);
 
     let plain = x.lgamma();
     assert!(close(v.re.extract::<0>(), plain.re.extract::<0>(), 1e-12));
     assert!(close(v.dual[0].extract::<0>(), plain.dual[0].extract::<0>(), 1e-12));
+}
+
+/// Slopes at the origin and on the negative axis. The references are exact values or mpmath
+/// at 50 digits.
+#[test]
+fn bessel_slopes_at_the_origin_and_below() {
+    let slope = |d: D| d.dual[0].extract::<0>();
+    let x = |v: f64| D::variable(V::splat(v), 0);
+
+    // J_1'(0) = I_1'(0) = 1/2
+    assert!(close(slope(x(0.0).bessel_n::<J, 1>()), 0.5, 1e-15));
+    assert!(close(slope(x(0.0).bessel_n::<I, 1>()), 0.5, 1e-15));
+
+    // d/dx [e^-|x| f(x)] at x < 0
+    assert!(close(slope(x(-2.0).bessel_n::<Scaled<I>, 1>()), -0.014395611319735449, 1e-14));
+    assert!(close(slope(x(-1.0).sph_bessel_n::<Scaled<I>, 0>()), 0.29699707514508096, 1e-14));
+
+    // A_nu(x) ~ x / (2 nu) at the origin, and the complement falls at the same rate.
+    let nu = D::constant(V::splat(1.5));
+    assert!(close(slope(x(0.0).bessel_ratio::<I>(nu)), 1.0 / 3.0, 1e-15));
+    assert!(close(slope(x(1e-17).bessel_ratio_1m::<I>(nu)), -1.0 / 3.0, 1e-14));
 }
 
 #[test]

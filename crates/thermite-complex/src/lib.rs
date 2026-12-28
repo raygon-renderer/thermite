@@ -8,6 +8,7 @@ use thermite::tribool::Tribool;
 use thermite::vector::ops::{MulAddAssignExt, MulAddExt, Square};
 
 pub mod math;
+mod table_layout;
 mod vector;
 
 pub use crate::vector::RealFloatVector;
@@ -57,6 +58,7 @@ pub struct Complex<V> {
 
 /// `|z|` without overflow or underflow in the squares, and NaN only from a NaN part.
 #[inline(always)]
+#[thermite::no_panic]
 fn error_modulus<V: thermite::prelude::FloatVector>(re: V, im: V) -> V {
     use thermite::prelude::GenericMask as _;
     let (a, b) = (re.abs(), im.abs());
@@ -73,6 +75,7 @@ fn error_modulus<V: thermite::prelude::FloatVector>(re: V, im: V) -> V {
 // scale: the real and imaginary parts are not separate quantities with scales of their
 // own. Plain storage only: over `Dual` or `Compensated` storage the modulus would need
 // that type's arithmetic.
+#[thermite::no_panic_all]
 impl<V> thermite::math::ErrorNorm for Complex<V>
 where
     V: thermite::prelude::FloatVector + thermite::vector::ComponentVector<Component = V>,
@@ -144,6 +147,7 @@ pub trait RealValue:
     fn val_trunc(self) -> Self;
 }
 
+#[thermite::no_panic_all]
 impl RealValue for f32 {
     const VAL_ZERO: Self = 0.0;
     const VAL_ONE: Self = 1.0;
@@ -154,6 +158,7 @@ impl RealValue for f32 {
     }
 }
 
+#[thermite::no_panic_all]
 impl RealValue for f64 {
     const VAL_ZERO: Self = 0.0;
     const VAL_ONE: Self = 1.0;
@@ -164,6 +169,7 @@ impl RealValue for f64 {
     }
 }
 
+#[thermite::no_panic_all]
 impl<R: thermite::register::FloatRegister> RealValue for thermite::prelude::Vector<R> {
     const VAL_ZERO: Self = <Self as thermite::prelude::NumericVector>::ZERO;
     const VAL_ONE: Self = <Self as thermite::prelude::NumericVector>::ONE;
@@ -183,6 +189,7 @@ impl<R: thermite::register::FloatRegister> RealValue for thermite::prelude::Vect
 ///
 /// [`Dual`]: thermite_dual::Dual
 #[cfg(feature = "dual")]
+#[thermite::no_panic_all]
 impl<V: thermite_dual::DualValue, const N: usize> RealValue for thermite_dual::Dual<V, N> {
     const VAL_ZERO: Self = Self::ZERO;
     const VAL_ONE: Self = Self::ONE;
@@ -203,6 +210,7 @@ impl<V: thermite_dual::DualValue, const N: usize> RealValue for thermite_dual::D
 ///
 /// [`Compensated`]: thermite_compensated::Compensated
 #[cfg(feature = "compensated")]
+#[thermite::no_panic_all]
 impl<V: thermite_compensated::ScalarValue> RealValue for thermite_compensated::Compensated<V> {
     const VAL_ZERO: Self = thermite_compensated::Compensated {
         value: V::SCALAR_ZERO,
@@ -214,11 +222,13 @@ impl<V: thermite_compensated::ScalarValue> RealValue for thermite_compensated::C
         error: V::SCALAR_ZERO,
     };
 
-    // Truncating the folded value+error, as `Compensated`'s own `Rem` and
-    // `FloatElement::trunc` do.
+    // Both words: truncating the folded sum would drop the part of the integer that only
+    // the low word holds.
     #[inline(always)]
     fn val_trunc(self) -> Self {
-        thermite_compensated::Compensated::new(self.value().scalar_trunc())
+        let (value, error) = V::scalar_trunc_pair(self.value, self.error);
+
+        thermite_compensated::Compensated { value, error }
     }
 }
 
@@ -226,6 +236,7 @@ impl<V: RealValue> thermite::const_default::ConstDefault for Complex<V> {
     const DEFAULT: Self = Self::ZERO;
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Complex<V> {
     /// Zero: `0 + 0i`.
     pub const ZERO: Self = Self::new(V::VAL_ZERO, V::VAL_ZERO);
@@ -279,6 +290,7 @@ impl<V: RealValue> Complex<V> {
 
 // --- Arithmetic: Complex op Complex ---
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Neg for Complex<V> {
     type Output = Self;
 
@@ -288,6 +300,7 @@ impl<V: RealValue> Neg for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Add for Complex<V> {
     type Output = Self;
 
@@ -297,6 +310,7 @@ impl<V: RealValue> Add for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Sub for Complex<V> {
     type Output = Self;
 
@@ -306,6 +320,7 @@ impl<V: RealValue> Sub for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Mul for Complex<V> {
     type Output = Self;
 
@@ -319,6 +334,7 @@ impl<V: RealValue> Mul for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Div for Complex<V> {
     type Output = Self;
 
@@ -339,6 +355,7 @@ impl<V: RealValue> Div for Complex<V> {
 
 // z % w = z - trunc(z/w)*w, truncating the quotient componentwise. Required by
 // num_traits::NumOps for NumericVector. Not a complex-analytic operation.
+#[thermite::no_panic_all]
 #[allow(clippy::suspicious_arithmetic_impl)]
 impl<V: RealValue> Rem for Complex<V> {
     type Output = Self;
@@ -354,6 +371,7 @@ impl<V: RealValue> Rem for Complex<V> {
 
 // --- Arithmetic: Complex op real value ---
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Add<V> for Complex<V> {
     type Output = Self;
 
@@ -363,6 +381,7 @@ impl<V: RealValue> Add<V> for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Sub<V> for Complex<V> {
     type Output = Self;
 
@@ -372,6 +391,7 @@ impl<V: RealValue> Sub<V> for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Mul<V> for Complex<V> {
     type Output = Self;
 
@@ -381,6 +401,7 @@ impl<V: RealValue> Mul<V> for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Div<V> for Complex<V> {
     type Output = Self;
 
@@ -404,6 +425,7 @@ macro_rules! complex_real_fma {
     ($($name:ident),* $(,)?) => {
         $(
             #[inline(always)]
+            #[thermite::no_panic]
             fn $name(self, a: V, b: Self) -> Self {
                 Self::new(self.re.$name(a, b.re), self.im.$name(a, b.im))
             }
@@ -411,6 +433,7 @@ macro_rules! complex_real_fma {
     };
 }
 
+#[thermite::no_panic_all]
 #[allow(clippy::suspicious_arithmetic_impl)]
 impl<V: RealValue> Rem<V> for Complex<V> {
     type Output = Self;
@@ -428,6 +451,7 @@ impl<V: RealValue> Rem<V> for Complex<V> {
 
 macro_rules! impl_assign {
     ($($assign_trait:ident::$assign_method:ident => $op_trait:ident::$op_method:ident),* $(,)?) => {$(
+        #[thermite::no_panic_all]
         impl<V: RealValue, T> $assign_trait<T> for Complex<V>
         where
             Self: $op_trait<T, Output = Self>,
@@ -440,6 +464,7 @@ macro_rules! impl_assign {
     )*};
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealValue> MulAddExt<V, Self> for Complex<V> {
     type Output = Self;
@@ -468,6 +493,7 @@ macro_rules! complex_mul_add {
     ($($name:ident => $neg_self:expr, $neg_addend:expr, $fma:ident, $nfma:ident);* $(;)?) => {
         $(
             #[inline(always)]
+            #[thermite::no_panic]
             fn $name(self, a: Self, b: Self) -> Self {
                 let p = if $neg_self { -self } else { self };
                 let c = if $neg_addend { -b } else { b };
@@ -491,6 +517,7 @@ impl_assign! {
     RemAssign::rem_assign => Rem::rem,
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealValue> MulAddExt<Self, Self> for Complex<V> {
     type Output = Self;
@@ -509,6 +536,7 @@ impl<V: RealValue> MulAddExt<Self, Self> for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealValue, A, B> MulAddAssignExt<A, B> for Complex<V>
 where
@@ -524,6 +552,7 @@ where
     #[inline(always)] fn nmul_sube_assign(&mut self, a: A, b: B) { *self = self.nmul_sube(a, b); }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealValue> Square for Complex<V> {
     type Output = Self;
 

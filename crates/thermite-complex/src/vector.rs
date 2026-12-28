@@ -66,6 +66,7 @@ impl<V> RealFloatVector for V where
 // Lane swizzles apply to both components: re and im move through the same
 // permutation, so a swizzled complex vector is the complex of the swizzled
 // inputs.
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> Swizzle<V::Lanes> for Complex<V> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<V::Lanes>>(self, other: Self) -> Self {
@@ -86,6 +87,7 @@ impl<V: RealFloatVector> Swizzle<V::Lanes> for Complex<V> {
 
 // --- Element stack: Complex<E> as a scalar element ---
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: RealValue + Element> Element for Complex<E> {
     type Signed = <E as Element>::Signed;
@@ -108,15 +110,28 @@ impl<E: RealValue + Element> Element for Complex<E> {
     #[inline(always)] fn from_u16(value: u16) -> Self { Self::real(E::from_u16(value)) }
 }
 
+#[thermite::no_panic_all]
 impl<E: RealValue + FloatElement> Complex<E> {
     /// The modulus `$|z|$` of a complex element, the vector math library not being
-    /// available at the element level.
+    /// available at the element level. Scaled by the larger part, so the squares stay in
+    /// range.
     #[inline(always)]
     fn elem_modulus(self) -> E {
-        E::sqrt(self.re.mul_add(self.re, self.im * self.im))
+        let (a, b) = (SignedElement::abs(self.re), SignedElement::abs(self.im));
+        let (hi, lo) = if a < b { (b, a) } else { (a, b) };
+
+        if hi == E::ZERO {
+            return hi;
+        }
+
+        // Equal parts first: an infinite pair is `inf / inf` otherwise.
+        let r = if hi == lo { E::ONE } else { lo / hi };
+
+        hi * E::sqrt(r.mul_add(r, E::ONE))
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: RealValue + FloatElement> SignedElement for Complex<E> {
     /// The modulus `$|z|$`, as a real complex number.
     #[inline(always)]
@@ -147,6 +162,7 @@ impl<E: RealValue + FloatElement, const NUM: LargeInt, const DEN: LargeInt> Spla
     const VALUE: Complex<E> = Complex::real(<E::ConstRatio<NUM, DEN> as SplatConst<E>>::VALUE);
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
     /// The principal square root, in Kahan's form. See `FloatVector::sqrt` below for
@@ -155,7 +171,8 @@ impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
     fn sqrt(this: Self) -> Self {
         let half = E::from_ratio(1, 2);
 
-        let t = E::sqrt((SignedElement::abs(this.re) + this.elem_modulus()) * half);
+        // Halved before the sum, which could overflow.
+        let t = E::sqrt(SignedElement::abs(this.re) * half + this.elem_modulus() * half);
 
         if t == E::ZERO {
             return Self::ZERO;
@@ -166,7 +183,9 @@ impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
         if this.re >= E::ZERO {
             Self::new(t, half_im / t)
         } else {
-            let i = if this.im < E::ZERO { -t } else { t };
+            // The sign bit, so `-0` takes the lower side of the cut.
+            let neg = this.im < E::ZERO || (this.im == E::ZERO && E::ONE / this.im < E::ZERO);
+            let i = if neg { -t } else { t };
 
             Self::new(SignedElement::abs(half_im) / t, i)
         }
@@ -194,6 +213,7 @@ impl<E: RealValue + FloatElement> FloatElement for Complex<E> {
     const HAS_INFINITY: bool = E::HAS_INFINITY;
     const HAS_SIGNED_ZERO: bool = E::HAS_SIGNED_ZERO;
     const HAS_SUBNORMALS: bool = E::HAS_SUBNORMALS;
+    const MAX_LARGE_UINT: thermite::LargeUInt = E::MAX_LARGE_UINT;
 
     type ConstInt<const VAL: LargeInt> = ComplexIntConst<E, VAL>;
     type ConstRatio<const NUM: LargeInt, const DEN: LargeInt> = ComplexRatioConst<E, NUM, DEN>;
@@ -207,6 +227,7 @@ unsafe impl<V: thermite::simd::HasIsa> thermite::simd::HasIsa for Complex<V> {
     const ISA: thermite::isa::InstructionSet = V::ISA;
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> GenericSelectable for Complex<V> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -221,6 +242,7 @@ impl<V: RealFloatVector> GenericSelectable for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> Interleave for Complex<V> {
     #[inline(always)]
@@ -242,6 +264,7 @@ impl<V: RealFloatVector> Interleave for Complex<V> {
 
 // Block ops apply to `re` and `im` alike. A block of a complex vector is the
 // complex of the parts' blocks.
+#[thermite::no_panic_all]
 impl<V> BlockVector for Complex<V>
 where
     V: RealFloatVector + BlockVector<Block: RealFloatVector>,
@@ -411,6 +434,7 @@ impl<V: RealFloatVector> NewVector<Complex<V::Element>, V::Lanes> for Complex<V>
 
 // --- CastVector ---
 
+#[thermite::no_panic_all]
 impl<FROM, TO> CastVector<Complex<FROM>> for Complex<TO>
 where
     FROM: RealFloatVector + CastVector<TO>,
@@ -429,6 +453,7 @@ where
 
 // --- ComplexVector ---
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> crate::math::specialized::ComplexVector for Complex<V> {
     type Real = V;
@@ -444,6 +469,13 @@ impl<V: RealFloatVector> crate::math::specialized::ComplexVector for Complex<V> 
         // addresses, so there is no `repr` assumption. A `[Self]` slot is `Self`-aligned, `re`
         // sits at offset 0 and `im` at `size_of::<V>()`, both aligned for the vector NT store.
         // Preserves the planar `[re | im]` block layout (no interleave, see the trait doc).
+        //
+        // A composite `V` interleaves its own components in `store_streaming`, which is not
+        // its in-memory layout, so it takes the plain store.
+        if const { V::IS_COMPOSITE } {
+            return unsafe { ptr.write(self) };
+        }
+
         unsafe {
             self.re.store_streaming((&raw mut (*ptr).re).cast());
             self.im.store_streaming((&raw mut (*ptr).im).cast());
@@ -459,6 +491,7 @@ impl<V: RealFloatVector> crate::math::specialized::ComplexVector for Complex<V> 
     #[inline(always)] fn norm_l1(self) -> V { self.re.abs() + self.im.abs() }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> Complex<V> {
     /// Splat a real and imaginary part across every lane.
     #[inline(always)]
@@ -469,6 +502,7 @@ impl<V: RealFloatVector> Complex<V> {
 
 /// Component-wise: both parts lift alike, so `Complex<f64>` broadcasts into `Complex<f64x4>`
 /// and a `Complex<V>` passes through.
+#[thermite::no_panic_all]
 impl<V, W> thermite::into_vector::IntoVector<Complex<W>> for Complex<V>
 where
     V: thermite::into_vector::IntoVector<W>,
@@ -484,6 +518,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> GenericVector for Complex<V> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
     /// kernel traced through this type would lose its loop structure.
@@ -790,9 +825,26 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
 
     #[inline(always)]
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self {
+        // The float gather below takes at most `i32::MAX` floats, half what this
+        // contract allows. Larger tables go one checked lane at a time.
+        if !crate::table_layout::gather_fits::<2>(values.len()) {
+            let mut res = Self::EMPTY;
+            let mut i = 0;
+            while i < Self::LANES {
+                let idx: Result<usize, _> = indices.extractv(i).try_into();
+                if let Ok(idx) = idx
+                    && let Some(&v) = values.get(idx)
+                {
+                    res = res.insertv(i, v);
+                }
+                i += 1;
+            }
+            return res;
+        }
+
         // The table reinterpreted as its interleaved [re, im, re, im, ...] floats:
-        // element i lives at float positions 2i and 2i+1, so each component is one
-        // gather through the inner vector's engine.
+        // element i lives at float positions 2i and 2i+1 (below `2 * len <= i32::MAX`,
+        // `table_layout`), so each component is one gather through the inner vector's engine.
         let floats = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const V::Element, values.len() * 2) };
 
         let re_idx = indices << 1;
@@ -820,6 +872,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn extractv(self, idx: usize) -> Self::Element {
         Complex::new(self.re.extractv(idx), self.im.extractv(idx))
     }
@@ -830,6 +883,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn insertv(self, idx: usize, value: Self::Element) -> Self {
         Complex::new(self.re.insertv(idx, value.re), self.im.insertv(idx, value.im))
     }
@@ -897,6 +951,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
     const HAS_NATIVE_ALIGN: bool = V::HAS_NATIVE_ALIGN;
 
     #[inline(always)]
+    #[may_panic]
     fn map<F>(mut self, f: F) -> Self
     where
         F: Fn(Self::Element) -> Self::Element,
@@ -908,6 +963,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn fold<F>(self, mut init: Self::Element, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -919,6 +975,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -962,6 +1019,7 @@ impl<V: RealFloatVector> GenericVector for Complex<V> {
 
 // --- PartialOrdVector: lexicographic by (re, im) ---
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> PartialOrdVector for Complex<V> {
     #[inline(always)]
@@ -1016,6 +1074,7 @@ impl<V: RealFloatVector> PartialOrdVector for Complex<V> {
 
 macro_rules! impl_masked {
     (MUL_ADD: $($method:ident),*) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: RealFloatVector, A, B> thermite::vector::ops::MulAddExtMasked<V::Mask, A, B> for Complex<V>
         where
             Complex<V>: thermite::vector::ops::MulAddExt<A, B, Output = Self>,
@@ -1036,6 +1095,7 @@ macro_rules! impl_masked {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: RealFloatVector, A, B> thermite::vector::ops::MulAddAssignExtMasked<V::Mask, A, B> for Complex<V>
         where
             Complex<V>: thermite::vector::ops::MulAddExt<A, B, Output = Self>,
@@ -1058,6 +1118,7 @@ macro_rules! impl_masked {
     }};
 
     ($trait:ident::$method:ident) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: RealFloatVector, Rhs> thermite::vector::ops::[<$trait Masked>]<V::Mask, Rhs> for Complex<V>
         where
             Complex<V>: core::ops::$trait<Rhs, Output = Self>,
@@ -1076,6 +1137,7 @@ macro_rules! impl_masked {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: RealFloatVector, Rhs> thermite::vector::ops::[<$trait AssignMasked>]<V::Mask, Rhs> for Complex<V>
         where
             Complex<V>: core::ops::$trait<Rhs, Output = Self>,
@@ -1103,6 +1165,7 @@ impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> AddSubExt for Complex<V> {
     type Output = Self;
 
@@ -1120,6 +1183,7 @@ impl<V: RealFloatVector> AddSubExt for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> AddSubExtMasked<V::Mask> for Complex<V> {
     #[inline(always)]
     fn addsub_c(self, mask: V::Mask, b: Self) -> Self {
@@ -1161,6 +1225,7 @@ impl<V: RealFloatVector> AddSubExtMasked<V::Mask> for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> SquareMasked<V::Mask> for Complex<V> {
     #[inline(always)]
     fn square_c(self, mask: V::Mask) -> Self::Output {
@@ -1180,6 +1245,7 @@ impl<V: RealFloatVector> SquareMasked<V::Mask> for Complex<V> {
 
 // --- NumericVector ---
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> Bounded for Complex<V> {
     #[inline(always)] fn min_value() -> Self { Complex::new(V::MIN, V::MIN) }
@@ -1189,6 +1255,7 @@ impl<V: RealFloatVector> Bounded for Complex<V> {
 /// The lane-sort key: strictly-before under the lexicographic (re, im)
 /// order, i.e. `cmp_lt`. See `thermite::sort::SortKey` for why this is a
 /// static trait method and not a closure.
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> thermite::sort::SortKey<Self> for Complex<V> {
     #[inline(always)]
@@ -1202,20 +1269,21 @@ impl<V: RealFloatVector> thermite::sort::SortKey<Self> for Complex<V> {
 macro_rules! complex_masked {
     (unary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
         )*
     }};
     (binary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
         )*
     }};
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> NumericVector for Complex<V> {
     // The integer conversions are real/value-only in both directions: an integer has no
     // derivative, no imaginary part and no error term, so converting one in yields a
@@ -1429,6 +1497,7 @@ impl<V: RealFloatVector> NumericVector for Complex<V> {
 
 // --- SignedVector ---
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> NegMasked<V::Mask> for Complex<V> {
     #[inline(always)]
     fn neg_c(self, mask: V::Mask) -> Self {
@@ -1446,6 +1515,7 @@ impl<V: RealFloatVector> NegMasked<V::Mask> for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> Complex<V> {
     /// The modulus `$|z|$` under the default policy, for the vector-trait methods
     /// that take no policy. The policy-aware form is
@@ -1456,6 +1526,7 @@ impl<V: RealFloatVector> Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> SignedVector for Complex<V> {
     const NEG_ONE: Self = Self::real(V::NEG_ONE);
@@ -1496,6 +1567,7 @@ impl<V: RealFloatVector> SignedVector for Complex<V> {
     complex_masked!(binary: copysign);
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: RealFloatVector> FloatVector for Complex<V> {
     const HALF: Self = Self::real(<V as FloatVector>::HALF);
@@ -1605,6 +1677,7 @@ impl<V: RealFloatVector> FloatVector for Complex<V> {
 /// `impl Fn`: a fn item called through `Fn::call` goes through a shim that carries no
 /// `target_feature`, so inside a dispatched kernel it stays out of line.
 #[inline(always)]
+#[thermite::no_panic]
 fn split_components<V: RealFloatVector, const N: usize>(inputs: [Complex<V>; N]) -> ([V; N], [V; N]) {
     let (mut re, mut im) = ([V::EMPTY; N], [V::EMPTY; N]);
 
@@ -1620,6 +1693,7 @@ fn split_components<V: RealFloatVector, const N: usize>(inputs: [Complex<V>; N])
 
 /// The inverse of [`split_components`].
 #[inline(always)]
+#[thermite::no_panic]
 fn join_components<V: RealFloatVector, const N: usize>(re: [V; N], im: [V; N]) -> [Complex<V>; N] {
     let mut out = [Complex::<V>::EMPTY; N];
 
@@ -1643,6 +1717,7 @@ fn join_components<V: RealFloatVector, const N: usize>(re: [V; N], im: [V; N]) -
 // =====================================================================================
 
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_even_complex<V: RealFloatVector>(x: Complex<V>) -> Complex<V> {
     // `addsub(0, w) = [-w0, w1, -w2, ...]` flips the even lanes exactly.
     Complex::new(V::ZERO.addsub(x.re), V::ZERO.addsub(x.im))
@@ -1652,6 +1727,7 @@ fn neg_even_complex<V: RealFloatVector>(x: Complex<V>) -> Complex<V> {
 /// Quadratic, like core's `sort_any`. Compares composite elements through
 /// `PartialOrd` (lexicographic, matching the vector comparisons).
 #[inline(always)]
+#[thermite::no_panic]
 fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
 where
     V::Element: PartialOrd,
@@ -1684,6 +1760,7 @@ where
 /// [`sqrt_rescaled`]. Both `t` and the modulus have to be tested, and which one fires
 /// depends on how the build handles denormals (see the mask's own comment).
 #[inline(always)]
+#[thermite::no_panic]
 fn sqrt_kahan<V: RealFloatVector>(z: Complex<V>) -> (Complex<V>, V::Mask) {
     let half = <V as FloatVector>::HALF;
 
@@ -1721,6 +1798,9 @@ fn sqrt_kahan<V: RealFloatVector>(z: Complex<V>) -> (Complex<V>, V::Mask) {
         m.is_zero()
     };
 
+    // An infinite modulus gives `t = inf` and `q = 0` (or `inf / inf`) whatever the parts.
+    let degenerate = degenerate | m.is_infinite();
+
     (
         Complex::new(re_pos.select(t, q.abs()), re_pos.select(q, t.mul_sign(z.im))),
         degenerate,
@@ -1729,7 +1809,7 @@ fn sqrt_kahan<V: RealFloatVector>(z: Complex<V>) -> (Complex<V>, V::Mask) {
 
 /// The degenerate lanes of [`sqrt_kahan`].
 ///
-/// That means one of two things. Either `z` is a true zero, where the root is zero
+/// That means one of three things, the first two at the bottom of the range. Either `z` is a true zero, where the root is zero
 /// and both quotients were `0/0`, or `|z|` is subnormal and `hypot` flushed it
 /// even though the _answer_ is a normal number (`sqrt(5e-324)` is 2.2e-162).
 /// Denormal flushing exists to avoid hardware stalls on denormal intermediates and
@@ -1740,14 +1820,25 @@ fn sqrt_kahan<V: RealFloatVector>(z: Complex<V>) -> (Complex<V>, V::Mask) {
 /// whose exponent is even in both binary formats (2^1022 for f64, 2^126 for f32), so
 /// `sqrt(MIN_POSITIVE)` is exact as well and undoing the scale introduces no rounding of
 /// its own.
+///
+/// The third way is a modulus past the largest value while the parts are finite, where a
+/// quarter of `z` has a finite one. An infinite imaginary part gives `inf +- inf i`
+/// whatever the real part, as in C99.
 #[inline(always)]
+#[thermite::no_panic]
 fn sqrt_rescaled<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
-    let up = V::ONE / <V as SignedVector>::MIN_POSITIVE;
-    let down = <V as SignedVector>::MIN_POSITIVE.sqrt();
+    let half = <V as FloatVector>::HALF;
+    let big = z.re.abs().cmp_gt(V::ONE) | z.im.abs().cmp_gt(V::ONE);
+
+    let up = big.select(half * half, V::ONE / <V as SignedVector>::MIN_POSITIVE);
+    let down = big.select(V::TWO, <V as SignedVector>::MIN_POSITIVE.sqrt());
 
     let (r, _) = sqrt_kahan(Complex::new(z.re * up, z.im * up));
 
     let is_zero = z.is_zero();
+    let r = Complex::new((r.re * down).nz(is_zero), (r.im * down).nz(is_zero));
 
-    Complex::new((r.re * down).nz(is_zero), (r.im * down).nz(is_zero))
+    let inf = <V as FloatVector>::INFINITY;
+
+    z.im.is_infinite().select(Complex::new(inf, inf.copysign(z.im)), r)
 }

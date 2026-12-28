@@ -94,6 +94,7 @@ pub struct DiagJetNewImpl;
 // `x % y = x - trunc(x/y) * y`. Treating the integer quotient `k = trunc(x/y)`
 // as locally constant gives the correct one-sided derivatives away from the
 // jump points, so every slot takes the same affine combination.
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> Rem for DiagonalJet<V, K, N> {
     type Output = Self;
 
@@ -136,6 +137,7 @@ macro_rules! diag_fma {
     ($($name:ident => $neg_b:literal, $prod:ident);* $(;)?) => {
         $(
             #[inline(always)]
+            #[thermite::no_panic]
             fn $name(self, a: Self, b: Self) -> Self {
                 let mut out = Self::ZERO;
 
@@ -170,6 +172,7 @@ macro_rules! diag_fma {
     };
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> RemAssign for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn rem_assign(&mut self, rhs: Self) {
@@ -177,6 +180,7 @@ impl<V: JetValue, const K: usize, const N: usize> RemAssign for DiagonalJet<V, K
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetValue, const K: usize, const N: usize> MulAddExt<Self, Self> for DiagonalJet<V, K, N> {
     type Output = Self;
@@ -195,6 +199,7 @@ impl<V: JetValue, const K: usize, const N: usize> MulAddExt<Self, Self> for Diag
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetValue, const K: usize, const N: usize, A, B> MulAddAssignExt<A, B> for DiagonalJet<V, K, N>
 where
@@ -210,6 +215,7 @@ where
     #[inline(always)] fn nmul_sube_assign(&mut self, a: A, b: B) { *self = self.nmul_sube(a, b); }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> Square for DiagonalJet<V, K, N> {
     type Output = Self;
 
@@ -221,6 +227,7 @@ impl<V: JetValue, const K: usize, const N: usize> Square for DiagonalJet<V, K, N
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> Default for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn default() -> Self {
@@ -298,6 +305,7 @@ impl<V: JetValue, const K: usize, const N: usize> core::iter::Product for Diagon
 
 // Lane swizzles apply to every slot: the whole table moves through the same
 // permutation, so a swizzled jet is the jet of the swizzled inputs.
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> Swizzle<V::Lanes> for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<V::Lanes>>(self, other: Self) -> Self {
@@ -316,6 +324,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> Swizzle<V::Lanes> for Di
 // Element stack: DiagonalJet<E, K, N> as a scalar element
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: JetValue + Element, const K: usize, const N: usize> Element for DiagonalJet<E, K, N> {
     type Signed = <E as Element>::Signed;
@@ -337,11 +346,15 @@ impl<E: JetValue + Element, const K: usize, const N: usize> Element for Diagonal
     #[inline(always)] fn from_u16(value: u16) -> Self { Self::constant(E::from_u16(value)) }
 }
 
+#[thermite::no_panic_all]
 impl<E: JetValue + SignedElement, const K: usize, const N: usize> SignedElement for DiagonalJet<E, K, N> {
     /// `|x| = sign(x) * x`, so a negative primal negates the whole table.
     #[inline(always)]
     fn abs(self) -> Self {
-        if self.value < E::ZERO { -self } else { self }
+        let mut out = if self.value < E::ZERO { -self } else { self };
+        // the inner `abs` also clears the sign of `-0.0`
+        out.value = self.value.abs();
+        out
     }
 
     /// Piecewise constant: the derivative is zero everywhere it exists.
@@ -363,6 +376,7 @@ impl<E: JetValue + FloatElement, const K: usize, const N: usize, const NUM: Larg
     const VALUE: DiagonalJet<E, K, N> = DiagonalJet::constant(<E::ConstRatio<NUM, DEN> as SplatConst<E>>::VALUE);
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: JetValue + FloatElement, const K: usize, const N: usize> FloatElement for DiagonalJet<E, K, N> {
     /// The exact per-column `sqrt` recurrence, not a chain rule.
@@ -413,6 +427,7 @@ impl<E: JetValue + FloatElement, const K: usize, const N: usize> FloatElement fo
     const HAS_INFINITY: bool = E::HAS_INFINITY;
     const HAS_SIGNED_ZERO: bool = E::HAS_SIGNED_ZERO;
     const HAS_SUBNORMALS: bool = E::HAS_SUBNORMALS;
+    const MAX_LARGE_UINT: thermite::LargeUInt = E::MAX_LARGE_UINT;
 
     type ConstInt<const VAL: LargeInt> = DiagJetIntConst<E, K, N, VAL>;
     type ConstRatio<const NUM: LargeInt, const DEN: LargeInt> = DiagJetRatioConst<E, K, N, NUM, DEN>;
@@ -434,6 +449,7 @@ unsafe impl<V: thermite::simd::HasIsa, const K: usize, const N: usize> thermite:
     const ISA: thermite::isa::InstructionSet = V::ISA;
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> GenericSelectable for DiagonalJet<V, K, N> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -449,6 +465,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> GenericSelectable for Di
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> Interleave for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn interleave(self, other: Self) -> (Self, Self) {
@@ -527,6 +544,7 @@ macro_rules! map_slots {
 
 // Block ops apply to the primal and every derivative slot alike. A block of a
 // jet is the jet of the slots' blocks.
+#[thermite::no_panic_all]
 impl<V, const K: usize, const N: usize> BlockVector for DiagonalJet<V, K, N>
 where
     V: JetFloatVector + BlockVector<Block: JetFloatVector>,
@@ -644,6 +662,7 @@ where
 }
 
 /// The lane-sort key: strictly-before by the primal alone.
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> thermite::sort::SortKey<Self> for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn key_lt(a: Self, b: Self) -> V::Mask {
@@ -706,6 +725,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> NewVector<DiagonalJet<V:
 // CastVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<FROM, TO, const K: usize, const N: usize> CastVector<DiagonalJet<FROM, K, N>> for DiagonalJet<TO, K, N>
 where
     FROM: JetFloatVector + CastVector<TO>,
@@ -728,6 +748,7 @@ where
 
 /// Component-wise: the value and every derivative lift alike, so `DiagonalJet<f64, K, N>`
 /// broadcasts into `DiagonalJet<f64x4, K, N>` and a `DiagonalJet<V, K, N>` passes through.
+#[thermite::no_panic_all]
 impl<V, U: Copy, const K: usize, const N: usize> thermite::into_vector::IntoVector<DiagonalJet<U, K, N>>
     for DiagonalJet<V, K, N>
 where
@@ -752,6 +773,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> GenericVector for DiagonalJet<V, K, N> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
     /// kernel traced through this type would lose its loop structure.
@@ -1047,6 +1069,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> GenericVector for Diagon
     }
 
     #[inline(always)]
+    #[may_panic]
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self {
         let mut res = Self::EMPTY;
         for lane in 0..Self::LANES {
@@ -1160,6 +1183,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> GenericVector for Diagon
     const HAS_NATIVE_ALIGN: bool = V::HAS_NATIVE_ALIGN;
 
     #[inline(always)]
+    #[may_panic]
     fn map<F>(mut self, f: F) -> Self
     where
         F: Fn(Self::Element) -> Self::Element,
@@ -1171,6 +1195,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> GenericVector for Diagon
     }
 
     #[inline(always)]
+    #[may_panic]
     fn fold<F>(self, mut init: Self::Element, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -1182,6 +1207,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> GenericVector for Diagon
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -1257,6 +1283,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> GenericVector for Diagon
 
 macro_rules! impl_masked_fma {
     ($($m:ident, $c:ident, $mm:ident, $z:ident, $ac:ident, $am:ident, $az:ident;)*) => {
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const K: usize, const N: usize, A, B>
             thermite::vector::ops::MulAddExtMasked<V::Mask, A, B> for DiagonalJet<V, K, N>
         where
@@ -1272,6 +1299,7 @@ macro_rules! impl_masked_fma {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const K: usize, const N: usize, A, B>
             thermite::vector::ops::MulAddAssignExtMasked<V::Mask, A, B> for DiagonalJet<V, K, N>
         where
@@ -1293,6 +1321,7 @@ macro_rules! impl_masked_fma {
 // PartialOrdVector: compare by primal value
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const K: usize, const N: usize> PartialOrdVector for DiagonalJet<V, K, N> {
     #[inline(always)] fn cmp_eq(self, other: Self) -> Self::Mask { self.value.cmp_eq(other.value) }
@@ -1306,6 +1335,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> PartialOrdVector for Dia
 macro_rules! impl_masked_binop {
     ($($trait:ident, $assign:ident, $masked:ident, $assign_masked:ident, $m:ident, $c:ident, $mm:ident, $z:ident,
        $ac:ident, $am:ident, $az:ident;)*) => {$(
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const K: usize, const N: usize, Rhs> thermite::vector::ops::$masked<V::Mask, Rhs>
             for DiagonalJet<V, K, N>
         where
@@ -1319,6 +1349,7 @@ macro_rules! impl_masked_binop {
             fn $z(self, mask: V::Mask, rhs: Rhs) -> Self { mask.select(self.$m(rhs), Self::EMPTY) }
         }
 
+        #[thermite::no_panic_all]
         impl<V: JetFloatVector, const K: usize, const N: usize, Rhs>
             thermite::vector::ops::$assign_masked<V::Mask, Rhs> for DiagonalJet<V, K, N>
         where
@@ -1353,6 +1384,7 @@ impl_masked_binop! {
     Rem, RemAssign, RemMasked, RemAssignMasked, rem, rem_c, rem_m, rem_z, rem_assign_c, rem_assign_m, rem_assign_z;
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> SquareMasked<V::Mask> for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn square_c(self, mask: V::Mask) -> Self::Output {
@@ -1370,6 +1402,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> SquareMasked<V::Mask> fo
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> AddSubExt for DiagonalJet<V, K, N> {
     type Output = Self;
 
@@ -1392,17 +1425,18 @@ impl<V: JetFloatVector, const K: usize, const N: usize> AddSubExt for DiagonalJe
 // the relevant trait impls below.
 macro_rules! diag_masked {
     (unary: $($m:ident, $c:ident, $mm:ident, $z:ident;)*) => {$(
-        #[inline(always)] fn $c(self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-        #[inline(always)] fn $mm(self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-        #[inline(always)] fn $z(self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
+        #[inline(always)] #[thermite::no_panic] fn $c(self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+        #[inline(always)] #[thermite::no_panic] fn $mm(self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+        #[inline(always)] #[thermite::no_panic] fn $z(self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
     )*};
     (binary: $($m:ident, $c:ident, $mm:ident, $z:ident;)*) => {$(
-        #[inline(always)] fn $c(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-        #[inline(always)] fn $mm(self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-        #[inline(always)] fn $z(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
+        #[inline(always)] #[thermite::no_panic] fn $c(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+        #[inline(always)] #[thermite::no_panic] fn $mm(self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+        #[inline(always)] #[thermite::no_panic] fn $z(self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
     )*};
 }
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> AddSubExtMasked<V::Mask> for DiagonalJet<V, K, N> {
     #[inline(always)]
     fn addsub_c(self, mask: V::Mask, b: Self) -> Self {
@@ -1448,6 +1482,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> AddSubExtMasked<V::Mask>
 // NumericVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const K: usize, const N: usize> NumericVector for DiagonalJet<V, K, N> {
     // The integer conversions are primal-only in both directions: an integer has no
@@ -1636,6 +1671,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> NumericVector for Diagon
 // SignedVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: JetFloatVector, const K: usize, const N: usize> NegMasked<V::Mask> for DiagonalJet<V, K, N> {
     // Blend the negation per slot in a single pass, rather than
     // `select(-self, src)` which first builds the whole negated jet.
@@ -1656,6 +1692,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> NegMasked<V::Mask> for D
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const K: usize, const N: usize> SignedVector for DiagonalJet<V, K, N> {
     const NEG_ONE: Self = Self::constant(V::NEG_ONE);
@@ -1665,7 +1702,10 @@ impl<V: JetFloatVector, const K: usize, const N: usize> SignedVector for Diagona
     /// just the primal.
     #[inline(always)]
     fn abs(self) -> Self {
-        self.neg_c(self.value.cmp_lt(V::ZERO))
+        let mut out = self.neg_c(self.value.cmp_lt(V::ZERO));
+        // the inner `abs` also clears the sign of `-0.0`
+        out.value = <V as SignedVector>::abs(self.value);
+        out
     }
 
     /// Piecewise constant: the derivative is zero everywhere it exists.
@@ -1688,6 +1728,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> SignedVector for Diagona
 // FloatVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetFloatVector, const K: usize, const N: usize> FloatVector for DiagonalJet<V, K, N> {
     const HALF: Self = Self::constant(<V as FloatVector>::HALF);
@@ -1824,6 +1865,7 @@ impl<V: JetFloatVector, const K: usize, const N: usize> FloatVector for Diagonal
 // typecheck
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> JetValue for DiagonalJet<V, K, N> {
     const VAL_ZERO: Self = Self::ZERO;
     const VAL_ONE: Self = Self::one();
@@ -1841,6 +1883,7 @@ impl<V: JetValue, const K: usize, const N: usize> JetValue for DiagonalJet<V, K,
 /// Runs one of the inner vector's radix (de)interleave engines slot by slot
 /// across `M` jets. The engine is passed as a function item, so it inlines.
 #[inline(always)]
+#[thermite::no_panic]
 fn radix_slots<V: JetFloatVector, const K: usize, const N: usize, const M: usize>(
     inputs: [DiagonalJet<V, K, N>; M],
     engine: fn([V; M]) -> [V; M],
@@ -1879,6 +1922,7 @@ fn radix_slots<V: JetFloatVector, const K: usize, const N: usize, const M: usize
 // =====================================================================================
 
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_even_jet<V: JetFloatVector, const K: usize, const N: usize>(x: DiagonalJet<V, K, N>) -> DiagonalJet<V, K, N> {
     diag_map!(DiagonalJet::<V, K, N>::ZERO, x, |v| V::ZERO.addsub(v))
 }

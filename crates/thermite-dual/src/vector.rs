@@ -78,10 +78,38 @@ pub struct DualNewImpl;
 pub trait DualFloatVector: DualValue + FloatVector<Element: DualValue> + CastVector<Self> + SwizzleVector {}
 impl<V> DualFloatVector for V where V: DualValue + FloatVector<Element: DualValue> + CastVector<V> + SwizzleVector {}
 
+#[thermite::no_panic_all]
+impl<V: DualFloatVector, const N: usize> Dual<V, N> {
+    /// [`chain`](Self::chain) for a slope that can be infinite: where `factor` is not
+    /// finite, a zero tangent stays zero instead of becoming `inf * 0`, so a constant
+    /// sitting on a singular point does not poison the gradient.
+    ///
+    /// Only there: on a nested dual `is_zero` sees just the tangent's own value, so a
+    /// stationary argument elsewhere would otherwise skip scaling its higher-order parts.
+    #[inline(always)]
+    pub(crate) fn chain_singular(self, new_re: V, factor: V) -> Self {
+        let finite = factor.is_finite();
+
+        if thermite::likely(finite.all()) {
+            return self.chain(new_re, factor);
+        }
+
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            let d = dual[i];
+            dual[i] = d.is_zero().bitandnot(finite).select(d, factor * d);
+            i += 1;
+        }
+        Self { re: new_re, dual }
+    }
+}
+
 // Lane swizzles apply to every component: the primal and each derivative move
 // through the same permutation, so a swizzled dual is the dual of the
 // swizzled inputs. (The dynamic forms live on `GenericVector`, this impl is
 // the const-index surface.)
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> Swizzle<V::Lanes> for Dual<V, N> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<V::Lanes>>(self, other: Self) -> Self {
@@ -144,6 +172,7 @@ macro_rules! map_parts {
 
 // Block ops apply to the primal and every derivative alike. A block of a dual
 // vector is the dual of the components' blocks.
+#[thermite::no_panic_all]
 impl<V, const N: usize> BlockVector for Dual<V, N>
 where
     V: DualFloatVector + BlockVector<Block: DualFloatVector>,
@@ -265,6 +294,7 @@ where
 // Element stack: Dual<E, N> as a scalar element
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: DualValue + Element, const N: usize> Element for Dual<E, N> {
     type Signed = <E as Element>::Signed;
@@ -286,10 +316,13 @@ impl<E: DualValue + Element, const N: usize> Element for Dual<E, N> {
     #[inline(always)] fn from_u16(value: u16) -> Self { Self::constant(E::from_u16(value)) }
 }
 
+#[thermite::no_panic_all]
 impl<E: DualValue + SignedElement, const N: usize> SignedElement for Dual<E, N> {
     #[inline(always)]
     fn abs(self) -> Self {
-        if self.re < E::ZERO { -self } else { self }
+        let r = if self.re < E::ZERO { -self } else { self };
+        // The inner `abs` also clears the sign of `-0.0`.
+        Self { re: self.re.abs(), dual: r.dual }
     }
 
     #[inline(always)]
@@ -310,6 +343,7 @@ impl<E: DualValue + FloatElement, const DN: usize, const NUM: LargeInt, const DE
     const VALUE: Dual<E, DN> = Dual::constant(<E::ConstRatio<NUM, DEN> as SplatConst<E>>::VALUE);
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<E: DualValue + FloatElement, const N: usize> FloatElement for Dual<E, N> {
     #[inline(always)]
@@ -317,7 +351,16 @@ impl<E: DualValue + FloatElement, const N: usize> FloatElement for Dual<E, N> {
         let s = E::sqrt(this.re);
         // d/dx sqrt(x) = 1 / (2 sqrt(x))
         let factor = E::VAL_ONE / (s + s);
-        this.chain(s, factor)
+        let mut dual = this.dual;
+        let mut i = 0;
+        while i < N {
+            // As in the vector `sqrt`: at the origin a zero tangent stays zero.
+            if !(s == E::ZERO && dual[i] == E::ZERO) {
+                dual[i] = factor * dual[i];
+            }
+            i += 1;
+        }
+        Self { re: s, dual }
     }
 
     #[inline(always)] fn floor(this: Self) -> Self { Self::constant(E::floor(this.re)) }
@@ -342,6 +385,7 @@ impl<E: DualValue + FloatElement, const N: usize> FloatElement for Dual<E, N> {
     const HAS_INFINITY: bool = E::HAS_INFINITY;
     const HAS_SIGNED_ZERO: bool = E::HAS_SIGNED_ZERO;
     const HAS_SUBNORMALS: bool = E::HAS_SUBNORMALS;
+    const MAX_LARGE_UINT: thermite::LargeUInt = E::MAX_LARGE_UINT;
 
     type ConstInt<const VAL: LargeInt> = DualIntConst<E, N, VAL>;
     type ConstRatio<const NUM: LargeInt, const DEN: LargeInt> = DualRatioConst<E, N, NUM, DEN>;
@@ -363,6 +407,7 @@ unsafe impl<V: thermite::simd::HasIsa, const N: usize> thermite::simd::HasIsa fo
     const ISA: thermite::isa::InstructionSet = V::ISA;
 }
 
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> GenericSelectable for Dual<V, N> {
     type SelectableMask = <V as GenericSelectable>::SelectableMask;
 
@@ -388,6 +433,7 @@ impl<V: DualFloatVector, const N: usize> GenericSelectable for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualFloatVector, const N: usize> Interleave for Dual<V, N> {
     #[inline(always)]
@@ -420,6 +466,7 @@ impl<V: DualFloatVector, const N: usize> Interleave for Dual<V, N> {
 /// The lane-sort key: strictly-before by the primal alone. See
 /// `thermite::sort::SortKey` for why this is a static trait method and not a
 /// closure.
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> thermite::sort::SortKey<Self> for Dual<V, N> {
     #[inline(always)]
     fn key_lt(a: Self, b: Self) -> V::Mask {
@@ -498,6 +545,7 @@ impl<V: DualFloatVector, const N: usize> NewVector<Dual<V::Element, N>, V::Lanes
 // CastVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<FROM, TO, const N: usize> CastVector<Dual<FROM, N>> for Dual<TO, N>
 where
     FROM: DualFloatVector + CastVector<TO>,
@@ -523,6 +571,7 @@ where
 
 /// Component-wise: the value and every derivative lift alike, so `Dual<f32, N>` broadcasts into
 /// `Dual<f32x4, N>` and a `Dual<V, N>` passes through, derivatives kept.
+#[thermite::no_panic_all]
 impl<V, W: Copy, const N: usize> thermite::into_vector::IntoVector<Dual<W, N>> for Dual<V, N>
 where
     V: thermite::into_vector::IntoVector<W>,
@@ -539,6 +588,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     /// Forwarded, not inherited: the empty default would drop the marker, and a
     /// kernel traced through this type would lose its loop structure.
@@ -931,6 +981,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     }
 
     #[inline(always)]
+    #[may_panic]
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self {
         let mut res = Self::EMPTY;
         for i in 0..Self::LANES {
@@ -967,6 +1018,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn extractv(self, idx: usize) -> Self::Element {
         Dual {
             re: self.re.extractv(idx),
@@ -983,6 +1035,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn insertv(self, idx: usize, value: Self::Element) -> Self {
         Self {
             re: self.re.insertv(idx, value.re),
@@ -1086,6 +1139,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     const HAS_NATIVE_ALIGN: bool = V::HAS_NATIVE_ALIGN;
 
     #[inline(always)]
+    #[may_panic]
     fn map<F>(mut self, f: F) -> Self
     where
         F: Fn(Self::Element) -> Self::Element,
@@ -1097,6 +1151,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn fold<F>(self, mut init: Self::Element, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -1108,6 +1163,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element
     where
         F: Fn(Self::Element, Self::Element) -> Self::Element,
@@ -1181,6 +1237,7 @@ impl<V: DualFloatVector, const N: usize> GenericVector for Dual<V, N> {
 // PartialOrdVector -- compare by primal value
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualFloatVector, const N: usize> PartialOrdVector for Dual<V, N> {
     #[inline(always)] fn cmp_eq(self, other: Self) -> Self::Mask { self.re.cmp_eq(other.re) }
@@ -1209,6 +1266,7 @@ impl<V: DualValue, const N: usize> core::iter::Product for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualFloatVector, const N: usize> Bounded for Dual<V, N> {
     #[inline(always)] fn min_value() -> Self { Self::constant(V::MIN) }
@@ -1221,6 +1279,7 @@ impl<V: DualFloatVector, const N: usize> Bounded for Dual<V, N> {
 
 macro_rules! impl_masked {
     (MUL_ADD: $($method:ident),*) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: DualFloatVector, const N: usize, A, B> thermite::vector::ops::MulAddExtMasked<V::Mask, A, B> for Dual<V, N>
         where
             Dual<V, N>: thermite::vector::ops::MulAddExt<A, B, Output = Self>,
@@ -1241,6 +1300,7 @@ macro_rules! impl_masked {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: DualFloatVector, const N: usize, A, B> thermite::vector::ops::MulAddAssignExtMasked<V::Mask, A, B> for Dual<V, N>
         where
             Dual<V, N>: thermite::vector::ops::MulAddExt<A, B, Output = Self>,
@@ -1263,6 +1323,7 @@ macro_rules! impl_masked {
     }};
 
     ($trait:ident::$method:ident) => {paste::paste! {
+        #[thermite::no_panic_all]
         impl<V: DualFloatVector, const N: usize, Rhs> thermite::vector::ops::[<$trait Masked>]<V::Mask, Rhs> for Dual<V, N>
         where
             Dual<V, N>: core::ops::$trait<Rhs, Output = Self>,
@@ -1281,6 +1342,7 @@ macro_rules! impl_masked {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: DualFloatVector, const N: usize, Rhs> thermite::vector::ops::[<$trait AssignMasked>]<V::Mask, Rhs> for Dual<V, N>
         where
             Dual<V, N>: core::ops::$trait<Rhs, Output = Self>,
@@ -1305,6 +1367,7 @@ macro_rules! impl_masked {
 // Square (masked) -- needed by NumericVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> SquareMasked<V::Mask> for Dual<V, N> {
     #[inline(always)]
     fn square_c(self, mask: V::Mask) -> Self::Output {
@@ -1329,6 +1392,7 @@ impl_masked!(Mul::mul);
 impl_masked!(Div::div);
 impl_masked!(Rem::rem);
 
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> AddSubExt for Dual<V, N> {
     type Output = Self;
 
@@ -1353,20 +1417,21 @@ impl<V: DualFloatVector, const N: usize> AddSubExt for Dual<V, N> {
 macro_rules! dual_masked {
     (unary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask) -> Self { mask.select(self.$m(), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask) -> Self { mask.select(self.$m(), Self::ZERO) }
         )*
     }};
     (binary: $($m:ident),* $(,)?) => { paste::paste! {
         $(
-            #[inline(always)] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
-            #[inline(always)] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
-            #[inline(always)] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _c>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), self) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _m>](self, src: Self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), src) }
+            #[inline(always)] #[thermite::no_panic] fn [<$m _z>](self, mask: Self::Mask, rhs: Self) -> Self { mask.select(self.$m(rhs), Self::ZERO) }
         )*
     }};
 }
 
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> AddSubExtMasked<V::Mask> for Dual<V, N> {
     #[inline(always)]
     fn addsub_c(self, mask: V::Mask, b: Self) -> Self {
@@ -1412,6 +1477,7 @@ impl<V: DualFloatVector, const N: usize> AddSubExtMasked<V::Mask> for Dual<V, N>
 // NumericVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualFloatVector, const N: usize> NumericVector for Dual<V, N> {
     // The integer conversions are real/value-only in both directions: an integer has no
@@ -1637,6 +1703,7 @@ impl<V: DualFloatVector, const N: usize> NumericVector for Dual<V, N> {
 // SignedVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: DualFloatVector, const N: usize> NegMasked<V::Mask> for Dual<V, N> {
     // Blend the negation per component in a single loop, rather than `select(-self, src)` which
     // first builds the whole negated `Dual` (one loop) and then blends it (another loop).
@@ -1677,6 +1744,7 @@ impl<V: DualFloatVector, const N: usize> NegMasked<V::Mask> for Dual<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualFloatVector, const N: usize> SignedVector for Dual<V, N> {
     const NEG_ONE: Self = Self::constant(V::NEG_ONE);
@@ -1684,8 +1752,16 @@ impl<V: DualFloatVector, const N: usize> SignedVector for Dual<V, N> {
 
     #[inline(always)]
     fn abs(self) -> Self {
-        // |x|' = sign(x) * x'
-        self.neg_c(self.re.cmp_lt(V::ZERO))
+        // |x|' = sign(x) * x', and x' at either zero. The value takes the inner `abs`, which
+        // also clears the sign of `-0.0`.
+        let is_neg = self.re.cmp_lt(V::ZERO);
+        let mut dual = self.dual;
+        let mut i = 0;
+        while i < N {
+            dual[i] = dual[i].neg_c(is_neg);
+            i += 1;
+        }
+        Self { re: self.re.abs(), dual }
     }
 
     #[inline(always)] fn signum(self) -> Self { Self::constant(self.re.signum()) }
@@ -1706,6 +1782,7 @@ impl<V: DualFloatVector, const N: usize> SignedVector for Dual<V, N> {
 // FloatVector
 // =====================================================================================
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: DualFloatVector, const N: usize> FloatVector for Dual<V, N> {
     const HALF: Self = Self::constant(<V as FloatVector>::HALF);
@@ -1774,14 +1851,14 @@ impl<V: DualFloatVector, const N: usize> FloatVector for Dual<V, N> {
     fn rcp(self) -> Self {
         let r = self.re.rcp();
         // d/dx (1/x) = -1/x^2
-        self.chain(r, -(r * r))
+        self.chain_singular(r, -(r * r))
     }
 
     #[inline(always)]
     fn rsqrt(self) -> Self {
         let r = self.re.rsqrt();
         // d/dx x^(-1/2) = -1/2 x^(-3/2) = -1/2 * rsqrt(x) / x
-        self.chain(r, (V::HALF * r * r * r).neg())
+        self.chain_singular(r, (V::HALF * r * r * r).neg())
     }
 
     #[inline(always)] fn floor(self) -> Self { Self::constant(self.re.floor()) }
@@ -1833,6 +1910,7 @@ impl<V: DualFloatVector, const N: usize> FloatVector for Dual<V, N> {
 /// Quadratic, like core's `sort_any`. Compares composite elements through
 /// `PartialOrd`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sort_lanes_scalar<V: NumericVector, O: thermite::sort::SortOrder>(v: V) -> V
 where
     V::Element: PartialOrd,
@@ -1868,6 +1946,7 @@ where
 // =====================================================================================
 
 #[inline(always)]
+#[thermite::no_panic]
 fn neg_even_dual<V: DualFloatVector, const N: usize>(x: Dual<V, N>) -> Dual<V, N> {
     let mut dual = x.dual;
     let mut i = 0;

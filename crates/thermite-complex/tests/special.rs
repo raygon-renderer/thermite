@@ -652,6 +652,57 @@ fn beta_is_symmetric_and_matches_gammas() {
     }
 }
 
+/// Where an intermediate leaves the range but the answer does not. mpmath at 30 digits,
+/// relative to the modulus.
+#[test]
+fn far_field_references() {
+    #[track_caller]
+    fn check(name: &str, got: C, (wr, wi): (f64, f64), tol: f64) {
+        let (re, im) = parts(got);
+        let m = wr.abs().max(wi.abs());
+        let e = ((re - wr) / m).hypot((im - wi) / m);
+        assert!(e <= tol, "{name}: got {re:e} + {im:e}i, want {wr:e} + {wi:e}i, rel {e:e}");
+    }
+
+    check("lgamma", c(1e30, 0.0).lgamma(), (6.8077552789821372e31, 0.0), 1e-12);
+    check("tgamma", c(-120.5, 0.0).tgamma(), (-4.2737783073706505e-200, 0.0), 1e-11);
+    check("tgamma", c(-0.5, 20.0).tgamma(), (2.3128794310765673e-15, 1.6575700937958267e-15), 1e-11);
+    check("tgamma", c(-0.5, 230.0).tgamma(), (3.5186048801962878e-160, 1.3154512755906662e-159), 1e-11);
+    check("digamma", c(0.25, 120.0).digamma(), (4.7874910194002186, 1.5728796691706716), 1e-12);
+    check("trigamma", c(0.25, 120.0).trigamma(), (-1.7361337175422197e-5, -0.0083333453897337538), 1e-12);
+
+    // The branch is principal in the sine, so the imaginary part is known up to 2 pi.
+    let (re, im) = parts(c(0.25, 300.0).lgamma());
+    let turns = (im - 1410.7420780373894) / core::f64::consts::TAU;
+    assert!((re + 471.74590503712266).abs() < 1e-9, "re {re}");
+    assert!((turns - turns.round()).abs() < 1e-9, "im {im}");
+
+    check("softplus", c(-40.0, 0.0).softplus(c(1.0, 0.0), c(1.0, 0.0)), (4.248354255291589e-18, 0.0), 1e-13);
+    // e^-45 / (1 + e^-45)
+    check("sigmoid", c(-45.0, 0.0).logistic_sigmoid(), ((-45.0f64).exp(), 0.0), 1e-13);
+    assert_eq!(parts(c(-800.0, 0.0).logistic_sigmoid()), (0.0, 0.0));
+}
+
+/// The branches themselves, which the defining equation cannot tell apart.
+#[test]
+fn lambert_w_branches() {
+    let (w0, _) = c(-1.0, 0.0).lambert_w();
+    assert!(close_c(w0, Complex64::new(-0.31813150520476414, 1.3372357014306894), 1e-12), "{:?}", parts(w0));
+    let (_, wm1) = c(-0.3, -0.01).lambert_w();
+    assert!(close_c(wm1, Complex64::new(-3.2955632940132384, -7.4017723824448763), 1e-12), "{:?}", parts(wm1));
+}
+
+#[test]
+fn const_order_bessel_matches_the_runtime_order() {
+    use thermite_special::BesselOrder;
+    use thermite_special::bessel::{I, K};
+
+    let z = c(1.0, 1.0);
+    let two = || BesselOrder::Real(c(2.0, 0.0));
+    assert_eq!(parts(z.bessel_n::<I, 2>()), parts(z.bessel::<I>(two())));
+    assert_eq!(parts(z.bessel_n::<K, 2>()), parts(z.bessel::<K>(two())));
+}
+
 /// The Lanczos form needs `zgh^(w-1/2) * e^(-zgh)`, whose first factor overflows long
 /// before the product does. Folding the two exponentials into one keeps the whole
 /// finite range reachable: without it this dies around `Re z ~ 145`, where the true

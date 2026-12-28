@@ -184,6 +184,19 @@ fn far_off_axis_small_real_part_uses_the_right_regime() {
     assert!((im + 5.18249190899322792e-03).abs() < 1e-15, "got im {im}");
 }
 
+/// Just left of the imaginary axis the series terms rotate, so a large `|z|` there belongs
+/// to the fraction. mpmath at 30 digits.
+#[test]
+fn left_of_the_imaginary_axis() {
+    for (z, wr, wi) in [
+        (c(-0.1, 50.0), 0.0061782061084668233, -0.021209539876842448),
+        (c(-1.0, 20.0), -0.12379161648774994, -0.055298890864359273),
+    ] {
+        let (re, im) = parts(z.expint_n::<1>());
+        assert!((re - wr).abs() < 1e-14 && (im - wi).abs() < 1e-14, "got {re} + {im}i, want {wr} + {wi}i");
+    }
+}
+
 /// `-0 + iy` is the same point as `+0 + iy` (the cut is the negative real axis), so it
 /// must take the same regime. A sign-bit "Re z < 0" test once sent it to the power
 /// series, whose terms rotate without decaying on the imaginary axis (about 12 digits

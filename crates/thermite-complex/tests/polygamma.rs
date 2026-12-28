@@ -232,7 +232,10 @@ fn polygamma_c_dual_low_orders_differentiate() {
 // Note this is only possible because `n` is a _scalar_: the per-lane NaNs elsewhere in this
 // file (reflected lanes past the cot table, orders past the factorial table) are limits of an
 // implemented algorithm and stay NaN, because one lane of a vector cannot panic.
-#[cfg(feature = "dual")]
+//
+// Not built under `no-panic`: the panic passes through the marked `polygamma_p`, so the
+// proof link rejects this test by design.
+#[cfg(all(feature = "dual", not(feature = "no-panic")))]
 #[test]
 #[should_panic(expected = "complex polygamma(n >= 2)")]
 fn complex_dual_polygamma_high_order_is_unimplemented() {

@@ -29,6 +29,7 @@ use crate::vector::RealFloatVector;
 /// range. It also has no integer fast path: over C that test would only fire on a
 /// measure-zero set.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn tgamma_impl<P: Policy, V: RealFloatVector>(z: Complex<V>) -> Complex<V>
 where
     V::Primal: GammaPrimalTables<<V::Primal as GenericVector>::Element>,
@@ -41,7 +42,15 @@ where
     let gh = V::from_primal(l.g) - V::HALF;
     let zgh = Complex::new(w.re + gh, w.im);
 
-    let lanczos = w.poly_rev_p::<P, _>(Primal(&l.p_rev)) / w.poly_rev_p::<P, _>(Primal(&l.q_rev));
+    let mut lanczos = w.poly_rev_p::<P, _>(Primal(&l.p_rev)) / w.poly_rev_p::<P, _>(Primal(&l.q_rev));
+
+    let huge = past_direct_ratio(w);
+    if thermite::unlikely(huge.any()) {
+        // Same degree, so the reversed polynomials in 1/w are the same ratio.
+        let u = w.finv_p::<P>();
+        let r = u.poly_p::<P, _>(Primal(&l.p_rev)) / u.poly_p::<P, _>(Primal(&l.q_rev));
+        lanczos = huge.select(r, lanczos);
+    }
 
     // zgh^(w - 1/2) * e^(-zgh) * lanczos_sum(w), with the two exponentials folded into
     // one: exp((w - 1/2) ln(zgh) - zgh).
@@ -54,12 +63,58 @@ where
     //
     // `Re zgh >= g > 0` on this branch, so the `ln` never approaches its cut.
     let e = Complex::new(w.re - V::HALF, w.im);
-    let res = (e * zgh.ln_p::<P>() - zgh).exp_p::<P>() * lanczos;
+    let mut expo = e * zgh.ln_p::<P>() - zgh;
 
-    // Gamma(z) = pi / (sin(pi z) Gamma(1 - z))
-    let refl = Complex::real(<V as FloatConsts>::PI) / (z.sin_pi_p::<P>() * res);
+    if const { !P::POLICY.avoid_branching } && !reflect.any() {
+        return expo.exp_p::<P>() * lanczos;
+    }
 
-    reflect.select(refl, res)
+    // Gamma(z) = pi / (sin(pi z) Gamma(1 - z)), with Gamma's exponential inverted by its
+    // sign, so neither it nor its reciprocal overflows on the way. Far from the axis the
+    // sine is one exponential too, `(is/2) e^{-is pi z}`, and joins the same exponent.
+    expo = expo.neg_c(reflect);
+    let mut den = z.sin_pi_p::<P>() * lanczos;
+
+    let far = reflect & far_from_axis(z);
+    if thermite::unlikely(far.any()) {
+        let (s, x) = sine_phase(z);
+        let grow = Complex::new(-(z.im.abs() * <V as FloatConsts>::PI), x * s * <V as FloatConsts>::PI);
+        let half_s = V::HALF * s;
+
+        expo = far.select(expo + grow, expo);
+        den = far.select(Complex::new(-(lanczos.im * half_s), lanczos.re * half_s), den);
+    }
+
+    let ex = expo.exp_p::<P>();
+
+    reflect.select((ex * <V as FloatConsts>::PI).fdiv_p::<P>(den), ex * lanczos)
+}
+
+/// Lanes where `|w|` is large enough that the Lanczos polynomials, whose modulus `/` also
+/// squares, are better evaluated in `1/w`. Expects `Re w >= 1/2`.
+#[inline(always)]
+#[thermite::no_panic]
+fn past_direct_ratio<V: RealFloatVector>(w: Complex<V>) -> V::Mask {
+    w.re.max(w.im.abs())
+        .cmp_gt(thermite::const_splat!(int <V::Element>: 1024))
+}
+
+/// Lanes far enough off the real axis that the smaller exponential of `sin(pi z)` and
+/// `cos(pi z)` is below rounding: `e^{-16 pi}` relative is 1.5e-22.
+#[inline(always)]
+#[thermite::no_panic]
+fn far_from_axis<V: RealFloatVector>(z: Complex<V>) -> V::Mask {
+    z.im.abs().cmp_gt(thermite::const_splat!(int <V::Element>: 8))
+}
+
+/// `(s, x)` with `s` the sign of `Im z` and `x` the real part reduced by the period of
+/// `sin(pi z)` into `[-1, 1]`, exactly.
+#[inline(always)]
+#[thermite::no_panic]
+fn sine_phase<V: RealFloatVector>(z: Complex<V>) -> (V, V) {
+    let turns = (z.re * V::HALF).round();
+
+    (V::ONE.copysign(z.im), turns.nmul_adde(V::TWO, z.re))
 }
 
 /// Shared complex `lgamma`, from the `exp(g)`-scaled Lanczos sum.
@@ -74,6 +129,7 @@ where
 /// The reflected half-plane is another matter: `ln(sin(pi z))` is principal there, so
 /// the result can differ from the continuous branch by a multiple of `2 pi i`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn lgamma_impl<P: Policy, V: RealFloatVector>(z: Complex<V>) -> Complex<V>
 where
     V::Primal: GammaPrimalTables<<V::Primal as GenericVector>::Element>,
@@ -86,12 +142,37 @@ where
     let b = Complex::new(w.re - V::HALF, w.im);
     let a = Complex::new(b.re + V::from_primal(l.g), b.im).ln_p::<P>() - Complex::ONE;
 
-    let s = w.poly_p::<P, _>(Primal(&l.p_expg_scaled)) / w.poly_p::<P, _>(Primal(&l.q));
+    let mut s = w.poly_p::<P, _>(Primal(&l.p_expg_scaled)) / w.poly_p::<P, _>(Primal(&l.q));
+
+    let huge = past_direct_ratio(w);
+    if thermite::unlikely(huge.any()) {
+        // Same degree, so the reversed polynomials in 1/w are the same ratio.
+        let u = w.finv_p::<P>();
+        let r = u.poly_rev_p::<P, _>(Primal(&l.p_expg_scaled)) / u.poly_rev_p::<P, _>(Primal(&l.q));
+        s = huge.select(r, s);
+    }
 
     let res = a * b + s.ln_p::<P>();
 
+    let mut ln_sin = z.sin_pi_p::<P>().ln_p::<P>();
+
+    let far = reflect & far_from_axis(z);
+    if thermite::unlikely(far.any()) {
+        // sin(pi z) = (is/2) e^{-is pi z} there, and overflows long before its logarithm
+        // is large. The angle `s pi (1/2 - x)` is wrapped to the principal one.
+        let (s, x) = sine_phase(z);
+        let t = V::HALF - x;
+        let t = t.sub_c(t.cmp_gt(V::ONE), V::TWO);
+
+        let l = Complex::new(
+            z.im.abs().mul_sube(<V as FloatConsts>::PI, <V as FloatConsts>::LN_2),
+            t * s * <V as FloatConsts>::PI,
+        );
+        ln_sin = far.select(l, ln_sin);
+    }
+
     // ln Gamma(z) = ln(pi) - ln(sin(pi z)) - ln Gamma(1 - z)
-    let refl = Complex::real(<V as FloatConsts>::LN_PI) - z.sin_pi_p::<P>().ln_p::<P>() - res;
+    let refl = Complex::real(<V as FloatConsts>::LN_PI) - ln_sin - res;
 
     reflect.select(refl, res)
 }
@@ -103,6 +184,7 @@ where
 /// `p_large` is an asymptotic series and holds off the axis. The recurrence replaces the
 /// rational of the real version, walking `Re z` up to `shift` before expanding.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn digamma_impl<P: Policy, V: RealFloatVector>(z: Complex<V>) -> Complex<V>
 where
     V::Primal: GammaPrimalTables<<V::Primal as GenericVector>::Element>,
@@ -115,9 +197,12 @@ where
     let mut refl = Complex::<V>::ZERO;
 
     if const { P::POLICY.avoid_branching } || reflect.any() {
-        // psi(z) = psi(1 - z) - pi cot(pi z)
+        // psi(z) = psi(1 - z) - pi cot(pi z), and cot(pi z) is `-i sign(Im z)` off the axis,
+        // where the sine and cosine go on to overflow.
         let (s, c) = z.sincos_pi_p::<P>();
-        refl = -(c / s * Complex::real(<V as FloatConsts>::PI));
+        let limit = Complex::new(V::ZERO, -V::ONE.copysign(z.im));
+        let cot = far_from_axis(z).select(limit, c * s.finv_p::<P>());
+        refl = -(cot * <V as FloatConsts>::PI);
     }
 
     // psi(w) = psi(w + 1) - 1/w, walked until the series below applies.
@@ -152,6 +237,7 @@ where
 /// * `shift` is the `Re z` the recurrence walks up to before that series is used.
 ///   Both are the per-element tuning knobs: a shorter table wants a larger shift.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn trigamma_impl<P: Policy, V: RealFloatVector, const NB: usize>(
     z: Complex<V>,
     bernoulli: &[V::Element; NB],
@@ -164,8 +250,9 @@ pub(crate) fn trigamma_impl<P: Policy, V: RealFloatVector, const NB: usize>(
     let mut refl = Complex::<V>::ZERO;
 
     if const { P::POLICY.avoid_branching } || reflect.any() {
-        let s = z.sin_pi_p::<P>();
-        refl = Complex::real(<V as FloatConsts>::PI_SQUARED) / (s * s);
+        // Below rounding off the axis, where the sine goes on to overflow.
+        let sr = z.sin_pi_p::<P>().finv_p::<P>();
+        refl = far_from_axis(z).select(Complex::ZERO, sr * sr * <V as FloatConsts>::PI_SQUARED);
     }
 
     // psi_1(w) = 1/w^2 + psi_1(w + 1), walked until Re w is large enough for the

@@ -44,7 +44,10 @@ use thermite::math::{FloatConsts, PrimalProjection, RealMathWithPolicy};
 use thermite::prelude::*;
 
 use crate::TaylorJet;
-use crate::common::{recip_odd_factorials, recip_odds, splat_int, splat_recip_int};
+use crate::common::{
+    all_components_zero, power_pole, recip_odd_factorials, recip_odds, sech_squared, splat_int, splat_recip_int,
+    unit_scale,
+};
 use crate::taylor::vector::JetFloatVector;
 
 /// Inner vector requirements for the jet math library: a real float vector with
@@ -52,6 +55,7 @@ use crate::taylor::vector::JetFloatVector;
 pub trait JetMathVector: JetFloatVector + RealMathWithPolicy + FloatConsts {}
 impl<V> JetMathVector for V where V: JetFloatVector + RealMathWithPolicy + FloatConsts {}
 
+#[thermite::no_panic_all]
 impl<V: JetMathVector, const C: usize> PrimalProjection for TaylorJet<V, C> {
     // A constant jet's higher coefficients are identically zero, so tables and
     // cached coefficients live in the inner vector's primal, recursively.
@@ -72,6 +76,7 @@ impl<V: JetMathVector, const C: usize> PrimalProjection for TaylorJet<V, C> {
 // Trait impls
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: JetMathVector, const C: usize> SpecializedCoreMath<TaylorJet<V::Element, C>> for TaylorJet<V, C> {
     /// Composed from the two exact recurrences in the parent module.
     #[inline(always)]
@@ -123,6 +128,7 @@ impl<V: JetMathVector, const C: usize> SpecializedCoreMath<TaylorJet<V::Element,
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetMathVector, const C: usize> SpecializedTranscendentalMath<TaylorJet<V::Element, C>> for TaylorJet<V, C> {
     #[inline(always)]
@@ -133,8 +139,7 @@ impl<V: JetMathVector, const C: usize> SpecializedTranscendentalMath<TaylorJet<V
 
     #[inline(always)]
     fn tanh<P: Policy>(self) -> Self {
-        let (s, c) = sinh_cosh_jet::<V, P, C>(self);
-        respin_primal(s / c, self.c[0].tanh_p::<P>())
+        tanh_jet::<V, P, C>(self)
     }
 
     // --- inverse trig and hyperbolic: general rule, g built from exact pieces ---
@@ -260,10 +265,21 @@ impl<V: JetMathVector, const C: usize> SpecializedTranscendentalMath<TaylorJet<V
 
     // --- powers ---
 
-    /// `u^e = exp(e * ln u)`, an exact jet identity. The primal takes the
-    /// dedicated kernel.
+    /// A constant exponent runs its own recurrence, which needs no logarithm and so covers
+    /// zero and negative bases. Otherwise `u^e = exp(e * ln u)`, an exact jet identity. The
+    /// primal takes the dedicated kernel either way.
     #[inline(always)]
     fn powf<P: Policy>(self, e: Self) -> Self {
+        let mut e_is_constant = true;
+        let mut k = 1;
+        while k < C {
+            e_is_constant &= all_components_zero(e.c[k]);
+            k += 1;
+        }
+        if e_is_constant {
+            return powf_const_jet(self, e.c[0], self.c[0].powf_p::<P>(e.c[0]));
+        }
+
         let y = exp_jet::<V, P, C>(e * ln_jet::<V, P, C>(self, self.c[0].ln_p::<P>()));
         respin_primal(y, self.c[0].powf_p::<P>(e.c[0]))
     }
@@ -272,7 +288,9 @@ impl<V: JetMathVector, const C: usize> SpecializedTranscendentalMath<TaylorJet<V
     /// recurrence inherits its accuracy.
     #[inline(always)]
     fn cbrt<P: Policy>(self) -> Self {
-        let scaled = ln_jet::<V, P, C>(self, self.c[0].ln_p::<P>()) * Self::constant(splat_recip_int::<V>(3));
+        // The log's own primal is never read. Zero, so that the NaN of a negative base does not
+        // spread through the product.
+        let scaled = ln_jet::<V, P, C>(self, V::VAL_ZERO) * Self::constant(splat_recip_int::<V>(3));
         compose_exp(scaled, self.c[0].cbrt_p::<P>(), V::ONE)
     }
 
@@ -311,16 +329,18 @@ impl<V: JetMathVector, const C: usize> SpecializedTranscendentalMath<TaylorJet<V
         respin_primal(out, self.c[0].atanhc_p::<P>())
     }
 
-    /// Derivative `1 / (e^x - 1)`, built from `exp_m1` rather than `exp(x) - 1`
-    /// to avoid cancellation near the origin, matching `thermite-dual`.
+    /// Derivative `1 / (e^x - 1)`, taken as `e^-x / (1 - e^-x)` so that a large `x` does not
+    /// overflow, with the denominator's primal from `exp_m1` to avoid cancellation near the
+    /// origin.
     #[inline(always)]
     fn ln1m_expnx_ext<P: Policy>(self, lnx: Self) -> Self {
-        let em1 = respin_primal(exp_jet::<V, P, C>(self), self.c[0].exp_m1_p::<P>());
-        let g = TaylorJet::recip(em1);
+        let n = exp_jet::<V, P, C>(-self);
+        let g = n / respin_primal(-n, -(-self.c[0]).exp_m1_p::<P>());
         compose(self, self.c[0].ln1m_expnx_ext_p::<P>(lnx.c[0]), g)
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetMathVector, const C: usize> SpecializedSpatialMath<TaylorJet<V::Element, C>> for TaylorJet<V, C> {
     #[inline(always)]
@@ -336,14 +356,26 @@ impl<V: JetMathVector, const C: usize> SpecializedSpatialMath<TaylorJet<V::Eleme
     fn l2_norm<P: Policy>(self) -> Self { <Self as SignedVector>::abs(self) }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetMathVector, const C: usize> SpecializedRealMath<TaylorJet<V::Element, C>> for TaylorJet<V, C> {
     /// `atan2` is binary, so the `g(u) * u'` shape does not apply. Its derivative
     /// is known directly as a jet, `dz/dt = (x y' - y x') / (x^2 + y^2)`, so
     /// build that and integrate it.
     #[inline(always)]
     fn atan2<P: Policy>(self, x: Self) -> Self {
-        let (dy, dx) = (deriv_jet(self), deriv_jet(x));
-        let q = (x * dy - self * dx) / (self * self + x * x);
+        // Scaling both operands alike leaves the quotient unchanged, and keeps the squares in
+        // range where the derivative still is.
+        let s = unit_scale(self.c[0], x.c[0]);
+        let (mut ys, mut xs) = (self, x);
+        let mut k = 0;
+        while k < C {
+            ys.c[k] = ys.c[k] * s;
+            xs.c[k] = xs.c[k] * s;
+            k += 1;
+        }
+
+        let (dy, dx) = (deriv_jet(ys), deriv_jet(xs));
+        let q = (xs * dy - ys * dx) / (ys * ys + xs * xs);
         integrate(q, self.c[0].atan2_p::<P>(x.c[0]))
     }
 }
@@ -355,6 +387,7 @@ impl<V: JetMathVector, const C: usize> SpecializedRealMath<TaylorJet<V::Element,
 ///
 /// Hoisted out of the `k` loop because every output coefficient reads all of it.
 #[inline(always)]
+#[thermite::no_panic]
 fn weights<V: JetMathVector, const C: usize>(u: &TaylorJet<V, C>) -> [V; C] {
     let mut w = [V::VAL_ZERO; C];
     let mut i = 1;
@@ -370,6 +403,7 @@ fn weights<V: JetMathVector, const C: usize>(u: &TaylorJet<V, C>) -> [V; C] {
 ///
 /// `y_k = (1/k) sum_{i=1..k} i u_i g_{k-i}`
 #[inline(always)]
+#[thermite::no_panic]
 pub fn compose<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>, y0: V, g: TaylorJet<V, C>) -> TaylorJet<V, C> {
     let w = weights(&u);
     let mut out = TaylorJet::ZERO;
@@ -394,6 +428,7 @@ pub fn compose<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>, y0: V, g: T
 /// the right has a strictly lower index than `y_k`, so one forward pass suffices
 /// and no separate `g` jet is needed.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn compose_exp<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>, y0: V, scale: V) -> TaylorJet<V, C> {
     let w = weights(&u);
     let mut out = TaylorJet::ZERO;
@@ -412,12 +447,91 @@ pub fn compose_exp<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>, y0: V, 
     out
 }
 
+/// `tanh(u)` from `y' = g u'` with `g = 1 - y^2`, whose own coefficients follow `y`'s by one
+/// step: `g_k = -sum_{i=0..k} y_i y_{k-i}`. Only bounded quantities appear, where the
+/// quotient `sinh / cosh` overflows.
+#[inline(always)]
+#[thermite::no_panic]
+fn tanh_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>) -> TaylorJet<V, C> {
+    let w = weights(&u);
+    let mut g = TaylorJet::<V, C>::constant(sech_squared::<V, P>(u.c[0]));
+    let mut out = TaylorJet::constant(u.c[0].tanh_p::<P>());
+    let mut k = 1;
+    while k < C {
+        let mut acc = V::VAL_ZERO;
+        let mut i = 1;
+        while i <= k {
+            acc = w[i].mul_adde(g.c[k - i], acc);
+            i += 1;
+        }
+        out.c[k] = acc * splat_recip_int::<V>(k);
+
+        let mut acc = V::VAL_ZERO;
+        let mut i = 0;
+        while i <= k {
+            acc = out.c[i].nmul_adde(out.c[k - i], acc);
+            i += 1;
+        }
+        g.c[k] = acc;
+        k += 1;
+    }
+    out
+}
+
+/// `u^e` for a constant `e`, given the primal `y0`.
+///
+/// From `u y' = e u' y`: `k u_0 y_k = sum_{j=1..k} (e j - (k - j)) u_j y_{k-j}`. That divides
+/// by `u_0`, so the lanes at a zero base are filled from the power itself: the product
+/// `u^n` where `e = n` is an order the jet tracks, and [`power_pole`] elsewhere.
+#[inline(always)]
+#[thermite::no_panic]
+fn powf_const_jet<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>, e: V, y0: V) -> TaylorJet<V, C> {
+    let inv_u0 = V::ONE / u.c[0];
+    let mut out = TaylorJet::constant(y0);
+    let mut k = 1;
+    while k < C {
+        let mut acc = V::VAL_ZERO;
+        let mut j = 1;
+        while j <= k {
+            let f = e.mul_sube(splat_int::<V>(j), splat_int::<V>(k - j));
+            acc = (f * u.c[j]).mul_adde(out.c[k - j], acc);
+            j += 1;
+        }
+        out.c[k] = acc * (inv_u0 * splat_recip_int::<V>(k));
+        k += 1;
+    }
+
+    let zero = u.c[0].is_zero();
+    if thermite::unlikely(zero.any()) {
+        let mut at_zero = TaylorJet::constant(y0);
+        let mut s = V::ONE;
+        let mut k = 1;
+        while k < C {
+            s = s * (e - splat_int::<V>(k - 1)) * u.c[1];
+            at_zero.c[k] = power_pole(e, k, s);
+            k += 1;
+        }
+
+        let mut p = TaylorJet::one();
+        let mut n = 0;
+        while n < C {
+            at_zero = e.cmp_eq(splat_int::<V>(n)).select(p, at_zero);
+            p *= u;
+            n += 1;
+        }
+
+        out = respin_primal(zero.select(at_zero, out), y0);
+    }
+    out
+}
+
 /// `ln(u)`, in one pass and without forming `1/u` as a jet.
 ///
 /// From `u' = y' u`: `k u_k = sum_{j=1..k} j y_j u_{k-j}`. Splitting off the
 /// `j = k` term leaves
 /// `y_k = (u_k - (1/k) sum_{j=1..k-1} j y_j u_{k-j}) / u_0`.
 #[inline(always)]
+#[thermite::no_panic]
 fn ln_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>, y0: V) -> TaylorJet<V, C> {
     let inv_u0 = u.c[0].approx_reciprocal_p::<P>();
     let mut out = TaylorJet::ZERO;
@@ -440,6 +554,7 @@ fn ln_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>, y0: V
 /// coefficient above `c[0]` with a sibling function, so the recurrence runs once
 /// on the sibling and the primal is recomputed with the accurate kernel.
 #[inline(always)]
+#[thermite::no_panic]
 fn respin_primal<V: JetMathVector, const C: usize>(mut j: TaylorJet<V, C>, primal: V) -> TaylorJet<V, C> {
     j.c[0] = primal;
     j
@@ -447,6 +562,7 @@ fn respin_primal<V: JetMathVector, const C: usize>(mut j: TaylorJet<V, C>, prima
 
 /// `d[m] = (m+1) * u_{m+1}`: the jet of `du/dt`, truncated at `C`.
 #[inline(always)]
+#[thermite::no_panic]
 fn deriv_jet<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>) -> TaylorJet<V, C> {
     let mut out = TaylorJet::ZERO;
     let mut m = 0;
@@ -463,6 +579,7 @@ fn deriv_jet<V: JetMathVector, const C: usize>(u: TaylorJet<V, C>) -> TaylorJet<
 /// Used where the derivative is known as a jet but is not of the form
 /// `g(u) * u'` for a single `u`, i.e. a binary function such as `atan2`.
 #[inline(always)]
+#[thermite::no_panic]
 fn integrate<V: JetMathVector, const C: usize>(q: TaylorJet<V, C>, z0: V) -> TaylorJet<V, C> {
     let mut out = TaylorJet::ZERO;
     out.c[0] = z0;
@@ -479,11 +596,13 @@ fn integrate<V: JetMathVector, const C: usize>(q: TaylorJet<V, C>, z0: V) -> Tay
 // blanket `TranscendentalMath` impl re-exports every one of them.
 
 #[inline(always)]
+#[thermite::no_panic]
 fn exp_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>) -> TaylorJet<V, C> {
     compose_exp(u, u.c[0].exp_p::<P>(), V::ONE)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn sin_cos_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>) -> (TaylorJet<V, C>, TaylorJet<V, C>) {
     let (s0, c0) = u.c[0].sin_cos_p::<P>();
     let w = weights(&u);
@@ -508,6 +627,7 @@ fn sin_cos_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>) 
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn sinh_cosh_jet<V: JetMathVector, P: Policy, const C: usize>(
     u: TaylorJet<V, C>,
 ) -> (TaylorJet<V, C>, TaylorJet<V, C>) {
@@ -535,6 +655,7 @@ fn sinh_cosh_jet<V: JetMathVector, P: Policy, const C: usize>(
 
 /// `atanh(u)`, shared by `atanh` and `atanhc`. `g = 1 / (1 - u^2)`.
 #[inline(always)]
+#[thermite::no_panic]
 fn atanh_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>) -> TaylorJet<V, C> {
     let g = TaylorJet::recip(TaylorJet::one() - u * u);
     compose(u, u.c[0].atanh_p::<P>(), g)
@@ -570,6 +691,7 @@ fn atanh_jet<V: JetMathVector, P: Policy, const C: usize>(u: TaylorJet<V, C>) ->
 /// Adding a constant only touches the primal, so the per-term cost is one
 /// truncated convolution.
 #[inline(always)]
+#[thermite::no_panic]
 fn even_series<V: JetMathVector, const C: usize, const N: usize>(u2: TaylorJet<V, C>, coef: [V; N]) -> TaylorJet<V, C> {
     let mut acc = TaylorJet::constant(coef[N - 1]);
     let mut m = N - 1;
@@ -587,6 +709,7 @@ fn even_series<V: JetMathVector, const C: usize, const N: usize>(u2: TaylorJet<V
 /// `quotient` is passed as a closure so it is only built once, and the series is
 /// skipped entirely when no lane is near zero.
 #[inline(always)]
+#[thermite::no_panic]
 fn blend_near_origin<V: JetMathVector, const C: usize, const N: usize>(
     u: TaylorJet<V, C>,
     quotient: TaylorJet<V, C>,

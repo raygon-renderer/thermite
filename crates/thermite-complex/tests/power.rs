@@ -231,6 +231,20 @@ fn logarithm_is_the_principal_log_scaled() {
     }
 }
 
+/// `i^i = e^(-pi/2)`: a zero real exponent is not `x^0` while the imaginary part rotates.
+/// The packet-wide special path is the one that applies the real rule, hence the policy
+/// that always takes it.
+#[test]
+fn an_imaginary_exponent_scales_the_modulus() {
+    use thermite::math::policy::policies::HighPerformance;
+
+    let want = c((-core::f64::consts::FRAC_PI_2).exp(), 0.0);
+    let got = C::I.power_p::<HighPerformance, Dynamic, false>(C::I, C::ZERO);
+    assert!(ulps(got, want) < 1e6, "{:?}", parts(got));
+    let got = C::I.power_p::<Precision, Dynamic, false>(C::I, C::ZERO);
+    assert!(ulps(got, want) <= 8.0, "{:?}", parts(got));
+}
+
 #[test]
 fn zero_base_follows_the_modulus_rules() {
     let zero = c(0.0, 0.0);

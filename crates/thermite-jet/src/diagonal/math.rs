@@ -33,9 +33,13 @@ use thermite::math::specialized::{
 use thermite::prelude::*;
 
 use crate::JetMathVector;
-use crate::common::{recip_odd_factorials, recip_odds, splat_int, splat_recip_int};
+use crate::common::{
+    all_components_zero, power_pole, recip_odd_factorials, recip_odds, sech_squared, splat_int, splat_recip_int,
+    unit_scale,
+};
 use crate::diagonal::DiagonalJet;
 
+#[thermite::no_panic_all]
 impl<V: JetMathVector, const K: usize, const N: usize> PrimalProjection for DiagonalJet<V, K, N> {
     // A constant jet's derivative table is identically zero, so tables and
     // cached coefficients live in the inner vector's primal, recursively.
@@ -56,6 +60,7 @@ impl<V: JetMathVector, const K: usize, const N: usize> PrimalProjection for Diag
 // Trait impls
 // =====================================================================================
 
+#[thermite::no_panic_all]
 impl<V: JetMathVector, const K: usize, const N: usize> SpecializedCoreMath<DiagonalJet<V::Element, K, N>>
     for DiagonalJet<V, K, N>
 {
@@ -66,6 +71,7 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedCoreMath<Diago
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetMathVector, const K: usize, const N: usize> SpecializedTranscendentalMath<DiagonalJet<V::Element, K, N>>
     for DiagonalJet<V, K, N>
@@ -78,8 +84,7 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedTranscendental
 
     #[inline(always)]
     fn tanh<P: Policy>(self) -> Self {
-        let (s, c) = sinh_cosh_jet::<V, P, K, N>(self);
-        respin_primal(s / c, self.value.tanh_p::<P>())
+        tanh_jet::<V, P, K, N>(self)
     }
 
     // --- inverse trig and hyperbolic: general rule, g built from exact pieces ---
@@ -205,10 +210,25 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedTranscendental
 
     // --- powers ---
 
-    /// `u^e = exp(e * ln u)`, an exact jet identity. The primal takes the
-    /// dedicated kernel.
+    /// A constant exponent runs its own recurrence, which needs no logarithm and so covers
+    /// zero and negative bases. Otherwise `u^e = exp(e * ln u)`, an exact jet identity. The
+    /// primal takes the dedicated kernel either way.
     #[inline(always)]
     fn powf<P: Policy>(self, e: Self) -> Self {
+        let mut e_is_constant = true;
+        let mut k = 0;
+        while k < K {
+            let mut i = 0;
+            while i < N {
+                e_is_constant &= all_components_zero(e.deriv[k][i]);
+                i += 1;
+            }
+            k += 1;
+        }
+        if e_is_constant {
+            return powf_const_jet(self, e.value, self.value.powf_p::<P>(e.value));
+        }
+
         let y = exp_jet::<V, P, K, N>(e * ln_jet::<V, P, K, N>(self, self.value.ln_p::<P>()));
         respin_primal(y, self.value.powf_p::<P>(e.value))
     }
@@ -217,7 +237,9 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedTranscendental
     /// recurrence inherits its accuracy.
     #[inline(always)]
     fn cbrt<P: Policy>(self) -> Self {
-        let scaled = ln_jet::<V, P, K, N>(self, self.value.ln_p::<P>()) * Self::constant(splat_recip_int::<V>(3));
+        // The log's own primal is never read. Zero, so that the NaN of a negative base does not
+        // spread through the product.
+        let scaled = ln_jet::<V, P, K, N>(self, V::VAL_ZERO) * Self::constant(splat_recip_int::<V>(3));
         compose_exp(scaled, self.value.cbrt_p::<P>(), V::ONE)
     }
 
@@ -253,16 +275,18 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedTranscendental
         respin_primal(out, self.value.atanhc_p::<P>())
     }
 
-    /// Derivative `1 / (e^x - 1)`, built from `exp_m1` rather than `exp(x) - 1`
-    /// to avoid cancellation near the origin.
+    /// Derivative `1 / (e^x - 1)`, taken as `e^-x / (1 - e^-x)` so that a large `x` does not
+    /// overflow, with the denominator's primal from `exp_m1` to avoid cancellation near the
+    /// origin.
     #[inline(always)]
     fn ln1m_expnx_ext<P: Policy>(self, lnx: Self) -> Self {
-        let em1 = respin_primal(exp_jet::<V, P, K, N>(self), self.value.exp_m1_p::<P>());
-        let g = DiagonalJet::recip(em1);
+        let n = exp_jet::<V, P, K, N>(-self);
+        let g = n / respin_primal(-n, -(-self.value).exp_m1_p::<P>());
         compose(self, self.value.ln1m_expnx_ext_p::<P>(lnx.value), g)
     }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: JetMathVector, const K: usize, const N: usize> SpecializedSpatialMath<DiagonalJet<V::Element, K, N>>
     for DiagonalJet<V, K, N>
@@ -280,6 +304,7 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedSpatialMath<Di
     fn l2_norm<P: Policy>(self) -> Self { <Self as SignedVector>::abs(self) }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetMathVector, const K: usize, const N: usize> SpecializedRealMath<DiagonalJet<V::Element, K, N>>
     for DiagonalJet<V, K, N>
 {
@@ -298,6 +323,7 @@ impl<V: JetMathVector, const K: usize, const N: usize> SpecializedRealMath<Diago
 ///
 /// Hoisted out of the `k` loop because every output coefficient reads all of it.
 #[inline(always)]
+#[thermite::no_panic]
 fn weights<V: JetMathVector, const K: usize, const N: usize>(u: &DiagonalJet<V, K, N>) -> [[V; N]; K] {
     let mut w = [[V::VAL_ZERO; N]; K];
     let mut k = 1;
@@ -318,6 +344,7 @@ fn weights<V: JetMathVector, const K: usize, const N: usize>(u: &DiagonalJet<V, 
 ///
 /// `y_{k,i} = (1/k) sum_{j=1..k} j u_{j,i} g_{k-j,i}`, per column.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn compose<V: JetMathVector, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
     y0: V,
@@ -349,6 +376,7 @@ pub fn compose<V: JetMathVector, const K: usize, const N: usize>(
 /// `y_{k-j,i}` on the right has a strictly lower coefficient index, so one
 /// forward pass per column suffices and no separate `g` jet is needed.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn compose_exp<V: JetMathVector, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
     y0: V,
@@ -374,12 +402,109 @@ pub fn compose_exp<V: JetMathVector, const K: usize, const N: usize>(
     out
 }
 
+/// `tanh(u)`, per column: `y' = g u'` with `g = 1 - y^2`, whose coefficients
+/// `g_k = -sum_{j=0..k} y_j y_{k-j}` follow `y`'s by one step. Only bounded quantities
+/// appear, where the quotient `sinh / cosh` overflows.
+#[inline(always)]
+#[thermite::no_panic]
+fn tanh_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
+    u: DiagonalJet<V, K, N>,
+) -> DiagonalJet<V, K, N> {
+    let w = weights(&u);
+    let mut g = DiagonalJet::<V, K, N>::constant(sech_squared::<V, P>(u.value));
+    let mut out = DiagonalJet::constant(u.value.tanh_p::<P>());
+    let mut i = 0;
+    while i < N {
+        let mut k = 1;
+        while k <= K {
+            let mut acc = V::VAL_ZERO;
+            let mut j = 1;
+            while j <= k {
+                acc = w[j - 1][i].mul_adde(g.coefficient(k - j, i), acc);
+                j += 1;
+            }
+            out.deriv[k - 1][i] = acc * splat_recip_int::<V>(k);
+
+            let mut acc = V::VAL_ZERO;
+            let mut j = 0;
+            while j <= k {
+                acc = out.coefficient(j, i).nmul_adde(out.coefficient(k - j, i), acc);
+                j += 1;
+            }
+            g.deriv[k - 1][i] = acc;
+            k += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `u^e` for a constant `e`, given the primal `y0`, per column.
+///
+/// From `u y' = e u' y`: `k u_0 y_k = sum_{j=1..k} (e j - (k - j)) u_j y_{k-j}`. That divides
+/// by `u_0`, so the lanes at a zero base are filled from the power itself: the product
+/// `u^n` where `e = n` is an order the jet tracks, and [`power_pole`] elsewhere.
+#[inline(always)]
+#[thermite::no_panic]
+fn powf_const_jet<V: JetMathVector, const K: usize, const N: usize>(
+    u: DiagonalJet<V, K, N>,
+    e: V,
+    y0: V,
+) -> DiagonalJet<V, K, N> {
+    let inv_u0 = V::ONE / u.value;
+    let mut out = DiagonalJet::constant(y0);
+    let mut i = 0;
+    while i < N {
+        let mut k = 1;
+        while k <= K {
+            let mut acc = V::VAL_ZERO;
+            let mut j = 1;
+            while j <= k {
+                let f = e.mul_sube(splat_int::<V>(j), splat_int::<V>(k - j));
+                acc = (f * u.deriv[j - 1][i]).mul_adde(out.coefficient(k - j, i), acc);
+                j += 1;
+            }
+            out.deriv[k - 1][i] = acc * (inv_u0 * splat_recip_int::<V>(k));
+            k += 1;
+        }
+        i += 1;
+    }
+
+    let zero = u.value.is_zero();
+    if thermite::unlikely(zero.any()) {
+        let mut at_zero = DiagonalJet::constant(y0);
+        let mut i = 0;
+        while i < N {
+            let mut s = V::ONE;
+            let mut k = 1;
+            while k <= K {
+                s = s * (e - splat_int::<V>(k - 1)) * u.deriv[0][i];
+                at_zero.deriv[k - 1][i] = power_pole(e, k, s);
+                k += 1;
+            }
+            i += 1;
+        }
+
+        let mut p = DiagonalJet::one();
+        let mut n = 0;
+        while n <= K {
+            at_zero = e.cmp_eq(splat_int::<V>(n)).select(p, at_zero);
+            p *= u;
+            n += 1;
+        }
+
+        out = respin_primal(zero.select(at_zero, out), y0);
+    }
+    out
+}
+
 /// `ln(u)`, in one pass per column and without forming `1/u` as a jet.
 ///
 /// From `u' = y' u`: `k u_k = sum_{j=1..k} j y_j u_{k-j}`. Splitting off the
 /// `j = k` term leaves
 /// `y_k = (u_k - (1/k) sum_{j=1..k-1} j y_j u_{k-j}) / u_0`.
 #[inline(always)]
+#[thermite::no_panic]
 fn ln_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
     y0: V,
@@ -408,6 +533,7 @@ fn ln_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
 /// derivative with a sibling function, so the recurrence runs once on the
 /// sibling and the primal is recomputed with the accurate kernel.
 #[inline(always)]
+#[thermite::no_panic]
 fn respin_primal<V: JetMathVector, const K: usize, const N: usize>(
     mut j: DiagonalJet<V, K, N>,
     primal: V,
@@ -430,6 +556,7 @@ fn respin_primal<V: JetMathVector, const K: usize, const N: usize>(
 /// quantities live in per-column `[V; K]` locals instead: the same recurrence,
 /// just kept inside one column at a time.
 #[inline(always)]
+#[thermite::no_panic]
 fn atan2_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     y: DiagonalJet<V, K, N>,
     x: DiagonalJet<V, K, N>,
@@ -437,6 +564,23 @@ fn atan2_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     let mut out = DiagonalJet::constant(y.value.atan2_p::<P>(x.value));
     if K == 0 {
         return out;
+    }
+
+    // Scaling both operands alike leaves the quotient unchanged, and keeps the squares in
+    // range where the derivative still is.
+    let s = unit_scale(y.value, x.value);
+    let (mut y, mut x) = (y, x);
+    y.value *= s;
+    x.value *= s;
+    let mut k = 0;
+    while k < K {
+        let mut i = 0;
+        while i < N {
+            y.deriv[k][i] *= s;
+            x.deriv[k][i] *= s;
+            i += 1;
+        }
+        k += 1;
     }
 
     let mut i = 0;
@@ -501,6 +645,7 @@ fn atan2_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
 // blanket `TranscendentalMath` impl re-exports every one of them.
 
 #[inline(always)]
+#[thermite::no_panic]
 fn exp_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
 ) -> DiagonalJet<V, K, N> {
@@ -508,6 +653,7 @@ fn exp_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn sin_cos_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
 ) -> (DiagonalJet<V, K, N>, DiagonalJet<V, K, N>) {
@@ -536,6 +682,7 @@ fn sin_cos_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn sinh_cosh_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
 ) -> (DiagonalJet<V, K, N>, DiagonalJet<V, K, N>) {
@@ -565,6 +712,7 @@ fn sinh_cosh_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
 
 /// `atanh(u)`, shared by `atanh` and `atanhc`. `g = 1 / (1 - u^2)`.
 #[inline(always)]
+#[thermite::no_panic]
 fn atanh_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
     u: DiagonalJet<V, K, N>,
 ) -> DiagonalJet<V, K, N> {
@@ -598,6 +746,7 @@ fn atanh_jet<V: JetMathVector, P: Policy, const K: usize, const N: usize>(
 /// Adding a constant only touches the primal, so the per-term cost is one
 /// per-column convolution.
 #[inline(always)]
+#[thermite::no_panic]
 fn even_series<V: JetMathVector, const K: usize, const N: usize, const M: usize>(
     u2: DiagonalJet<V, K, N>,
     coef: [V; M],
@@ -615,6 +764,7 @@ fn even_series<V: JetMathVector, const K: usize, const N: usize, const M: usize>
 /// Selects the stable series result into the lanes whose primal is within
 /// `threshold` of the origin, leaving the quotient result elsewhere.
 #[inline(always)]
+#[thermite::no_panic]
 fn blend_near_origin<V: JetMathVector, const K: usize, const N: usize, const M: usize>(
     u: DiagonalJet<V, K, N>,
     quotient: DiagonalJet<V, K, N>,

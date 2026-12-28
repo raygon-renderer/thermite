@@ -78,6 +78,7 @@ pub use crate::math::special::SpecializedComplexSpecialMath;
 /// [`MulAddExt<Self::Real, Self>`](thermite::vector::ops::MulAddExt) is promised
 /// for the same reason, and is a true single-rounding FMA (one fused op per
 /// component) where the complex-by-complex FMA cannot be.
+#[thermite::no_panic_all]
 pub trait ComplexVector:
     FloatVector
     + Add<Self::Real, Output = Self>
@@ -178,6 +179,7 @@ pub trait ComplexVector:
 /// gives it `TranscendentalMath`.
 ///
 /// Bound on [`ComplexMath`](crate::math::ComplexMath). This trait is for implementors.
+#[thermite::no_panic_all]
 pub trait SpecializedComplexMath<E>: ComplexVector<Element = E> {
     /// The modulus (magnitude) `|z|`.
     fn norm<P: Policy>(self) -> Self::Real;

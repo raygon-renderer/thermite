@@ -53,6 +53,7 @@ enum ExpMode {
 
 // Deliberately its own primal: the error half of a double-double constant
 // carries real precision, not augmentation, so tables must keep it.
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> PrimalProjection for Compensated<V>
 where
     V: RealMathWithPolicy,
@@ -70,6 +71,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SpecializedCoreMath<Compensated<V::Element>> for Compensated<V>
 where
     V: RealMathWithPolicy,
@@ -85,6 +87,7 @@ impl<V: CompensatedFloatVector> SpecializedPrimalMath<Compensated<V::Element>> f
 {
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SpecializedTranscendentalMath<Compensated<V::Element>> for Compensated<V>
 where
     V: RealMathWithPolicy,
@@ -124,13 +127,29 @@ where
         // k = round(x / (pi/2))
 
         // 1a. Calculate k = round(x / (pi/2)) = round(x * (2/pi))
-        let k = (self * Self::FRAC_2_PI).value().round();
+        let mut k = (self * Self::FRAC_2_PI).value().round();
         let k_comp = Self::new(k);
 
         // 1b. Compute r = x - k * (pi/2)
         // We must use the Compensated constant FRAC_PI_2 for high precision subtraction.
         // x - (k * PI/2)
-        let r = k_comp.mul_add(-Self::FRAC_PI_2, self);
+        let mut r = k_comp.mul_add(-Self::FRAC_PI_2, self);
+
+        if const { P::POLICY.check_overflow } {
+            // Once x * 2/pi passes the mantissa width, neighbouring `k` are more than 1
+            // apart and `r` is still many quadrants long. Reduce the remainder again, and
+            // keep the quadrant number modulo 4, so it also stays in integer range. This is
+            // a no-op for ordinary arguments, and good up to where the two words of pi/2
+            // run out of bits.
+            let k2 = (r * Self::FRAC_2_PI).value().round();
+            r = Self::new(k2).mul_add(-Self::FRAC_PI_2, r);
+
+            let quarter_k = (k * V::splat(FloatElement::from_ratio(1, 4))).floor();
+            k = quarter_k.nmul_adde(V::splat(<V::Element as FloatElement>::ConstInt::<4>::VALUE), k) + k2;
+
+            // Past that point `r` is noise. Zero it, since the series would overflow.
+            r = r.nz(r.value.abs().cmp_gt(V::ONE));
+        }
 
         let r2 = -r.square(); // -r^2, used for iterative multiplication
 
@@ -150,6 +169,9 @@ where
 
         let shift = if P::POLICY.unroll_loops { 1 } else { 0 }; // Conservative unroll
         let mut i = 1;
+
+        // NaN never equals itself, so those lanes count as converged from the start.
+        let is_nan = r.is_nan();
 
         // Approx 20 iterations sufficient for full compensated precision
         let max_i = (P::POLICY.max_iterations >> shift) + 1;
@@ -186,7 +208,7 @@ where
                 sin.accumulate_unnormalized(term_s);
             }
 
-            if (prev_s.cmp_eq(sin) & prev_c.cmp_eq(cos)).all() {
+            if (is_nan | (prev_s.cmp_eq(sin) & prev_c.cmp_eq(cos))).all() {
                 // println!("trig converged at i={}", next_i - 1);
                 break;
             }
@@ -280,9 +302,8 @@ where
 
     #[inline(always)]
     fn sinc<P: Policy>(self) -> Self {
-        // Use non-compensated 4th root epsilon for tiny check, since
-        // the Taylor series is actually very good for very small x.
-        let is_tiny = self.value().abs().cmp_lt(FloatConsts::FOURTH_ROOT_EPSILON);
+        // The compensated 4th root epsilon, so the dropped x^6 term is below the low word.
+        let is_tiny = self.value().abs().cmp_lt(<Self as FloatConsts>::FOURTH_ROOT_EPSILON.value);
 
         let x2 = self.square();
 
@@ -315,7 +336,7 @@ where
     /// even series `1 + x^2/3 + x^4/5`. Domain `[-1, 1]`, where both ends are `+inf`.
     #[inline(always)]
     fn atanhc<P: Policy>(self) -> Self {
-        let is_tiny = self.value().abs().cmp_lt(FloatConsts::FOURTH_ROOT_EPSILON);
+        let is_tiny = self.value().abs().cmp_lt(<Self as FloatConsts>::FOURTH_ROOT_EPSILON.value);
 
         let x2 = self.square();
 
@@ -334,6 +355,11 @@ where
 
         y = is_tiny.select(x2.mul_add(y + Self::FRAC_1_3, Self::ONE), y);
 
+        if const { P::POLICY.check_overflow } {
+            // atanh(+-1)/+-1, where the double-double division turns the infinity into NaN
+            y = num.value.is_infinite().select(Self::INFINITY, y);
+        }
+
         y
     }
 
@@ -342,7 +368,7 @@ where
     /// infinity is `+inf` rather than zero.
     #[inline(always)]
     fn sinhc<P: Policy>(self) -> Self {
-        let is_tiny = self.value().abs().cmp_lt(FloatConsts::FOURTH_ROOT_EPSILON);
+        let is_tiny = self.value().abs().cmp_lt(<Self as FloatConsts>::FOURTH_ROOT_EPSILON.value);
 
         let x2 = self.square();
 
@@ -362,8 +388,9 @@ where
         y = is_tiny.select(x2.mul_add(y + Self::FRAC_1_6, Self::ONE), y);
 
         if const { P::POLICY.check_overflow } {
-            // sinh(inf)/inf is NaN; the limit is +inf from both sides.
-            y = self.value().is_infinite().select(Self::INFINITY, y);
+            // The double-double division is NaN once sinh(x) is infinite; the limit is +inf
+            // from both sides.
+            y = num.value.is_infinite().select(Self::INFINITY, y);
         }
 
         y
@@ -371,47 +398,59 @@ where
 
     #[inline(always)]
     fn sinh_cosh<P: Policy>(self) -> (Self, Self) {
-        let abs_x = self.abs();
-        let ex = abs_x.exp_p::<P>();
-
-        let hex_inv = Self::HALF / ex;
-        let exh = Self::HALF * ex;
-
         // sinh = (e^x - e^-x) / 2, sinh is an odd function, so sinh(x) == -sinh(-x)
         // cosh = (e^x + e^-x) / 2, cosh is an even function, so cosh(x) == cosh(|x|)
-
-        ((exh - hex_inv).mul_sign(self), exh + hex_inv)
-    }
-
-    #[inline(always)]
-    fn sinh<P: Policy>(self) -> Self {
-        // (e^x - e^-x) / 2
+        //
+        // Everything comes from one m = expm1(b):
+        //   |x| <= 1: b = |x|,        sinh = (m + m/(m + 1))/2, which does not cancel
+        //   |x| >  1: b = |x| - ln 2, m + 1 = e^|x|/2, so the exponential overflows only
+        //             where sinh and cosh do
         let abs_x = self.abs();
-        let ex = abs_x.exp_p::<P>();
+        let is_large = abs_x.value.cmp_gt(V::ONE);
 
-        ex.mul_sube(Self::HALF, Self::HALF / ex).mul_sign(self)
-    }
+        let m = is_large.select(abs_x - Self::LN_2, abs_x).exp_m1_p::<P>();
+        let e = m + V::ONE;
+        let inv = Self::ONE / e;
 
-    #[inline(always)]
-    fn cosh<P: Policy>(self) -> Self {
-        // (e^x + e^-x) / 2
-        // cosh is an even function, so cosh(x) == cosh(|x|)
-        let abs_x = self.abs();
-        let ex = abs_x.exp_p::<P>();
+        let quarter_inv = inv * V::splat(<V::Element as FloatElement>::ConstRatio::<1, 4>::VALUE);
 
-        ex.mul_adde(Self::HALF, Self::HALF / ex)
+        let mut s = is_large.select(e - quarter_inv, (m + m * inv) * <V as FloatVector>::HALF);
+        let mut c = is_large.select(e + quarter_inv, (e + inv) * <V as FloatVector>::HALF);
+
+        if const { P::POLICY.check_overflow } {
+            // double-double arithmetic on an infinity is NaN
+            let overflows = m.value.is_infinite() | abs_x.value.is_infinite();
+
+            s = overflows.select(Self::INFINITY, s);
+            c = overflows.select(Self::INFINITY, c);
+        }
+
+        (s.mul_sign(self), c)
     }
 
     #[inline(always)]
     fn tanh<P: Policy>(self) -> Self {
         // (e^2x - 1) / (e^2x + 1)
-        let e2x_m1 = (self + self).exp_m1_p::<P>();
-        e2x_m1 / (e2x_m1 + Self::TWO)
+        // Doubling each word is exact, and keeps an infinity from becoming NaN.
+        let two_x = Self {
+            value: self.value + self.value,
+            error: self.error + self.error,
+        };
+
+        let e2x_m1 = two_x.exp_m1_p::<P>();
+        let y = e2x_m1 / (e2x_m1 + Self::TWO);
+
+        if const { P::POLICY.check_overflow } {
+            e2x_m1.value.is_infinite().select(Self::ONE, y)
+        } else {
+            y
+        }
     }
 
     #[inline(always)]
     fn asin<P: Policy>(self) -> Self {
-        // asin(x) = atan(x / sqrt(1 - x^2))
+        // asin(x) = 2 atan(x / (1 + sqrt(1 - x^2))), the half-angle form, whose argument
+        // stays within [-1, 1] and so has no pole at x = +-1.
 
         let omx2 = if const { P::POLICY.precision.lt(PrecisionPolicy::Average) } {
             -self.square() + V::ONE // less accurate but faster
@@ -420,7 +459,9 @@ where
             (Self::ONE - self) * (self + V::ONE)
         };
 
-        (self / omx2.sqrt()).atan_p::<P>()
+        let half = (self / (omx2.sqrt() + V::ONE)).atan_p::<P>();
+
+        half + half
     }
 
     #[inline(always)]
@@ -448,6 +489,11 @@ where
         // We will compute pi/2 - atan(1/x) later
         let mut curr = gt_1.select(abs_x.approx_reciprocal_p::<P>(), abs_x);
 
+        if const { P::POLICY.check_overflow } {
+            // 1/inf is NaN in double-double division
+            curr = curr.nz(abs_x.value.is_infinite());
+        }
+
         // Check if x > tan(pi/8)
         let gt_tan_pi8 = curr.value().cmp_gt(tan_pi_8.value());
 
@@ -471,6 +517,9 @@ where
         let mut i = 1;
         let max_i = (P::POLICY.max_iterations >> shift) + 1;
 
+        // NaN lanes never compare equal, so they count as converged.
+        let is_nan = z.is_nan();
+
         // atan is very slow to converge
         while i < max_i {
             let next_i = i + (1 << shift);
@@ -485,7 +534,7 @@ where
                 sum.accumulate_unnormalized(term / V::splat(FloatElement::from_int(div as i64)));
             }
 
-            if prev.cmp_eq(sum).all() {
+            if (is_nan | prev.cmp_eq(sum)).all() {
                 // println!("atan converged at i={}", next_i - 1);
                 break;
             }
@@ -523,18 +572,48 @@ where
         // so feeding that to ln_1p keeps the small quantity small the whole way.
 
         let x_abs = self.abs();
-        let s = (x_abs.square() + V::ONE).sqrt();
-        let offset = x_abs.square() / (Self::ONE + s) + x_abs;
+        let x2 = x_abs.square();
+        let s = (x2 + V::ONE).sqrt();
+        let mut offset = x2 / (Self::ONE + s) + x_abs;
+
+        // Past 1/eps of the inner type, asinh(x) = ln(2x) to the full double-double
+        // precision, and x^2 may overflow. ln(x) + ln(2) keeps 2x from overflowing too.
+        let is_large = (x_abs.value * <V as FloatVector>::EPSILON).cmp_gt(V::ONE);
+        offset = is_large.select(x_abs - V::ONE, offset);
+
+        let mut y = offset.ln_1p_p::<P>();
+        y = is_large.select(y + Self::LN_2, y);
+
+        if const { P::POLICY.check_overflow } {
+            y = x_abs.value.is_infinite().select(Self::INFINITY, y);
+        }
 
         // negate result if input was negative
-        offset.ln_1p_p::<P>().neg_c(self.value().is_negative())
+        y.neg_c(self.value().is_negative())
     }
 
     #[inline(always)]
     fn acosh<P: Policy>(self) -> Self {
         // ln(x + sqrt(x^2 - 1))
         // defined for x >= 1
-        (self + (self.square() - V::ONE).sqrt()).ln_p::<P>()
+        //
+        // With t = x - 1 (exact to the low word) this is ln_1p(t + sqrt(t (t + 2))), which
+        // does not cancel near x = 1.
+        let t = self - V::ONE;
+        let mut offset = t + (t * (t + V::TWO)).sqrt();
+
+        // ln(2x) = ln(x) + ln(2) for large x, see `asinh`
+        let is_large = (self.value * <V as FloatVector>::EPSILON).cmp_gt(V::ONE);
+        offset = is_large.select(t, offset);
+
+        let mut y = offset.ln_1p_p::<P>();
+        y = is_large.select(y + Self::LN_2, y);
+
+        if const { P::POLICY.check_overflow } {
+            y = self.value.cmp_eq(<V as FloatVector>::INFINITY).select(Self::INFINITY, y);
+        }
+
+        y
     }
 
     #[inline(always)]
@@ -547,9 +626,19 @@ where
         //
         // so the offset from 1 is computed directly to full relative precision instead of
         // being recovered from a sum near 1, and ln_1p costs the same as ln.
-        let two_x = self + self;
+        //
+        // On |x|, so both ends of the domain meet the pole at +1.
+        let x_abs = self.abs();
+        let omx = Self::ONE - x_abs;
 
-        (two_x / (Self::ONE - self)).ln_1p_p::<P>() * Self::HALF
+        let mut y = ((x_abs + x_abs) / omx).ln_1p_p::<P>() * <V as FloatVector>::HALF;
+
+        if const { P::POLICY.check_overflow } {
+            // 2/0 is NaN in double-double division
+            y = omx.value.is_zero().select(Self::INFINITY, y);
+        }
+
+        y.neg_c(self.value().is_negative())
     }
 
     #[inline(always)]
@@ -589,8 +678,39 @@ where
 
     #[inline(always)]
     fn powf<P: Policy>(self, e: Self) -> Self {
-        // pow(x, y) = exp(y * ln(x))
-        (e * self.ln_p::<P>()).exp_p::<P>()
+        // pow(x, y) = exp(y * ln|x|), with the sign and domain of a negative base put back
+        let is_neg = self.value.cmp_lt(V::ZERO);
+
+        let ln_x = self.abs().ln_p::<P>();
+        let mut p = e * ln_x;
+
+        if const { P::POLICY.check_overflow } {
+            // x = 0, x = inf and huge products leave NaN in the error word, where the high
+            // word alone is the right infinity.
+            let hi = e.value * ln_x.value;
+            p = hi.is_infinite().select(Self::new(hi), p);
+        }
+
+        let mut r = p.exp_p::<P>();
+
+        if const { !P::POLICY.avoid_branching } && !is_neg.any() {
+            // nothing to fix up
+        } else {
+            // Halving is exact, so an integer with a fractional half is odd.
+            let half_e = e * <V as FloatVector>::HALF;
+            let is_int = e.cmp_eq(FloatVector::trunc(e));
+            let is_odd = is_int & half_e.cmp_ne(FloatVector::trunc(half_e));
+
+            r = r.neg_c(is_neg & is_odd);
+            r = (is_neg & !is_int).select(Self::NAN, r);
+        }
+
+        if const { P::POLICY.check_overflow } {
+            // x^0 = 1 for every x, and 1^e = 1 for every e
+            r = (e.value.is_zero() | self.cmp_eq(Self::ONE)).select(Self::ONE, r);
+        }
+
+        r
     }
 
     #[inline(always)]
@@ -629,11 +749,11 @@ where
         let den = p3 + p3 + self.value;
 
         // Correction = s * (r / den)
-        // We assume 'den' is safe (if self > 0).
-        // If self == 0, den == 0, which results in NaN.
         let correction = s * (r / den);
 
-        Self::renormalized(s, correction)
+        // At 0 and infinity (the only values equal to their own double) the correction is
+        // NaN and the seed is already exact.
+        (s + s).cmp_eq(s).select(Self::new(s), Self::renormalized(s, correction))
     }
 
     #[inline(always)]
@@ -658,9 +778,10 @@ where
 
         let result = y_approx + (correction + correction);
 
-        // Handle Special Cases (Zero, Negative) if strictly required
+        // Handle Special Cases (Zero, Infinity) if strictly required
         if const { P::POLICY.check_overflow } {
-            // ln(0) -> -inf
+            // ln(0) -> -inf, and ln(inf) -> inf, which the Halley step would turn into NaN
+            let result = y_approx.value.is_infinite().select(y_approx, result);
             self.is_zero().select(Self::NEG_INFINITY, result)
         } else {
             result
@@ -695,7 +816,14 @@ where
 
         // Note: We subtract the correction because of the sign of the numerator (z - x).
         // Standard form is y - (f/...), here num is f, so we subtract.
-        y_approx - (correction + correction)
+        let result = y_approx - (correction + correction);
+
+        if const { P::POLICY.check_overflow } {
+            // ln_1p(-1) = -inf and ln_1p(inf) = inf are already exact
+            y_approx.value.is_infinite().select(y_approx, result)
+        } else {
+            result
+        }
     }
 
     #[inline(always)]
@@ -719,7 +847,7 @@ where
                 // Use precomputed 1/ln(n) table for small integer bases
                 self.ln_p::<P>() * <V as crate::consts::CompensatedLogTable<V>>::LOG_TABLE[N - 3]
             },
-            _ => self.ln_p::<P>() / V::splat(FloatElement::from_int(N as i64)).ln_p::<P>(),
+            _ => self.ln_p::<P>() / Self::splat_value(FloatElement::from_int(N as i64)).ln_p::<P>(),
         }
     }
 
@@ -731,7 +859,7 @@ where
             2 => self.log2_p::<P>(),
             10 => self.log10_p::<P>(),
             n if n <= 32 => self.ln_p::<P>() * <V as crate::consts::CompensatedLogTable<V>>::LOG_TABLE[n as usize - 3],
-            _ => self.ln_p::<P>() / V::splat(FloatElement::from_int(n as i64)).ln_p::<P>(),
+            _ => self.ln_p::<P>() / Self::splat_value(FloatElement::from_int(n as i64)).ln_p::<P>(),
         }
     }
 
@@ -744,8 +872,81 @@ where
     fn ln1m_expnx_ext<P: Policy>(self, _lnx: Self) -> Self {
         self.ln1m_expnx_p::<P>()
     }
+
+    /// Maechler's split at ln 2, as in the real kernels: the subtraction sits inside
+    /// `exp_m1` below it and inside `ln_1p` above, and neither cancels where it is used.
+    #[inline(always)]
+    fn ln1m_expnx<P: Policy>(self) -> Self {
+        let is_lo = self.value().cmp_le(<V as FloatConsts>::LN_2);
+
+        let mut y = Self::ZERO;
+
+        if const { P::POLICY.avoid_branching } || is_lo.any() {
+            y = (-(-self).exp_m1_p::<P>()).ln_p::<P>();
+        }
+
+        if const { P::POLICY.avoid_branching } || !is_lo.all() {
+            y = is_lo.select(y, (-(-self).exp_p::<P>()).ln_1p_p::<P>());
+        }
+
+        y
+    }
+
+    /// `ln(1 + x) - x`. Near zero this is `r (2 y S(y) - x)` with `r = x/(2 + x)`, `y = r^2`
+    /// and `S(y) = sum y^k/(2k + 3)`, which never subtracts two nearly equal quantities. See
+    /// the real kernel's docs for the derivation.
+    #[inline(always)]
+    fn log1pmx<P: Policy>(self) -> Self {
+        let x = self;
+        let x_value = x.value();
+
+        let near = x_value.cmp_le(V::ONE) & x_value.cmp_ge(-<V as FloatVector>::HALF);
+
+        if const { P::POLICY.precision.le(PrecisionPolicy::Medium) } {
+            return x.ln_1p_p::<P>() - x;
+        }
+
+        let direct = if const { !P::POLICY.avoid_branching } && near.all() {
+            Self::ZERO
+        } else {
+            x.ln_1p_p::<P>() - x
+        };
+
+        if const { !P::POLICY.avoid_branching } && near.none() {
+            return direct;
+        }
+
+        // zero the other lanes, so they converge at once
+        let x = x.zz(near);
+
+        let r = x / (x + V::TWO);
+        let y = r.square();
+
+        let mut term = Self::ONE;
+        let mut sum = Self::FRAC_1_3;
+
+        // |y| <= 1/9, so about 34 terms reach full double-double precision
+        let mut k = 1;
+        while k < P::POLICY.max_iterations {
+            let prev = sum;
+
+            term *= y;
+            sum.accumulate_unnormalized(term / V::splat(FloatElement::from_int((2 * k + 3) as i64)));
+
+            if prev.cmp_eq(sum).all() {
+                break;
+            }
+
+            k += 1;
+        }
+
+        let two_ys = y * (sum + sum);
+
+        near.select(r * (two_ys - x), direct)
+    }
 }
 
+#[thermite::no_panic_all]
 #[rustfmt::skip]
 impl<V: CompensatedFloatVector> SpecializedSpatialMath<Compensated<V::Element>> for Compensated<V> where V: RealMathWithPolicy {
     #[inline(always)] fn l2_norm_squared<P: Policy>(self) -> Self { self.square() }
@@ -753,6 +954,7 @@ impl<V: CompensatedFloatVector> SpecializedSpatialMath<Compensated<V::Element>> 
     #[inline(always)] fn l1_norm<P: Policy>(self) -> Self { self.abs() }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> SpecializedRealMath<Compensated<V::Element>> for Compensated<V>
 where
     V: RealMathWithPolicy,
@@ -761,38 +963,55 @@ where
     fn atan2<P: Policy>(self, x: Self) -> Self {
         // y = self
         let y = self;
-        let x_value = x.value();
 
-        // Handle x = 0
-        let x_is_zero = x_value.is_zero();
-
-        // If x=0, y>0 -> pi/2, y<0 -> -pi/2
-        // We can cheat: atan2(y, 0) is roughly atan(Inf * sign(y))
-        // But doing it explicitly is cleaner.
-
-        let pi_2 = Self::FRAC_PI_2;
         let y_is_neg = y.value().cmp_lt(V::ZERO);
-        let on_axis_res = pi_2.neg_c(y_is_neg);
+        let x_is_neg = x.value().cmp_lt(V::ZERO);
 
-        // Standard case
-        let z = y / x;
+        // Divide by the larger magnitude, so the ratio is in [0, 1] and cannot overflow.
+        let (ay, ax) = (y.abs(), x.abs());
+        let swap = ay.cmp_gt(ax);
+
+        let num = swap.select(ax, ay);
+        let den = swap.select(ay, ax);
+
+        // atan2(0, 0) = 0, as in the real kernels
+        let den = den.value.is_zero().select(Self::ONE, den);
+
+        let mut z = num / den;
+
+        if const { P::POLICY.check_overflow } {
+            // Double-double division by an infinity is NaN. The ratio is 0, or 1 when both
+            // are infinite, and a NaN numerator still wins.
+            let inf_ratio = num
+                .value
+                .is_infinite()
+                .select(V::ONE, num.value.nz(num.value.is_finite()));
+
+            z = den.value.is_infinite().select(Self::new(inf_ratio), z);
+        }
+
         let mut res = z.atan_p::<P>();
 
-        // Adjust quadrant based on x and y
-        // if x < 0:
-        //   if y >= 0: res += pi
-        //   if y < 0:  res -= pi
+        // Undo the swap, then reflect into the left half plane and take the sign of y.
+        res = swap.select(Self::FRAC_PI_2 - res, res);
+        res = x_is_neg.select(Self::PI - res, res);
 
-        let x_is_neg = x_value.cmp_lt(V::ZERO);
-        let offset = Self::PI.neg_c(y_is_neg);
-
-        res = x_is_neg.select(res + offset, res);
-
-        x_is_zero.select(on_axis_res, res)
+        res.neg_c(y_is_neg)
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: CompensatedFloatVector> Compensated<V> {
+    /// The limit of the `MODE` exponential at `-inf`, in the `underflows` lanes of `y`.
+    #[inline(always)]
+    fn exp_underflow<const MODE: u8>(y: Self, underflows: V::Mask) -> Self {
+        if const { EXP_MODE_EXPM1 == MODE || EXP_MODE_POW2M1 == MODE || EXP_MODE_POW10M1 == MODE } {
+            underflows.select(Self::NEG_ONE, y)
+        } else {
+            y.nz(underflows)
+        }
+    }
+
     #[inline(always)]
     fn exp_core<P: Policy, const MODE: u8>(x: Self) -> Self {
         let mut sum = Self::ZERO;
@@ -801,6 +1020,9 @@ impl<V: CompensatedFloatVector> Compensated<V> {
         let mut i = 1;
         let shift = if P::POLICY.unroll_loops { 2 } else { 0 };
         let max_i = (P::POLICY.max_iterations >> shift) + i;
+
+        // NaN lanes never compare equal, so they count as converged.
+        let is_nan = x.is_nan();
 
         // Taylor series expansion for expm1:
         while i < max_i {
@@ -822,7 +1044,7 @@ impl<V: CompensatedFloatVector> Compensated<V> {
                 sum.accumulate_unnormalized(term);
             }
 
-            if prev_sum.cmp_eq(sum).all() {
+            if (is_nan | prev_sum.cmp_eq(sum)).all() {
                 // println!("exp converged at i={}", next_i - 1);
                 break;
             }
@@ -859,6 +1081,7 @@ impl<V: CompensatedFloatVector> Compensated<V> {
         // a way to access a type `W` that has the same bits as `V`, but implements
         // the necessary traits for bit-level operations. If that's the case, we can use better
         // range-reduction techniques and opt for ldexp instead of repeated squaring.
+        #[thermite::no_panic_all]
         impl<V: CompensatedFloatVector, P: Policy, const MODE: u8> AsFloatVectorWithBitsKernel<V, 2>
             for ExpKernelWithBits<V, P, MODE>
         {
@@ -953,20 +1176,21 @@ impl<V: CompensatedFloatVector> Compensated<V> {
 
                 // 2^k * exp(r), go through W WithBits type for ldexp
                 // don't bother with overflow checks in ldexp, we've already done that
-                y.value = W::cast_from(y.value).ldexp_p::<CheckOverflow<P, false>>(k).cast_into();
-                // The low word gets `Preserve`. The overflow pre-check above bounds the
-                // _value_, so the value can be scaled with the exponent clamp turned off.
-                // It says nothing about the low word, which sits ~53 binades below and
-                // leaves the representable range first. An unclamped `ldexp` writes a
-                // negative biased exponent straight into the exponent field: exp(-700)
-                // would come back with a value of 9.86e-305 and a low word of -2.74e+295.
-                // That corrupts everything refining through `exp` (`ln(1e-300)` off by
-                // exactly 2.0, `ln(1e300)` NaN, because Halley's `(x - e_y)/(x + e_y)`
-                // collapses to -1 on a garbage `e_y`).
+                //
+                // Both words get `Preserve`. The underflow pre-check lets the value reach
+                // into the subnormal range, and the low word, ~53 binades below, leaves the
+                // normal range first. An unclamped `ldexp` writes a negative biased exponent
+                // straight into the exponent field: exp(-700) would come back with a value
+                // of 9.86e-305 and a low word of -2.74e+295. That corrupts everything
+                // refining through `exp` (`ln(1e-300)` off by exactly 2.0, `ln(1e300)` NaN,
+                // because Halley's `(x - e_y)/(x + e_y)` collapses to -1 on a garbage `e_y`).
                 //
                 // `PreserveDenormals` takes `ldexp`'s two-multiply path, which lets IEEE
                 // gradual underflow produce the subnormal instead of wrapping. The low
                 // word then still carries a usable correction, not just a harmless value.
+                y.value = W::cast_from(y.value)
+                    .ldexp_p::<PreserveDenormals<CheckOverflow<P, false>>>(k)
+                    .cast_into();
                 y.error = W::cast_from(y.error)
                     .ldexp_p::<PreserveDenormals<CheckOverflow<P, false>>>(k)
                     .cast_into();
@@ -981,8 +1205,8 @@ impl<V: CompensatedFloatVector> Compensated<V> {
                 }
 
                 if const { P::POLICY.check_overflow } {
-                    // zero lane on underflow, set to infinity on overflow
-                    y = overflows.select(Compensated::INFINITY, y.nz(underflows));
+                    // the limit (0, or -1 for the M1 modes) on underflow, infinity on overflow
+                    y = overflows.select(Compensated::INFINITY, Compensated::exp_underflow::<MODE>(y, underflows));
                 }
 
                 y
@@ -1038,8 +1262,8 @@ impl<V: CompensatedFloatVector> Compensated<V> {
             y *= Self::HALF;
         }
 
-        // zero lane on underflow, set to infinity on overflow
-        y = overflows.select(Self::INFINITY, y.nz(underflows));
+        // the limit (0, or -1 for the M1 modes) on underflow, infinity on overflow
+        y = overflows.select(Self::INFINITY, Self::exp_underflow::<MODE>(y, underflows));
 
         y
     }

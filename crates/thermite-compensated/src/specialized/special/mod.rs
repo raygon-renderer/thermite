@@ -81,12 +81,14 @@ const SHIFT_TARGET: i64 = 30;
 /// runtime division and carry the full double-double value of the ratio, rather than the
 /// ratio rounded to the element type first.
 #[inline(always)]
+#[thermite::no_panic]
 fn frac<C: FloatVector, const N: i64, const D: i64>() -> C {
     C::splat(const { <C::Element as FloatElement>::ConstRatio::<N, D>::VALUE })
 }
 
 /// Compile-time integer `N`, same mechanism.
 #[inline(always)]
+#[thermite::no_panic]
 fn int_frac<C: FloatVector, const N: i64>() -> C {
     C::splat(const { <C::Element as FloatElement>::ConstInt::<N>::VALUE })
 }
@@ -102,6 +104,7 @@ fn int_frac<C: FloatVector, const N: i64>() -> C {
 /// Double-double needs all eleven at `z >= 30`, and double-single needs three. Both are
 /// evaluated for now, which costs the narrow case a few multiply-adds it does not need.
 #[inline(always)]
+#[thermite::no_panic]
 fn stirling_series<C: FloatVector>(w: C) -> C {
     let mut acc = <C as NumericVector>::ZERO;
 
@@ -132,6 +135,7 @@ fn stirling_series<C: FloatVector>(w: C) -> C {
 ///
 /// Eleven terms, the same reach as the Stirling series at the same shift target.
 #[inline(always)]
+#[thermite::no_panic]
 fn digamma_series<C: FloatVector>(w: C) -> C {
     let mut acc = <C as NumericVector>::ZERO;
 
@@ -164,6 +168,7 @@ fn digamma_series<C: FloatVector>(w: C) -> C {
 /// numbers, without the `$1/2n$` or `$1/2n(2n-1)$` damping the other two series get, so
 /// the tail decays one term slower.
 #[inline(always)]
+#[thermite::no_panic]
 fn trigamma_series<C: FloatVector>(w: C) -> C {
     let mut acc = <C as NumericVector>::ZERO;
 
@@ -216,6 +221,7 @@ fn trigamma_series<C: FloatVector>(w: C) -> C {
 /// The element parameter is also what keeps the two per-width impls from colliding:
 /// without it both would be `impl<V> .. for V`, differing only in `V::Element`, which
 /// coherence does not accept as disjoint.
+#[thermite::no_panic_all]
 pub trait SpecializedCompensatedSpecialMath<E>: Sized {
     /// `$\Gamma(x)$`.
     ///
@@ -269,7 +275,9 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
         }
 
         // Stirling: (z - 1/2) ln z - z + ln(2pi)/2 + poly(1/z^2)/z
-        let w = one / (z * z);
+        // Squared after the reciprocal, since `z * z` overflows long before the result does.
+        let r = one / z;
+        let w = r * r;
         let poly = stirling_series::<Compensated<Self>>(w);
 
         let half_ln_tau = (<Compensated<Self> as FloatConsts>::LN_2 + <Compensated<Self> as FloatConsts>::LN_PI) * half;
@@ -328,7 +336,8 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
         }
 
         // psi(z) ~ ln z - 1/(2z) - sum B_2n/(2n z^2n), the sum being w * horner(w).
-        let w = one / (z * z);
+        let r = one / z;
+        let w = r * r;
         let psi = (z.ln_p::<P>() - half / z) - w * digamma_series::<Compensated<Self>>(w);
 
         let value = psi - acc;
@@ -371,7 +380,8 @@ pub trait SpecializedCompensatedSpecialMath<E>: Sized {
         }
 
         // psi_1(z) ~ (1 + 1/(2z) + w*horner(w)) / z, with w = 1/z^2.
-        let w = one / (z * z);
+        let r = one / z;
+        let w = r * r;
         let psi1 = (one + half / z + w * trigamma_series::<Compensated<Self>>(w)) / z;
 
         let value = psi1 + acc;

@@ -248,6 +248,46 @@ fn harmonic_mean_and_inv_sum_inv() {
     );
 }
 
+/// Where the high word is already an integer (or a tie), the low word decides the rounding.
+#[test]
+fn rounding_reads_both_words() {
+    let words = |x: C| (x.value.extract::<0>(), x.error.extract::<0>());
+    let pair = |hi: f64, lo: f64| C {
+        value: V::splat(hi),
+        error: V::splat(lo),
+    };
+
+    assert_eq!(words(pair(3.0, -1e-20).floor()), (2.0, 0.0));
+    assert_eq!(words(pair(3.0, -1e-20).trunc()), (2.0, 0.0));
+    assert_eq!(words(pair(3.0, 1e-20).ceil()), (4.0, 0.0));
+    assert_eq!(words(pair(-3.0, 1e-20).trunc()), (-2.0, 0.0));
+    assert_eq!(words(pair(2.5, 1e-20).round()), (3.0, 0.0));
+    assert_eq!(words(pair(3.5, -1e-20).round()), (3.0, 0.0));
+    assert_eq!(words(pair(1152921504606846976.0, 100.0).floor()), (1152921504606846976.0, 100.0));
+    assert_eq!(words(C::INFINITY.floor()), (f64::INFINITY, 0.0));
+}
+
+/// Zeros, poles and infinities of the double-double kernels, where the correction step is
+/// `0/0` or `inf - inf`.
+#[test]
+fn special_values() {
+    assert_eq!(val(C::ZERO.sqrt()), 0.0);
+    assert_eq!(val(C::ZERO.cbrt()), 0.0);
+    assert_eq!(val(C::ONE.acosh()), 0.0);
+    assert_eq!(val(C::ONE.asin()), core::f64::consts::FRAC_PI_2);
+    assert_eq!(val(C::INFINITY.atan()), core::f64::consts::FRAC_PI_2);
+    assert_eq!(val(C::INFINITY.ln()), f64::INFINITY);
+    assert_eq!(val(C::ONE.atanh()), f64::INFINITY);
+    assert_eq!(val(c(400.0).tanh()), 1.0);
+    assert_eq!(val(c(-400.0).tanh()), -1.0);
+    assert_eq!(val(c(-1000.0).exp_m1()), -1.0);
+    assert_eq!(val(c(0.0).powf(c(2.0))), 0.0);
+    assert_eq!(val(c(0.0).powf(c(0.0))), 1.0);
+    assert!((val(c(-2.0).powf(c(3.0))) + 8.0).abs() < 1e-14);
+    assert_eq!(val(c(1e-40).sinh()), 1e-40);
+    assert!((val(C::MAX * C::HALF) / (f64::MAX / 2.0) - 1.0).abs() < 1e-15);
+}
+
 /// `Compensated` is a bag of its two words, but its error measure is one number: the
 /// low word is judged as part of the value, never against a scale of its own.
 #[test]

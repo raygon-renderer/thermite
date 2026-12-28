@@ -106,9 +106,11 @@ impl<V: Copy, const K: usize, const N: usize> DiagonalJet<V, K, N> {
         self.value
     }
 
-    /// The gradient, `deriv[0]`.
+    /// The gradient, `deriv[0]`. An order-zero jet (`K == 0`) has none, and asking for it does
+    /// not compile.
     #[inline(always)]
     pub const fn gradient(self) -> [V; N] {
+        const { assert!(K > 0, "an order-zero DiagonalJet carries no gradient") };
         self.deriv[0]
     }
 
@@ -147,6 +149,7 @@ macro_rules! impl_scalar_derivative {
 
 impl_scalar_derivative!(f32, f64);
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> DiagonalJet<V, K, N> {
     /// The zero jet.
     pub const ZERO: Self = Self {
@@ -174,10 +177,14 @@ impl<V: JetValue, const K: usize, const N: usize> DiagonalJet<V, K, N> {
     /// # Panics
     /// If `i >= N`.
     #[inline(always)]
+    #[may_panic]
     pub fn variable(re: V, i: usize) -> Self {
         assert!(i < N, "jet variable index {i} out of range for N = {N}");
         let mut out = Self::constant(re);
-        out.deriv[0][i] = V::VAL_ONE;
+        // An order-zero jet has nowhere to put the seed.
+        if K > 0 {
+            out.deriv[0][i] = V::VAL_ONE;
+        }
         out
     }
 
@@ -238,6 +245,7 @@ impl<V: JetValue, const K: usize, const N: usize> DiagonalJet<V, K, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> Neg for DiagonalJet<V, K, N> {
     type Output = Self;
 
@@ -259,6 +267,7 @@ impl<V: JetValue, const K: usize, const N: usize> Neg for DiagonalJet<V, K, N> {
 
 macro_rules! impl_componentwise {
     ($trait:ident, $method:ident, $op:tt) => {
+        #[thermite::no_panic_all]
         impl<V: JetValue, const K: usize, const N: usize> $trait for DiagonalJet<V, K, N> {
             type Output = Self;
 
@@ -283,6 +292,7 @@ macro_rules! impl_componentwise {
 impl_componentwise!(Add, add, +);
 impl_componentwise!(Sub, sub, -);
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> Mul for DiagonalJet<V, K, N> {
     type Output = Self;
 
@@ -321,6 +331,7 @@ impl<V: JetValue, const K: usize, const N: usize> Mul for DiagonalJet<V, K, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: JetValue, const K: usize, const N: usize> Div for DiagonalJet<V, K, N> {
     type Output = Self;
 
@@ -333,7 +344,8 @@ impl<V: JetValue, const K: usize, const N: usize> Div for DiagonalJet<V, K, N> {
         let inv = V::VAL_ONE / rhs.value;
 
         let mut out = Self::ZERO;
-        out.value = self.value * inv;
+        // divided directly, so the primal is the plain quotient
+        out.value = self.value / rhs.value;
 
         let mut i = 0;
         while i < N {
@@ -357,6 +369,7 @@ impl<V: JetValue, const K: usize, const N: usize> Div for DiagonalJet<V, K, N> {
 
 macro_rules! impl_assign {
     ($($trait:ident, $method:ident, $base:ident, $base_method:ident;)*) => {$(
+        #[thermite::no_panic_all]
         impl<V: JetValue, const K: usize, const N: usize> $trait for DiagonalJet<V, K, N> {
             #[inline(always)]
             fn $method(&mut self, rhs: Self) {

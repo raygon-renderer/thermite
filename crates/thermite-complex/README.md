@@ -98,7 +98,11 @@ Status
 
 Pre-release. The complex vector surface, the transcendental library, the special
 functions (Gamma family, Bessel and Airy at real order, zeta, polylog, Faddeeva)
-are complete and tested, and `Dual` or `Compensated` can stand in as the storage.
+are implemented and tested, and `Dual` or `Compensated` can stand in as the storage.
+Still missing, and panicking with `todo!()`: `J` and `Y` at a const order (use the
+runtime order), the spherical Bessel functions, `fresnel` and `sici`. Over `Dual`
+storage zeta, polylog, Bessel and Airy are missing too, and `Compensated` storage has no
+special functions.
 
 License
 -------

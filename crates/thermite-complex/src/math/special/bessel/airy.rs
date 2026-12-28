@@ -41,6 +41,7 @@ use crate::vector::RealFloatVector;
 /// `$(\mathrm{Ai}, \mathrm{Ai}', \mathrm{Bi}, \mathrm{Bi}')$` at complex `z`, scaled as
 /// SciPy's `airye` when `SCALED`. See the [module documentation](self).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn airy_whole_plane<P, E, V, const NE: usize, const NO: usize, const SCALED: bool>(
     z: Complex<V>,
     t: &LogGamma1p<E, NE, NO>,
@@ -57,13 +58,15 @@ where
     let three_half = V::splat(E::from_ratio(3, 2));
     let half_sqrt3 = V::SQRT_3 * V::HALF;
 
-    // The principal zeta, and the origin. A zeta with both parts below the smallest normal
-    // rounds every Airy value to its value at the origin, and a subnormal one would hand its
-    // few bits back as relative error (measured on the real line). The Bessel passes get a
-    // harmless argument on those lanes so no series is held open by a NaN.
+    // The principal zeta, and the origin. The Bessel kernel divides by zeta, which squares
+    // its modulus, so a zeta whose square nears the smallest normal counts as the origin.
+    // The Airy values there have long since rounded to those at the origin. The Bessel
+    // passes get a harmless argument on those lanes so no series is held open by a NaN.
     let sqrt_z = z.sqrt();
     let zeta = (z * sqrt_z) * two_third;
-    let at_zero = zeta.is_zero_or_subnormal();
+    let at_zero = zeta
+        .norm_sqr()
+        .cmp_lt(V::MIN_POSITIVE / <V as FloatVector>::EPSILON);
     let zeta = at_zero.select(Complex::ONE, zeta);
 
     // |ph z| <= 2pi/3  <=>  Re z >= -|Im z| / sqrt3.

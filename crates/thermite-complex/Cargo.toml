@@ -22,6 +22,7 @@ rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]
 [features]
 trace = ["thermite/trace"] # Emit trace region markers in the math forwarders (for thermite-trace)
 std = ["thermite/std"]
+no-panic = ["thermite/no-panic"] # Forwards thermite's `no-panic`: a marked function that can still panic fails to link
 wasm = ["thermite/wasm"]
 # Lets a `Dual` be the storage of a `Complex`, i.e. `Complex<Dual<V, N>>`:
 # complex arithmetic that also carries derivatives.

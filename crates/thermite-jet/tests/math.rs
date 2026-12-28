@@ -32,6 +32,38 @@ fn close(a: f64, b: f64, what: &str) {
     assert!((a - b).abs() <= tol, "{what}: {a} != {b}");
 }
 
+/// Zero and negative bases with a constant exponent, and arguments whose `sinh`, `cosh` or
+/// squares leave the exponent range.
+#[test]
+fn edges_of_the_domain() {
+    let c = |x: f64| J::constant(S::splat(x));
+
+    let j = seed(0.0).powf(c(2.0));
+    assert_eq!((deriv(j, 0), deriv(j, 1), deriv(j, 2), deriv(j, 3)), (0.0, 0.0, 2.0, 0.0));
+    // An exponent between orders: everything below it is 0, the first one above is infinite.
+    let j = seed(0.0).powf(c(2.5));
+    assert_eq!((deriv(j, 0), deriv(j, 1), deriv(j, 2), deriv(j, 3)), (0.0, 0.0, 0.0, f64::INFINITY));
+    // 1 - (1 - t)^2 at t = 1, the mirrored form an ease-out takes: slope 0, then -2.
+    let j = J::one() - (J::one() - seed(1.0)).powf(c(2.0));
+    assert_eq!((deriv(j, 0), deriv(j, 1), deriv(j, 2)), (1.0, 0.0, -2.0));
+
+    let j = seed(-2.0).powf(c(2.0));
+    close(deriv(j, 1), -4.0, "d (-2)^2");
+    close(deriv(j, 2), 2.0, "d2 (-2)^2");
+    close(deriv(seed(-8.0).cbrt(), 1), 1.0 / 12.0, "d cbrt(-8)");
+
+    let j = seed(800.0).tanh();
+    assert_eq!((deriv(j, 0), deriv(j, 1), deriv(j, 2)), (1.0, 0.0, 0.0));
+
+    // d/dy atan2(y, x) = x / (x^2 + y^2) = 1 / (2x) on the diagonal
+    let d = deriv(seed(1e-200).atan2(c(1e-200)), 1);
+    assert!((d / 5e199 - 1.0).abs() < 1e-12, "d atan2 at 1e-200: {d:e}");
+
+    let q = c(49.0) / c(49.0);
+    assert_eq!(deriv(q, 0), 1.0);
+    assert_eq!(TaylorJet::<f64, 1>::variable(2.0).coefficient(0), 2.0);
+}
+
 // =====================================================================================
 // The headline: the canonical Thermite example, unmodified, on a jet
 // =====================================================================================

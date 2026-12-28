@@ -336,6 +336,102 @@ fn powi_parity() {
     assert!(lo <= -8.0 && hi >= 1.0, "odd power spans [-8, 1]: [{lo}, {hi}]");
 }
 
+/// Negative powers decrease, and an odd one is unbounded both ways across zero.
+#[test]
+fn powi_negative_exponents() {
+    let x: I<Balanced> = iv(1.0, 2.0);
+    let (lo, hi) = bounds(x.powi(-2));
+    assert!(lo <= 0.25 && lo > 0.24 && hi >= 1.0 && hi < 1.01, "[{lo}, {hi}]");
+    let (lo, hi) = bounds(x.powi(-1));
+    assert!(lo <= 0.5 && lo > 0.49 && hi >= 1.0 && hi < 1.01, "[{lo}, {hi}]");
+
+    let s: I<Balanced> = iv(-1.0, 1.0);
+    assert_eq!(bounds(s.powi(-1)), (f64::NEG_INFINITY, f64::INFINITY));
+    let (lo, hi) = bounds(s.powi(-2));
+    assert!(lo <= 1.0 && lo > 0.99 && hi == f64::INFINITY, "[{lo}, {hi}]");
+
+    let e = <V1 as GenericVector>::Signed::splat(-1);
+    assert!(s.powiv(e).contains(V1::splat(-10.0)).all(), "1/-0.1 = -10");
+}
+
+/// Overflowed results, domain edges, subnormal inputs, and log sums that cancel.
+#[test]
+fn overflow_and_domain_edges_stay_enclosed() {
+    use thermite::math::RealMath;
+
+    // e^1000 is finite but above MAX.
+    let (lo, hi) = bounds(pt::<Balanced>(1000.0).exp());
+    assert!(lo.is_finite() && hi == f64::INFINITY, "[{lo}, {hi}]");
+    let (lo, hi) = bounds(pt::<Balanced>(-1000.0).sinh());
+    assert!(lo == f64::NEG_INFINITY && hi.is_finite(), "[{lo}, {hi}]");
+
+    // 0^2 = 0.
+    assert!(pt::<Balanced>(0.0).powf(pt(2.0)).contains(V1::ZERO).all());
+    assert!(pt::<Balanced>(0.0).powf(pt(-2.0)).is_empty().all());
+
+    // The smallest subnormal is 2^-1074: ln = -744.44, cbrt = 2^-358 exactly.
+    let tiny = pt::<Balanced>(5e-324);
+    assert!(tiny.cbrt().contains(V1::splat(2f64.powi(-358))).all());
+    let (lo, hi) = bounds(tiny.ln());
+    assert!(lo <= -744.44 && hi >= -744.441, "[{lo}, {hi}]");
+    let (lo, _) = bounds(TranscendentalMathWithPolicy::ln_p::<UltraPerformance>(iv::<Balanced>(0.0, 1.0)));
+    assert!(lo <= -744.0, "ln is unbounded at zero: {lo}");
+
+    // ln(e^a + e^a) = a + ln 2, with a = fl(-ln 2): the exact value is 2.3e-17, not 0.
+    let a = pt::<Balanced>(-std::f64::consts::LN_2);
+    assert!(a.logaddexp(a).contains(V1::splat(2.319e-17)).all());
+    // ln(1 + e^-40) = 4.248e-18.
+    let s = I::<Balanced>::logsumexp(&[pt(0.0), pt(-40.0)]);
+    assert!(s.contains(V1::splat(4.248e-18)).all());
+}
+
+/// Interior extrema and large arguments of `sin`, `tan` and `sinc`.
+#[test]
+fn trig_reduction_edges() {
+    // The rounded 29 pi, where the reduction error exceeds the relative margin.
+    let x = pt::<Tightest>(91.106186954104);
+    let truth = C::new(V1::splat(91.106186954104)).sin();
+    assert!(contains_dd(x.sin(), truth), "{:?} misses {:?}", bounds(x.sin()), dd(truth));
+
+    // The minimum of sinc on [4, 5] is -0.2172336 at 4.4934.
+    let (lo, hi) = bounds(iv::<Balanced>(4.0, 5.0).sinc());
+    assert!(lo <= -0.2172336 && hi >= -0.1892, "[{lo}, {hi}]");
+
+    assert_eq!(bounds(pt::<Balanced>(1e15).tan()), (f64::NEG_INFINITY, f64::INFINITY));
+    // sin(1e15) / 1e15 = 8.58e-16.
+    assert!(pt::<Balanced>(1e15).sinc().contains(V1::splat(8.58e-16)).all());
+}
+
+/// `rel_entr`, `kl_div` and the smoothstep derivative on lanes that straddle a branch, and
+/// `inverse_smoothstep` through its Newton path.
+#[test]
+fn branchy_defaults_enclose() {
+    use thermite::math::RealMath;
+
+    let (x, y): (I<Balanced>, I<Balanced>) = (iv(0.0, 1.0), iv(1.0, 2.0));
+    // 1 ln(1/2), and the minimum -y/e at y = 2.
+    let (lo, hi) = bounds(x.rel_entr(y));
+    assert!(lo <= -2.0 / std::f64::consts::E && lo > -0.74 && hi >= 0.0 && hi < 0.01, "[{lo}, {hi}]");
+    // 1/e at x = 1/e, and 0 at both ends. A subnormal x keeps its positive value.
+    let (lo, hi) = bounds(x.entr());
+    assert!(lo <= 0.0 && lo > -1e-15 && hi >= 0.36787944117144233 && hi < 0.3679, "[{lo}, {hi}]");
+    let (_, hi) = bounds(pt::<Balanced>(1e-310).entr());
+    assert!(hi >= 7e-308, "-1e-310 ln(1e-310) = 7.1e-308: {hi}");
+    // Zero on the diagonal, 2 at (0, 2).
+    let (lo, hi) = bounds(x.kl_div(y));
+    assert!(lo == 0.0 && hi >= 2.0 && hi < 2.01, "[{lo}, {hi}]");
+
+    assert_eq!(bounds(x.smoothstep_derivative::<0>(None)), (0.0, f64::INFINITY));
+    // 6 t (1 - t): 0 at the ends, 1.5 in the middle.
+    let (lo, hi) = bounds(x.smoothstep_derivative::<2>(None));
+    assert!(lo == 0.0 && hi >= 1.5 && hi < 1.51, "[{lo}, {hi}]");
+
+    // S_3(t) = 6t^5 - 15t^4 + 10t^3 is 53/512 at t = 1/4.
+    let q = 53.0 / 512.0;
+    let (lo, hi) = bounds(iv::<Balanced>(q, 1.0 - q).inverse_smoothstep::<3>(None));
+    assert!(lo <= 0.25 && lo > 0.249 && hi >= 0.75 && hi < 0.751, "[{lo}, {hi}]");
+}
+
 // ---------------------------------------------------------------------------
 // Overrides that exist for CONTAINMENT (the trait defaults are wrong on
 // intervals). Each of these would fail against the inherited default.

@@ -10,7 +10,7 @@
 //!
 //! Each kernel evaluates its complex function through the *inner* vector's policy
 //! math (`sin_cos_p`, `exp_p`, `atan2_p`, ...), carrying the caller's policy all the
-//! way down. Anything expressible by composition (`sin`, `cos`, `tan_pi`,
+//! way down. Anything expressible by composition (`sin`, `cos`,
 //! `powi`, `sqrt1pm1`, `compound`, ...) comes from the trait defaults, which are
 //! already correct over C.
 //!
@@ -101,6 +101,7 @@ thermite::math_traits! {
 
 // --- SpecializedComplexMath: the real-valued and real-argument operations ---
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> SpecializedComplexMath<Complex<V::Element>> for Complex<V> {
     #[inline(always)]
     fn norm<P: Policy>(self) -> V {
@@ -130,7 +131,7 @@ impl<V: RealFloatVector> SpecializedComplexMath<Complex<V::Element>> for Complex
 
         let (s, c) = theta.sin_cos_p::<P>();
 
-        Self::new(r * c, r * s)
+        Self::new(mul_keep_zero::<P, V>(r, c), mul_keep_zero::<P, V>(r, s))
     }
 
     #[inline(always)]
@@ -177,6 +178,7 @@ impl<V: RealFloatVector> SpecializedComplexMath<Complex<V::Element>> for Complex
 
 // --- SpecializedCoreMath ---
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> PrimalProjection for Complex<V> {
     // A real coefficient's imaginary part is identically zero, so tables and
     // cached coefficients live in the real vector's primal, recursively.
@@ -193,6 +195,7 @@ impl<V: RealFloatVector> PrimalProjection for Complex<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V> {
     /// Same shape as the `Dual` override: the multiply is a full complex one, but a
     /// real addend touches only the real part, where the default would add an
@@ -340,6 +343,7 @@ impl<V: RealFloatVector> SpecializedCoreMath<Complex<V::Element>> for Complex<V>
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for Complex<V> {
     /// `sin(a + bi) = sin(a)cosh(b) + i*cos(a)sinh(b)`,
     /// `cos(a + bi) = cos(a)cosh(b) - i*sin(a)sinh(b)`.
@@ -348,7 +352,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
         let (s, c) = self.re.sin_cos_p::<P>();
         let (sh, ch) = self.im.sinh_cosh_p::<P>();
 
-        (Complex::new(s * ch, c * sh), Complex::new(c * ch, -(s * sh)))
+        sin_cos_from::<P, V>(s, c, sh, ch)
     }
 
     /// `$\sin(\pi z)$` and `$\cos(\pi z)$`, from the *real* `sincos_pi`.
@@ -364,29 +368,36 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
         let (s, c) = self.re.sincos_pi_p::<P>();
         let (sh, ch) = (self.im * <V as thermite::math::FloatConsts>::PI).sinh_cosh_p::<P>();
 
-        (Complex::new(s * ch, c * sh), Complex::new(c * ch, -(s * sh)))
+        sin_cos_from::<P, V>(s, c, sh, ch)
     }
 
-    /// `$\tan(a + bi) = \frac{\sin 2a + i\sinh 2b}{\cos 2a + \cosh 2b}$`
+    /// `$\tan(a + bi) = \frac{\sin a\cos a + i\sinh b\cosh b}{\cos^2 a + \sinh^2 b}$`
     ///
-    /// The doubled-angle form takes one real division, where the default
-    /// (`sin_cos` then a complex divide) takes a complex one.
+    /// One real division, where the default (`sin_cos` then a complex divide) takes a
+    /// complex one. Both terms of the denominator are non-negative, so it keeps its
+    /// relative accuracy next to the real poles, where the doubled-angle
+    /// `$\cos 2a + \cosh 2b$` cancels.
     ///
     /// Under [`check_overflow`](thermite::math::policy::PolicyParameters::check_overflow)
     /// the saturation is handled: `$\tan(z) \to i\,\mathrm{sign}(b)$` as `$|b|$` grows,
-    /// but `$\sinh$` and `$\cosh$` both overflow past `$|2b| \approx 710$` and the
-    /// quotient becomes `inf/inf`. Without the saturation, `tan(1 + 400i)` is `NaN`.
+    /// but `$\sinh^2$` overflows past `$|b| \approx 355$` and the quotient becomes
+    /// `inf/inf`. Without the saturation, `tan(1 + 400i)` is `NaN`.
     #[inline(always)]
     fn tan<P: Policy>(self) -> Self {
-        let (two_re, two_im) = (self.re + self.re, self.im + self.im);
+        let (s, c) = self.re.sin_cos_p::<P>();
+        let (sh, ch) = self.im.sinh_cosh_p::<P>();
 
-        let (s, c) = two_re.sin_cos_p::<P>();
-        let (sh, ch) = two_im.sinh_cosh_p::<P>();
+        tan_from::<P, V>(s, c, sh, ch, self.im)
+    }
 
-        let denom = c + ch;
-        let res = Complex::new(s, sh) / denom;
+    /// `$\tan(\pi z)$`: [`tan`](Self::tan) with the real part's exact reduction, as in
+    /// [`sincos_pi`](Self::sincos_pi).
+    #[inline(always)]
+    fn tan_pi<P: Policy>(self) -> Self {
+        let (s, c) = self.re.sincos_pi_p::<P>();
+        let (sh, ch) = (self.im * <V as thermite::math::FloatConsts>::PI).sinh_cosh_p::<P>();
 
-        saturate::<P, V>(res, denom, Complex::new(V::ZERO, V::ONE.mul_sign(self.im)))
+        tan_from::<P, V>(s, c, sh, ch, self.im)
     }
 
     /// `sinh(a + bi) = sinh(a)cos(b) + i*cosh(a)sin(b)`,
@@ -396,48 +407,36 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
         let (s, c) = self.im.sin_cos_p::<P>();
         let (sh, ch) = self.re.sinh_cosh_p::<P>();
 
-        (Complex::new(sh * c, ch * s), Complex::new(ch * c, sh * s))
+        (
+            Complex::new(mul_keep_zero::<P, V>(sh, c), mul_keep_zero::<P, V>(ch, s)),
+            Complex::new(mul_keep_zero::<P, V>(ch, c), mul_keep_zero::<P, V>(sh, s)),
+        )
     }
 
-    /// `tanh(a + bi) = (sinh(2a) + i*sin(2b)) / (cosh(2a) + cos(2b))`.
+    /// `tanh(a + bi) = (sinh(a)cosh(a) + i*sin(b)cos(b)) / (sinh(a)^2 + cos(b)^2)`.
     ///
     /// Saturates to `$\mathrm{sign}(a)$` for large `$|a|$` under `check_overflow`. See
     /// [`tan`](Self::tan), of which this is the transpose.
     #[inline(always)]
     fn tanh<P: Policy>(self) -> Self {
-        let (two_re, two_im) = (self.re + self.re, self.im + self.im);
+        let (s, c) = self.im.sin_cos_p::<P>();
+        let (sh, ch) = self.re.sinh_cosh_p::<P>();
 
-        let (s, c) = two_im.sin_cos_p::<P>();
-        let (sh, ch) = two_re.sinh_cosh_p::<P>();
+        let t = tan_from::<P, V>(s, c, sh, ch, self.re);
 
-        let denom = ch + c;
-        let res = Complex::new(sh, s) / denom;
-
-        saturate::<P, V>(res, denom, Complex::new(V::ONE.mul_sign(self.re), V::ZERO))
+        Complex::new(t.im, t.re)
     }
 
     /// `$\mathrm{sinc}(z) = \sin(z)/z$`, with the removable singularity filled in.
     #[inline(always)]
     fn sinc<P: Policy>(self) -> Self {
-        let is_zero = self.is_zero();
-
-        // 0/0 = NaN at the origin, so the guard has to be a select. The quotient
-        // cannot be patched up after the fact.
-        let q = self.sin_p::<P>() / self;
-
-        is_zero.select(Self::ONE, q)
+        cardinal_quotient::<V>(self.sin_p::<P>(), self, thermite::const_splat!(ratio <V::Element>: -1, 6))
     }
 
     /// `$\mathrm{atanhc}(z) = \operatorname{atanh}(z)/z$`, singularity filled in.
     #[inline(always)]
     fn atanhc<P: Policy>(self) -> Self {
-        let is_zero = self.is_zero();
-
-        // 0/0 = NaN at the origin, so the guard has to be a select. The quotient
-        // cannot be patched up after the fact.
-        let q = self.atanh_p::<P>() / self;
-
-        is_zero.select(Self::ONE, q)
+        cardinal_quotient::<V>(self.atanh_p::<P>(), self, thermite::const_splat!(ratio <V::Element>: 1, 3))
     }
 
     /// `$\mathrm{sinhc}(z) = \sinh(z)/z$`, with the removable singularity filled in.
@@ -446,13 +445,7 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// ordinary `sinc` and it has the same zeros, at `$z = ik\pi$`.
     #[inline(always)]
     fn sinhc<P: Policy>(self) -> Self {
-        let is_zero = self.is_zero();
-
-        // 0/0 = NaN at the origin, so the guard has to be a select. The quotient
-        // cannot be patched up after the fact.
-        let q = self.sinh_p::<P>() / self;
-
-        is_zero.select(Self::ONE, q)
+        cardinal_quotient::<V>(self.sinh_p::<P>(), self, thermite::const_splat!(ratio <V::Element>: 1, 6))
     }
 
     /// `$\mathrm{sinc}_\pi(z) = \frac{\sin(\pi z)}{\pi z}$`, singularity filled in.
@@ -468,13 +461,12 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// every non-zero integer.
     #[inline(always)]
     fn sinc_pi<P: Policy>(self) -> Self {
-        let is_zero = self.is_zero();
-
-        // As in `sinc`: 0/0 is NaN at the origin, so the guard must be a select.
         // Trait-qualified: the blanket `TranscendentalMath::sin_pi` is equally in scope.
-        let q = SpecializedTranscendentalMath::sin_pi::<P>(self) / (self * <V as thermite::math::FloatConsts>::PI);
-
-        is_zero.select(Self::ONE, q)
+        cardinal_quotient::<V>(
+            SpecializedTranscendentalMath::sin_pi::<P>(self),
+            self * <V as thermite::math::FloatConsts>::PI,
+            thermite::const_splat!(ratio <V::Element>: -1, 6),
+        )
     }
 
     /// `e^(a + bi) = e^a * (cos(b) + i*sin(b))`.
@@ -582,7 +574,9 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
             // product back. `(-1e200)^(2 + 300i)` is about 1e-9 and the split form
             // gives `inf`, or `NaN` from the mirror-image `0 * inf`. The fused exponent
             // has no such intermediate, so it covers those lanes.
-            let lost = !modulus.is_finite();
+            // A zero modulus of a non-zero base is the same loss from below, one factor
+            // having underflowed.
+            let lost = !modulus.is_finite() | modulus.is_zero().bitandnot(r.is_zero());
 
             if thermite::unlikely(lost.any()) {
                 modulus = lost.select(e.im.nmul_adde(theta, e.re * ln_r_mod).exp_p::<P>(), modulus);
@@ -648,13 +642,21 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
         // |1 + z|^2 - 1 = 2a + a^2 + b^2 = a(a + 2) + b^2, so
         //   Re = 0.5 * ln_1p(a(a + 2) + b^2),  Im = atan2(b, 1 + a)
         // The real part goes through ln_1p to keep the accuracy near z = 0 that
-        // ln(1 + z) would lose.
-        let t = self.re.mul_adde(self.re + V::TWO, self.im * self.im);
+        // ln(1 + z) would lose. Past |z| = 1/2 it is ln|1 + z| instead: the squares
+        // overflow for large z, and t cancels to -1 next to z = -1.
+        let half = <V as FloatVector>::HALF;
+        let re1 = self.re + V::ONE;
 
-        Complex::new(
-            t.ln_1p_p::<P>() * <V as FloatVector>::HALF,
-            self.im.atan2_p::<P>(self.re + V::ONE),
-        )
+        let t = self.re.mul_adde(self.re + V::TWO, self.im * self.im);
+        let near = self.norm_sqr().cmp_lt(half * half);
+
+        let mut re = t.ln_1p_p::<P>() * half;
+
+        if const { P::POLICY.avoid_branching } || !near.all() {
+            re = near.select(re, re1.hypot_p::<P>(self.im).ln_p::<P>());
+        }
+
+        Complex::new(re, self.im.atan2_p::<P>(re1))
     }
 
     /// `$\log_2 z = \log_2|z| + i\arg(z)\log_2 e$`.
@@ -680,17 +682,34 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     }
 
     /// `log_N(z) = ln(z) / ln(N)` for a compile-time integer base.
+    ///
+    /// Bases 0 and 1 give `0` and a real infinity, as on a real vector.
     #[inline(always)]
     fn log_n_n<P: Policy, const N: usize>(self) -> Self {
+        if const { N == 0 } {
+            return Self::ZERO;
+        }
+        if const { N == 1 } {
+            return Self::real(V::INFINITY);
+        }
+
         // See `nth_root`: a generic `N` rules `const_splat!` out here.
         let ln_n = V::splat(<V::Element as FloatElement>::from_int(N as thermite::LargeInt)).ln_p::<P>();
 
         self.ln_p::<P>() / ln_n
     }
 
-    /// `log_n(z) = ln(z) / ln(n)` for a base known only at runtime.
+    /// `log_n(z) = ln(z) / ln(n)` for a base known only at runtime. See
+    /// [`log_n_n`](Self::log_n_n) for bases 0 and 1.
     #[inline(always)]
     fn log_n<P: Policy>(self, n: u32) -> Self {
+        if n == 0 {
+            return Self::ZERO;
+        }
+        if n == 1 {
+            return Self::real(V::INFINITY);
+        }
+
         let ln_n = V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt)).ln_p::<P>();
 
         self.ln_p::<P>() / ln_n
@@ -703,6 +722,26 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     #[inline(always)]
     fn ln1m_expnx_ext<P: Policy>(self, _lnx: Self) -> Self {
         self.ln1m_expnx_p::<P>()
+    }
+
+    /// `$\ln(1 - e^{-z})$`, without forming `$1 - e^{-z}$` by subtraction.
+    ///
+    /// As `$\ln(-\mathrm{expm1}(-z))$` for `$\operatorname{Re} z \le \ln 2$`, and as
+    /// `$\mathrm{ln1p}(-e^{-z})$` past it, where the exponential is the small term.
+    #[inline(always)]
+    fn ln1m_expnx<P: Policy>(self) -> Self {
+        let far = self.re.cmp_gt(V::LN_2);
+
+        let mut res = Self::ZERO;
+
+        if const { P::POLICY.avoid_branching } || !far.all() {
+            res = (-(-self).exp_m1_p::<P>()).ln_p::<P>();
+        }
+        if const { P::POLICY.avoid_branching } || far.any() {
+            res = far.select((-(-self).exp_p::<P>()).ln_1p_p::<P>(), res);
+        }
+
+        res
     }
 
     // --- inverse trigonometric / hyperbolic functions ---
@@ -724,7 +763,22 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     fn acos<P: Policy>(self) -> Self {
         let is = mul_i(self.nmul_add(self, Self::ONE).sqrt());
 
-        mul_neg_i(ln_reciprocal_pair::<P, V>(self + is, self - is))
+        let res = mul_neg_i(ln_reciprocal_pair::<P, V>(self + is, self - is));
+
+        if const { P::POLICY.check_overflow } {
+            let big = square_absorbs_one(self);
+
+            if thermite::unlikely(big.any()) {
+                // pi/2 - asin(z). A zero `Im z` reads as the side each cut is continuous
+                // from, which the form above does by itself.
+                let im = self.im.is_zero().select(V::ZERO.copysign(-self.re), self.im);
+                let asin = mul_neg_i(asinh_big::<P, V>(mul_i(Complex::new(self.re, im))));
+
+                return big.select(Complex::new(V::FRAC_PI_2 - asin.re, -asin.im), res);
+            }
+        }
+
+        res
     }
 
     /// `atan(z) = (ln(1 + iz) - ln(1 - iz)) / (2i)`.
@@ -732,12 +786,13 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// Branch cuts on `(-inf*i, -i]` and `[i, inf*i)`, with `-pi/2 <= Re(atan z) <= pi/2`.
     #[inline(always)]
     fn atan<P: Policy>(self) -> Self {
-        // 1 +- iz = (1 -+ Im z) +- i*Re z: two adds, no multiply by the unit.
-        let a = Complex::new(V::ONE - self.im, self.re);
-        let b = Complex::new(V::ONE + self.im, -self.re);
+        // +-iz = -+Im z +- i*Re z, no multiply by the unit. `ln_1p`, because `1 +- iz`
+        // rounds a small z away.
+        let a = Complex::new(-self.im, self.re);
+        let b = Complex::new(self.im, -self.re);
 
         // z / (2i) == -0.5i * z, and the -i is the free swap-and-negate.
-        mul_neg_i(a.ln_p::<P>() - b.ln_p::<P>()) * <V as FloatVector>::HALF
+        mul_neg_i(a.ln_1p_p::<P>() - b.ln_1p_p::<P>()) * <V as FloatVector>::HALF
     }
 
     /// `asinh(z) = ln(z + sqrt(1 + z^2))`.
@@ -769,10 +824,15 @@ impl<V: RealFloatVector> SpecializedTranscendentalMath<Complex<V::Element>> for 
     /// Branch cuts on `(-inf, -1]` and `[1, inf)`.
     #[inline(always)]
     fn atanh<P: Policy>(self) -> Self {
-        ((Self::ONE + self).ln_p::<P>() - (Self::ONE - self).ln_p::<P>()) * <V as FloatVector>::HALF
+        // `ln_1p`, because `1 +- z` rounds a small z away. `0 - Im z`, not `-Im z`: on the
+        // cut the two differ in the sign of zero, which picks the side.
+        let neg = Self::new(-self.re, V::ZERO - self.im);
+
+        (self.ln_1p_p::<P>() - neg.ln_1p_p::<P>()) * <V as FloatVector>::HALF
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> SpecializedSpatialMath<Complex<V::Element>> for Complex<V> {
     /// `$\sqrt{\sum_i |z_i|^2}$`, as a real complex number.
     ///
@@ -799,6 +859,19 @@ impl<V: RealFloatVector> SpecializedSpatialMath<Complex<V::Element>> for Complex
         Self::real(<V as thermite::math::SpatialMathWithPolicy>::inv_hypot_n_p::<P, N>(
             moduli::<V, P, N>(values),
         ))
+    }
+
+    /// The runtime-length [`hypot_n`](Self::hypot_n), overridden for the same reason, and
+    /// because the default scales with a complex reciprocal, which squares the modulus.
+    #[inline(always)]
+    fn hypot_s<P: Policy>(values: &[Self]) -> Self {
+        Self::real(slice_norm::<V, P>(values))
+    }
+
+    /// The runtime-length [`inv_hypot_n`](Self::inv_hypot_n). See [`hypot_s`](Self::hypot_s).
+    #[inline(always)]
+    fn inv_hypot_s<P: Policy>(values: &[Self]) -> Self {
+        Self::real(V::ONE / slice_norm::<V, P>(values))
     }
 
     /// `|re| + |im|`, as a real complex number.
@@ -832,12 +905,14 @@ impl<V: RealFloatVector> SpecializedSpatialMath<Complex<V::Element>> for Complex
 /// forbids folding `a*0.0 + b` to `b` (`a` may be infinite, and the zero has a sign),
 /// so all four survive into the assembly.
 #[inline(always)]
+#[thermite::no_panic]
 fn mul_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
     Complex::new(-z.im, z.re)
 }
 
 /// `$-iz = \operatorname{Im} z - i\operatorname{Re} z$`. See [`mul_i`].
 #[inline(always)]
+#[thermite::no_panic]
 fn mul_neg_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
     Complex::new(z.im, -z.re)
 }
@@ -857,6 +932,7 @@ fn mul_neg_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
 /// A no-op unless the policy sets
 /// [`check_overflow`](thermite::math::policy::PolicyParameters::check_overflow).
 #[inline(always)]
+#[thermite::no_panic]
 fn saturate<P: Policy, V: RealFloatVector>(res: Complex<V>, denom: V, limit: Complex<V>) -> Complex<V> {
     if const { !P::POLICY.check_overflow } {
         return res;
@@ -898,7 +974,43 @@ fn saturate<P: Policy, V: RealFloatVector>(res: Complex<V>, denom: V, limit: Com
 /// costing one complex division and, only where a lane actually cancels, a second
 /// logarithm. Below that the plain `$\ln(p + s)$` stands.
 #[inline(always)]
+#[thermite::no_panic]
 fn log_asinh<P: Policy, V: RealFloatVector>(p: Complex<V>) -> Complex<V> {
+    if const { !P::POLICY.check_overflow } {
+        return log_asinh_moderate::<P, V>(p);
+    }
+
+    // `p^2` overflows past the square root of the range.
+    let big = square_absorbs_one(p);
+
+    if thermite::unlikely(big.any()) {
+        return big.select(asinh_big::<P, V>(p), log_asinh_moderate::<P, V>(p));
+    }
+
+    log_asinh_moderate::<P, V>(p)
+}
+
+/// Lanes where `$|p|$` is past `$1/\epsilon$`, so that `$1 + p^2$` rounds to `$p^2$`.
+#[inline(always)]
+#[thermite::no_panic]
+fn square_absorbs_one<V: RealFloatVector>(p: Complex<V>) -> V::Mask {
+    (p.re.abs().max(p.im.abs()) * <V as FloatVector>::EPSILON).cmp_gt(V::ONE)
+}
+
+/// `$\operatorname{asinh}(p) = \pm\ln(\pm 2p)$` for `$p$` past `$1/\epsilon$`, the sign taking
+/// `$p$` into the right half-plane. The next term is `$1/(4p^2)$`.
+#[inline(always)]
+#[thermite::no_panic]
+fn asinh_big<P: Policy, V: RealFloatVector>(p: Complex<V>) -> Complex<V> {
+    let l = Complex::new(p.re.abs(), p.im.mul_sign(p.re)).ln_p::<P>();
+
+    Complex::new((l.re + V::LN_2).mul_sign(p.re), l.im.mul_sign(p.re))
+}
+
+/// [`log_asinh`] where `$p^2$` is in range.
+#[inline(always)]
+#[thermite::no_panic]
+fn log_asinh_moderate<P: Policy, V: RealFloatVector>(p: Complex<V>) -> Complex<V> {
     let s = p.mul_add(p, Complex::ONE).sqrt();
     let w = p + s;
 
@@ -956,6 +1068,7 @@ fn log_asinh<P: Policy, V: RealFloatVector>(p: Complex<V>) -> Complex<V> {
 /// used unconditionally. The failure needs `$|z| \gg 1$`, and the
 /// lower tiers do not promise the digits that are lost.
 #[inline(always)]
+#[thermite::no_panic]
 fn ln_reciprocal_pair<P: Policy, V: RealFloatVector>(w: Complex<V>, companion: Complex<V>) -> Complex<V> {
     if const { !P::POLICY.precision.ge(PrecisionPolicy::Best) } {
         return w.ln_p::<P>();
@@ -979,30 +1092,107 @@ fn ln_reciprocal_pair<P: Policy, V: RealFloatVector>(w: Complex<V>, companion: C
 /// accuracy near `z = 0` that the naive form loses entirely. Shared by the `e`, `2`
 /// and `10` bases, which differ only in which real `*_m1` supplies `bm1` and in the
 /// scale of `phi`.
+///
+/// Under `check_overflow`, a modulus that collapsed to zero (`bm1 == -1`) is the origin
+/// from any direction, a non-finite angle included, as in `from_polar`.
 #[inline(always)]
+#[thermite::no_panic]
 fn expm1_from<P: Policy, V: RealFloatVector>(bm1: V, phi: V) -> Complex<V> {
+    let phi = if const { P::POLICY.check_overflow } {
+        phi.nz(bm1.cmp_eq(V::NEG_ONE).bitandnot(phi.is_finite()))
+    } else {
+        phi
+    };
+
     let (s, c) = phi.sin_cos_p::<P>();
     let cm1 = phi.cos_m1_p::<P>();
 
-    Complex::new(bm1.mul_adde(c, cm1), s.mul_adde(bm1, s))
+    let mut im = s.mul_adde(bm1, s);
+
+    if const { P::POLICY.check_overflow } {
+        // `inf * 0` on the real axis, as in `mul_keep_zero`.
+        let inf = bm1.is_infinite();
+
+        if thermite::unlikely(inf.any()) {
+            im = (inf & s.is_zero()).select(s, im);
+        }
+    }
+
+    Complex::new(bm1.mul_adde(c, cm1), im)
+}
+
+/// `a * b` for a bounded `b`, where an exactly zero `b` wins over an infinite `a`: the
+/// overflowed modulus of a value on an axis leaves the other part zero, not NaN.
+#[inline(always)]
+#[thermite::no_panic]
+fn mul_keep_zero<P: Policy, V: RealFloatVector>(a: V, b: V) -> V {
+    let r = a * b;
+
+    if const { !P::POLICY.check_overflow } {
+        return r;
+    }
+
+    let inf = a.is_infinite();
+
+    if thermite::unlikely(inf.any()) {
+        return (inf & b.is_zero()).select(b.mul_sign(a), r);
+    }
+
+    r
+}
+
+/// `(sin z, cos z)` from the sine and cosine of the real part and the hyperbolic pair of
+/// the imaginary one.
+#[inline(always)]
+#[thermite::no_panic]
+fn sin_cos_from<P: Policy, V: RealFloatVector>(s: V, c: V, sh: V, ch: V) -> (Complex<V>, Complex<V>) {
+    (
+        Complex::new(mul_keep_zero::<P, V>(ch, s), mul_keep_zero::<P, V>(sh, c)),
+        Complex::new(mul_keep_zero::<P, V>(ch, c), -mul_keep_zero::<P, V>(sh, s)),
+    )
+}
+
+/// `tan z` from the same four values as [`sin_cos_from`]. `im` supplies the sign of the
+/// limit.
+#[inline(always)]
+#[thermite::no_panic]
+fn tan_from<P: Policy, V: RealFloatVector>(s: V, c: V, sh: V, ch: V, im: V) -> Complex<V> {
+    let denom = c.mul_adde(c, sh * sh);
+    let res = Complex::new(s * c, sh * ch) / denom;
+
+    saturate::<P, V>(res, denom, Complex::new(V::ZERO, V::ONE.mul_sign(im)))
+}
+
+/// `num / z` for an entire odd `num` with `num / z = 1 + c z^2 + ...`: `sinc` and its kin.
+///
+/// The complex `/` squares the modulus, which underflows for a tiny `z`, so the two terms
+/// of the series stand in wherever the next one is below rounding. They carry the
+/// derivative as well.
+#[inline(always)]
+#[thermite::no_panic]
+fn cardinal_quotient<V: RealFloatVector>(num: Complex<V>, z: Complex<V>, c: V) -> Complex<V> {
+    let tiny = z.norm_sqr().cmp_lt(<V as FloatVector>::EPSILON);
+
+    tiny.select(z.square() * c + V::ONE, num / z)
 }
 
 /// Masks `+-inf` out of a `d * ln r` angle term.
 ///
 /// `ln r` is -inf at r = 0 and +inf at r = inf, so a real exponent (`d == 0`, by far
 /// the most common case) forms `0 * inf` where the limit is 0. That NaN propagates to
-/// the whole result, so without this mask `(0+0i)^2` is NaN. Zeroing the infinity
-/// before the product costs a compare and an AND with no branch, and leaves the term
-/// unchanged wherever `d` is not zero.
+/// the whole result, so without this mask `(0+0i)^2` is NaN. Only a non-finite `ln r` is
+/// zeroed: over `Dual` storage the comparison sees the value of `d` alone, and
+/// `ln(r) * d'` is still part of the derivative.
 ///
 /// This is what reduces `powf` to the `powfr` formula, which never forms `ln r` at all.
 #[inline(always)]
+#[thermite::no_panic]
 fn finite_log_term<P: Policy, V: RealFloatVector>(ln_r: V, d: V) -> V {
     if const { !P::POLICY.check_overflow } {
         return ln_r;
     }
 
-    ln_r.zz(d.cmp_ne(V::ZERO))
+    ln_r.nz(d.cmp_eq(V::ZERO).bitandnot(ln_r.is_finite()))
 }
 
 /// The reduction behind `power` on a complex, for `z^w` and `(1 + z)^w`: `|b|^c` through
@@ -1018,6 +1208,7 @@ fn finite_log_term<P: Policy, V: RealFloatVector>(ln_r: V, d: V) -> V {
 /// cascading through every special function is `SpecializedExperimentalMath` (`base.rs`),
 /// whose `power` calls this.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn pow_reduce_complex<P: Policy, V, E, const ONE_PLUS: bool>(
     z: Complex<V>,
     w: Complex<V>,
@@ -1092,6 +1283,7 @@ where
 /// `|z|^2` as `(s, s_lo)` with `s + s_lo == x^2 + y^2` exactly (error-free squares, sum,
 /// and a renormalisation), or `None` on a composite real type.
 #[inline(always)]
+#[thermite::no_panic]
 fn modulus_square_words<V: FloatVector>(re: V, im: V) -> Option<[V; 2]> {
     thermite::with_bits!([re, im]: [V; 2] as fn(v: [W; _]) -> [V; 2] {
         let [re, im] = v;
@@ -1109,6 +1301,7 @@ fn modulus_square_words<V: FloatVector>(re: V, im: V) -> Option<[V; 2]> {
 /// and normal (`1 / s` and `s_lo / s` stay in the format, and a subnormal low word only
 /// blunts a correction that is `2^-53` relative to begin with).
 #[inline(always)]
+#[thermite::no_panic]
 fn modulus_square_in_range<V: RealFloatVector>(s: V) -> V::Mask {
     s.is_finite() & s.cmp_gt(V::MIN_POSITIVE)
 }
@@ -1117,6 +1310,7 @@ fn modulus_square_in_range<V: RealFloatVector>(s: V) -> V::Mask {
 
 /// The modulus of each term, for the `hypot` family.
 #[inline(always)]
+#[thermite::no_panic]
 fn moduli<V: RealFloatVector, P: Policy, const N: usize>(values: [Complex<V>; N]) -> [V; N] {
     let mut out = [V::ZERO; N];
 
@@ -1127,6 +1321,33 @@ fn moduli<V: RealFloatVector, P: Policy, const N: usize>(values: [Complex<V>; N]
     }
 
     out
+}
+
+/// `$\sqrt{\sum_i |z_i|^2}$` over a slice, by folding the const-length real `hypot_n` over
+/// the running norm and the parts of four values at a time. That kernel does its own
+/// scaling, so no intermediate leaves the range.
+#[inline(always)]
+#[thermite::no_panic]
+fn slice_norm<V: RealFloatVector, P: Policy>(values: &[Complex<V>]) -> V {
+    let mut acc = V::ZERO;
+
+    let mut i = 0;
+    while i < values.len() {
+        let mut parts = [V::ZERO; 9];
+        parts[0] = acc;
+
+        let mut j = 0;
+        while j < 4 && i < values.len() {
+            parts[2 * j + 1] = values[i].re;
+            parts[2 * j + 2] = values[i].im;
+            i += 1;
+            j += 1;
+        }
+
+        acc = <V as thermite::math::SpatialMathWithPolicy>::hypot_n_p::<P, 9>(parts);
+    }
+
+    acc
 }
 
 // --- No SpecializedRealMath ---

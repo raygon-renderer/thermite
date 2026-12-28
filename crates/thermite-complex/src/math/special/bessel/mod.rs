@@ -43,6 +43,7 @@ pub trait HankelFn: Copy {
 
 macro_rules! impl_hankel_fn {
     ($($marker:ty => $slot:tt / $scaled:literal;)*) => {$(
+        #[thermite::no_panic_all]
         impl HankelFn for $marker {
             #[inline(always)]
             fn eval<P: Policy, E, V>(z: V, order: BesselOrder<V::Real, <V::Real as GenericVector>::Signed>) -> V
@@ -71,6 +72,7 @@ impl_hankel_fn! {
 /// `zbknu` / `zwrsk` / `zasyi` run and where every arm below is valid as written. The left
 /// half-plane needs the analytic continuation (Amos's `zacon`), which is not part of these
 /// decisions. `ik_whole_plane` applies it on top of the right-half-plane kernel.
+#[thermite::no_panic_all]
 impl<V: RealFloatVector + PrimalProjection<Primal = V>> BesselDetails<Complex<V>> for Complex<V> {
     /// `|z| <= 2`, compared as `norm_sqr <= 4` to skip the root.
     #[inline(always)]
@@ -119,6 +121,7 @@ impl<V: RealFloatVector + PrimalProjection<Primal = V>> BesselDetails<Complex<V>
 /// either), so the imaginary part of a `Real` order is not silently dropped: the lanes that
 /// carry one are reported back and the caller makes them NaN.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn real_order<V: RealFloatVector>(
     order: BesselOrder<Complex<V>, V::Signed>,
 ) -> (BesselOrder<V, V::Signed>, V::Mask) {
@@ -132,6 +135,7 @@ pub(crate) fn real_order<V: RealFloatVector>(
 
 /// `$e^{i\theta}$` as a unit complex number, from one `sin_cos`.
 #[inline(always)]
+#[thermite::no_panic]
 fn phasor<P: Policy, V: RealFloatVector>(theta: V) -> Complex<V> {
     let (s, c) = theta.sin_cos_p::<P>();
     Complex::new(c, s)
@@ -139,6 +143,7 @@ fn phasor<P: Policy, V: RealFloatVector>(theta: V) -> Complex<V> {
 
 /// `$i z$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn times_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
     Complex::new(-z.im, z.re)
 }
@@ -146,6 +151,7 @@ fn times_i<V: RealFloatVector>(z: Complex<V>) -> Complex<V> {
 /// `$c\, e^{|x|}$` for a real `x`, with the exponential halved past `far_threshold` so a
 /// value that is representable is not lost to a single overflowing `e^{|x|}`.
 #[inline(always)]
+#[thermite::no_panic]
 fn unscale_by_real<P: Policy, V: RealFloatVector>(c: Complex<V>, x: V, far_threshold: V::Element) -> Complex<V> {
     let ax = x.abs();
     let far = ax.cmp_ge(V::splat(far_threshold));
@@ -158,6 +164,22 @@ fn unscale_by_real<P: Policy, V: RealFloatVector>(c: Complex<V>, x: V, far_thres
     } else {
         c * ax.exp_p::<P>()
     }
+}
+
+/// `$c\, e^{w}$`, with the exponential halved where `Re w` is past `far_threshold`, as in
+/// [`unscale_by_real`].
+#[inline(always)]
+#[thermite::no_panic]
+fn unscale_by_exp<P: Policy, V: RealFloatVector>(c: Complex<V>, w: Complex<V>, far_threshold: V::Element) -> Complex<V> {
+    let far = w.re.cmp_ge(V::splat(far_threshold));
+    let res = c * w.exp_p::<P>();
+
+    if thermite::unlikely(far.any()) {
+        let half = (w * V::HALF).exp_p::<P>();
+        return far.select((c * half) * half, res);
+    }
+
+    res
 }
 
 /// `$(I_\nu(z), K_\nu(z))$` over the **whole plane**, at real order, from the right-half-plane
@@ -188,6 +210,7 @@ fn unscale_by_real<P: Policy, V: RealFloatVector>(c: Complex<V>, x: V, far_thres
 /// A lane wanting `K` on the left half-plane therefore needs `I` as well, so `NEED_I` is
 /// promoted to `true` whenever any lane is there.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn ik_whole_plane<P, E, V, const NE: usize, const NO: usize, const SCALED: bool, const NEED_I: bool>(
     nu: V,
     z: Complex<V>,
@@ -235,7 +258,7 @@ where
         (i_out, k_out)
     } else {
         let i_out = if const { NEED_I } { unscale_by_real::<P, V>(i_out, z.re, far_threshold) } else { i_out };
-        (i_out, k_out * (-z).exp_p::<P>())
+        (i_out, unscale_by_exp::<P, V>(k_out, -z, far_threshold))
     }
 }
 
@@ -267,6 +290,7 @@ where
 /// same rotation (conjugated) is what the `Y` and other-`H` steps need. One `sin_cos` of
 /// `Re z`, one `sincos_pi` of `nu/2`, one complex `exp`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn jyh_whole_plane<P, E, V, const NE: usize, const NO: usize, const SCALED: bool>(
     nu: V,
     z: Complex<V>,
@@ -364,8 +388,9 @@ where
     } else {
         let j = unscale_by_real::<P, V>(js, z.im, far_threshold);
         let y = unscale_by_real::<P, V>(ys, z.im, far_threshold);
-        let e_iz = times_i(z).exp_p::<P>();
-        let e_miz = (-times_i(z)).exp_p::<P>();
-        (j, y, h1s * e_iz, h2s * e_miz)
+        let iz = times_i(z);
+        let h1 = unscale_by_exp::<P, V>(h1s, iz, far_threshold);
+        let h2 = unscale_by_exp::<P, V>(h2s, -iz, far_threshold);
+        (j, y, h1, h2)
     }
 }

@@ -11,6 +11,7 @@ use thermite_special::tables::primal::GammaPrimalTables;
 
 use super::gamma::tgamma_impl;
 use crate::Complex;
+use crate::math::ComplexMathWithPolicy as _;
 use crate::vector::RealFloatVector;
 
 /// `zeta(z)`, or `zeta(z) - 1` when `ZETAC`, by the same Euler-Maclaurin expansion the real
@@ -24,6 +25,7 @@ use crate::vector::RealFloatVector;
 /// to exceed `|Im z|`. At `N = 10` that is comfortable to about `|Im z| = 4` and degrading
 /// past 10.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn zeta_impl<P: Policy, V: RealFloatVector, const ZETAC: bool>(z: Complex<V>) -> Complex<V>
 where
     V::Element: thermite::element::FloatElement + ZetaConsts + BernoulliNumbers,
@@ -60,7 +62,9 @@ where
 
     let ten = V::splat(<V::Element as thermite::element::FloatElement>::ConstRatio::<10, 1>::VALUE);
     let half = V::splat(<V::Element as thermite::element::FloatElement>::ConstRatio::<1, 2>::VALUE);
-    let boundary = n_s * (Complex::new(ten, V::ZERO) / (s - one) + Complex::new(half, V::ZERO));
+    // `s - 1`, which is `-z` exactly on the reflected lanes: `1 - z` has already rounded.
+    let sm1 = reflect.select(-z, z - one);
+    let boundary = n_s * (sm1.finv_p::<P>() * ten + half);
 
     // The correction ladder. Same recurrence and the same compile-time denominators as the
     // real kernel. The Bernoulli numbers stay real and multiply in as a scale.

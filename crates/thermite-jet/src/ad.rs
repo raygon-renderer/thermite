@@ -57,7 +57,7 @@
 
 use thermite::prelude::*;
 
-use crate::{JetValue, TaylorJet, factorial};
+use crate::{JetValue, TaylorJet};
 
 /// Nesting aliases, so a result type can be written without spelling out the
 /// tower. `JetN<V, C>` is `N` variables with `C` coefficients each, hence
@@ -143,6 +143,7 @@ pub trait AutoDiffJet<J: NestedJet, const N: usize>: Sized {
 /// Base-case impls: a value type carries no variables and IS its own base.
 macro_rules! impl_nested_base {
     ($($t:ty => |$n:ident| $from:expr),* $(,)?) => {$(
+        #[thermite::no_panic_all]
         impl NestedJet for $t {
             const VARS: usize = 0;
             type Base = Self;
@@ -175,6 +176,7 @@ impl_nested_base! {
     f64 => |n| n as f64,
 }
 
+#[thermite::no_panic_all]
 impl<R: thermite::register::FloatRegister> NestedJet for Vector<R> {
     const VARS: usize = 0;
     type Base = Self;
@@ -202,11 +204,13 @@ impl<R: thermite::register::FloatRegister> NestedJet for Vector<R> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: NestedJet, const C: usize> NestedJet for TaylorJet<V, C> {
     const VARS: usize = V::VARS + 1;
     type Base = V::Base;
 
     #[inline(always)]
+    #[may_panic]
     fn nested_coefficient(&self, idx: &[usize]) -> Self::Base {
         self.c[idx[0]].nested_coefficient(&idx[1..])
     }
@@ -233,6 +237,7 @@ impl<V: NestedJet, const C: usize> NestedJet for TaylorJet<V, C> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<J: NestedJet, const N: usize> Expansion<J, N> {
     /// Wraps an already-evaluated nested jet.
     #[inline(always)]
@@ -268,6 +273,7 @@ impl<J: NestedJet, const N: usize> Expansion<J, N> {
     /// # Panics
     /// If any `idx[i]` is out of range for its level.
     #[inline(always)]
+    #[may_panic]
     pub fn coefficient(&self, idx: [usize; N]) -> J::Base {
         self.jet.nested_coefficient(&idx)
     }
@@ -281,17 +287,36 @@ impl<J: NestedJet, const N: usize> Expansion<J, N> {
     /// # Panics
     /// If any `idx[i]` is out of range for its level.
     #[inline(always)]
+    #[may_panic]
     pub fn partial(&self, idx: [usize; N]) -> J::Base {
+        let mut out = self.jet.nested_coefficient(&idx);
+
+        // The factorials go in as groups of whole factors, each group small enough to be
+        // exact in every float type, so neither the integer nor its conversion can overflow.
         let mut scale = 1u64;
         let mut i = 0;
         while i < N {
-            scale *= factorial(idx[i]);
+            let mut k = 2;
+            while k <= idx[i] {
+                match grouped_scale(scale, k as u64) {
+                    Some(s) => scale = s,
+                    None => {
+                        out = out * J::base_from_count(scale);
+                        scale = k as u64;
+                    }
+                }
+                k += 1;
+            }
             i += 1;
         }
-        self.jet.nested_coefficient(&idx) * J::base_from_count(scale)
+        out * J::base_from_count(scale)
     }
 
     /// Every first derivative, `[df/dx_0, ..., df/dx_{N-1}]`.
+    ///
+    /// # Panics
+    /// If the jets are of order zero (`C == 1`), which carry no derivatives.
+    #[may_panic]
     #[inline(always)]
     pub fn gradient(&self) -> [J::Base; N] {
         let mut out = [self.value(); N];
@@ -303,6 +328,17 @@ impl<J: NestedJet, const N: usize> Expansion<J, N> {
             v += 1;
         }
         out
+    }
+}
+
+/// `scale * k`, or `None` where it passes `2^24`, the largest count every float type holds
+/// exactly.
+#[inline(always)]
+#[thermite::no_panic]
+fn grouped_scale(scale: u64, k: u64) -> Option<u64> {
+    match scale.checked_mul(k) {
+        Some(s) if s <= 1 << 24 => Some(s),
+        _ => None,
     }
 }
 

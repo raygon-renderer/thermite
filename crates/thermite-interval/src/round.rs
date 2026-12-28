@@ -29,6 +29,7 @@ use crate::IntervalFloatVector;
 /// Knuth 2Sum, from thermite-compensated's canonical implementation:
 /// `s + r == a + b` exactly, `s = fl(a + b)`. Branch-free.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn two_sum<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
     thermite_compensated::ScalarValue::two_sum(a, b)
 }
@@ -40,6 +41,7 @@ pub(crate) fn two_sum<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
 /// on `HAS_NATIVE_FMA` as a _performance_ choice (the split form is ~17 ops),
 /// but correctness does not depend on the gate.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn two_prod<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
     thermite_compensated::ScalarValue::two_prod(a, b)
 }
@@ -54,6 +56,7 @@ pub(crate) fn two_prod<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
 ///
 /// The remainder is available for a residual-widened division, but nothing uses it yet.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn two_quot<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
     thermite_compensated::ScalarValue::two_quot(a, b)
 }
@@ -61,6 +64,7 @@ pub(crate) fn two_quot<V: IntervalFloatVector>(a: V, b: V) -> (V, V) {
 /// Exact square `(p, r)` with `p + r == a * a`, from thermite-compensated
 /// (FMA fast path, Veltkamp fallback).
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn two_square<V: IntervalFloatVector>(a: V) -> (V, V) {
     thermite_compensated::ScalarValue::square(a)
 }
@@ -69,6 +73,7 @@ pub(crate) fn two_square<V: IntervalFloatVector>(a: V) -> (V, V) {
 /// escape zero through the entire denormal range (so a flush-to-zero
 /// environment still widens past everything it might flush).
 #[inline(always)]
+#[thermite::no_panic]
 fn scale_amount<V: IntervalFloatVector>(x: V) -> V {
     let eps = <V as FloatVector>::EPSILON;
     x.abs().mul_adde(eps + eps, V::MIN_POSITIVE)
@@ -78,6 +83,7 @@ fn scale_amount<V: IntervalFloatVector>(x: V) -> V {
 /// whose unrounded input was finite collapses to `MAX` (the rounded `+inf`
 /// hides a true value in `(MAX, inf)`).
 #[inline(always)]
+#[thermite::no_panic]
 fn clamp_lo_overflow<V: IntervalFloatVector>(widened: V, raw: V) -> V {
     // raw == +inf with finite operands means overflow, while raw == -inf is a
     // legitimate lower bound and must stay. NaN raws pass through (poison).
@@ -87,6 +93,7 @@ fn clamp_lo_overflow<V: IntervalFloatVector>(widened: V, raw: V) -> V {
 
 /// Symmetric clamp for a non-finite UPPER bound.
 #[inline(always)]
+#[thermite::no_panic]
 fn clamp_hi_overflow<V: IntervalFloatVector>(widened: V, raw: V) -> V {
     let overflowed = raw.cmp_eq(V::NEG_INFINITY);
     overflowed.select(V::MIN, widened)
@@ -95,11 +102,13 @@ fn clamp_hi_overflow<V: IntervalFloatVector>(widened: V, raw: V) -> V {
 // --- bump: unconditional ulp step -------------------------------------------
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn bump_down<V: IntervalFloatVector>(x: V) -> V {
     x.next_down()
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn bump_up<V: IntervalFloatVector>(x: V) -> V {
     x.next_up()
 }
@@ -107,12 +116,14 @@ pub(crate) fn bump_up<V: IntervalFloatVector>(x: V) -> V {
 // --- scale: multiplicative widening, clamped ---------------------------------
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn scale_down<V: IntervalFloatVector>(x: V) -> V {
     let w = x.is_finite().select(x - scale_amount(x), x);
     clamp_lo_overflow(w, x)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn scale_up<V: IntervalFloatVector>(x: V) -> V {
     let w = x.is_finite().select(x + scale_amount(x), x);
     clamp_hi_overflow(w, x)
@@ -120,9 +131,22 @@ pub(crate) fn scale_up<V: IntervalFloatVector>(x: V) -> V {
 
 // --- residual: step only where the EFT proves rounding erred, clamped --------
 
+/// Lanes where the residual of a product `p` may itself have underflowed, so that a zero
+/// residual proves nothing and the bound has to step anyway.
+///
+/// The lowest bit of an exact product is within `2 * precision` bits of `p`, so it stays
+/// representable for `|p| >= 4 * MIN_POSITIVE / EPSILON` (`2^-968` in `f64`, `2^-101` in `f32`).
+#[inline(always)]
+#[thermite::no_panic]
+pub(crate) fn residual_underflows<V: IntervalFloatVector>(p: V) -> V::Mask {
+    let floor = (V::MIN_POSITIVE / <V as FloatVector>::EPSILON) * (V::TWO + V::TWO);
+    p.abs().cmp_lt(floor)
+}
+
 /// Lower-bound widening of `s` given the exact residual `r` of the op that
 /// produced it: the rounded result sits above the exact value iff `r < 0`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn residual_down<V: IntervalFloatVector>(s: V, r: V) -> V {
     let w = s.next_down_c(r.cmp_lt(V::ZERO));
     clamp_lo_overflow(w, s)
@@ -130,6 +154,7 @@ pub(crate) fn residual_down<V: IntervalFloatVector>(s: V, r: V) -> V {
 
 /// Upper-bound widening of `s` given the exact residual `r`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn residual_up<V: IntervalFloatVector>(s: V, r: V) -> V {
     let w = s.next_up_c(r.cmp_gt(V::ZERO));
     clamp_hi_overflow(w, s)

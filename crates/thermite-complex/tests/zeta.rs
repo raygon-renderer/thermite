@@ -73,6 +73,13 @@ fn agrees_with_the_real_kernel_on_the_real_axis() {
 
 // zeta(conj z) = conj(zeta(z)), which the kernel gets from its arithmetic rather than from any
 // special handling, so this fails if a branch treats the half-planes asymmetrically.
+/// Just left of the origin, where `1 - z` rounds z away. zeta(0) = -1/2, and mpmath.
+#[test]
+fn just_left_of_the_origin() {
+    assert!(rel(zeta(-1e-20, 0.0), (-0.5, 0.0)) < 1e-13);
+    assert!(rel(zeta(-1e-10, 0.0), (-0.49999999990810615, 0.0)) < 1e-13);
+}
+
 #[test]
 fn conjugate_symmetry() {
     for &(re, im) in &[(2.0f64, 1.5f64), (0.5, 3.0), (-1.5, 2.0), (4.0, 0.25)] {

@@ -35,6 +35,7 @@ use thermite_dual::{Dual, DualValue};
 
 use crate::JetValue;
 
+#[thermite::no_panic_all]
 impl<V: DualValue + JetValue, const M: usize> JetValue for Dual<V, M> {
     const VAL_ZERO: Self = Self::ZERO;
     const VAL_ONE: Self = Self::ONE;
