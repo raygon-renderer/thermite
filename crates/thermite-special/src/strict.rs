@@ -21,6 +21,7 @@ use thermite::prelude::*;
 /// formed, since it overflows (or underflows) where the product with `a` does not
 /// (`I_0(713)` is 6.7e307, and `e^713` is past the format).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn times_twice<V: FloatVector>(a: V, h: V) -> V {
     let ah = a * h;
 
@@ -44,6 +45,7 @@ pub fn times_twice<V: FloatVector>(a: V, h: V) -> V {
 /// and loses the digits at the zero. Both outer subtractions are strict, since each consumes
 /// the previous one's strict result.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn sub_thrice<V: FloatVector>(x: V, a: V, lo: V, lo2: V) -> V {
     let xa = x - a;
 

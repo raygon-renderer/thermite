@@ -148,6 +148,12 @@ where
     let result = reflected.select(-V::PI / res, is_int.select(int_res, res));
     let mut result = is_neg_int.select(V::NAN, result);
 
+    // z sin(pi z) ~ pi z^2 underflows for tiny negative z, long before the result overflows.
+    let tiny_neg = reflected & z.cmp_lt(V::SQRT_EPSILON);
+    if thermite::unlikely(tiny_neg.any()) {
+        result = tiny_neg.select(V::ONE / orig_z - V::EULER_GAMMA, result);
+    }
+
     if const {
         P::POLICY.precision.ge(PrecisionPolicy::Best)
             && matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve)
@@ -160,6 +166,19 @@ where
     }
 
     is_zero.select(zero_res, result)
+}
+
+/// The argument of the scaled Lanczos rational: `z` capped at `1 / EPSILON`, before either
+/// polynomial overflows. The sum tends to a constant as `$1 + O(1/z)$`, so past the cap it no
+/// longer moves.
+#[inline(always)]
+fn lanczos_arg<E, V>(z: V) -> V
+where
+    E: FloatElementWithBits,
+    V: FloatVector<Element = E>,
+{
+    let cap = V::splat(E::ONE / E::EPSILON);
+    z.cmp_gt(cap).select(cap, z)
 }
 
 /// Shared `lgamma_r` implementation (log-gamma with its separate sign) for all real
@@ -187,7 +206,8 @@ where
     if const { P::POLICY.avoid_branching } || reflect.any() {
         let pix = z * z.sin_pi_p::<P>(); // z * sin(pi * z)
 
-        signum |= reflect.select(pix.signed_zero(), signum);
+        // Gamma(z) = -pi / (z sin(pi z) Gamma(|z|)): the opposite sign.
+        signum |= reflect.select((-pix).signed_zero(), signum);
 
         t = reflect.select(pix.abs(), t);
     }
@@ -199,7 +219,7 @@ where
     let b = z - V::HALF;
     let g = V::splat(l.g);
 
-    let mut lanczos_sum = z.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q);
+    let mut lanczos_sum = lanczos_arg::<E, V>(z).poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q);
 
     // Full A term
     let mut a = (b + g).ln_p::<P>() - V::ONE;
@@ -284,9 +304,9 @@ where
     let (a, b) = (a.max(b), a.min(b));
 
     let mut result = shift
-        * a.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
-        * (b.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
-            / c.poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q));
+        * lanczos_arg::<E, V>(a).poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
+        * (lanczos_arg::<E, V>(b).poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q)
+            / lanczos_arg::<E, V>(c).poly_rational_n_p::<P, _, _>(&l.p_expg_scaled, &l.q));
 
     let gh = V::splat(l.g) - V::HALF;
 

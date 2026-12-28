@@ -256,8 +256,7 @@ where
     // Series arm.
     let mut s = V::ZERO;
     if const { P::POLICY.avoid_branching } || thermite::unlikely(near.any()) {
-        // FloatConsts, not FloatVector: `Compensated`'s FloatVector::EPSILON is the
-        // single-width one, and its consts table carries the real 2^-105.
+        // The element's own epsilon: 2^-105 for a `Compensated` f64.
         let tol = <V as FloatConsts>::EPSILON * V::HALF;
         let mut term = V::splat(inv_fact);
         s = term;

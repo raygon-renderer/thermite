@@ -472,7 +472,16 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
             };
         }
 
-        (use_series.select(series_n, cf_n), use_series.select(series_m, cf_m))
+        let (mut r_n, mut r_m) = (use_series.select(series_n, cf_n), use_series.select(series_m, cf_m));
+
+        if const { P::POLICY.check_overflow } {
+            // Zero at infinity, where the continued fraction is `inf * 0`.
+            let inf = x.cmp_eq(Self::INFINITY);
+            r_n = inf.select(Self::ZERO, r_n);
+            r_m = inf.select(Self::ZERO, r_m);
+        }
+
+        (r_n, r_m)
     }
 
     #[inline(always)]
@@ -1427,7 +1436,8 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
             && let Some([h, tail]) = gaussian_exact_argument(x, c)
         {
             let e = (-Self::HALF * h).exp_p::<P>();
-            return a * (tail * -Self::HALF).mul_adde(e, e);
+            // Past overflow `e` is already the correct zero and the residual is NaN.
+            return a * h.is_finite().select((tail * -Self::HALF).mul_adde(e, e), e);
         }
 
         let xc = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
@@ -1467,7 +1477,22 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
     fn planck<P: Policy>(self) -> Self {
         // x^3/(e^x - 1) = x^2 / phi_1(x). phi_1 is 1 at the origin, so the direct quotient's
         // 0/0 never forms and the x^2 limit needs no special case.
-        (self * self).approx_div_p::<P>(Self::phi_n_p::<P, 1>(self))
+        let phi = Self::phi_n_p::<P, 1>(self);
+        let y = (self * self).approx_div_p::<P>(phi);
+
+        if const { P::POLICY.check_overflow } {
+            // phi_1 overflows while the quotient is still an ordinary number, and e^x - 1 is
+            // e^x long before that: x^3 e^{-x}, with the exponential in two halves.
+            let far = phi.cmp_eq(Self::INFINITY) | self.cmp_eq(Self::INFINITY);
+            if thermite::unlikely(far.any()) {
+                let half = (-self * Self::HALF).exp_p::<P>();
+                let xh = self * half;
+                let tail = half.is_zero().select(Self::ZERO, (xh * self) * xh);
+                return far.select(tail, y);
+            }
+        }
+
+        y
     }
 
     #[rustfmt::skip]
@@ -1477,11 +1502,11 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
         let x4 = x2.square();
         let x8 = x4.square();
 
-        if const { N != 0 } {
-            unsafe { core::hint::assert_unchecked(N == n); }
-        }
+        // A nonzero `N` is the degree, as a constant the `match` folds on. (It was a
+        // promise that `n == N` handed to the optimizer, which a public caller could break.)
+        let n = if const { N != 0 } { N } else { n };
 
-        // hand-tuned Estrin's scheme polynomials
+        // hand-tuned Estrin's scheme polynomials; degrees outside 1..=13 are not tabled
         match n {
             1 => x,
             2 => x2.mul_adde(const_splat!(ratio <E>: 3 / 2), const_splat!(ratio <E>: -1 / 2)),
@@ -1532,7 +1557,9 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
                     x2.mul_adde(const_splat!(ratio <E>: -45045 / 512), const_splat!(ratio <E>: 3003 / 1024)),
                 ),
             ),
-            _ => unsafe { core::hint::unreachable_unchecked() },
+            // Unreachable from `legendre`, which sends only 1..=13 here; a direct call with
+            // another degree gets NaN instead of undefined behaviour.
+            _ => Self::NAN,
         }
     }
 
@@ -2020,7 +2047,7 @@ pub trait SpecializedRealSpecialMath<E>: SpecializedSpecialMath<E> + PrimalFloat
         // and the `erf` form needs an FMA-vs-not split only to fold the `1 +`.
         let c = (-(alpha * self)).scale(FloatConsts::FRAC_1_SQRT_2).erfc_p::<P>();
 
-        self.scale(E::ConstRatio::<1, 2>::VALUE) * c
+        generic::hermite::decayed::<P, Self>(self.scale(E::ConstRatio::<1, 2>::VALUE), c)
     }
 
     #[inline(always)]
@@ -2032,7 +2059,13 @@ pub trait SpecializedRealSpecialMath<E>: SpecializedSpecialMath<E> + PrimalFloat
         let e = (-beta_x).exp_p::<P>();
         let s = (Self::ONE + e).approx_reciprocal_p::<P>();
 
-        x * s
+        let y = x * s;
+        if const { P::POLICY.check_overflow } {
+            // `x * s` is `-inf * 0` at the far end, where the limit is 0.
+            e.cmp_eq(Self::INFINITY).select(Self::ZERO, y)
+        } else {
+            y
+        }
     }
 
     fn lgamma_r<P: Policy>(self) -> (Self, Self);
@@ -2070,7 +2103,7 @@ pub trait SpecializedRealSpecialMath<E>: SpecializedSpecialMath<E> + PrimalFloat
 
                 y += (n + n) / d;
 
-                y
+                large_root::<P, E, Self>(self, pre_root, y)
             }
         };
 
@@ -2122,7 +2155,7 @@ pub trait SpecializedRealSpecialMath<E>: SpecializedSpecialMath<E> + PrimalFloat
 
                 y += (num + num) / d;
 
-                y
+                large_root::<P, E, Self>(self, pre_root, y)
             }
         };
 
@@ -2339,14 +2372,21 @@ pub trait SpecializedRealPrimalMath<E>: SpecializedRealSpecialMath<E> + PrimalPr
 
         // 0.5 * x * erfc(-ax / sqrt(2)). See `gelu` for why this is not `1 + erf`.
         let c = (-alpha_x).scale(FloatConsts::FRAC_1_SQRT_2).erfc_p::<P>();
-        let y = self.scale(E::ConstRatio::<1, 2>::VALUE) * c;
+        let y = generic::hermite::decayed::<P, Self>(self.scale(E::ConstRatio::<1, 2>::VALUE), c);
 
-        let dy = (alpha_x * alpha_x)
+        let phi = (alpha_x * alpha_x)
             .scale(E::ConstRatio::<{ -1 }, 2>::VALUE)
             .exp_p::<P>()
             .scale(FloatConsts::FRAC_1_SQRT_TAU);
 
-        (y, dy.mul_adde(alpha_x, y))
+        // d/dx [x Phi(ax)] = Phi(ax) + ax phi(ax), and Phi(ax) = c / 2.
+        let half_c = c.scale(E::ConstRatio::<1, 2>::VALUE);
+        let mut dy = phi.mul_adde(alpha_x, half_c);
+        if const { P::POLICY.check_overflow } {
+            dy = phi.is_zero().select(half_c, dy);
+        }
+
+        (y, dy)
     }
 
     #[inline(always)]
@@ -2357,10 +2397,18 @@ pub trait SpecializedRealPrimalMath<E>: SpecializedRealSpecialMath<E> + PrimalPr
         let e = (-beta_x).exp_p::<P>();
         let s = (Self::ONE + e).approx_reciprocal_p::<P>();
 
-        let y = x * s;
+        let mut y = x * s;
 
         // dy/dx = s + beta * y * (1 - s), with 1 - s = e * s (stable near s ~ 1)
-        let dy = (beta * y).mul_adde(e * s, s);
+        let mut dy = (beta * y).mul_adde(e * s, s);
+
+        if const { P::POLICY.check_overflow } {
+            // `e * s` is `inf * 0` once `e` overflows, where both are 0 to rounding, and
+            // `y * e` is `inf * 0` at the other infinity, where the slope is `s = 1`.
+            let gone = e.cmp_eq(Self::INFINITY);
+            y = gone.select(Self::ZERO, y);
+            dy = gone.select(Self::ZERO, e.is_zero().select(s, dy));
+        }
 
         (y, dy)
     }
@@ -2395,7 +2443,7 @@ pub trait SpecializedRealPrimalMath<E>: SpecializedRealSpecialMath<E> + PrimalPr
 
                 y += (n + n) / d;
 
-                y
+                large_root::<P, E, Self>(self, pre_root, y)
             }
         };
 
@@ -2453,7 +2501,7 @@ pub trait SpecializedRealPrimalMath<E>: SpecializedRealSpecialMath<E> + PrimalPr
 
                 y += (num + num) / d;
 
-                y
+                large_root::<P, E, Self>(self, pre_root, y)
             }
         };
 
@@ -2518,6 +2566,56 @@ fn laguerre_rcp<E: FloatElement>(k: usize) -> E {
     E::from_ratio(1, (k + 1) as thermite::LargeInt)
 }
 
+/// `w`, the Halley result for `$W_{-1}(x)$`, with the lanes nearest `$0^-$` redone: the Halley
+/// step forms `$e^{-w}$`, which overflows while `x` is still a normal number.
+///
+/// There `$w + \ln(-w) = \ln(-x)$` has no exponential in it. The seed `L - ln(-L)` is within
+/// 1e-2, and each Newton step squares that over `2 w^2`, so two reach working precision.
+#[inline(always)]
+fn lambert_wm1_tail<P: Policy, V: FloatVector + TranscendentalMathWithPolicy>(x: V, w: V) -> V {
+    let bound = V::MIN_POSITIVE * V::splat(V::Element::from_int(-1024));
+    let far = x.cmp_lt(V::ZERO) & x.cmp_gt(bound);
+    if !thermite::unlikely(far.any()) {
+        return w;
+    }
+    let l = (-x).ln_p::<P>();
+    let mut t = l - (-l).ln_p::<P>();
+    let mut i = 0;
+    while i < 2 {
+        t -= ((t - l) + (-t).ln_p::<P>()) / (V::ONE + V::ONE / t);
+        i += 1;
+    }
+    far.select(t, w)
+}
+
+/// `root`, the refined `N`-th root of `pre_root = 1 + |x|^N`, or `|x|` where the 1 is below
+/// rounding: there the root is `|x|` to working precision, while the products of the refining
+/// step can overflow.
+#[inline(always)]
+fn large_root<P: Policy, E: FloatElement, V: FloatVector<Element = E>>(x: V, pre_root: V, root: V) -> V {
+    if const { P::POLICY.check_overflow } {
+        let large = pre_root.cmp_gt(V::splat(E::from_int(4) / E::EPSILON));
+        large.select(x.abs(), root)
+    } else {
+        root
+    }
+}
+
+/// The asymptotes of `algebraic_swish` where `x^2` overflows: `x` and 1 on the right, 0 and 0
+/// on the left, against `y` and the slope `dy` elsewhere.
+#[inline(always)]
+fn algebraic_swish_ends<P: Policy, V: FloatVector>(x: V, y: V, dy: V) -> (V, V) {
+    if const { P::POLICY.check_overflow } {
+        let far = (x * x).cmp_eq(V::INFINITY);
+        (
+            far.select(x.select_negative(V::ZERO, x), y),
+            far.select(x.select_negative(V::ZERO, V::ONE), dy),
+        )
+    } else {
+        (y, dy)
+    }
+}
+
 /// `(k x, e^{-|k x|})` for `softplus` and `softplus_d`.
 ///
 /// `k * x` rounds once, and on the left, where the answer _is_ `e^{kx}/k`, the exp amplifies
@@ -2536,7 +2634,9 @@ fn softplus_exp_leg<P: Policy, V: FloatVector + TranscendentalMathWithPolicy>(x:
         });
         if let Some([kx, lo]) = exact {
             let e = kx.abs().neg().exp_p::<P>();
-            return (kx, kx.select_negative(-lo, lo).nmul_adde(e, e));
+            // Past overflow `e` is already the correct zero and the residual is NaN.
+            let corrected = kx.select_negative(-lo, lo).nmul_adde(e, e);
+            return (kx, kx.is_finite().select(corrected, e));
         }
     }
 
@@ -2560,7 +2660,11 @@ fn boxcox_inverse_exponent<P: Policy, V: FloatVector + TranscendentalMathWithPol
             [W::cast_into(p), W::cast_into(pl)]
         });
         if let Some([p, pl]) = exact {
-            return (p.ln_1p_p::<P>() + pl / (V::ONE + p)) / lambda;
+            // At the pole (`1 + p = 0`) and past overflow the log already holds the limit, and
+            // the correction is NaN.
+            let base = V::ONE + p;
+            let sound = base.cmp_ne(V::ZERO) & p.is_finite();
+            return p.ln_1p_p::<P>().add_c(sound, pl / base) / lambda;
         }
     }
 

@@ -50,6 +50,19 @@ use crate::tables::bessel::{BesselI, BesselK};
 /// at the top tier (5.19e-15 to 2.08e-12, see [`recurrence_x_coeff`]), and 8 loses five.
 pub(super) const RECURRENCE_MARGIN: usize = 24;
 
+/// `n` capped to where a loop counter still steps by one exactly, on the half-integer grid
+/// too: past `2^24` an `f32` counter stops moving. Every function here has long since
+/// reached its limit in the order by then.
+#[inline(always)]
+pub(super) fn cap_count<E, V>(n: V) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E>,
+{
+    let cap = V::splat(E::from_int((E::MAX_LARGE_UINT / 2 - 1) as thermite::LargeInt));
+    n.cmp_gt(cap).select(cap, n)
+}
+
 /// Terms in the asymptotic series.
 ///
 /// The series is divergent, so this is a truncation and not a convergence count. 24 was the
@@ -102,7 +115,9 @@ where
         let full = ax.exp_p::<P>();
         hi = if any_far {
             let half = (ax * V::HALF).exp_p::<P>();
-            far.select(times_twice(hi, half), hi * full)
+            // At infinity the product is `0 * inf`.
+            let split = ax.cmp_eq(V::INFINITY).select(ax, times_twice(hi, half));
+            far.select(split, hi * full)
         } else {
             hi * full
         };
@@ -152,7 +167,8 @@ where
         let full = ax.exp_p::<P>();
         hi = if any_far {
             let half = (ax * V::HALF).exp_p::<P>();
-            far.select(times_twice(hi, half), hi * full)
+            let split = ax.cmp_eq(V::INFINITY).select(ax, times_twice(hi, half));
+            far.select(split, hi * full)
         } else {
             hi * full
         };
@@ -320,6 +336,18 @@ where
 
         value = i0 * prod;
         prev = i0 * prod_prev;
+
+        if const { !SCALED } {
+            // `I_0` can overflow where `I_N` is an ordinary number: there the scaled seed takes
+            // half the exponential, and the product, which is small, the other half.
+            let far = need_rec & ax.cmp_ge(V::splat(t.far_threshold));
+            if thermite::unlikely(far.any()) {
+                let half = (ax * V::HALF).exp_p::<P>();
+                let seed = bessel_i0_impl::<P, V, NS, NL, NF, true>(ax, t) * half;
+                value = far.select(seed * (prod * half), value);
+                prev = far.select(seed * (prod_prev * half), prev);
+            }
+        }
     }
 
     // ---- Large-x asymptotic series --------------------------------------------------
@@ -368,7 +396,18 @@ where
     V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
     P: Policy,
 {
-    unscale_i_pair_masked::<P, V>(a, b, ax, ax.cmp_ge(V::splat(far_threshold)))
+    let far = ax.cmp_ge(V::splat(far_threshold));
+    let (ua, ub) = unscale_i_pair_masked::<P, V>(a, b, ax, far);
+    if thermite::unlikely(far.any()) {
+        // `a` is a signed zero at infinity, where the product is `0 * inf`.
+        let inf = ax.cmp_eq(V::INFINITY);
+        (
+            inf.select(V::INFINITY.copysign(a), ua),
+            inf.select(V::INFINITY.copysign(b), ub),
+        )
+    } else {
+        (ua, ub)
+    }
 }
 
 /// `unscale_i_pair` with the far mask supplied, for an arithmetic where "far" is not a
@@ -521,7 +560,8 @@ where
         if const { SCALED } {
             lo *= x.exp_p::<P>();
         }
-        value = lo;
+        // The log term is `-inf * 0` at the origin.
+        value = x.is_zero().select(V::INFINITY, lo);
     }
 
     if !small.all() {
@@ -604,6 +644,64 @@ where
     // `(K_{N-1}, K_N)`. The upward walk passes through order `N-1` anyway, so returning both
     // costs nothing and lets `Dual` use `K_N' = -K_{N-1} - (N/x)K_N` without a second pass
     // over the recurrence.
+    (prev, cur)
+}
+
+/// `$(K_{N-1}(x), K_N(x))$` for `N >= 2`, or both times `$e^{x}$` when `SCALED`: the two closed
+/// forms and [`bessel_kn_recur`].
+///
+/// The unscaled seeds underflow past `exp_split_threshold` while `$K_N$` may still be an
+/// ordinary number. Those lanes seed from the scaled forms times `$e^{-x/2}$` and take the
+/// other half of the exponential after the walk.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn bessel_kn_pair_impl<
+    P,
+    E,
+    V,
+    const AS: usize,
+    const AD: usize,
+    const AL: usize,
+    const ALD: usize,
+    const BS: usize,
+    const BD: usize,
+    const BL: usize,
+    const BLD: usize,
+    const IS: usize,
+    const IL: usize,
+    const IF: usize,
+    const JS: usize,
+    const JL: usize,
+    const JF: usize,
+    const N: i32,
+    const SCALED: bool,
+>(
+    x: V,
+    t0: &BesselK<E, AS, AD, AL, ALD>,
+    t1: &BesselK<E, BS, BD, BL, BLD>,
+    ti0: &BesselI<E, IS, IL, IF>,
+    ti1: &BesselI<E, JS, JL, JF>,
+) -> (V, V)
+where
+    E: FloatElement,
+    V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
+    P: Policy,
+{
+    let k0 = bessel_k0_impl::<P, E, V, AS, AD, AL, ALD, IS, IL, IF, SCALED>(x, t0, ti0);
+    let k1 = bessel_k1_impl::<P, E, V, BS, BD, BL, BLD, JS, JL, JF, SCALED>(x, t1, ti1);
+    let (prev, cur) = bessel_kn_recur::<E, V, N>(x, k0, k1);
+
+    if const { !SCALED } {
+        let far = x.cmp_ge(V::splat(t0.exp_split_threshold));
+        if thermite::unlikely(far.any()) {
+            let half = (-x * V::HALF).exp_p::<P>();
+            let s0 = bessel_k0_impl::<P, E, V, AS, AD, AL, ALD, IS, IL, IF, true>(x, t0, ti0) * half;
+            let s1 = bessel_k1_impl::<P, E, V, BS, BD, BL, BLD, JS, JL, JF, true>(x, t1, ti1) * half;
+            let (p, c) = bessel_kn_recur::<E, V, N>(x, s0, s1);
+            return (far.select(p * half, prev), far.select(c * half, cur));
+        }
+    }
+
     (prev, cur)
 }
 
@@ -826,7 +924,7 @@ where
         let margin = V::splat(E::from_int(RECURRENCE_MARGIN as _));
 
         // Asymptotic lanes start at zero so they do not raise the loop's trip count.
-        let mut k = need_rec.select(ax.mul_adde(coeff, n + margin).ceil(), V::ZERO);
+        let mut k = need_rec.select(cap_count::<E, V>(ax.mul_adde(coeff, n + margin).ceil()), V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
 
@@ -841,6 +939,16 @@ where
         }
 
         value = i0 * prod;
+
+        if const { !SCALED } {
+            // As in the const form: `I_0` can overflow where `I_n` does not.
+            let far = need_rec & ax.cmp_ge(V::splat(t.far_threshold));
+            if thermite::unlikely(far.any()) {
+                let half = (ax * V::HALF).exp_p::<P>();
+                let seed = bessel_i0_impl::<P, V, NS, NL, NF, true>(ax, t) * half;
+                value = far.select(seed * (prod * half), value);
+            }
+        }
     }
 
     if use_asym.any() {
@@ -893,7 +1001,30 @@ where
 {
     let k0 = bessel_k0_impl::<P, E, V, AS, AD, AL, ALD, IS, IL, IF, SCALED>(x, t0, ti0);
     let k1 = bessel_k1_impl::<P, E, V, BS, BD, BL, BLD, JS, JL, JF, SCALED>(x, t1, ti1);
+    let kn = bessel_kv_recur::<E, V>(x, n, k0, k1);
 
+    if const { !SCALED } {
+        // As in the const form: the seeds can underflow where `K_n` does not.
+        let far = x.cmp_ge(V::splat(t0.exp_split_threshold)) & n.cmp_gt(V::ONE);
+        if thermite::unlikely(far.any()) {
+            let half = (-x * V::HALF).exp_p::<P>();
+            let s0 = bessel_k0_impl::<P, E, V, AS, AD, AL, ALD, IS, IL, IF, true>(x, t0, ti0) * half;
+            let s1 = bessel_k1_impl::<P, E, V, BS, BD, BL, BLD, JS, JL, JF, true>(x, t1, ti1) * half;
+            return far.select(bessel_kv_recur::<E, V>(x, n, s0, s1) * half, kn);
+        }
+    }
+
+    kn
+}
+
+/// The walk of [`bessel_kv_impl`] from its two seeds to order `n >= 0` per lane.
+#[inline(always)]
+fn bessel_kv_recur<E, V>(x: V, n: V, k0: V, k1: V) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E>,
+{
+    let n = cap_count::<E, V>(n);
     let two_over_x = V::TWO / x;
     let mut prev = k0;
     let mut cur = k1;

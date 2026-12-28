@@ -405,8 +405,10 @@ where
     } else {
         factor * yrs.nmul_adde(ss, rc * cc)
     };
-    // Zero at infinity, where `sin_cos` is NaN and `factor` is 0.
-    ax.cmp_eq(V::INFINITY).select(V::ZERO, value)
+    // Zero at infinity, where `sin_cos` is NaN and `factor` is 0, and from half the format's
+    // maximum, where the repair's doubled argument is infinite: the envelope is far below an
+    // ulp of 1 by then.
+    (ax + ax).cmp_eq(V::INFINITY).select(V::ZERO, value)
 }
 
 /// `$Y_0(x)$` and `$Y_1(x)$`, selected by `ORDER_ONE`.
@@ -535,7 +537,12 @@ where
         // `J_1`'s factored form carries an extra `1/x` on the Y side. Folding the addend into
         // an FMA measures zero change on all three compensation arms: the
         // 1.58 of 2.20 eps here is the `ln` and the rounded `2/pi`.
-        value = if const { ORDER_ONE } { z + rat / x } else { z + rat };
+        value = if const { ORDER_ONE } {
+            // `ln(x) J_1(x)` is `-inf * 0` at the origin.
+            x.is_zero().select(V::NEG_INFINITY, z + rat / x)
+        } else {
+            z + rat
+        };
     }
 
     if !small.all() {
@@ -554,13 +561,20 @@ where
         } else {
             factor * yrs.mul_adde(cc, rc * ss)
         };
-        // Zero at infinity, as for `J`.
-        let hi = x.cmp_eq(V::INFINITY).select(V::ZERO, hi);
+        // Zero from half the format's maximum, as for `J`.
+        let hi = (x + x).cmp_eq(V::INFINITY).select(V::ZERO, hi);
         value = small.select(value, hi);
     }
 
     // No reflection: Y has a branch cut on the negative axis.
     x.cmp_lt(V::ZERO).select(V::NAN, value)
+}
+
+/// `y` from an upward walk at `x`, with `$-\infty$` where it overflowed: the step after two
+/// infinite orders is `inf - inf`. Nothing else is NaN at `x >= 0`.
+#[inline(always)]
+pub(super) fn saturate_y<V: FloatVector>(x: V, y: V) -> V {
+    (y.is_nan() & x.cmp_ge(V::ZERO)).select(V::NEG_INFINITY, y)
 }
 
 /// `(Y_{N-1}, Y_N)` by **upward** recurrence from the two closed forms.
@@ -602,7 +616,7 @@ where
         n += 1;
     }
 
-    (prev, cur)
+    (saturate_y(x, prev), saturate_y(x, cur))
 }
 
 /// `(J_{N-1}, J_N)` for `N >= 2`.
@@ -785,6 +799,7 @@ where
     let y0 = bessel_y_impl::<P, E, V, A1, A2, A3, AH, J1, J2, JH, false>(x, t0, tj0);
     let y1 = bessel_y_impl::<P, E, V, B1, B2, B3, BH, K1, K2, KH, true>(x, t1, tj1);
 
+    let n = super::ik::cap_count::<E, V>(n);
     let two_over_x = V::TWO / x;
     let mut prev = y0;
     let mut cur = y1;
@@ -801,7 +816,7 @@ where
         step += V::ONE;
     }
 
-    n.cmp_le(V::ZERO).select(y0, cur)
+    n.cmp_le(V::ZERO).select(y0, saturate_y(x, cur))
 }
 
 /// `J_n(x)` with a **per-lane** order.
@@ -848,8 +863,9 @@ where
         let mut prev = j0;
         let mut cur = j1;
         let mut step = V::ONE;
+        let count = super::ik::cap_count::<E, V>(n);
         loop {
-            let cont = step.cmp_lt(n) & use_fwd;
+            let cont = step.cmp_lt(count) & use_fwd;
             if cont.none() {
                 break;
             }
@@ -867,7 +883,8 @@ where
         let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
         let two_f = V::splat(E::from_int(2));
 
-        let mut k = (!use_fwd).select(ax.mul_adde(coeff, n + margin).ceil(), V::ZERO);
+        let start = super::ik::cap_count::<E, V>(ax.mul_adde(coeff, n + margin).ceil());
+        let mut k = (!use_fwd).select(start, V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
         let mut r1 = V::ONE;

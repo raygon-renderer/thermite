@@ -93,9 +93,10 @@ use crate::tables::lgamma1p::LogGamma1p;
 /// The smallest `x` at which the Hankel arm reaches full precision for order `nu`.
 ///
 /// Only used as a _gate_, so a slightly conservative value is harmless and an optimistic one
-/// costs accuracy. `nu` was swept to 12 when this was fitted. Past that the uniform Debye
-/// regime takes over and this form should not be trusted. See the table in the
-/// [module documentation](self).
+/// costs accuracy. The linear term was swept to `nu = 12`. Past that the series' terms grow
+/// while `(2k - 1)^2 < 4 nu^2`, so a fixed term count needs `x` to grow as `nu^2`: for the
+/// 29 terms of binary64 `0.135 nu^2`, and for the 5 of binary32 `2.13 nu^2` (mpmath, 2 eps
+/// against the envelope, `nu` to 200).
 ///
 /// `FLOOR_N / FLOOR_D` is the format's constant floor, which comes from `$e^{-2x} <
 /// \varepsilon$` and is therefore per-format: **`<17, 1>` for binary64 and `<13, 2>` for
@@ -109,9 +110,18 @@ where
 {
     let floor = V::splat(<E as FloatElement>::ConstRatio::<FLOOR_N, FLOOR_D>::VALUE);
 
-    // The order term, `1.75|nu| + 4`, fitted to the measured rise past `nu ~ 5`.
+    // Keyed on the format, as the term count is: binary32 counts to 2^24, binary64 to 2^53.
+    let square: V = if const { E::MAX_LARGE_UINT > 1 << 30 } {
+        const_splat!(ratio <E>: 3 / 20)
+    } else {
+        const_splat!(ratio <E>: 11 / 5)
+    };
+
+    // The order terms, `1.75|nu| + 4`, fitted to the measured rise past `nu ~ 5`, and the
+    // quadratic that takes over.
     nu.abs()
         .mul_adde(const_splat!(ratio <E>: 7 / 4), const_splat!(int <E>: 4))
+        .max(nu * nu * square)
         .max(floor)
 }
 
@@ -766,6 +776,12 @@ where
 {
     // Work at |nu| throughout and rotate once at the end.
     let a = nu.abs();
+
+    // Whole orders have their own kernels, but one can share a packet with a fractional order.
+    // `J` is then real at negative `x`, by parity.
+    let whole = a.round().cmp_eq(a);
+    let (flip, odd) = super::ik_real::whole_order_parity(a, x);
+    let (x, x_lo) = (x.neg_c(flip), x_lo.neg_c(flip));
 
     let gate = hankel_usable_from::<E, V, FN, FD>(a);
 

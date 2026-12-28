@@ -304,7 +304,7 @@ where
         k += 1;
     }
 
-    p1 * f
+    super::hermite::decayed::<P, V>(p1, f)
 }
 
 /// The runtime-degree twin of [`laguerre_function_n`].
@@ -347,7 +347,7 @@ where
         k += 1;
     }
 
-    p1 * f
+    super::hermite::decayed::<P, V>(p1, f)
 }
 
 /// Runtime-length form of [`laguerre_function_series`].

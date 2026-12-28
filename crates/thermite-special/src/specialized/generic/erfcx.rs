@@ -96,7 +96,9 @@ where
             // `e * (1 + lo)`, not `e + lo * e`: past the overflow `e` is +inf and the fma
             // form is `inf - inf` whenever `lo` is negative. `1 + lo` is exact to an ulp
             // and the infinity survives the multiply (`thermite-dual`'s `logerfc'` test
-            // exercises this at x = -500).
+            // exercises this at x = -500). Past it `lo` itself can be large or infinite, and
+            // is dropped.
+            let lo = e.cmp_eq(V::INFINITY).select(V::ZERO, lo);
             e * (V::ONE + lo)
         } else {
             (ax * ax).exp_p::<P>()

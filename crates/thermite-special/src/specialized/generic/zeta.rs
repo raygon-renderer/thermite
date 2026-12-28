@@ -136,8 +136,11 @@ pub const fn bernoulli_terms(precision: PrecisionPolicy) -> usize {
 /// `d/ds (s)_{2k-1}` term (a natural simplification, since the correction is already tiny)
 /// measured **8.9e-5** relative against **2.4e-15** for the full form. The tail is small
 /// but its derivative is not small in the same way.
+///
+/// `sm1` is `s - 1`, passed in because a reflected `s = 1 - z` has already rounded, while
+/// `s - 1 = -z` is exact.
 #[inline(always)]
-fn zetac_positive<P, E, V, const DERIV: bool>(s: V) -> (V, V)
+fn zetac_positive<P, E, V, const DERIV: bool>(s: V, sm1: V) -> (V, V)
 where
     E: FloatElement + ZetaConsts + BernoulliNumbers,
     V: FloatVector<Element = E> + SpecializedTranscendentalMath<E> + SpecializedSpecialMath<E>,
@@ -162,7 +165,7 @@ where
 
     // N^{1-s}/(s-1) + N^-s/2, sharing the single N^-s.
     let ten: V = const_splat!(int <E>: 10);
-    let boundary = n_s * (ten.approx_div_p::<P>(s - V::ONE) + V::HALF);
+    let boundary = n_s * (ten.approx_div_p::<P>(sm1) + V::HALF);
 
     // The correction sum. `u` carries (s)_{2k-1}/(2k)! * N^-(s+2k-1) and advances by
     //   u_{k+1} = u_k (s + 2k - 1)(s + 2k) / ((2k+1)(2k+2) N^2),
@@ -210,6 +213,13 @@ where
         k += 1;
     }
 
+    if const { P::POLICY.check_overflow } {
+        // Once 10^-s is 0 so is the tail, but `s` alone can overflow the ladder: `0 * inf`.
+        let gone = n_s.is_zero();
+        tail = gone.select(V::ZERO, tail);
+        dtail = gone.select(V::ZERO, dtail);
+    }
+
     let value = (direct + boundary) + tail;
 
     let deriv = if const { DERIV } {
@@ -226,7 +236,6 @@ where
             + ((l2 + l2 + l2) * p8 + (l3 + l3) * p9));
 
         // d/ds [N^-s (N/(s-1) + 1/2)] = -ln(N) * boundary - N^-s N/(s-1)^2.
-        let sm1 = s - V::ONE;
         let d_boundary = -(ln_n * boundary) - n_s * ten.approx_div_p::<P>(sm1 * sm1);
 
         (d_direct + d_boundary) + dtail
@@ -251,8 +260,9 @@ where
     // 1 - s > 1, which is where the series is at its best.
     let reflect = s.cmp_lt(V::ZERO);
     let arg = reflect.select(V::ONE - s, s);
+    let arg_m1 = reflect.select(-s, s - V::ONE);
 
-    let (zc, dz_arg) = zetac_positive::<P, E, V, DERIV>(arg);
+    let (zc, dz_arg) = zetac_positive::<P, E, V, DERIV>(arg, arg_m1);
     let full = V::ONE + zc;
 
     let mut result = if const { ZETAC } { zc } else { full };
@@ -264,13 +274,38 @@ where
         // zeta(s) = chi(s) zeta(1-s),  chi(s) = 2^s pi^(s-1) sin(pi s/2) Gamma(1-s).
         //
         // 2^s pi^(s-1) is one exp2, not two powers: 2^(s + (s-1) log2 pi).
-        let base = (s - V::ONE).mul_adde(V::LOG2_PI, s).exp2_p::<P>()
-            * <V as SpecializedSpecialMath<E>>::tgamma::<P>(V::ONE - s);
+        let gamma = <V as SpecializedSpecialMath<E>>::tgamma::<P>(V::ONE - s);
+        let mut base = (s - V::ONE).mul_adde(V::LOG2_PI, s).exp2_p::<P>() * gamma;
+
+        if const { P::POLICY.check_overflow } {
+            // Gamma leaves the format long before the product does. With w = 1 - s, the
+            // duplication formula (DLMF 5.5.5) turns 2^s pi^(-w) Gamma(w) into
+            //   pi^(-w - 1/2) Gamma(w/2) Gamma((w + 1)/2),
+            // and each Gamma takes half of the power.
+            let wide = reflect & gamma.cmp_eq(V::INFINITY);
+            if thermite::unlikely(wide.any()) {
+                let hw = wide.select((V::ONE - s) * V::HALF, V::ONE);
+                let half_power = (-hw * V::LOG2_PI).exp2_p::<P>();
+                let lo = <V as SpecializedSpecialMath<E>>::tgamma::<P>(hw) * half_power;
+                let hi = <V as SpecializedSpecialMath<E>>::tgamma::<P>(hw + V::HALF) * half_power;
+                base = wide.select((lo * V::FRAC_1_SQRT_PI) * hi, base);
+            }
+        }
+
         let (sin_h, cos_h) = s
             .scale(<E as FloatElement>::ConstRatio::<1, 2>::VALUE)
             .sincos_pi_p::<P>();
 
-        let reflected = base * sin_h * full;
+        let mut reflected = base * sin_h * full;
+        if const { P::POLICY.check_overflow } {
+            // The trivial zeros, also where `base` is infinite.
+            reflected = sin_h.is_zero().select(V::ZERO, reflected);
+        }
+
+        // Just left of the origin zeta(1 - s) ~ -1/s can overflow. There the value is its
+        // tangent, zeta(0) + s zeta'(0) = -1/2 - s ln(2 pi)/2, to rounding.
+        let at_origin = reflect & s.cmp_gt(-<V as FloatConsts>::EPSILON);
+        reflected = at_origin.select(-(s.mul_adde(V::FRAC_LN_TAU_2, V::HALF)), reflected);
 
         // Away from the positive axis zeta is nowhere near 1, so taking the complement here is
         // an ordinary subtraction rather than the cancellation `zetac` exists to avoid.
@@ -291,6 +326,15 @@ where
             // chain rule's d(1-s)/ds = -1 is what makes this term subtract.
             let d_reflected = base * ((logs * sin_h + V::FRAC_PI_2 * cos_h) * full - sin_h * dz_arg);
             deriv = reflect.select(d_reflected, deriv);
+
+            // Both terms above grow as 1/s at the origin and cancel. The series itself still
+            // holds its digits this little way left of it.
+            let strip = reflect & s.cmp_gt(V::splat(<E as FloatElement>::ConstRatio::<{ -1 }, 64>::VALUE));
+            if thermite::unlikely(strip.any()) {
+                let near = strip.select(s, V::HALF);
+                let (_, d_near) = zetac_positive::<P, E, V, true>(near, near - V::ONE);
+                deriv = strip.select(d_near, deriv);
+            }
         }
     }
 

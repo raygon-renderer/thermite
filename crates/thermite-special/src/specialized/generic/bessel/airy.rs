@@ -157,6 +157,11 @@ where
     // open to `max_iterations` (10.5 ms against 3.3 us per packet).
     let at_zero = zeta.cmp_lt(V::MIN_POSITIVE);
 
+    // `zeta` overflows long before `x` does. Those lanes get their leading asymptotics below
+    // and the same harmless `zeta`.
+    let over = zeta.cmp_eq(V::INFINITY);
+    let ends = at_zero | over;
+
     // ---- a second word of zeta, at `Best` -----------------------------------------------
     //
     // The error of everything downstream is `zeta`'s rounding: on the negative axis it is a
@@ -183,12 +188,12 @@ where
         let c_lo = two_third.nmul_add(const_splat!(int <E>: 3), V::TWO) * third;
         // zeta = c * p: the rounding of that product, plus the two carried terms.
         let lo = two_third.mul_sub(p, zeta) + two_third * p_lo + c_lo * p;
-        at_zero.select(V::ZERO, lo)
+        ends.select(V::ZERO, lo)
     } else {
         V::ZERO
     };
 
-    let zeta = at_zero.select(V::ONE, zeta);
+    let zeta = ends.select(V::ONE, zeta);
 
     let neg = x.is_negative();
     let pos = !neg;
@@ -292,6 +297,26 @@ where
                 bip,
             );
         }
+    }
+
+    // ---- `zeta` past the format --------------------------------------------------------
+    if thermite::unlikely(over.any()) {
+        // DLMF 9.7.5-8 to leading order, `Ai ~ e^{-zeta} / (2 sqrt(pi) x^{1/4})` and its
+        // companions: exact here, since the next term is `1 / zeta`. Unscaled they are the
+        // limits. On the negative axis the phase has no digits left: `Ai` and `Bi` vanish
+        // relative to 1, and the derivatives, which grow, have no value to give.
+        let quarter = root.sqrt();
+        let amp = V::FRAC_1_SQRT_PI / quarter;
+        let slope = V::FRAC_1_SQRT_PI * quarter;
+        let [pa, pap, pb, pbp] = if const { SCALED } {
+            [amp * V::HALF, -(slope * V::HALF), amp, slope]
+        } else {
+            [V::ZERO, V::ZERO, V::INFINITY, V::INFINITY]
+        };
+        ai = over.select(pos.select(pa, V::ZERO), ai);
+        bi = over.select(pos.select(pb, V::ZERO), bi);
+        aip = over.select(pos.select(pap, V::NAN), aip);
+        bip = over.select(pos.select(pbp, V::NAN), bip);
     }
 
     // ---- the origin, see `at_zero` above -------------------------------------------------

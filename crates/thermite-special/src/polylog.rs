@@ -58,6 +58,7 @@ pub enum PolylogOrder<E, S> {
     Real(E),
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, S: SignedIntegerElement> PolylogOrder<E, S> {
     /// Narrow [`Real`](Self::Real) to [`Integer`](Self::Integer) when the value is exactly
     /// a whole number. Never changes the value of `$s$`.
@@ -73,9 +74,11 @@ impl<E: FloatElement, S: SignedIntegerElement> PolylogOrder<E, S> {
         match self {
             Self::Integer(_) => self,
             Self::Real(s) => {
-                let r = FloatElement::round(s);
-                if r == s {
-                    Self::Integer(V::splat(r).to_signed_integer().extract::<0>())
+                let r = V::splat(FloatElement::round(s));
+                // `-2^(bits - 1)`: a whole order past the lane type stays `Real`.
+                let min = V::from_signed_integer(V::Signed::MIN);
+                if (r.cmp_eq(V::splat(s)) & r.abs().cmp_lt(-min)).all() {
+                    Self::Integer(r.to_signed_integer().extract::<0>())
                 } else {
                     self
                 }

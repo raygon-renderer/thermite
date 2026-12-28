@@ -21,9 +21,9 @@ use thermite::{
 ///
 /// `N` is the coefficient count when the caller knows it and **`0` when it does not**, the
 /// same sentinel `fast_polynomial::poly_f_internal` uses. At a nonzero `N` the length is
-/// handed to LLVM as an `assert_unchecked`, so the `n == 1`/`n == 2` shortcuts fold away
-/// and the loop unrolls exactly as it did when the bound was the const generic itself. At
-/// `N = 0` every one of those becomes an ordinary runtime branch.
+/// `N` itself, a constant, so the `n == 1`/`n == 2` shortcuts fold away and the loop
+/// unrolls exactly as it did when the bound was the const generic itself. At `N = 0`
+/// every one of those becomes an ordinary runtime branch.
 ///
 /// One body serves both the const-length and the slice form, Reinsch arm included. A series
 /// is not a reduction, since it carries `k`-dependent state and cannot be folded over chunks
@@ -35,10 +35,11 @@ use thermite::{
 /// do (a division or a square root per step folds away only if the loop unrolls), which is
 /// why they keep separate const and slice bodies.
 ///
-/// # Safety
+/// # Panics
 ///
-/// `N != 0` promises `coeffs.len() == N`. The const-length entry point is the only caller
-/// that passes a nonzero `N`, and it takes a `&[E; N]`, so the promise is the array's.
+/// If `N != 0` and `coeffs` is shorter than `N` (only the first `N` are read). The
+/// const-length entry point, the usual caller with a nonzero `N`, takes a `&[E; N]`, so
+/// the check folds away there.
 ///
 /// The empty series is `0`. `N = 0` is therefore both "unknown length" and "empty", which
 /// agree: an empty slice returns `V::ZERO` down the runtime path. The rejection of an empty
@@ -54,14 +55,10 @@ where
         assert!(K >= 1 && K <= 4, "chebyshev: K must be 1, 2, 3, or 4");
     }
 
-    let n = coeffs.len();
-
-    // SAFETY: IFF N != 0, `n` is guaranteed to be == N by this function's contract, so this
-    // is an optimization hint rather than a check. It is what keeps the const-length caller
-    // generating the code it did when `N` was the loop bound directly.
-    if const { N != 0 } {
-        unsafe { core::hint::assert_unchecked(n == N) };
-    }
+    // A nonzero `N` is the length, as a constant: it keeps the const-length caller
+    // generating the code it did when `N` was the loop bound directly, and the indexing
+    // below stays checked, so a shorter `coeffs` panics instead of reading past its end.
+    let n = if const { N != 0 } { N } else { coeffs.len() };
 
     if n == 0 {
         return V::ZERO;

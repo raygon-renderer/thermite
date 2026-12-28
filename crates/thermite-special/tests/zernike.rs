@@ -275,6 +275,19 @@ fn orthonormal_modes_have_an_identity_gram_matrix() {
 // --- Index conventions ---
 
 #[test]
+fn index_conversions_reach_the_top_of_u32() {
+    for j in [3_000_000_000, u32::MAX] {
+        let (n, m) = ansi_to_nm(j);
+        assert!(m.unsigned_abs() <= n, "ansi {j}: ({n}, {m})");
+        assert_eq!(ansi_index(n, m), j);
+        let (n, m) = noll_to_nm(j);
+        assert_eq!(noll_index(n, m), j);
+        let (n, m) = fringe_to_nm(j);
+        assert_eq!(fringe_index(n, m), j);
+    }
+}
+
+#[test]
 fn ansi_indices_match_the_published_ordering() {
     // ANSI Z80.28 / OSA: zero-based, m ascending within each degree.
     let table: &[(u32, i32)] = &[

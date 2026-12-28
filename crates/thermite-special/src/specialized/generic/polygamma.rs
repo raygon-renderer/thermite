@@ -140,7 +140,9 @@ where
     loop {
         V::_loop_hint();
 
-        let term = part * V::splat(E::B2N[k - 1]);
+        // In range by the exit test below; spelled so there is no bounds-check panic.
+        let Some(&b2k) = E::B2N.get(k - 1) else { break };
+        let term = part * V::splat(b2k);
         asum += term;
 
         // The table ends exactly where B_2k overflows E, but convergence always wins first
@@ -178,11 +180,11 @@ where
             let c = -x0.cos_pi_p::<P>();
             let c2 = c * c;
 
-            let mut poly = V::splat(row[row.len() - 1]);
-            let mut j = row.len() - 1;
-            while j > 0 {
-                j -= 1;
-                poly = poly.mul_adde(c2, V::splat(row[j]));
+            // Horner from the top coefficient down. No row is empty.
+            let mut coeffs = row.iter().rev();
+            let mut poly = V::splat(coeffs.next().copied().unwrap_or(E::ZERO));
+            for &coeff in coeffs {
+                poly = poly.mul_adde(c2, V::splat(coeff));
             }
             if n & 1 == 0 {
                 poly *= c;

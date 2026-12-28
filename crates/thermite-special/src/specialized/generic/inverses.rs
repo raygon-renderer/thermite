@@ -129,7 +129,9 @@ where
             u -= h / dh;
             i += 1;
         }
-        x = big.select(ey * u, x);
+        // Past the format the answer is infinite too, and the slope above is `0 * inf`.
+        let r = ey.cmp_eq(V::INFINITY).select(ey, ey * u);
+        x = big.select(r, x);
     }
 
     // digamma maps (0, inf) onto the whole line: +inf -> +inf, -inf -> 0.

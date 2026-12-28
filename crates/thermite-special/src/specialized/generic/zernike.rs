@@ -84,6 +84,7 @@ use thermite::{
     register::FloatElement,
 };
 
+use super::zernike_index::{slot_neg, slot_pos};
 use crate::zernike::{ZERNIKE_ORTHONORMAL, ZERNIKE_UNIT_PEAK};
 
 /// Highest degree the stamped ladder below covers. Beyond it the kernel takes the
@@ -95,7 +96,8 @@ pub const MAX_DEGREE: usize = 16;
 // Index invariant, so the kernel can use unchecked accesses. `N == (L+1)(L+2)/2` is
 // const-asserted, and every emitted mode satisfies |m| <= n <= L, whose ANSI index
 //   (n(n+2) + m)/2  <=  (L(L+2) + L)/2  =  L(L+3)/2  =  N - 1
-// so every store is in bounds by construction. The checked forms are not used because
+// so every store is in bounds by construction (`slot_pos` / `slot_neg`, proved in
+// `zernike_index`). The checked forms are not used because
 // their panic paths defeat the unroller, the same finding the SH kernel records.
 
 /// The `(A, B, C)` coefficients of the `Q` recurrence at step `k >= 2`, order `m`.
@@ -174,12 +176,6 @@ fn put<T, const N: usize>(a: &mut [T; N], i: usize, v: T) {
     }
 }
 
-/// The ANSI Z80.28 / OSA slot for `(n, m)`, as a `usize` for indexing.
-#[inline(always)]
-const fn slot(n: usize, m: i32) -> usize {
-    ((n * (n + 2)) as i32 + m) as usize / 2
-}
-
 /// `$N_n^m$` for the requested normalization, as an element constant.
 ///
 /// Folds to a literal at stamped `(n, m)`: `NORM` is a monomorphized constant and the
@@ -210,10 +206,10 @@ where
     let qn = q * V::splat(norm::<E, NORM>(n, m));
 
     if m == 0 {
-        put(out, slot(n, 0), qn);
+        put(out, slot_pos::<N>(n, 0), qn);
     } else {
-        put(out, slot(n, m as i32), qn * u);
-        put(out, slot(n, -(m as i32)), qn * v);
+        put(out, slot_pos::<N>(n, m), qn * u);
+        put(out, slot_neg::<N>(n, m), qn * v);
     }
 }
 
@@ -252,9 +248,10 @@ fn emit_d<E, V, const N: usize, const NORM: u8>(
 
     if m == 0 {
         // u = 1 and du/dx = 0 * u_{-1} = 0, so only the radial half survives.
-        put(out, slot(n, 0), qn);
-        put(ddx, slot(n, 0), tx * dqn);
-        put(ddy, slot(n, 0), ty * dqn);
+        let j = slot_pos::<N>(n, 0);
+        put(out, j, qn);
+        put(ddx, j, tx * dqn);
+        put(ddy, j, ty * dqn);
 
         return;
     }
@@ -263,8 +260,8 @@ fn emit_d<E, V, const N: usize, const NORM: u8>(
 
     let (rx, ry) = (tx * dqn, ty * dqn);
 
-    let jp = slot(n, m as i32);
-    let jm = slot(n, -(m as i32));
+    let jp = slot_pos::<N>(n, m);
+    let jm = slot_neg::<N>(n, m);
 
     put(out, jp, qn * u);
     put(ddx, jp, rx.mul_adde(u, mq * up));

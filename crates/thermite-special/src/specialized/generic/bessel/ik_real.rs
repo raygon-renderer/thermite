@@ -176,7 +176,26 @@ where
         Ok(v) | Err(v) => v,
     };
 
-    (sum, (sum1 + sum1) / z)
+    (sum, div_small::<E, R, C>(sum1 + sum1, z))
+}
+
+/// Lanes where `z^2` is below rounding against 1.
+#[inline(always)]
+fn is_tiny<C: FloatVector>(z: C) -> C::Mask {
+    z.abs().cmp_lt(<C as FloatConsts>::EPSILON)
+}
+
+/// `num / z`, with a tiny `z` scaled up first: a complex division squares the modulus, which
+/// underflows long before the quotient overflows. The scale is a power of two, and 1 elsewhere.
+#[inline(always)]
+fn div_small<E, R, C>(num: C, z: C) -> C
+where
+    E: FloatElement,
+    R: FloatVector<Element = E>,
+    C: FloatVector<Mask = R::Mask> + Mul<R, Output = C>,
+{
+    let up = is_tiny(z).select(R::ONE / R::MIN_POSITIVE.sqrt(), R::ONE);
+    (num / (z * up)) * up
 }
 
 /// `$I_{\nu+1}(x)/I_\nu(x)$` by modified Lentz. Boost's `CF1_ik`.
@@ -353,6 +372,16 @@ where
     (kv, kv1)
 }
 
+/// Lanes with a whole order at negative `x`, and those of them with an odd one: there
+/// `$F_n(-x) = (-1)^n F_n(x)$` for `F` either of `J` and `I`, while a fractional order is
+/// complex.
+#[inline(always)]
+pub(crate) fn whole_order_parity<V: FloatVector>(nu: V, x: V) -> (V::Mask, V::Mask) {
+    let flip = x.cmp_lt(V::ZERO) & nu.round().cmp_eq(nu);
+    let half = nu * V::HALF;
+    (flip, flip & half.floor().cmp_ne(half))
+}
+
 /// `$(I_\nu(z), K_\nu(z))$` at **arbitrary real order**, over the positive axis (or, in a
 /// complex arithmetic, the right half-plane), scaled by `$(e^{-z}, e^{z})$` when `SCALED`.
 ///
@@ -422,9 +451,11 @@ where
     let valid = C::valid(z);
     let zero = z.is_zero();
     let near = C::near(z) & valid;
+    // The fraction is `inf * 0` at infinity, where `K` is 0 in either scaling.
+    let inf = z.cmp_eq(C::INFINITY);
 
     // ---- K at the reduced order ----------------------------------------------------------
-    let (mut kp, mut kc) = cf2_ik::<P, E, R, C>(u, z, valid & !near);
+    let (mut kp, mut kc) = cf2_ik::<P, E, R, C>(u, z, valid & !near & !inf);
 
     if const { P::POLICY.avoid_branching } || near.any() {
         let (t0, t1) = temme_ik::<P, E, R, C, NE, NO>(u, z, near, t);
@@ -439,7 +470,7 @@ where
     //
     // The seed pair starts AT the base order, so after `n` steps the answer is in `prev`,
     // unlike `bessel_ik_half`, whose pair starts one below it.
-    let two_over_z = C::TWO / z;
+    let two_over_z = div_small::<E, R, C>(C::TWO, z);
     let mut k = R::ONE;
     let mut step = R::ONE;
     let mut i = 0usize;
@@ -461,8 +492,8 @@ where
     }
 
     // `K_a(0) = +inf` in either scaling, and the walk above reaches it as `inf * 0`.
-    let k_a = zero.select(C::INFINITY, kp);
-    let k_a1 = zero.select(C::INFINITY, kc);
+    let k_a = inf.select(C::ZERO, zero.select(C::INFINITY, kp));
+    let k_a1 = inf.select(C::ZERO, zero.select(C::INFINITY, kc));
 
     // ---- I: the Wronskian below the handover, the asymptotic series above ------------------
     //
@@ -477,7 +508,11 @@ where
             let thresh = (a * a * third).max(const_splat!(int <E>: 40));
             let use_asym = C::beyond(z, thresh);
 
-            let fv = cf1_i_ratio::<P, E, R, C>(a, z, valid & !use_asym);
+            // For tiny `z` the fraction is its first convergent, `z / (2 (a + 1))`, and its own
+            // complex divisions would overflow.
+            let tiny = is_tiny(z);
+            let fv = cf1_i_ratio::<P, E, R, C>(a, z, valid & !use_asym & !tiny);
+            let fv = tiny.select((z * C::HALF) / (a + R::ONE), fv);
             // `I_a(0) = 0` for every `a > 0` and `1` at `a = 0`, and the Wronskian is
             // `inf / inf` there. Whole orders never reach here on the real line (they have
             // their own kernels), but a complex instantiation routes every order this way.
@@ -515,7 +550,8 @@ where
     } else {
         let i_out = if const { NEED_I } {
             let far = C::exp_far(z, R::splat(far_threshold));
-            super::ik::unscale_i_pair_masked::<P, C>(i_a, i_a, z, far).0
+            // Scaled, `I` vanishes at infinity, and the product is `0 * inf`.
+            inf.select(C::INFINITY, super::ik::unscale_i_pair_masked::<P, C>(i_a, i_a, z, far).0)
         } else {
             i_a
         };

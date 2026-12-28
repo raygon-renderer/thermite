@@ -91,11 +91,11 @@ macro_rules! impl_sph_bessel_entries {
                 let (prev, v, _, _) = generic::bessel::spherical::sph_ik_impl_n::<P, $e, _, N,SCALED>(self, $bi0.far_threshold);
                 (v, generic::bessel::spherical::sph_deriv_n::<$e, _, N,false>(self, prev, v))
             };
-            // `d/dx (e^{-x} i_n) = e^{-x}(i_n' - i_n)`, where `i_{n-1} - i_n` cancels at large
-            // `x`: the far lanes take the term-by-term form at order `n + 1/2`.
+            // `d/dx (e^{-|x|} i_n) = e^{-|x|}(i_n' - sgn(x) i_n)`, where `i_{n-1} - i_n` cancels at
+            // large `x`: the far lanes take the term-by-term form at order `n + 1/2`.
             (v, if const { SCALED } {
                 let n = N as $e;
-                generic::bessel::ik::scaled_i_deriv_far::<$e, Self>(self, v, d - v, Self::splat(n + 0.5), Self::splat(n + 1.0))
+                generic::bessel::ik::scaled_i_deriv_far::<$e, Self>(self, v, d - v.neg_c(self.is_negative()),Self::splat(n + 0.5), Self::splat(n + 1.0))
             } else { d })
         }
 
@@ -176,7 +176,7 @@ macro_rules! impl_sph_bessel_entries {
             };
             (v, if const { SCALED } {
                 let n = n as $e;
-                generic::bessel::ik::scaled_i_deriv_far::<$e, Self>(self, v, d - v, Self::splat(n + 0.5), Self::splat(n + 1.0))
+                generic::bessel::ik::scaled_i_deriv_far::<$e, Self>(self, v, d - v.neg_c(self.is_negative()),Self::splat(n + 0.5), Self::splat(n + 1.0))
             } else { d })
         }
 

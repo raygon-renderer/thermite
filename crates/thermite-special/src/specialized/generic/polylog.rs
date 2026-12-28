@@ -77,7 +77,7 @@ use thermite::{
     },
     prelude::*,
 };
-use thermite::{const_element, const_splat};
+use thermite::const_element;
 
 use crate::polylog::PolylogOrder;
 use crate::tables::bernoulli::BernoulliNumbers;
@@ -504,12 +504,13 @@ where
     E: FloatElement,
     V: FloatVector<Element = E>,
 {
-    let mut acc = V::splat(d[terms - 1]);
-    let mut k = terms - 1;
-    while k > 0 {
+    // One length test for the whole series: the loop then reads without bounds checks.
+    // A plan never holds `terms` past the array.
+    let mut coeffs = d.get(..terms).unwrap_or(d).iter().rev();
+    let mut acc = V::splat(coeffs.next().copied().unwrap_or(E::ZERO));
+    for &dk in coeffs {
         V::_loop_hint();
-        k -= 1;
-        acc = acc.mul_adde(z, V::splat(d[k]));
+        acc = acc.mul_adde(z, V::splat(dk));
     }
     acc * z
 }
@@ -524,11 +525,10 @@ where
     let p = a + a;
     let mut b1 = V::ZERO;
     let mut b2 = V::ZERO;
-    let mut k = terms;
-    while k > 0 {
+    // One length test, as in `series`.
+    for &ck in c.get(..terms).unwrap_or(c).iter().rev() {
         V::_loop_hint();
-        k -= 1;
-        let b0 = q.nmul_adde(b2, p.mul_adde(b1, V::splat(c[k])));
+        let b0 = q.nmul_adde(b2, p.mul_adde(b1, V::splat(ck)));
         b2 = b1;
         b1 = b0;
     }
@@ -689,14 +689,16 @@ where
             let m_roots = root_count::<E>(a.max_element());
             let inv_m = V::splat(E::ONE / int::<E>(m_roots));
             let a_m = a * inv_m;
-            let tol = V::PI * const_splat!(ratio <E>: 1 / 1000000000);
+            // Angle `j pi / m` for `j = 2k`, or `2k + 1` where `b` is pi.
+            let odd = b.cmp_ne(V::ZERO);
             let mut sum = V::ZERO;
             for k in 0..=(m_roots / 2) {
                 let b_j = (b + V::TAU * V::splat(int::<E>(k))) * inv_m;
                 let q_j = a_m.mul_adde(a_m, b_j * b_j);
-                let over = b_j.cmp_gt(V::PI + tol);
-                let single = b_j.cmp_eq(V::ZERO) | (b_j - V::PI).abs().cmp_le(tol);
-                let weight = over.select(V::ZERO, single.select(one, V::TWO));
+                let weight = odd.select(
+                    V::splat(root_weight::<E>(2 * k + 1, m_roots)),
+                    V::splat(root_weight::<E>(2 * k, m_roots)),
+                );
                 sum = weight.mul_adde(unity_re::<P, E, V>(a_m, b_j, q_j, &plan), sum);
             }
             sum * V::splat(int::<E>(m_roots).scalar_powf_p::<P>(plan.s - E::ONE))
@@ -713,4 +715,17 @@ where
     }
 
     result
+}
+
+/// The weight of the root at angle `j pi / m`: 1 at 0 and pi, 2 between them (a conjugate pair),
+/// 0 past pi. Decided on the integers, since the rounded angle can land on either side of pi.
+#[inline(always)]
+fn root_weight<E: FloatElement>(j: usize, m: usize) -> E {
+    if j > m {
+        E::ZERO
+    } else if j == 0 || j == m {
+        E::ONE
+    } else {
+        int::<E>(2)
+    }
 }

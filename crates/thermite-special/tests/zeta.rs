@@ -195,6 +195,26 @@ fn the_pole_and_its_neighbourhood() {
     }
 }
 
+/// Just left of the origin, where `1 - s` has lost the low bits of `s`. mpmath at the exact
+/// binary input. The slope at the tiny ends is `-ln(2 pi) / 2`.
+#[test]
+fn just_left_of_the_origin() {
+    use thermite_special::RealPrimalMathWithPolicy;
+
+    for (s, want, slope) in [
+        (-1e-3, -0.49908206364523696735, -0.9169351751098244067),
+        (-1e-10, -0.49999999990810614669, -0.91893853300403709622),
+        (-1e-20, -0.5, -0.91893853320467274176),
+        (-1e-308, -0.5, -0.91893853320467274176),
+    ] {
+        let at_default = V::zeta_p::<Performance>(V::splat(s)).extract::<0>();
+        assert!(rel(at_default, want) < 1e-14, "zeta({s}): got {at_default}");
+        assert!(rel(zeta(s), want) < 1e-14, "zeta({s}): got {}", zeta(s));
+        let d = V::zeta_d_p::<Precision>(V::splat(s)).1.extract::<0>();
+        assert!(rel(d, slope) < 1e-13, "zeta'({s}): got {d}, want {slope}");
+    }
+}
+
 // Below `Average` the correction sum is truncated (8 terms -> 4 -> 2), so the tiers trade
 // accuracy for a shorter ladder. Nothing else here runs off the default policy.
 #[test]

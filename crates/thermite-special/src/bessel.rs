@@ -354,6 +354,7 @@ pub enum BesselOrder<V, S> {
     Real(V),
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> BesselOrder<V, V::Signed> {
     /// The order as a float vector.
     ///
@@ -419,6 +420,11 @@ impl<V: FloatVector> BesselOrder<V, V::Signed> {
             // changes which function gets evaluated. Thirds are not, and are not attempted.
             Self::Real(v) => {
                 let r = v.round();
+                // `-2^(bits - 1)`: an order past the lane type stays `Real`.
+                let min = V::from_signed_integer(V::Signed::MIN);
+                if !(v + v).abs().cmp_lt(-min).all() {
+                    return self;
+                }
 
                 if r.cmp_eq(v).all() {
                     return Self::Integer(r.to_signed_integer());

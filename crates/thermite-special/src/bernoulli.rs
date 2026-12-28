@@ -60,6 +60,7 @@ pub struct BernoulliSequence<V: RealPrimalMath<Element: BernoulliNumbers>> {
 ///
 /// Blanket-implemented for every [`RealPrimalMath`] vector whose element carries the
 /// tables, so bringing the trait into scope is all that is needed.
+#[thermite::no_panic_all]
 pub trait BernoulliMath: RealPrimalMath<Element: BernoulliNumbers> + Sized {
     /// The sequence `$B_0, B_1, B_2, \ldots$` as splatted vectors, zeros included.
     ///
@@ -72,6 +73,7 @@ pub trait BernoulliMath: RealPrimalMath<Element: BernoulliNumbers> + Sized {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealPrimalMath<Element: BernoulliNumbers>> BernoulliSequence<V> {
     /// Starts at `$B_0$`, with `b1` as the value of `$B_1$`.
     #[inline]
@@ -81,6 +83,7 @@ impl<V: RealPrimalMath<Element: BernoulliNumbers>> BernoulliSequence<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealPrimalMath<Element: BernoulliNumbers>> Iterator for BernoulliSequence<V> {
     type Item = V;
 

@@ -87,6 +87,8 @@
 
 use core::f64::consts::PI;
 
+use super::sh_index::{flat_neg, flat_pos, tri_slot};
+
 use thermite::{
     math::{CoreMath, PrimalProjection, policy::Policy, scalar::Unwrap},
     prelude::*,
@@ -392,7 +394,8 @@ const fn build_f32<const L: usize, const N: usize, const CS: bool>() -> ShTable<
 //   flat:       l(l+1) + m  <=  L(L+1) + L  =  N - 1
 //   triangular: tri(l) + m  <=  L(L+3)/2    <   N
 //   column:     m <= L < N
-// so every access is in bounds by construction. The checked-indexing forms are not
+// so every access is in bounds by construction. The flat and triangular slots come
+// from `flat_pos`, `flat_neg` and `tri_slot`, proved below `N` in `sh_index`. The checked-indexing forms are not
 // used because their bounds checks defeat LLVM's unroller and scheduler (measured:
 // the whole kernel stayed rolled with panic paths at every store).
 
@@ -418,14 +421,12 @@ fn put<T, const N: usize>(a: &mut [T; N], i: usize, v: T) {
 ///
 /// `m = 0` stores `q` directly: `c_0 = 1` and the `-m` slot is the same slot.
 #[inline(always)]
-fn emit<V: FloatVector, const N: usize>(out: &mut [V; N], l: usize, m: usize, q: V, c: V, s: V) {
-    let base = l * (l + 1);
-
+fn emit<V: FloatVector, const L: usize, const N: usize>(out: &mut [V; N], l: usize, m: usize, q: V, c: V, s: V) {
     if m == 0 {
-        put(out, base, q);
+        put(out, flat_pos::<L, N>(l, 0), q);
     } else {
-        put(out, base + m, q * c);
-        put(out, base - m, q * s);
+        put(out, flat_pos::<L, N>(l, m), q * c);
+        put(out, flat_neg::<L, N>(l, m), q * s);
     }
 }
 
@@ -456,12 +457,12 @@ macro_rules! sh_value_columns {
     (@m $L:ident, $V:ident, $t:ident, $x:ident, $y:ident, $z:ident, $c:ident, $s:ident, $out:ident; $($mv:literal)*) => { $(
         if $mv <= $L {
             let q_diag = $V::splat(at(&$t.qmm, $mv));
-            emit($out, $mv, $mv, q_diag, $c, $s);
+            emit::<_, $L, N>($out,$mv, $mv, q_diag, $c, $s);
 
             if $mv < $L {
                 let mut q_prev = q_diag;
                 let mut q_cur = ($z * q_prev) * $V::splat(at(&$t.em, $mv));
-                emit($out, $mv + 1, $mv, q_cur, $c, $s);
+                emit::<_, $L, N>($out,$mv + 1, $mv, q_cur, $c, $s);
 
                 sh_value_columns!(@l $L, $V, $t, $z, $c, $s, $out, $mv, q_prev, q_cur;
                     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
@@ -477,8 +478,8 @@ macro_rules! sh_value_columns {
     (@l $L:ident, $V:ident, $t:ident, $z:ident, $c:ident, $s:ident, $out:ident, $mv:literal, $qp:ident, $qc:ident; $($lv:literal)*) => { $(
         if $lv >= $mv + 2 && $lv <= $L {
             let q_next = ($z * $qc)
-                .mul_adde($V::splat(at(&$t.a, tri($lv) + $mv)), $qp * $V::splat(at(&$t.nb, tri($lv) + $mv)));
-            emit($out, $lv, $mv, q_next, $c, $s);
+                .mul_adde($V::splat(at(&$t.a, tri_slot::<$L, N>($lv, $mv))), $qp * $V::splat(at(&$t.nb, tri_slot::<$L, N>($lv, $mv))));
+            emit::<_, $L, N>($out,$lv, $mv, q_next, $c, $s);
             $qp = $qc;
             $qc = q_next;
         }
@@ -542,12 +543,12 @@ macro_rules! sh_q_columns {
     (@m $L:ident, $V:ident, $t:ident, $z:ident, $q:ident; $($mv:literal)*) => { $(
         if $mv <= $L {
             let q_diag = $V::splat(at(&$t.qmm, $mv));
-            put(&mut $q, tri($mv) + $mv, q_diag);
+            put(&mut $q, tri_slot::<$L, N>($mv, $mv), q_diag);
 
             if $mv < $L {
                 let mut q_prev = q_diag;
                 let mut q_cur = ($z * q_prev) * $V::splat(at(&$t.em, $mv));
-                put(&mut $q, tri($mv + 1) + $mv, q_cur);
+                put(&mut $q, tri_slot::<$L, N>($mv + 1, $mv), q_cur);
 
                 sh_q_columns!(@l $L, $V, $t, $z, $q, $mv, q_prev, q_cur;
                     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
@@ -557,8 +558,8 @@ macro_rules! sh_q_columns {
     (@l $L:ident, $V:ident, $t:ident, $z:ident, $q:ident, $mv:literal, $qp:ident, $qc:ident; $($lv:literal)*) => { $(
         if $lv >= $mv + 2 && $lv <= $L {
             let q_next = ($z * $qc)
-                .mul_adde($V::splat(at(&$t.a, tri($lv) + $mv)), $qp * $V::splat(at(&$t.nb, tri($lv) + $mv)));
-            put(&mut $q, tri($lv) + $mv, q_next);
+                .mul_adde($V::splat(at(&$t.a, tri_slot::<$L, N>($lv, $mv))), $qp * $V::splat(at(&$t.nb, tri_slot::<$L, N>($lv, $mv))));
+            put(&mut $q, tri_slot::<$L, N>($lv, $mv), q_next);
             $qp = $qc;
             $qc = q_next;
         }
@@ -596,13 +597,13 @@ macro_rules! sh_grad_columns {
     )* };
     (@l $L:ident, $V:ident, $t:ident, $c:ident, $s:ident, $cp:ident, $sp:ident, $q:ident, $out:ident, $ddx:ident, $ddy:ident, $ddz:ident, $mv:literal, $mfv:ident; $($lv:literal)*) => { $(
         if $lv >= $mv && $lv <= $L {
-            let k = tri($lv) + $mv;
-            let base = $lv * ($lv + 1);
+            let k = tri_slot::<$L, N>($lv, $mv);
+            let base = flat_pos::<$L, N>($lv, 0);
 
             let qv = at(&$q, k);
 
             // q_l^{m+1}, the z-derivative partner, zero on the diagonal.
-            let qn = if $mv == $lv { $V::ZERO } else { at(&$q, k + 1) };
+            let qn = if $mv == $lv { $V::ZERO } else { at(&$q, tri_slot::<$L, N>($lv, $mv + 1)) };
             let dq = $V::splat(at(&$t.f, k)) * qn;
 
             if $mv == 0 {
@@ -612,8 +613,8 @@ macro_rules! sh_grad_columns {
                 put($ddy, base, $V::ZERO);
                 put($ddz, base, dq);
             } else {
-                put($out, base + $mv, qv * $c);
-                put($out, base - $mv, qv * $s);
+                put($out, flat_pos::<$L, N>($lv, $mv), qv * $c);
+                put($out, flat_neg::<$L, N>($lv, $mv), qv * $s);
 
                 // d{c,s}_m = m * {c,s}_{m-1} rotated: dc/dx = m c', dc/dy = -m s',
                 // ds/dx = m s', ds/dy = m c'.
@@ -621,13 +622,13 @@ macro_rules! sh_grad_columns {
                 let mq_cp = mq * $cp;
                 let mq_sp = mq * $sp;
 
-                put($ddx, base + $mv, mq_cp);
-                put($ddy, base + $mv, -mq_sp);
-                put($ddx, base - $mv, mq_sp);
-                put($ddy, base - $mv, mq_cp);
+                put($ddx, flat_pos::<$L, N>($lv, $mv), mq_cp);
+                put($ddy, flat_pos::<$L, N>($lv, $mv), -mq_sp);
+                put($ddx, flat_neg::<$L, N>($lv, $mv), mq_sp);
+                put($ddy, flat_neg::<$L, N>($lv, $mv), mq_cp);
 
-                put($ddz, base + $mv, dq * $c);
-                put($ddz, base - $mv, dq * $s);
+                put($ddz, flat_pos::<$L, N>($lv, $mv), dq * $c);
+                put($ddz, flat_neg::<$L, N>($lv, $mv), dq * $s);
             }
         }
     )* };
@@ -769,7 +770,7 @@ where
         let mut lv = mv;
         let mut l = m;
         while l <= L {
-            let k = tri(l) + m;
+            let k = tri_slot::<L, N>(l, m);
 
             let lm_lo = lv - mv; // l - m
             let lm_hi = lv + mv; // l + m
@@ -830,18 +831,18 @@ where
     let mut m = 0;
     while m <= L {
         let q_diag = at(&t.qmm, m);
-        emit(out, m, m, q_diag, c, s);
+        emit::<_, L, N>(out,m, m, q_diag, c, s);
 
         if m < L {
             let mut q_prev = q_diag;
             let mut q_cur = (z * q_prev) * at(&t.em, m);
-            emit(out, m + 1, m, q_cur, c, s);
+            emit::<_, L, N>(out,m + 1, m, q_cur, c, s);
 
             let mut l = m + 2;
             while l <= L {
-                let k = tri(l) + m;
+                let k = tri_slot::<L, N>(l, m);
                 let q_next = (z * q_cur).mul_adde(at(&t.a, k), q_prev * at(&t.nb, k));
-                emit(out, l, m, q_next, c, s);
+                emit::<_, L, N>(out,l, m, q_next, c, s);
 
                 q_prev = q_cur;
                 q_cur = q_next;
@@ -888,18 +889,18 @@ pub fn sh_eval_promoted_impl<W, const L: usize, const N: usize>(
     let mut m = 0;
     while m <= L {
         let q_diag = W::from_primal(at(&t.qmm, m));
-        emit(out, m, m, q_diag, c, s);
+        emit::<_, L, N>(out,m, m, q_diag, c, s);
 
         if m < L {
             let mut q_prev = q_diag;
             let mut q_cur = (z * q_prev) * W::from_primal(at(&t.em, m));
-            emit(out, m + 1, m, q_cur, c, s);
+            emit::<_, L, N>(out,m + 1, m, q_cur, c, s);
 
             let mut l = m + 2;
             while l <= L {
-                let k = tri(l) + m;
+                let k = tri_slot::<L, N>(l, m);
                 let q_next = (z * q_cur).mul_adde(W::from_primal(at(&t.a, k)), q_prev * W::from_primal(at(&t.nb, k)));
-                emit(out, l, m, q_next, c, s);
+                emit::<_, L, N>(out,l, m, q_next, c, s);
 
                 q_prev = q_cur;
                 q_cur = q_next;
@@ -962,18 +963,18 @@ pub fn sh_eval_mixed_impl<W, R, const L: usize, const N: usize>(
         // away, and for a `Dual` it produces the constant with a zero derivative
         // directly.
         let q_diag = W::ONE * R::from_primal(at(&t.qmm, m));
-        emit(out, m, m, q_diag, c, s);
+        emit::<_, L, N>(out,m, m, q_diag, c, s);
 
         if m < L {
             let mut q_prev = q_diag;
             let mut q_cur = (z * q_prev) * R::from_primal(at(&t.em, m));
-            emit(out, m + 1, m, q_cur, c, s);
+            emit::<_, L, N>(out,m + 1, m, q_cur, c, s);
 
             let mut l = m + 2;
             while l <= L {
-                let k = tri(l) + m;
+                let k = tri_slot::<L, N>(l, m);
                 let q_next = (z * q_cur) * R::from_primal(at(&t.a, k)) + q_prev * R::from_primal(at(&t.nb, k));
-                emit(out, l, m, q_next, c, s);
+                emit::<_, L, N>(out,l, m, q_next, c, s);
 
                 q_prev = q_cur;
                 q_cur = q_next;
@@ -1016,16 +1017,16 @@ pub fn sh_eval_d_impl<V, const L: usize, const N: usize>(
     let mut m = 0;
     while m <= L {
         let q_diag = at(&t.qmm, m);
-        put(&mut q, tri(m) + m, q_diag);
+        put(&mut q, tri_slot::<L, N>(m, m), q_diag);
 
         if m < L {
             let mut q_prev = q_diag;
             let mut q_cur = (z * q_prev) * at(&t.em, m);
-            put(&mut q, tri(m + 1) + m, q_cur);
+            put(&mut q, tri_slot::<L, N>(m + 1, m), q_cur);
 
             let mut l = m + 2;
             while l <= L {
-                let k = tri(l) + m;
+                let k = tri_slot::<L, N>(l, m);
                 let q_next = (z * q_cur).mul_adde(at(&t.a, k), q_prev * at(&t.nb, k));
                 put(&mut q, k, q_next);
 
@@ -1050,11 +1051,11 @@ pub fn sh_eval_d_impl<V, const L: usize, const N: usize>(
 
         let mut l = m;
         while l <= L {
-            let k = tri(l) + m;
-            let base = l * (l + 1);
+            let k = tri_slot::<L, N>(l, m);
+            let base = flat_pos::<L, N>(l, 0);
 
             let qv = at(&q, k);
-            let qn = if m == l { V::ZERO } else { at(&q, k + 1) };
+            let qn = if m == l { V::ZERO } else { at(&q, tri_slot::<L, N>(l, m + 1)) };
             let dq = at(&t.f, k) * qn;
 
             if m == 0 {
@@ -1063,20 +1064,20 @@ pub fn sh_eval_d_impl<V, const L: usize, const N: usize>(
                 put(ddy, base, V::ZERO);
                 put(ddz, base, dq);
             } else {
-                put(out, base + m, qv * c);
-                put(out, base - m, qv * s);
+                put(out, flat_pos::<L, N>(l, m), qv * c);
+                put(out, flat_neg::<L, N>(l, m), qv * s);
 
                 let mq = mv * qv;
                 let mq_cp = mq * cp;
                 let mq_sp = mq * sp;
 
-                put(ddx, base + m, mq_cp);
-                put(ddy, base + m, -mq_sp);
-                put(ddx, base - m, mq_sp);
-                put(ddy, base - m, mq_cp);
+                put(ddx, flat_pos::<L, N>(l, m), mq_cp);
+                put(ddy, flat_pos::<L, N>(l, m), -mq_sp);
+                put(ddx, flat_neg::<L, N>(l, m), mq_sp);
+                put(ddy, flat_neg::<L, N>(l, m), mq_cp);
 
-                put(ddz, base + m, dq * c);
-                put(ddz, base - m, dq * s);
+                put(ddz, flat_pos::<L, N>(l, m), dq * c);
+                put(ddz, flat_neg::<L, N>(l, m), dq * s);
             }
 
             l += 1;

@@ -115,7 +115,19 @@ where
         k += 1;
     }
 
-    p1 * f
+    decayed::<P, V>(p1, f)
+}
+
+/// `p * f`, a recurrence's value times its vanishing factor: 0 where `f` is 0, since `p` can
+/// have overflowed there (`inf * 0`).
+#[inline(always)]
+pub(crate) fn decayed<P: Policy, V: FloatVector>(p: V, f: V) -> V {
+    let y = p * f;
+    if const { P::POLICY.check_overflow } {
+        f.is_zero().select(V::ZERO, y)
+    } else {
+        y
+    }
 }
 
 /// The runtime-degree twin of [`hermite_function_n`].
@@ -149,7 +161,7 @@ where
         k += 1;
     }
 
-    p1 * f
+    decayed::<P, V>(p1, f)
 }
 
 /// Runtime-length form of [`hermite_function_series`].

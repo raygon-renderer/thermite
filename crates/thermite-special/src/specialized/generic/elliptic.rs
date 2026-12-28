@@ -10,13 +10,15 @@
 #![allow(clippy::extra_unused_type_parameters)]
 
 use thermite::{
-    math::{TranscendentalMathWithPolicy as _, policy::Policy},
+    math::{
+        TranscendentalMathWithPolicy as _,
+        policy::{DenormalBehavior, Policy, PrecisionPolicy},
+    },
     prelude::*,
     register::FloatElement,
 };
 
 use crate::specialized::SpecializedSpecialMath;
-use thermite::math::policy::DenormalBehavior;
 use thermite::{const_element, const_splat};
 
 /// Legendre integral kinds for [`ellint_impl`]'s `KIND` const parameter.
@@ -944,9 +946,9 @@ where
                 let k2 = k * k;
                 let d = (kk * sum) / k2;
                 if const { P::POLICY.check_overflow } {
-                    // sum ~ k^2 / 2, so tiny k is 0/0 here once k^2 underflows. The limit is
-                    // finite: D(k) -> pi/4.
-                    k2.is_zero().select(V::FRAC_PI_4, d)
+                    // sum ~ k^2 / 2, so tiny k is 0/0 here once k^2 underflows, and a ratio of a
+                    // few subnormal steps just before. The limit is finite: D(k) -> pi/4.
+                    k2.cmp_lt(V::MIN_POSITIVE + V::MIN_POSITIVE).select(V::FRAC_PI_4, d)
                 } else {
                     d
                 }
@@ -1152,6 +1154,13 @@ where
         let ratio = f_inc.approx_div_p::<P>(k_prime_complete);
         let zeta = jacobi_zeta::<P, E, V>(phi, k_prime);
         result = far.select(ratio + (k_complete * zeta).approx_div_p::<P>(V::FRAC_PI_2), result);
+    }
+
+    if const { P::POLICY.check_overflow } {
+        // |k| = 1 leaves both Carlson integrals infinite against a zero prefactor. There
+        // k' = 0 and F(phi, 0) = E(phi, 0) = phi: the limit is 2 phi / pi at every phi.
+        let unit = k.abs().cmp_eq(V::ONE);
+        result = unit.select(phi * V::FRAC_2_PI, result);
     }
 
     result

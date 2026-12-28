@@ -174,5 +174,8 @@ fn gelu_d_value_matches_gelu() {
 
         assert_eq!(got.extract::<0>(), want, "gelu_d value disagrees with gelu at {x}");
         assert!(dy.extract::<0>().is_finite(), "gelu_d derivative not finite at {x}");
+        // At alpha = 2 and x = 1: Phi(2) + 2 phi(2) (mpmath).
+        let (_, dy) = Vector::<f32>::ONE.gelu_d_p::<Precision>(Vector::<f32>::TWO);
+        assert!((dy.extract::<0>() - 1.08523180108).abs() <= 1e-6);
     }
 }

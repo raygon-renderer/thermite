@@ -203,13 +203,18 @@ where
         }
         // `Thirds` and `Real` take the table-free arms in `generic::bessel_ik_nu`.
         let Some(n) = order.as_integer() else {
+            // A whole order in a lane beside a fractional one has a value at negative `x`,
+            // by parity.
+            let nu = order.to_real();
+            let (flip, odd) = generic::bessel::ik_real::whole_order_parity(nu, self);
             return generic::bessel::ik_real::bessel_ik_real::<P, f32, _, _, 11, 11, SCALED, true>(
-                order.to_real(),
-                self,
+                nu,
+                self.neg_c(flip),
                 &crate::tables::lgamma1p::LGAMMA1P_F32,
                 crate::tables::bessel::BESSEL_I0_F32.far_threshold,
             )
-            .0;
+            .0
+            .neg_c(odd);
         };
         // `I_{-n} = I_n` for integer `n`, so only the magnitude matters and no sign is owed
         // afterwards. `J`/`Y` below are the ones that reflect.
@@ -392,7 +397,10 @@ where
         let d = if const { N == 0 } {
             prev
         } else {
-            prev - v * (Self::splat(N.unsigned_abs() as f32) / self)
+            // At the origin `(N/x) J_N` is `inf * 0`: the slope is 1/2 for `N = 1`, 0 above.
+            let origin = if const { N.unsigned_abs() == 1 } { Self::HALF } else { Self::ZERO };
+            self.is_zero()
+                .select(origin, prev - v * (Self::splat(N.unsigned_abs() as f32) / self))
         };
         // The pair above is at `|N|`. Reflecting a negative order scales the function by a
         // constant `(-1)^n`, so differentiating both sides carries the identical sign.
@@ -590,6 +598,7 @@ where
             w0 = halley_step::<CheckOverflow<P, false>, Self>(w0, x);
             wm1 = halley_step::<CheckOverflow<P, false>, Self>(wm1, x);
         }
+        wm1 = lambert_wm1_tail::<P, Self>(x, wm1);
 
         // --- Edge cases ---
         if const { P::POLICY.precision.ge(PrecisionPolicy::Average) } {
@@ -1020,6 +1029,7 @@ where
     /// _breakpoint_, not the degree: raising it to 0.05 shrinks the central interval
     /// and reaches ~6 ulp, at the cost of sending more lanes down the `ln`/`sqrt`
     /// tail branch. That is a measurable performance change and has not been made.
+    #[inline(always)]
     fn probit<P: Policy>(self) -> Self {
         /// Central branch numerator, `probit(0.5 + q) / q` as a rational in `q^2`
         /// on `[0, 0.47575^2]`. Leading term is `sqrt(2*pi)`, the exact value of
@@ -1231,12 +1241,14 @@ where
             let (ax, ax_lo) = alpha.two_prod(x);
             let (u, u_lo) = ax.two_prod(-Self::FRAC_1_SQRT_2);
             let du = ax.mul_adde(-Self::splat(C_LO), ax_lo.mul_adde(-Self::FRAC_1_SQRT_2, u_lo));
+            // The residuals are NaN once the product overflows, and `erfc` is at its limit.
+            let du = ax.is_finite().select(du, Self::ZERO);
 
             let mut exp_neg_u2 = Self::EMPTY;
             let c = erf_f_internal::<V, P, true, true>(u, &mut exp_neg_u2);
             let c = (exp_neg_u2 * du).nmul_adde(Self::FRAC_2_SQRT_PI, c);
 
-            return (x * Self::HALF) * c;
+            return generic::hermite::decayed::<P, Self>(x * Self::HALF, c);
         }
 
         let alpha_x = alpha * x;
@@ -1245,7 +1257,7 @@ where
         let mut unused = Self::EMPTY;
         let c = erf_f_internal::<V, P, true, false>(alpha_x * -Self::FRAC_1_SQRT_2, &mut unused);
 
-        (x * Self::HALF) * c
+        generic::hermite::decayed::<P, Self>(x * Self::HALF, c)
     }
 }
 
@@ -1283,14 +1295,17 @@ where
         let c = erf_f_internal::<V, P, true, true>(alpha_x * -Self::FRAC_1_SQRT_2, &mut exp_neg_ax2);
 
         let half_c = c * Self::HALF; // 0.5 * (1 + erf(ax/sqrt(2)))
-        let alpha_x_scaled = x.scale(FloatConsts::FRAC_1_SQRT_TAU);
+        let alpha_x_scaled = alpha_x.scale(FloatConsts::FRAC_1_SQRT_TAU);
 
-        let y = x * half_c;
-        let dy = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
+        let y = generic::hermite::decayed::<P, Self>(x, half_c);
+        let mut dy = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
             alpha_x_scaled.mul_add(exp_neg_ax2, half_c)
         } else {
             half_c + alpha_x_scaled * exp_neg_ax2
         };
+        if const { P::POLICY.check_overflow } {
+            dy = exp_neg_ax2.is_zero().select(half_c, dy);
+        }
 
         (y, dy)
     }
@@ -1335,7 +1350,10 @@ fn erf_f_internal<V: FloatVectorWithBits<Element = f32>, P: Policy, const C: boo
         // sitting flat: at x = 7 the Medium arm goes from 2.9e-10 to 2.4e-20 against a true
         // 4.2e-23. An accurate tail needs `exp(-x^2)/(x sqrt(pi))`, which means an `exp`,
         // and avoiding `exp` is the purpose of this branch.
-        let x = x.min(thermite::const_splat!(f32: 11.2));
+        //
+        // Compare-and-select rather than `min` so a NaN input stays NaN on every backend.
+        let cap: V = thermite::const_splat!(f32: 11.2);
+        let x = x.cmp_gt(cap).select(cap, x);
 
         // Both use erf(x) ≈ 1 - 1/t^n for a polynomial t, and only the poly and
         // exponent differ. Worst: A&S degree-4, t^4.  Medium: A&S 7.1.27 degree-6, t^16 (3e-7).
@@ -1610,21 +1628,14 @@ where
     thermite::const_match! { N.unsigned_abs();
         0 => generic::bessel::ik::bessel_k0_impl::<P, f32, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K0_F32, &BESSEL_I0_F32),
         1 => generic::bessel::ik::bessel_k1_impl::<P, f32, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K1_F32, &BESSEL_I1_F32),
-        _ => {
-            // The recurrence takes the two seeds, not the tables. Each closed form infers its
-            // own array lengths here, at the one place that already names them concretely.
-            let k0 = generic::bessel::ik::bessel_k0_impl::<P, f32, _, _, _, _, _, _, _, _, SCALED>(
-                x,
-                &BESSEL_K0_F32,
-                &BESSEL_I0_F32,
-            );
-            let k1 = generic::bessel::ik::bessel_k1_impl::<P, f32, _, _, _, _, _, _, _, _, SCALED>(
-                x,
-                &BESSEL_K1_F32,
-                &BESSEL_I1_F32,
-            );
-            generic::bessel::ik::bessel_kn_recur::<f32, _, N>(x, k0, k1).1
-        },
+        _ => generic::bessel::ik::bessel_kn_pair_impl::<P, f32, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, N, SCALED>(
+            x,
+            &BESSEL_K0_F32,
+            &BESSEL_K1_F32,
+            &BESSEL_I0_F32,
+            &BESSEL_I1_F32,
+        )
+        .1,
     }
 }
 
@@ -1658,10 +1669,12 @@ where
     let mut d = if const { N == 0 } {
         prev
     } else {
-        prev - v * (V::splat(N.unsigned_abs() as f32) / x)
+        // At the origin `(N/x) I_N` is `inf * 0`: the slope is 1/2 for `N = 1`, 0 above.
+        let origin = if const { N.unsigned_abs() == 1 } { V::HALF } else { V::ZERO };
+        x.is_zero().select(origin, prev - v * (V::splat(N.unsigned_abs() as f32) / x))
     };
     if const { SCALED } {
-        d -= v.copysign(x);
+        d -= v.neg_c(x.is_negative());
         let n = V::splat(N.unsigned_abs() as f32);
         d = generic::bessel::ik::scaled_i_deriv_far::<f32, V>(x, v, d, n, n);
     }
@@ -1689,17 +1702,13 @@ where
         _ => {
             // The upward recurrence walks THROUGH order N-1 on its way to N, so the pair costs
             // nothing beyond returning it.
-            let k0 = generic::bessel::ik::bessel_k0_impl::<P, f32, _, _, _, _, _, _, _, _, SCALED>(
+            generic::bessel::ik::bessel_kn_pair_impl::<P, f32, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, N, SCALED>(
                 x,
                 &crate::tables::bessel::BESSEL_K0_F32,
-                &crate::tables::bessel::BESSEL_I0_F32,
-            );
-            let k1 = generic::bessel::ik::bessel_k1_impl::<P, f32, _, _, _, _, _, _, _, _, SCALED>(
-                x,
                 &crate::tables::bessel::BESSEL_K1_F32,
+                &crate::tables::bessel::BESSEL_I0_F32,
                 &crate::tables::bessel::BESSEL_I1_F32,
-            );
-            generic::bessel::ik::bessel_kn_recur::<f32, _, N>(x, k0, k1)
+            )
         },
     };
 

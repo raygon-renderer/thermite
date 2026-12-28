@@ -222,13 +222,18 @@ where
         }
         // `Thirds` and `Real` take the table-free arms in `generic::bessel_ik_nu`.
         let Some(n) = order.as_integer() else {
+            // A whole order in a lane beside a fractional one has a value at negative `x`,
+            // by parity.
+            let nu = order.to_real();
+            let (flip, odd) = generic::bessel::ik_real::whole_order_parity(nu, self);
             return generic::bessel::ik_real::bessel_ik_real::<P, f64, _, _, 25, 25, SCALED, true>(
-                order.to_real(),
-                self,
+                nu,
+                self.neg_c(flip),
                 &crate::tables::lgamma1p::LGAMMA1P_F64,
                 crate::tables::bessel::BESSEL_I0_F64.far_threshold,
             )
-            .0;
+            .0
+            .neg_c(odd);
         };
         // `I_{-n} = I_n` for integer `n`, so only the magnitude matters and no sign is owed
         // afterwards. `J`/`Y` below are the ones that reflect.
@@ -411,7 +416,10 @@ where
         let d = if const { N == 0 } {
             prev
         } else {
-            prev - v * (Self::splat(N.unsigned_abs() as f64) / self)
+            // At the origin `(N/x) J_N` is `inf * 0`: the slope is 1/2 for `N = 1`, 0 above.
+            let origin = if const { N.unsigned_abs() == 1 } { Self::HALF } else { Self::ZERO };
+            self.is_zero()
+                .select(origin, prev - v * (Self::splat(N.unsigned_abs() as f64) / self))
         };
         // The pair above is at `|N|`. Reflecting a negative order scales the function by a
         // constant `(-1)^n`, so differentiating both sides carries the identical sign.
@@ -590,6 +598,7 @@ where
             w0 = halley_step::<CheckOverflow<P, false>, Self>(w0, x);
             wm1 = halley_step::<CheckOverflow<P, false>, Self>(wm1, x);
         }
+        wm1 = lambert_wm1_tail::<P, Self>(x, wm1);
 
         // --- Edge cases ---
         if const { P::POLICY.precision.ge(PrecisionPolicy::Average) } {
@@ -1050,7 +1059,7 @@ where
         let mut unused = Self::EMPTY;
         let c = erf_d_internal::<V, P, true, false>(alpha_x * -Self::FRAC_1_SQRT_2, &mut unused);
 
-        (x * Self::HALF) * c
+        generic::hermite::decayed::<P, Self>(x * Self::HALF, c)
     }
 }
 
@@ -1091,12 +1100,15 @@ where
 
         let half_c = c * Self::HALF; // 0.5 * (1 + erf(ax/sqrt(2)))
 
-        let y = x * half_c;
-        let dy = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
+        let y = generic::hermite::decayed::<P, Self>(x, half_c);
+        let mut dy = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
             (alpha_x * Self::FRAC_1_SQRT_TAU).mul_add(exp_neg_ax2, half_c)
         } else {
             half_c + alpha_x * Self::FRAC_1_SQRT_TAU * exp_neg_ax2
         };
+        if const { P::POLICY.check_overflow } {
+            dy = exp_neg_ax2.is_zero().select(half_c, dy);
+        }
 
         (y, dy)
     }
@@ -1276,21 +1288,14 @@ where
     thermite::const_match! { N.unsigned_abs();
         0 => generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K0_F64, &BESSEL_I0_F64),
         1 => generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(x, &BESSEL_K1_F64, &BESSEL_I1_F64),
-        _ => {
-            // The recurrence takes the two seeds, not the tables. Each closed form infers its
-            // own array lengths here, at the one place that already names them concretely.
-            let k0 = generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-                x,
-                &BESSEL_K0_F64,
-                &BESSEL_I0_F64,
-            );
-            let k1 = generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-                x,
-                &BESSEL_K1_F64,
-                &BESSEL_I1_F64,
-            );
-            generic::bessel::ik::bessel_kn_recur::<f64, _, N>(x, k0, k1).1
-        },
+        _ => generic::bessel::ik::bessel_kn_pair_impl::<P, f64, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, N, SCALED>(
+            x,
+            &BESSEL_K0_F64,
+            &BESSEL_K1_F64,
+            &BESSEL_I0_F64,
+            &BESSEL_I1_F64,
+        )
+        .1,
     }
 }
 
@@ -1324,10 +1329,12 @@ where
     let mut d = if const { N == 0 } {
         prev
     } else {
-        prev - v * (V::splat(N.unsigned_abs() as f64) / x)
+        // At the origin `(N/x) I_N` is `inf * 0`: the slope is 1/2 for `N = 1`, 0 above.
+        let origin = if const { N.unsigned_abs() == 1 } { V::HALF } else { V::ZERO };
+        x.is_zero().select(origin, prev - v * (V::splat(N.unsigned_abs() as f64) / x))
     };
     if const { SCALED } {
-        d -= v.copysign(x);
+        d -= v.neg_c(x.is_negative());
         let n = V::splat(N.unsigned_abs() as f64);
         d = generic::bessel::ik::scaled_i_deriv_far::<f64, V>(x, v, d, n, n);
     }
@@ -1355,17 +1362,13 @@ where
         _ => {
             // The upward recurrence walks THROUGH order N-1 on its way to N, so the pair costs
             // nothing beyond returning it.
-            let k0 = generic::bessel::ik::bessel_k0_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
+            generic::bessel::ik::bessel_kn_pair_impl::<P, f64, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, N, SCALED>(
                 x,
                 &crate::tables::bessel::BESSEL_K0_F64,
-                &crate::tables::bessel::BESSEL_I0_F64,
-            );
-            let k1 = generic::bessel::ik::bessel_k1_impl::<P, f64, _, _, _, _, _, _, _, _, SCALED>(
-                x,
                 &crate::tables::bessel::BESSEL_K1_F64,
+                &crate::tables::bessel::BESSEL_I0_F64,
                 &crate::tables::bessel::BESSEL_I1_F64,
-            );
-            generic::bessel::ik::bessel_kn_recur::<f64, _, N>(x, k0, k1)
+            )
         },
     };
 

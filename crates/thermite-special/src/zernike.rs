@@ -71,7 +71,7 @@ pub const fn count_up_to_degree(n: u32) -> u32 {
 /// The ANSI Z80.28 / OSA single index of mode `(n, m)`: `$j = (n(n+2) + m)/2$`, from 0.
 #[inline]
 pub const fn ansi_index(n: u32, m: i32) -> u32 {
-    ((n * (n + 2)) as i32 + m) as u32 / 2
+    ((n as i64 * (n as i64 + 2) + m as i64) / 2) as u32
 }
 
 /// The mode `(n, m)` carrying ANSI index `j`. Inverse of [`ansi_index`].
@@ -81,11 +81,19 @@ pub const fn ansi_to_nm(j: u32) -> (u32, i32) {
     // block starts at or before j. Counted rather than solved: the closed form needs a
     // square root, and an integer loop of at most O(sqrt(j)) steps runs at compile time.
     let mut n = 0;
-    while (n + 1) * (n + 2) / 2 <= j {
+    while modes_below(n + 1) <= j as u64 {
         n += 1;
     }
 
-    (n, 2 * j as i32 - (n * (n + 2)) as i32)
+    // Within `-n..=n`, though the terms can pass `i32`.
+    (n, (2 * j as i64 - n as i64 * (n as i64 + 2)) as i32)
+}
+
+/// `n (n + 1) / 2`, the number of modes of degree below `n`, in `u64`: the first count past
+/// a `u32` index does not fit in a `u32`.
+#[inline]
+const fn modes_below(n: u32) -> u64 {
+    n as u64 * (n as u64 + 1) / 2
 }
 
 // --- Noll, one-based ---
@@ -105,7 +113,7 @@ pub const fn noll_index(n: u32, m: i32) -> u32 {
 
     let c = if is_cosine == cosine_first && m != 0 { 0 } else { 1 };
 
-    n * (n + 1) / 2 + am + c
+    (modes_below(n) + am as u64 + c) as u32
 }
 
 /// The mode `(n, m)` carrying Noll index `j`. Inverse of [`noll_index`].
@@ -118,13 +126,13 @@ pub const fn noll_to_nm(j: u32) -> (u32, i32) {
 
     // Degree n owns the n+1 indices starting at n(n+1)/2 + 1.
     let mut n = 0;
-    while (n + 1) * (n + 2) / 2 < j {
+    while modes_below(n + 1) < j as u64 {
         n += 1;
     }
 
     // Position within the degree block. Within it |m| ascends by 2 from n's parity,
     // each nonzero |m| appearing twice (once per sign).
-    let r = j - n * (n + 1) / 2 - 1;
+    let r = (j as u64 - modes_below(n) - 1) as u32;
 
     let am = if n.is_multiple_of(2) {
         2 * r.div_ceil(2)
@@ -164,10 +172,10 @@ pub const fn noll_to_ansi(j: u32) -> u32 {
 /// the same count would drop.
 #[inline]
 pub const fn fringe_index(n: u32, m: i32) -> u32 {
-    let am = m.unsigned_abs();
-    let s = 1 + (n + am) / 2;
+    let am = m.unsigned_abs() as u64;
+    let s = 1 + (n as u64 + am) / 2;
 
-    s * s - 2 * am + if m < 0 { 1 } else { 0 }
+    (s * s - 2 * am + if m < 0 { 1 } else { 0 }) as u32
 }
 
 /// The mode `(n, m)` carrying Fringe index `j`. Inverse of [`fringe_index`].
@@ -180,14 +188,14 @@ pub const fn fringe_to_nm(j: u32) -> (u32, i32) {
 
     // Frequency group q = (n + |m|)/2 owns exactly j in [q^2 + 1, (q+1)^2], so the group
     // is an integer square root of j and the rest is arithmetic.
-    let mut q = 0;
-    while (q + 1) * (q + 1) < j {
+    let mut q = 0u32;
+    while (q as u64 + 1) * (q as u64 + 1) < j as u64 {
         q += 1;
     }
 
     // Within the group, j = (q+1)^2 - 2|m| + [m < 0], so the offset from the group's top
     // carries both |m| and the sign in its low bit.
-    let t = (q + 1) * (q + 1) - j;
+    let t = ((q as u64 + 1) * (q as u64 + 1) - j as u64) as u32;
 
     let am = t.div_ceil(2);
     let m = if t.is_multiple_of(2) { am as i32 } else { -(am as i32) };

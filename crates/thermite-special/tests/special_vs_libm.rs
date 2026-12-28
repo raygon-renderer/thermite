@@ -1231,6 +1231,58 @@ fn carlson_public_api() {
     assert!(close(rf_s, 0.5, 1.0e-13), "scalar R_F = {rf_s}");
 }
 
+/// Finite answers whose intermediates leave the format, and limits at infinity. Finite
+/// references from mpmath at the binary input.
+#[test]
+fn extreme_arguments_reach_their_limits() {
+    let d = f64x4::splat;
+    let f = f32x8::splat;
+    let inf = f64::INFINITY;
+    let near32 = |name: &str, got: f32x8, want: f32, tol: f32| {
+        let got = got.extract::<0>();
+        assert!((got / want - 1.0).abs() <= tol, "{name}: {got:e}, want {want:e}");
+    };
+    let near64 = |name: &str, got: f64x4, want: f64, tol: f64| {
+        let got = got.extract::<0>();
+        assert!((got / want - 1.0).abs() <= tol, "{name}: {got:e}, want {want:e}");
+    };
+
+    near32("lgamma(1e8)", f(1e8).lgamma(), 1742068066.1, 1e-5);
+    near32("lgamma(-1e-24)", f(-1e-24).lgamma(), 55.262042, 1e-5);
+    near32("tgamma(-1e-24)", f(-1e-24).tgamma_p::<Precision>(), -1e24, 1e-5);
+    near32("zeta(-40.5)", f(-40.5).zeta(), -5.5304875851e15, 1e-3);
+    near64("zeta(-200.5)", d(-200.5).zeta(), -2.3200006633528991e215, 1e-10);
+    assert_eq!(f(-36.0).zeta().extract::<0>(), 0.0);
+    assert_eq!(d(1e200).zeta().extract::<0>(), 1.0);
+    near32("planck(95)", f(95.0).planck(), 4.73363791727e-36, 1e-3);
+    near64("planck(720)", d(720.0).planck(), 7.5852608254326257e-305, 1e-11);
+    assert_eq!(d(inf).planck().extract::<0>(), 0.0);
+    near64("W_-1(-1e-306)", d(-1e-306).lambert_w().1, -711.15793298928814, 1e-13);
+    near32("W_-1(-1e-37)", f(-1e-37).lambert_w().1, -89.6920303672, 1e-6);
+
+    assert_eq!(d(0.0).probit().extract::<0>(), -inf);
+    assert_eq!(d(1.0).probit().extract::<0>(), inf);
+    assert_eq!(d(-1e200).erfcx().extract::<0>(), inf);
+    assert_eq!(f(89.0).inv_digamma().extract::<0>(), f32::INFINITY);
+    assert_eq!(d(inf).hermite_function_n::<1>().extract::<0>(), 0.0);
+    assert_eq!(d(-inf).swish(d(1.0)).extract::<0>(), 0.0);
+    assert_eq!(d(-inf).gelu(d(1.0)).extract::<0>(), 0.0);
+    assert_eq!(d(inf).expint_n::<2>().extract::<0>(), 0.0);
+    assert_eq!(d(1e200).gaussian_p::<Precision>(d(1.0), d(1.0)).extract::<0>(), 0.0);
+    assert_eq!(f(4e7).algebraic_sigmoid_n::<5>().extract::<0>(), 1.0);
+    assert_eq!(f(1e20).algebraic_swish().extract::<0>(), 1e20);
+    assert_eq!(f(-1e20).algebraic_swish().extract::<0>(), 0.0);
+}
+
+/// Gamma(-0.5) < 0 < Gamma(-1.5): the sign flips at every negative pole.
+#[test]
+fn lgamma_r_sign_at_negative_arguments() {
+    let (_, sign) = f64x4::new([-0.5, -1.5, -2.5, 2.5]).lgamma_r();
+    assert_eq!(sign.into_array().as_slice(), &[-1.0, 1.0, -1.0, 1.0]);
+    let (_, sign) = f32x8::splat(-0.5).lgamma_r();
+    assert_eq!(sign.extract::<0>(), -1.0);
+}
+
 #[test]
 fn logistic_sigmoid_f32() {
     sweep_f32!(

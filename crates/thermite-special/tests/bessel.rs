@@ -49,6 +49,57 @@ fn rel(got: f64, want: f64) -> f64 {
     ((got - want) / want).abs()
 }
 
+/// Orders and arguments where a seed or a limit leaves the format before the answer does.
+#[test]
+fn bessel_limits_and_wide_orders() {
+    let f = Vf::splat;
+    // mpmath: I_30(95) and K_60(100), both ordinary in f32 where I_0 and K_0 are not.
+    let i = f(95.0).bessel_n_p::<Precision, I, 30>().extract::<0>();
+    assert!((i / 6.6006790969e+37 - 1.0).abs() <= 1e-4, "I_30(95) = {i:e}");
+    let k = f(100.0).bessel_n_p::<Precision, K, 60>().extract::<0>();
+    assert!((k / 1.7364442836e-37 - 1.0).abs() <= 1e-4, "K_60(100) = {k:e}");
+
+    let (zero, inf) = (V::ZERO, V::splat(f64::INFINITY));
+    assert_eq!(zero.bessel_n_p::<Performance, K, 1>().extract::<0>(), f64::INFINITY);
+    assert_eq!(zero.bessel_n_p::<Performance, K, 3>().extract::<0>(), f64::INFINITY);
+    assert_eq!(zero.bessel_n_p::<Performance, Y, 1>().extract::<0>(), f64::NEG_INFINITY);
+    assert_eq!(zero.bessel_n_p::<Performance, Y, 3>().extract::<0>(), f64::NEG_INFINITY);
+    assert_eq!(inf.bessel_n_p::<Performance, I, 0>().extract::<0>(), f64::INFINITY);
+    assert_eq!(inf.bessel_n_p::<Performance, I, 3>().extract::<0>(), f64::INFINITY);
+    let third = BesselOrder::Real(V::splat(1.0 / 3.0));
+    assert_eq!(inf.bessel_p::<Performance, K>(third).extract::<0>(), 0.0);
+    assert_eq!(inf.bessel_p::<Performance, I>(third).extract::<0>(), f64::INFINITY);
+    let huge = V::splat(1e308).bessel_n_p::<Performance, J, 0>().extract::<0>();
+    assert!(huge.abs() <= 1e-150, "J_0(1e308) = {huge}");
+}
+
+/// Real orders past the Hankel arm's fixed reach (mpmath at the binary inputs), and a whole
+/// order sharing a packet with a fractional one.
+#[test]
+fn bessel_j_large_and_mixed_real_orders() {
+    let j = |nu: f64, x: f64| {
+        let order = BesselOrder::Real(V::splat(nu));
+        V::splat(x).bessel_p::<Precision, J>(order).extract::<0>()
+    };
+    assert!((j(50.3, 92.1) - 0.026004894322532422).abs() <= 1e-13);
+    assert!((j(100.3, 179.6) - 0.06420641607408623).abs() <= 1e-13);
+    let f = |nu: f32, x: f32| {
+        let order = BesselOrder::Real(Vf::splat(nu));
+        Vf::splat(x).bessel_p::<Precision, J>(order).extract::<0>()
+    };
+    assert!((f(12.3, 25.6) + 0.101551316778).abs() <= 1e-5);
+    assert!((f(20.3, 40.0) - 0.135833083517).abs() <= 1e-5);
+
+    // J_0(0) = 1, J_2(-1) = J_2(1), and the fractional lanes 0 and NaN.
+    let x = f64x4::new([0.0, 0.0, -1.0, -1.0]);
+    let order = BesselOrder::Real(f64x4::new([0.0, 0.333, 2.0, 0.5]));
+    let got = x.bessel_p::<Precision, J>(order).into_array();
+    assert_eq!((got[0], got[1]), (1.0, 0.0));
+    let want = V::splat(1.0).bessel_n_p::<Precision, J, 2>().extract::<0>();
+    assert!((got[2] - want).abs() <= 1e-15, "{} vs {want}", got[2]);
+    assert!(got[3].is_nan());
+}
+
 #[test]
 fn bessel_i_matches_mpmath_f64() {
     let mut worst_u = 0.0f64;

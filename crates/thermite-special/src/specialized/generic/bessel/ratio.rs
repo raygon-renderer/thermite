@@ -72,7 +72,9 @@ where
     V: FloatVector<Element = E>,
 {
     let two_nu_m1 = nu.mul_sube(V::TWO, V::ONE);
-    a.nmul_adde(a, V::ONE) - two_nu_m1 * a / x
+    // A ~ x / (2 nu) at the origin, where `A / x` is 0/0.
+    x.is_zero()
+        .select(V::HALF / nu, a.nmul_adde(a, V::ONE) - two_nu_m1 * a / x)
 }
 
 /// `I_nu(x) / I_{nu-1}(x)`, for `x >= 0` and `nu >= 1`. Odd in `x`.
@@ -141,7 +143,9 @@ where
     V: FloatVector<Element = E>,
 {
     let two_nu_m1 = nu.mul_sube(V::TWO, V::ONE);
-    c * (V::TWO - c) - two_nu_m1 * (V::ONE - c) / x
+    // At the origin as in [`bessel_i_ratio_deriv`].
+    x.is_zero()
+        .select(V::HALF / nu, c * (V::TWO - c) - two_nu_m1 * (V::ONE - c) / x)
 }
 
 /// `1 - A_nu(x)`, the complement of the ratio, accurate where `A` is within an ulp of 1.

@@ -61,7 +61,7 @@ where
     P: Policy,
 {
     // `m` is whole and non-negative: the number of recurrence steps up from order 1/2.
-    let m = a - V::HALF;
+    let m = super::ik::cap_count::<E, V>(a - V::HALF);
     let two_over_x = V::TWO / x;
 
     // ---- upward, for Y always and for J while the order stays under x --------------------
@@ -120,7 +120,8 @@ where
         let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
 
         // Start above the wanted order by the same margin, on the half-integer grid.
-        let mut k = (!use_fwd).select(x.mul_adde(coeff, a + margin).ceil() + V::HALF, V::ZERO);
+        let start = super::ik::cap_count::<E, V>(x.mul_adde(coeff, a + margin).ceil());
+        let mut k = (!use_fwd).select(start + V::HALF, V::ZERO);
 
         let mut r = V::ZERO;
         let mut prod = V::ONE;
@@ -166,7 +167,12 @@ where
         j_prev = use_fwd.select(j_prev, base * prod_prev);
     }
 
-    (j_prev, j_a, yp, yc)
+    (
+        j_prev,
+        j_a,
+        super::jy::saturate_y(x, yp),
+        super::jy::saturate_y(x, yc),
+    )
 }
 
 /// `$(J_\nu(x), Y_\nu(x))$` at half-integer `$\nu$`, both signs of `$\nu$`, for `$x > 0$`.
@@ -253,7 +259,7 @@ where
     V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
     P: Policy,
 {
-    let m = a - V::HALF;
+    let m = super::ik::cap_count::<E, V>(a - V::HALF);
     let two_over_x = V::TWO / x;
 
     // ---- K upward, always stable ---------------------------------------------------------
@@ -302,7 +308,8 @@ where
 
     // Asymptotic lanes start at zero so they do not raise the loop's trip count, the same
     // guard `bessel_iv_impl` uses.
-    let mut k = (!use_asym).select(x.mul_adde(coeff, a + margin).ceil() + V::HALF, V::ZERO);
+    let start = super::ik::cap_count::<E, V>(x.mul_adde(coeff, a + margin).ceil());
+    let mut k = (!use_asym).select(start + V::HALF, V::ZERO);
     let mut r = V::ZERO;
     let mut prod = V::ONE;
     let mut prod_prev = V::ONE;

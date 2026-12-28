@@ -552,6 +552,11 @@ where
             e_prev = x_is_zero.select(V::splat(E::ONE / E::from_int(n as thermite::LargeInt - 2)), e_prev);
         }
 
+        // Zero at infinity, where the continued fraction is `inf * 0`.
+        let inf = x.cmp_eq(V::INFINITY);
+        e_n = inf.select(V::ZERO, e_n);
+        e_prev = inf.select(V::ZERO, e_prev);
+
         let bad = x.cmp_lt(V::ZERO) | x.is_nan();
         e_n = bad.select(V::NAN, e_n);
         e_prev = bad.select(V::NAN, e_prev);
@@ -581,6 +586,7 @@ where
 /// (it damps by `1/x` where the forward one amplifies by `x`) and its only weakness,
 /// the cancellation as `x -> 0`, is unreachable here because that branch only runs for
 /// very large `x`.
+#[inline(always)]
 pub fn expint_double_primal_n<P: Policy, E, V, const N: usize>(x: V) -> (V, V)
 where
     E: FloatElementWithBits + ExpIntConsts<N>,
@@ -710,6 +716,11 @@ where
                 e_prev,
             );
         }
+
+        // Zero at infinity, where the continued fraction is `inf * 0`.
+        let inf = x.cmp_eq(V::INFINITY);
+        e_n = inf.select(V::ZERO, e_n);
+        e_prev = inf.select(V::ZERO, e_prev);
 
         // Negative x: NaN, and NaN in, NaN out.
         let bad = x.cmp_lt(V::ZERO) | x.is_nan();
