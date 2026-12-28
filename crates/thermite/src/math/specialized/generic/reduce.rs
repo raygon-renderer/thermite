@@ -31,12 +31,20 @@ where
     V: FloatVectorWithBits<Element = E> + SpecializedCoreMath<E>,
     P: Policy,
 {
+    if const { N == 0 } {
+        return V::approx_div::<P>(numer, V::ZERO);
+    }
+
     if const { P::POLICY.precision.lt(PrecisionPolicy::Average) } {
         return V::inv_sum_inv_direct::<P, N>(values, numer);
     }
 
     // `reduce_array` copies, so `values` is still intact after this.
-    let m = crate::math::algorithms::reduce_array(values, |a, b| a.min(b));
+    let m = crate::math::algorithms::reduce_array(
+        values,
+        #[inline(always)]
+        |a, b| a.min(b),
+    );
 
     let mut i = 0;
     while i < N {
@@ -44,9 +52,14 @@ where
         i += 1;
     }
 
-    crate::math::algorithms::reduce_in_place(&mut values, |a, b| a + b);
+    crate::math::algorithms::reduce_in_place(
+        &mut values,
+        #[inline(always)]
+        |a, b| a + b,
+    );
 
-    let r = (numer * m) / values[0];
+    // Divided first: `numer * m` overflows for inputs above MAX / N.
+    let r = m * (numer / values[0]);
 
     if const { !P::POLICY.check_overflow } {
         return r;

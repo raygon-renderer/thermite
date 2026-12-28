@@ -792,20 +792,21 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
         let x = self.flush_denormals::<P>();
 
         let b1 = crate::const_splat!(u64: 715094163); // B1 = (1023-1023/3-0.03306235651)*2**20
-        let b2 = crate::const_splat!(u64: 696219795); // B2 = (1023-1023/3-54/3-0.03306235651)*2**20
         let m = crate::const_splat!(u64: 0x7fffffff); // u32::MAX >> 1
-
-        let x1p54 = x * Self::splat(f64::from_bits(0x4350000000000000)); // 0x1p54 === 2 ^ 54
 
         let hx0 = (x.into_bits::<V::Bits>() >> 32) & m;
 
-        let x_small = hx0.cmp_lt(V::Bits::splat(0x00100000));
-
-        let xs = x_small.select(x1p54, x); // note that this upcasts
-        let b = x_small.select(b2, b1);
-
-        let mut ui: V::Bits = xs.into_bits();
-        let mut hx: V::Bits = (ui >> 32) & m;
+        let (mut ui, mut hx, b): (V::Bits, V::Bits, V::Bits) =
+            if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+                let b2 = crate::const_splat!(u64: 696219795); // B2 = (1023-1023/3-54/3-0.03306235651)*2**20
+                let x1p54 = x * Self::splat(f64::from_bits(0x4350000000000000)); // 0x1p54 === 2 ^ 54
+                let x_small = hx0.cmp_lt(V::Bits::splat(0x00100000));
+                let xs = x_small.select(x1p54, x);
+                let ui: V::Bits = xs.into_bits();
+                (ui, (ui >> 32) & m, x_small.select(b2, b1))
+            } else {
+                (x.into_bits(), hx0, b1)
+            };
 
         // NOTE: Using the branched divider with a constant
         // leads to better codegen when the branch is inlined.
@@ -1661,17 +1662,6 @@ fn sincos_d_internal<P: Policy, V: FloatVectorWithBits<Element = f64>, const PI:
     // swap sin and cos if odd quadrant
     let swap = (q & V::Bits::ONE).cmp_ne(V::Bits::ZERO);
 
-    if const { P::POLICY.check_overflow } {
-        // `q` is the exact integer form of the quotient the reduction rounded, and the
-        // quotient is non-negative because `xa` is an absolute value, so testing it is
-        // equivalent to testing the float directly. `xa` here is pre-clamp, which also
-        // agrees: the clamp only fires above the limit, and there the quotient is zero.
-        let overflow = q.cmp_gt(V::Bits::splat((1u64 << 52) - 1)).cast::<V::Mask>() & xa.is_finite();
-
-        s = s.nz(overflow); // overflow.select(V::ZERO, s);
-        c = overflow.select(V::ONE, c);
-    }
-
     let sin1 = swap.select(c, s);
     let cos1 = swap.select(s, c);
 
@@ -1717,9 +1707,9 @@ where
         } else if const { B::LOG_FACTOR == 1.0 && V::NATIVE_CAP.has(NativeCapability::EXP) } {
             (unsafe { y.native_exp::<P>() }) * s
         } else {
-            // `log2(base) = ln 2 / log_base(e)`, folded at compile time.
+            // `log2(base) = log2(e) / log_base(e)`, folded at compile time.
             unsafe {
-                y.mul_adde(V::splat(const { core::f64::consts::LN_2 / B::LOG_FACTOR }), -shift)
+                y.mul_adde(V::splat(const { core::f64::consts::LOG2_E / B::LOG_FACTOR }), -shift)
                     .native_exp2::<P>()
             }
         };
@@ -2041,7 +2031,7 @@ where
     let z1 = (yfinite & efinite).select(
         z,
         x1.cmp_eq(V::ONE).select(
-            V::ONE,
+            one_shifted,
             (x1.cmp_gt(V::ONE) ^ y.is_negative()).select(V::INFINITY, V::ZERO),
         ),
     );

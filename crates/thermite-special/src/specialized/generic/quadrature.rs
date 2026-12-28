@@ -73,6 +73,10 @@ where
     E: FloatElement,
     V: FloatVector<Element = E> + SpecializedSpecialMath<E>,
 {
+    if n == 0 {
+        return (V::NAN, V::NAN);
+    }
+
     let nf = V::splat(E::from_int(n as i64));
     let valid = valid_index(k, nf);
 
@@ -82,8 +86,8 @@ where
     }
 
     // Tricomi's seed, one tier down.
-    let theta = (k + V::splat(<E as FloatElement>::ConstRatio::<3, 4>::VALUE)) / (nf + V::HALF) * V::PI;
-    let x0 = theta.cos_p::<LessPrecision<P>>();
+    let u = (k + V::splat(<E as FloatElement>::ConstRatio::<3, 4>::VALUE)) / (nf + V::HALF);
+    let x0 = u.cos_pi_p::<LessPrecision<P>>();
 
     let tol = residual_tolerance::<P, E, V>(nf);
     let (x, _) = newtons_method::<V, MaxIterations<P, 8>, _>(x0, tol, valid, None, |x| legendre_pair::<E, V>(x, n));
@@ -161,6 +165,10 @@ where
     E: FloatElement,
     V: FloatVector<Element = E> + SpecializedSpecialMath<E>,
 {
+    if n == 0 {
+        return (V::NAN, V::NAN);
+    }
+
     let nf = V::splat(E::from_int(n as i64));
     let valid = valid_index(k, nf);
 
@@ -237,6 +245,10 @@ where
     E: FloatElement,
     V: FloatVector<Element = E> + SpecializedSpecialMath<E>,
 {
+    if n == 0 {
+        return (V::NAN, V::NAN);
+    }
+
     let nf = V::splat(E::from_int(n as i64));
     let valid = valid_index(k, nf) & alpha.cmp_gt(-V::ONE);
     let gamma_a1 = <V as SpecializedSpecialMath<E>>::tgamma::<P>(alpha + V::ONE);

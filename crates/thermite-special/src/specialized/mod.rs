@@ -2148,46 +2148,12 @@ pub trait SpecializedRealSpecialMath<E>: SpecializedSpecialMath<E> + PrimalFloat
     #[inline(always)]
     fn algebraic_swish<P: Policy>(self) -> Self {
         let x = self;
+        let a = x.mul_adde(x, Self::ONE);
+        let q = x * a.inverse_sqrt_p::<P>();
+        let xh = x * Self::HALF;
+        let y = q.mul_adde(xh, xh);
 
-        if const { matches!(Self::HAS_NATIVE_FMA, thermite::tribool::True) } {
-            // rsqrt is faster than sqrt+div, even with the extra Newton
-            // iteration merged in.
-            // Capability only, with no denormal-policy gate, and deliberately: the
-            // argument is `a = x*x + 1`, which is >= 1 for every finite `x`, so it can
-            // never be subnormal and the denormal-as-zero behaviour of `rsqrt` cannot
-            // reach it. Gating this on `Preserve` would cost a sqrt and a divide to
-            // protect an input that does not exist.
-            if const { Self::HAS_APPROX_RSQRT } {
-                let a = x.mul_add(x, Self::ONE);
-                let y0 = a.rsqrt();
-                let ay2 = a * y0 * y0;
-                let ch = ay2.nmul_add(Self::HALF, Self::splat(<E as FloatElement>::ConstRatio::<3, 2>::VALUE));
-                let r_inv = y0 * ch; // Newton-refined 1/sqrt(a)
-                let q = x * r_inv;
-                let xh = Self::HALF * x;
-                q.mul_add(xh, xh)
-            } else {
-                let a = x.mul_add(x, Self::ONE);
-                let q = x / a.sqrt();
-                let xh = x * Self::HALF;
-                q.mul_add(xh, xh)
-            }
-        // Bare capability. See the `HAS_APPROX_RSQRT` note above: `a = x*x + 1 >= 1`.
-        } else if const { Self::HAS_APPROX_RCP } {
-            let a = x * x + Self::ONE;
-            let y0 = a.rsqrt();
-            let ay2 = a * y0 * y0;
-            let c = Self::splat(<E as FloatElement>::ConstInt::<3>::VALUE) - ay2;
-            let r_inv_2 = y0 * c; // = 2 * (Newton-refined 1/sqrt(a))
-            let hxy1 = Self::splat(<E as FloatElement>::ConstRatio::<1, 4>::VALUE) * (x * r_inv_2); // = q/2
-            let w = Self::HALF + hxy1; // = (1 + q)/2
-            x * w
-        } else {
-            let a = x * x + Self::ONE;
-            let q = x / a.sqrt();
-            let q1 = q + Self::ONE;
-            x * Self::HALF * q1
-        }
+        algebraic_swish_ends::<P, Self>(x, y, Self::ZERO).0
     }
 
     #[inline(always)]
@@ -2203,7 +2169,23 @@ pub trait SpecializedRealSpecialMath<E>: SpecializedSpecialMath<E> + PrimalFloat
             (x1 / denom, x0 / denom)
         };
 
-        common * (a1.erf_p::<P>() - a0.erf_p::<P>())
+        // Same-sign tails cancel in `erf(a1) - erf(a0)` once erf nears +-1; use
+        // `erfc(a0) - erfc(a1)` for both > 0 and `erfc(-a1) - erfc(-a0)` for both < 0.
+        let both_pos = a0.cmp_gt(Self::ZERO) & a1.cmp_gt(Self::ZERO);
+        let both_neg = a0.cmp_lt(Self::ZERO) & a1.cmp_lt(Self::ZERO);
+        let same_sign = both_pos | both_neg;
+
+        let mut diff = Self::ZERO;
+        if const { P::POLICY.avoid_branching } || !same_sign.all() {
+            diff = a1.erf_p::<P>() - a0.erf_p::<P>();
+        }
+        if const { P::POLICY.avoid_branching } || same_sign.any() {
+            let u = both_neg.select(-a1, a0);
+            let v = both_neg.select(-a0, a1);
+            diff = same_sign.select(u.erfc_p::<P>() - v.erfc_p::<P>(), diff);
+        }
+
+        common * diff
     }
 
     /// Fills a runtime coefficient table for degree `L` and phase `CS`. See
@@ -2511,65 +2493,17 @@ pub trait SpecializedRealPrimalMath<E>: SpecializedRealSpecialMath<E> + PrimalPr
     #[inline(always)]
     fn algebraic_swish_d<P: Policy>(self) -> (Self, Self) {
         let x = self;
+        let a = x.mul_adde(x, Self::ONE);
+        let r_inv = a.inverse_sqrt_p::<P>();
+        let q = x * r_inv;
+        let xh = x * Self::HALF;
+        let y = q.mul_adde(xh, xh);
 
-        if const { matches!(Self::HAS_NATIVE_FMA, thermite::tribool::True) } {
-            // Capability only, with no denormal-policy gate, and deliberately: the
-            // argument is `a = x*x + 1`, which is >= 1 for every finite `x`, so it can
-            // never be subnormal and the denormal-as-zero behaviour of `rsqrt` cannot
-            // reach it. Gating this on `Preserve` would cost a sqrt and a divide to
-            // protect an input that does not exist.
-            if const { Self::HAS_APPROX_RSQRT } {
-                let a = x.mul_add(x, Self::ONE);
-                let y0 = a.rsqrt();
-                let ay2 = a * y0 * y0;
-                let ch = ay2.nmul_add(Self::HALF, Self::splat(<E as FloatElement>::ConstRatio::<3, 2>::VALUE));
-                let r_inv = y0 * ch; // Newton-refined 1/sqrt(a)
-                let q = x * r_inv;
-                let xh = Self::HALF * x;
-                let y = q.mul_add(xh, xh);
+        let inv_a = r_inv * r_inv;
+        let qa = q.mul_adde(inv_a, q); // q + q/a
+        let dy = qa.mul_adde(Self::HALF, Self::HALF); // (qa + 1)/2
 
-                let inv_a = r_inv * r_inv;
-                let qa = q.mul_add(inv_a, q); // q + q/a
-                let dy = qa.mul_add(Self::HALF, Self::HALF); // (qa + 1)/2
-
-                (y, dy)
-            } else {
-                let a = x.mul_add(x, Self::ONE);
-                let q = x / a.sqrt();
-                let xh = x * Self::HALF;
-                let y = q.mul_add(xh, xh);
-
-                let inv_a = a.approx_reciprocal_p::<P>();
-                let qa = q.mul_add(inv_a, q);
-                let dy = qa.mul_add(Self::HALF, Self::HALF);
-
-                (y, dy)
-            }
-        // Bare capability. See the `HAS_APPROX_RSQRT` note above: `a = x*x + 1 >= 1`.
-        } else if const { Self::HAS_APPROX_RCP } {
-            let a = x * x + Self::ONE;
-            let y0 = a.rsqrt();
-            let ay2 = a * y0 * y0;
-            let c = Self::splat(<E as FloatElement>::ConstInt::<3>::VALUE) - ay2;
-            let r_inv_2 = y0 * c; // = 2 * (Newton-refined 1/sqrt(a))
-            let hxy1 = Self::splat(<E as FloatElement>::ConstRatio::<1, 4>::VALUE) * (x * r_inv_2); // = q/2
-            let w = Self::HALF + hxy1; // = (1 + q)/2
-            let y = x * w;
-
-            let inv_a = Self::splat(<E as FloatElement>::ConstRatio::<1, 4>::VALUE) * (r_inv_2 * r_inv_2);
-            let dy = w + hxy1 * inv_a;
-
-            (y, dy)
-        } else {
-            let a = x * x + Self::ONE;
-            let q = x / a.sqrt();
-            let q1 = q + Self::ONE;
-            let y = x * Self::HALF * q1;
-
-            let dy = Self::HALF * (q1 + q / a);
-
-            (y, dy)
-        }
+        algebraic_swish_ends::<P, Self>(x, y, dy)
     }
 }
 /// `1/(k+1)`, the Laguerre recurrence's leading coefficient, as one scalar divide.

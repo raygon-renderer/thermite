@@ -1,7 +1,7 @@
 use thermite::{
     element::FloatElementWithBits,
     mask::GenericMask,
-    math::{CoreMathWithPolicy as _, TranscendentalMathWithPolicy as _, policy::Policy, specialized::FlushDenormals},
+    math::{CoreMathWithPolicy as _, TranscendentalMathWithPolicy as _, policy::Policy},
     prelude::*,
 };
 
@@ -27,12 +27,7 @@ where
     E: FloatElementWithBits,
     V: FloatVectorWithBits<Element = E> + SpecializedSpecialMath<E>,
 {
-    let mut x0 = x_in;
-
-    #[cfg(not(target_arch = "spirv"))]
-    if let Some(new_x) = FlushDenormals::<P>::flush_denormals([x0]) {
-        x0 = new_x[0];
-    }
+    let x0 = x_in.flush_denormals_p::<P>();
 
     let mut result = V::ZERO;
     let mut x = x0;
@@ -83,22 +78,29 @@ where
     // under `algebraic-scalar`, may fold the constants into one rounded root, which is every
     // digit near the zero. The chain ends in a multiply, which LLVM does not distribute, so
     // the last strict subtract is not pulled apart either.
-    let mut g = x;
-    let mut i = 0;
-    while i < NR {
-        g = g.two_diff(V::splat(t.roots[i])).0;
-        i += 1;
+    let mut rational = V::ZERO;
+    if const { P::POLICY.avoid_branching } || !large.all() {
+        let mut g = x;
+        let mut i = 0;
+        while i < NR {
+            g = g.two_diff(V::splat(t.roots[i])).0;
+            i += 1;
+        }
+        let r = xm1.poly_p::<P, _>(&t.p_12) / xm1.poly_p::<P, _>(&t.q_12);
+        rational = g * (V::splat(t.y) + r);
     }
-    let r = xm1.poly_p::<P, _>(&t.p_12) / xm1.poly_p::<P, _>(&t.q_12);
-    let rational = g * (V::splat(t.y) + r);
 
     // --- Asymptotic expansion for x >= 10 (large lanes) ---
     // ln(x-1) + 1/(2(x-1)) - z*P(z), with the trailing product fused into an FMA.
-    let z = (xm1 * xm1).approx_reciprocal_p::<P>();
-    let asymptotic = z.nmul_adde(
-        z.poly_p::<P, _>(&t.p_large),
-        xm1.ln_p::<P>() + (xm1 + xm1).approx_reciprocal_p::<P>(),
-    );
+    let mut asymptotic = V::ZERO;
+    if const { P::POLICY.avoid_branching } || large.any() {
+        let r = xm1.approx_reciprocal_p::<P>();
+        let z = r * r;
+        asymptotic = z.nmul_adde(
+            z.poly_p::<P, _>(&t.p_large),
+            xm1.ln_p::<P>() + r * V::HALF,
+        );
+    }
 
     // both paths share the accumulated recurrence term
     let mut res = result + large.select(asymptotic, rational);

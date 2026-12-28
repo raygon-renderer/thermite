@@ -607,7 +607,7 @@ impl<V: FloatVectorWithBits<Element = f32>> SpecializedTranscendentalMath<f32> f
                 // 0.49 threshold. `sqrt(2t)` alone would be 0.040, about the same as the log
                 // form's error, so saving the one FMA is not worth it.
                 let s = (x1 + x1).sqrt();
-                let y1 = s.nmul_add(x1 * crate::const_splat!(f32: 1.0 / 12.0), s);
+                let y1 = s.nmul_adde(x1 * crate::const_splat!(f32: 1.0 / 12.0), s);
 
                 return x_small.select(y1, y2);
             }
@@ -896,20 +896,21 @@ impl<V: FloatVectorWithBits<Element = f32>> SpecializedTranscendentalMath<f32> f
         let x = self.flush_denormals::<P>();
 
         let b1: V::Bits = crate::const_splat!(u32: 709958130); // B1 = (127-127.0/3-0.03306235651)*2**23
-        let b2: V::Bits = crate::const_splat!(u32: 642849266); // B2 = (127-127.0/3-24/3-0.03306235651)*2**23
         let m: V::Bits = crate::const_splat!(u32: 0x7fffffff); // u32::MAX >> 1
-
-        let x1p24 = x * crate::const_splat!(f32: f32::from_bits(0x4b800000)); // 0x1p24f === 2 ^ 24
 
         let hx0: V::Bits = x.into_bits::<V::Bits>() & m;
 
-        let x_small = hx0.cmp_lt(crate::const_splat!(u32: 0x00800000));
-
-        let xs = x_small.select(x1p24, x);
-        let b = x_small.select(b2, b1);
-
-        let mut ui: V::Bits = xs.into_bits();
-        let mut hx = ui & m;
+        let (mut ui, mut hx, b): (V::Bits, V::Bits, V::Bits) =
+            if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+                let b2: V::Bits = crate::const_splat!(u32: 642849266); // B2 = (127-127.0/3-24/3-0.03306235651)*2**23
+                let x1p24 = x * crate::const_splat!(f32: f32::from_bits(0x4b800000)); // 0x1p24f === 2 ^ 24
+                let x_small = hx0.cmp_lt(crate::const_splat!(u32: 0x00800000));
+                let xs = x_small.select(x1p24, x);
+                let ui: V::Bits = xs.into_bits();
+                (ui, ui & m, x_small.select(b2, b1))
+            } else {
+                (x.into_bits(), hx0, b1)
+            };
 
         // NOTE: Using the branched divider with a constant
         // leads to better codegen when the branch is inlined.
@@ -2355,9 +2356,9 @@ where
         } else if const { B::LOG_FACTOR == 1.0 && V::NATIVE_CAP.has(NativeCapability::EXP) } {
             (unsafe { y.native_exp::<P>() }) * s
         } else {
-            // `log2(base) = ln 2 / log_base(e)`, folded at compile time.
+            // `log2(base) = log2(e) / log_base(e)`, folded at compile time.
             unsafe {
-                y.mul_adde(V::splat(const { core::f32::consts::LN_2 / B::LOG_FACTOR }), -shift)
+                y.mul_adde(V::splat(const { core::f32::consts::LOG2_E / B::LOG_FACTOR }), -shift)
                     .native_exp2::<P>()
             }
         };
@@ -2651,7 +2652,7 @@ where
     let z1 = (yfinite & efinite).select(
         z,
         x1.cmp_eq(one)
-            .select(one, (x1.cmp_gt(one) ^ y.is_negative()).select(V::INFINITY, zero)),
+            .select(one_shifted, (x1.cmp_gt(one) ^ y.is_negative()).select(V::INFINITY, zero)),
     );
 
     // handle x infinite

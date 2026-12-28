@@ -43,7 +43,8 @@ where
     let is_tail = p.cmp_lt(V::splat(<E as FloatElement>::ConstRatio::<97, 4000>::VALUE));
 
     let q = p - V::HALF;
-    let mut y = q * (q * q).poly_rational_n_p::<P, _, _>(a, b);
+    let q2 = q * q;
+    let mut y = q * (q2.poly_p::<P, _>(a) / q2.poly_p::<P, _>(b));
 
     if const { P::POLICY.avoid_branching } || is_tail.any() {
         let q = (-V::TWO * p.ln_p::<P>()).sqrt();
@@ -114,10 +115,17 @@ where
             } else {
                 <V as SpecializedSpecialMath<E>>::erfc::<P>(-t).mul_sube(V::HALF, p_in)
             };
-            let u = e * V::SQRT_TAU * (x * x * V::HALF).exp_p::<P>();
+            let h = (x * x * V::FRAC_1_4).exp_p::<P>();
+            let u = crate::strict::times_twice(e * V::SQRT_TAU, h);
             x -= u / x.mul_adde(u * V::HALF, V::ONE);
             i += 1;
         }
+    }
+
+    if const { P::POLICY.check_overflow } {
+        // The seed is already infinite at the ends, where the step is `0 * inf`.
+        x = p_in.cmp_eq(V::ZERO).select(V::NEG_INFINITY, x);
+        x = p_in.cmp_eq(V::ONE).select(V::INFINITY, x);
     }
 
     x

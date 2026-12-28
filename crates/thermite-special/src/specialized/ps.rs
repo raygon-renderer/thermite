@@ -66,38 +66,6 @@ where
         a.two_sum(b)
     }
 
-    // `EXACT_FMA = true`: a real vector's multiply-add is a single rounding, so the seed's
-    // `x*x` residual is real. See `generic::hermite::seed`.
-    #[inline(always)]
-    fn hermite_function_n<P: Policy, const N: usize>(mut x: Self) -> Self {
-        #[cfg(not(target_arch = "spirv"))]
-        if let Some(new_x) = thermite::math::specialized::FlushDenormals::<P>::flush_denormals([x]) {
-            x = new_x[0];
-        }
-
-        generic::hermite::hermite_function_n::<P, _, _, N, false>(x)
-    }
-
-    #[inline(always)]
-    fn hermite_function<P: Policy>(mut x: Self, n: u32) -> Self {
-        #[cfg(not(target_arch = "spirv"))]
-        if let Some(new_x) = thermite::math::specialized::FlushDenormals::<P>::flush_denormals([x]) {
-            x = new_x[0];
-        }
-
-        generic::hermite::hermite_function::<P, _, _, false>(x, n)
-    }
-
-    #[inline(always)]
-    fn hermite_function_series_n<P: Policy, const N: usize>(self, coeffs: &[Self::Element; N]) -> Self {
-        generic::hermite::hermite_function_series::<P, _, _, N, false>(self, coeffs)
-    }
-
-    #[inline(always)]
-    fn hermite_function_series<P: Policy>(self, coeffs: &[Self::Element]) -> Self {
-        generic::hermite::hermite_function_series_slice::<P, _, _, false>(self, coeffs)
-    }
-
     #[inline(always)]
     fn zetac<P: Policy>(self) -> Self {
         generic::zeta::zeta_impl::<P, _, _, true>(self)
@@ -709,30 +677,6 @@ where
 
         (Self::ONE + (-self).exp_p::<P>()).approx_reciprocal_p::<ExtraPrecision<P>>()
     }
-
-    // This ended up being a bust, but I'll keep it around anyway.
-    // #[inline(always)]
-    // fn sigmoid<P: Policy>(self) -> Self {
-    //     if const { P::POLICY.precision.ge(PrecisionPolicy::Average) } {
-    //         Self::ONE / (Self::ONE + (-self).exp_p::<P>())
-    //     } else {
-    //         let (r, d) = const {
-    //             match P::POLICY.precision {
-    //                 PrecisionPolicy::Worst => (8, -1.0 / (1 << 8) as f32),
-    //                 PrecisionPolicy::Medium => (12, -1.0 / (1 << 12) as f32),
-    //                 _ => (0, 0.0), // not used since Average and above use the other method
-    //             }
-    //         };
-
-    //         let mut base = self.mul_adde(Self::splat(d), Self::ONE);
-
-    //         for _ in 0..(r - 1) {
-    //             base *= base;
-    //         }
-
-    //         base.mul_adde(base, Self::ONE).approx_reciprocal_p::<P>()
-    //     }
-    // }
 
     #[inline(always)]
     fn lgamma<P: Policy>(self) -> Self {

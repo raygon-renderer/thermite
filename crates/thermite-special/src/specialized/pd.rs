@@ -85,38 +85,6 @@ where
         a.two_sum(b)
     }
 
-    // `EXACT_FMA = true`: a real vector's multiply-add is a single rounding, so the seed's
-    // `x*x` residual is real. See `generic::hermite::seed`.
-    #[inline(always)]
-    fn hermite_function_n<P: Policy, const N: usize>(mut x: Self) -> Self {
-        #[cfg(not(target_arch = "spirv"))]
-        if let Some(new_x) = thermite::math::specialized::FlushDenormals::<P>::flush_denormals([x]) {
-            x = new_x[0];
-        }
-
-        generic::hermite::hermite_function_n::<P, _, _, N, false>(x)
-    }
-
-    #[inline(always)]
-    fn hermite_function<P: Policy>(mut x: Self, n: u32) -> Self {
-        #[cfg(not(target_arch = "spirv"))]
-        if let Some(new_x) = thermite::math::specialized::FlushDenormals::<P>::flush_denormals([x]) {
-            x = new_x[0];
-        }
-
-        generic::hermite::hermite_function::<P, _, _, false>(x, n)
-    }
-
-    #[inline(always)]
-    fn hermite_function_series_n<P: Policy, const N: usize>(self, coeffs: &[Self::Element; N]) -> Self {
-        generic::hermite::hermite_function_series::<P, _, _, N, false>(self, coeffs)
-    }
-
-    #[inline(always)]
-    fn hermite_function_series<P: Policy>(self, coeffs: &[Self::Element]) -> Self {
-        generic::hermite::hermite_function_series_slice::<P, _, _, false>(self, coeffs)
-    }
-
     #[inline(always)]
     fn zetac<P: Policy>(self) -> Self {
         generic::zeta::zeta_impl::<P, _, _, true>(self)
@@ -955,10 +923,15 @@ where
             // boundary as erf's own small-x arm.
             let resid = if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
                 let small = x.cmp_lt(Self::splat(SMALL_X));
-                // `two_diff(..).0`: a strict subtraction. Under `algebraic-scalar` a bare
-                // `-` here could be re-bracketed with the `* SQRT_PI_2` that follows,
-                // which is the cancellation this arm exists to avoid.
-                small.select(erf_small_d::<Self, P>(x, x * x).two_diff(a).0, q - erfc)
+                let r = q - erfc;
+                if const { P::POLICY.avoid_branching } || small.any() {
+                    // `two_diff(..).0`: a strict subtraction. Under `algebraic-scalar` a bare
+                    // `-` here could be re-bracketed with the `* SQRT_PI_2` that follows,
+                    // which is the cancellation this arm exists to avoid.
+                    small.select(erf_small_d::<Self, P>(x, x * x).two_diff(a).0, r)
+                } else {
+                    r
+                }
             } else {
                 q - erfc
             };
@@ -1139,24 +1112,22 @@ impl<V: FloatVectorWithBits<Element = f64>> super::ExpIntDetails<f64, V> for V {
 /// `x2` is `x * x`, passed in because every caller already has it.
 #[inline(always)]
 fn erf_small_d<V: FloatVectorWithBits<Element = f64>, P: Policy>(x: V, x2: V) -> V {
-    let rs = x2.poly_rational_n_p::<P, _, _>(
-        &[
-            1.28379167095512558561e-01,
-            -3.25042107247001499370e-01,
-            -2.84817495755985104766e-02,
-            -5.77027029648944159157e-03,
-            -2.37630166566501626084e-05,
-        ],
-        &[
-            1.0,
-            3.97917223959155352819e-01,
-            6.50222499887672944485e-02,
-            5.08130628187576562776e-03,
-            1.32494738004321644526e-04,
-            -3.96022827877536812320e-06,
-        ],
-    );
-    x.mul_adde(rs, x)
+    let num = x2.poly_p::<P, _>(&[
+        1.28379167095512558561e-01,
+        -3.25042107247001499370e-01,
+        -2.84817495755985104766e-02,
+        -5.77027029648944159157e-03,
+        -2.37630166566501626084e-05,
+    ]);
+    let den = x2.poly_p::<P, _>(&[
+        1.0,
+        3.97917223959155352819e-01,
+        6.50222499887672944485e-02,
+        5.08130628187576562776e-03,
+        1.32494738004321644526e-04,
+        -3.96022827877536812320e-06,
+    ]);
+    x.mul_adde(num / den, x)
 }
 
 #[rustfmt::skip]
@@ -1184,9 +1155,6 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
         x * x
     };
 
-    // LLVM will still start on exp and interleave it with the below operations.
-    let e = (-x2).exp_p::<P>();
-
     // `x * x` rounds once, and the exp turns that relative `eps` into a relative `x^2 eps`
     // of the result: 47 ulp at x = 14, 237 at 24, the whole of erfc's tail error (measured
     // flat at 2.7 ulp over 0..27 once it is gone, `tests/erfc_tail.rs`).
@@ -1203,6 +1171,7 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
     // whole range, so four Taylor terms of `e^{-t}` are 1e-20. No division and no FMA. Six
     // independent divisions instead measured no gain in any band.
     let e = if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
+        let e = (-x2).exp_p::<P>();
         let lo = x.mul_sub(x, x2);
         lo.nmul_add(e, e)
     } else if const { P::POLICY.precision.ge(PrecisionPolicy::Best) } {
@@ -1211,7 +1180,7 @@ fn erf_d_internal<V: FloatVectorWithBits<Element = f64>, P: Policy, const C: boo
         let e = (-(z * z)).exp_p::<P>();
         e * t.poly_p::<P, _>(&[1.0, -1.0, 0.5, -1.0 / 6.0])
     } else {
-        e
+        (-x2).exp_p::<P>()
     };
 
     let a0: V = thermite::const_splat!(f64: 0.56418958354775629);

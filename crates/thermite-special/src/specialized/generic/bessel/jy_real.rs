@@ -577,7 +577,7 @@ where
     let j_u = magnitude.neg_c(negative ^ cur.cmp_lt(V::ZERO));
 
     let y_u = gamma * j_u;
-    let y_u1 = y_u * (u / x - p - q / gamma);
+    let y_u1 = q.nmul_adde(j_u, y_u * (u / x - p));
 
     (j_u * ratio, y_u, y_u1)
 }
@@ -821,35 +821,43 @@ where
     }
     // After exactly `m` steps `y_prev` holds `Y_{u+m} = Y_a`, and at `m = 0` the loop never
     // ran so it still holds the arm's own `Y_u`. Both cases read `y_prev`.
-    let y_low = y_prev;
+    let y_low = super::jy::saturate_y(x, y_prev);
 
     // ---- x >= gate: the Hankel expansion gives both ------------------------------------
-    let (j_far, y_far) = hankel_jy_nu::<P, E, V, NH>(a, x, x_lo);
+    let (mut j_far, mut y_far) = (V::ZERO, V::ZERO);
+    if const { P::POLICY.avoid_branching } || far.any() {
+        (j_far, y_far) = hankel_jy_nu::<P, E, V, NH>(a, x, x_lo);
+    }
 
     let j_abs = near.select(j_near, mid.select(j_mid, j_far));
     let y_abs = far.select(y_far, y_low);
 
-    // The origin: `J_a(0) = 0` and `Y_a(0) = -inf` for every `a > 0` (whole orders never
-    // reach here), and the rotation below turns those into the right signed infinities at
-    // negative order.
-    let j_abs = zero.select(V::ZERO, j_abs);
+    // The origin: `J_0(0) = 1`, `J_a(0) = 0` for every `a > 0` and `Y_a(0) = -inf`, and the
+    // rotation below turns those into the right signed infinities at negative order.
+    let j_abs = zero.select(a.is_zero().select(V::ONE, V::ZERO), j_abs);
     let y_abs = zero.select(V::NEG_INFINITY, y_abs);
 
     // ---- the reflection, as a rotation --------------------------------------------------
-    let (sin_a, cos_a) = a.sincos_pi_p::<P>();
     let reflected = nu.cmp_lt(V::ZERO); // order -0 is order 0, not a reflection
+    let (mut j, mut y) = (j_abs, y_abs);
+    if const { P::POLICY.avoid_branching } || reflected.any() {
+        let (sin_a, cos_a) = a.sincos_pi_p::<P>();
 
-    let j = reflected.select(j_abs.mul_sube(cos_a, y_abs * sin_a), j_abs);
-    let y = reflected.select(j_abs.mul_adde(sin_a, y_abs * cos_a), y_abs);
+        // The sine vanishes at a whole order, where `Y` may be infinite.
+        let y_sin = whole.select(V::ZERO, y_abs * sin_a);
+        j = reflected.select(j_abs.mul_sube(cos_a, y_sin), j_abs);
+        y = reflected.select(j_abs.mul_adde(sin_a, y_abs * cos_a), y_abs);
+    }
 
     // Both vanish at infinity, where the Hankel arm's `sin_cos` is NaN.
     let inf = x.cmp_eq(V::INFINITY);
     let j = inf.select(V::ZERO, j);
     let y = inf.select(V::ZERO, y);
 
-    // Off the positive axis and not at the origin: complex at non-integer order, so NaN.
+    // Off the positive axis and not at the origin: complex at non-integer order, so NaN. `Y`
+    // is NaN there at every order.
     let bad = !valid & !zero;
-    (bad.select(V::NAN, j), bad.select(V::NAN, y))
+    (bad.select(V::NAN, j).neg_c(odd), (bad | flip).select(V::NAN, y))
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]

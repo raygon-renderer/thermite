@@ -160,15 +160,15 @@ where
     }
 
     // Both regions carry the same (-1)^(n-1) prefactor, so it is applied once.
-    let mut res = rec.mul_adde(fac_n, asum);
+    // Guard `0 * inf` when n! overflows (n = 171 f64 / 35 f32) on lanes that skipped recurrence.
+    let mut res = rec.is_zero().select(asum, rec.mul_adde(fac_n, asum));
     if sign_neg {
         res = -res;
     }
 
     // --- Reflection: psi_n(x) = (-1)^n [psi_n(1 - x) + pi * cot^(n)(pi (1 - x))] ---
     if const { P::POLICY.avoid_branching } || reflect.any() {
-        if (n as usize) <= E::COT_PI_ROWS.len() {
-            let row = E::COT_PI_ROWS[n as usize - 1];
+        if let Some(row) = E::COT_PI_ROWS.get((n as usize).wrapping_sub(1)) {
 
             // By periodicity sin_pi/cos_pi of 1 - x are +-sin_pi/cos_pi of x, and x is
             // always the smaller-magnitude representative on this path, so the argument
@@ -202,7 +202,7 @@ where
         // Zero and the negative integers: odd n has a definite two-sided limit of
         // +inf (pinned here even though the arithmetic above already produces it).
         // Even n diverges with opposite signs, so checked policies get NaN.
-        let pole = reflect & x0.floor().cmp_eq(x0);
+        let pole = reflect & x0.floor().cmp_eq(x0) & x0.is_finite();
         if n & 1 == 1 {
             res = pole.select(<V as FloatVector>::INFINITY, res);
         } else if const { P::POLICY.check_overflow } {

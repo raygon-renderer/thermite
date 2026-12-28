@@ -214,9 +214,10 @@ where
     }
     if const { P::POLICY.avoid_branching } || far.any() {
         // x^2 = -2y - 2 ln(-x) - ln 2pi, with -x = sqrt(-2y) inside the log.
-        let m2y = -(y + y);
-        let ln_m2y = m2y.ln_p::<LessPrecision<P>>();
-        let xa = -(m2y - ln_m2y - (V::LN_2 + V::LN_PI)).sqrt();
+        // Factor sqrt(2) out so y < -E::MAX / 2 does not overflow -(y + y).
+        let my = -y;
+        let ln_my = my.ln_p::<LessPrecision<P>>();
+        let xa = -V::SQRT_2 * (my - (ln_my + V::LN_PI) * V::HALF - V::LN_2).sqrt();
         x0 = far.select(xa, x0);
     }
 

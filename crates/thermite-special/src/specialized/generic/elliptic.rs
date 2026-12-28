@@ -701,26 +701,32 @@ where
     // Under `Preserve` the estimate is forbidden (`rsqrtps` treats a subnormal operand as
     // zero in hardware whatever MXCSR says), so `inverse_sqrt_p` becomes an exact
     // `1/sqrt` and this arm would spend three of them where the other spends one divide.
-    let (s, neg_arg, irx, scale) =
-        if const { V::HAS_APPROX_RSQRT && !matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
-            let isad = absd.inverse_sqrt_p::<P>(); // 1/sqrt(|y-x|)
-            let irx = x.inverse_sqrt_p::<P>(); // 1/sqrt(x)
-            let iry = y.inverse_sqrt_p::<P>(); // 1/sqrt(y)
-            let sad = absd * isad; // sqrt(|y-x|)
-            let rx = x * irx; // sqrt(x)
-            (sad * irx, (rx + sad) * iry, irx, isad)
-        } else {
-            let sad = absd.sqrt(); // sqrt(|y-x|)
-            let rx = x.sqrt();
-            let irx = rx.approx_reciprocal_p::<P>(); // 1/sqrt(x)
-            (sad * irx, (rx + sad) / y.sqrt(), irx, sad)
-        };
+    let (s, neg_arg, irx, scale) = if const {
+        V::HAS_APPROX_RSQRT
+            && !matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve)
+            && !P::POLICY.precision.ge(PrecisionPolicy::Best)
+    } {
+        let isad = absd.inverse_sqrt_p::<P>(); // 1/sqrt(|y-x|)
+        let irx = x.inverse_sqrt_p::<P>(); // 1/sqrt(x)
+        let iry = y.inverse_sqrt_p::<P>(); // 1/sqrt(y)
+        let sad = absd * isad; // sqrt(|y-x|)
+        let rx = x * irx; // sqrt(x)
+        (sad * irx, (rx + sad) * iry, irx, isad)
+    } else {
+        let sad = absd.sqrt(); // sqrt(|y-x|)
+        let rx = x.sqrt();
+        let irx = rx.approx_reciprocal_p::<P>(); // 1/sqrt(x)
+        (sad * irx, (rx + sad) / y.sqrt(), irx, sad)
+    };
 
     // x < y: atan(s). x > y: ln((sqrt(x) + sqrt(x-y))/sqrt(y)) = atanh(s). Both scaled by 1/sad.
     let num = d.cmp_gt(V::ZERO).select(s.atan_p::<P>(), neg_arg.ln_p::<P>());
     // Must match the arm chosen above, since `scale` is 1/sad on one path and sad on the other.
-    let closed = if const { V::HAS_APPROX_RSQRT && !matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) }
-    {
+    let closed = if const {
+        V::HAS_APPROX_RSQRT
+            && !matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve)
+            && !P::POLICY.precision.ge(PrecisionPolicy::Best)
+    } {
         num * scale
     } else {
         num / scale
@@ -810,14 +816,13 @@ where
         let rz = zn.sqrt();
         let rp = pn.sqrt();
         let dn = (rp + rx) * (rp + ry) * (rp + rz);
+        let lambda = rx.mul_adde(ry + rz, ry * rz); // rx*(ry+rz) + ry*rz, 2-deep vs a serial FMA chain
         // b = 1 + E_n computed stably (avoids the E_n ~ -1 cancellation); R_C(1, 1+E_n).
-        let inner = ry.mul_adde(rz, rx.mul_adde(ry + rz, pn)); // pn + rx(ry+rz) + ry rz
+        let inner = pn + lambda;
         // 2 * rp * inner / dn, balanced so numerator (rp*inner) and denominator (dn/2) form in
         // parallel before the divide, shortening the critical path.
         let b = (rp * inner) / dn.scale(const_element!(ratio <E>: 1 / 2));
         rc_sum = (fmn / dn).mul_adde(carlson_rc::<P, E, V>(V::ONE, b), rc_sum); // += (fmn/dn) R_C
-
-        let lambda = rx.mul_adde(ry + rz, ry * rz); // rx*(ry+rz) + ry*rz, 2-deep vs a serial FMA chain
         // (v + lambda)/4 as a fused FMA when available (see carlson_rf).
         if const { matches!(V::HAS_NATIVE_FMA, thermite::tribool::True) } {
             let lq = lambda * quarter;
@@ -973,7 +978,11 @@ where
         // nonzero) cos^2 term. This form reads that term straight off cos(phi) instead.
         // For |k| <= 1 both addends are non-negative, so it cannot cancel.
         let w = k2.mul_adde(c2, k.one_minus_sq());
-        let rf = carlson_rf::<P, E, V>(c2, w, V::ONE);
+        let rf = if const { KIND != KIND_D } {
+            carlson_rf::<P, E, V>(c2, w, V::ONE)
+        } else {
+            V::ZERO
+        };
         let core = if const { KIND == KIND_F } {
             // F(phi, k) = sin(phi) * R_F(cos^2 phi, 1 - k^2 sin^2 phi, 1)
             s * rf

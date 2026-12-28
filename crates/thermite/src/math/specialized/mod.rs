@@ -62,56 +62,11 @@ pub mod reference;
 
 use crate::math::policy::policies::MediumPrecision;
 
-//     #[inline(always)]
-//     fn erfc<P: Policy>(self) -> Self {
-//         Self::ONE - Self::erf::<P>(self) // erfc(x) = 1 - erf(x), fallback implementation
-//     }
-
-//     fn erfinv<P: Policy>(self) -> Self;
-// }
-
 pub(crate) mod pd;
 pub(crate) mod ps;
 
 /// `AsFloatVectorWithBitsKernel` that calls `flush_denormals` on each input with the given policy.
 pub struct FlushDenormals<P: Policy>(PhantomData<P>);
-
-// const fn const_powi(base: i64, exp: i32) -> i64 {
-//     let mut result: i64 = 1;
-//     let mut b = base;
-//     let mut e = exp;
-
-//     while e > 0 {
-//         if e & 1 != 0 {
-//             result = result * b;
-//         }
-
-//         e >>= 1;
-
-//         if e == 0 {
-//             break;
-//         }
-
-//         b *= b;
-//     }
-
-//     result
-// }
-
-// /// Returns (numerator, denominator) of the n-th generalized harmonic number of order m
-// const fn generalized_harmonic(n: i32, m: i32) -> (i64, i64) {
-//     let mut n = 0;
-//     let mut d = 0;
-
-//     let mut k = 1;
-
-//     while k <= n {
-//         d += const_powi(k, m);
-//         n += 1;
-//     }
-
-//     (n, d)
-// }
 
 pub struct Smoothstep<const N: usize>(PhantomData<[crate::LargeInt; N]>);
 
@@ -696,6 +651,7 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         // policy cannot reintroduce it under the strict build.
         if const {
             P::POLICY.precision.gt(PrecisionPolicy::Worst)
+                || !Self::HAS_APPROX_RCP
                 || matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve)
                 || cfg!(feature = "strict_ieee754")
         } {
@@ -850,6 +806,10 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
     /// matching what that type's own `1/x` returns. Their test suites check this.
     #[inline(always)]
     fn inv_sum_inv_direct<P: Policy, const N: usize>(mut values: [Self; N], numer: Self) -> Self {
+        if const { N == 0 } {
+            return Self::approx_div::<P>(numer, Self::ZERO);
+        }
+
         let mut i = 0;
         while i < N {
             values[i] = Self::approx_reciprocal::<P>(values[i]);
@@ -858,7 +818,11 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
 
         // Log-depth rather than a running accumulator: the adds are otherwise a serial
         // dependency chain N deep, and it is the same reduction `hypot_n` uses.
-        crate::math::algorithms::reduce_in_place(&mut values, |a, b| a + b);
+        crate::math::algorithms::reduce_in_place(
+            &mut values,
+            #[inline(always)]
+            |a, b| a + b,
+        );
 
         Self::approx_div::<P>(numer, values[0])
     }
@@ -1774,14 +1738,7 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     #[inline(always)]
     fn rescale<P: Policy>(self, in_min: Self, in_max: Self, out_min: Self, out_max: Self) -> Self {
         let in_range = in_max - in_min;
-
-        let mut t = self - in_min;
-
-        t = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
-            t * in_range.rcp()
-        } else {
-            t / in_range
-        };
+        let t = (self - in_min).approx_div_p::<P>(in_range);
 
         Self::lerp::<P>(t, out_min, out_max)
     }
@@ -1850,7 +1807,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             return Self::logaddexp::<P>(first, rest[0]);
         }
 
-        let m = fold_slice(values, |a, b| a.max(b));
+        let m = fold_slice(
+            values,
+            #[inline(always)]
+            |a, b| a.max(b),
+        );
 
         let mut acc = Self::ZERO;
         let mut r;
@@ -1904,7 +1865,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         // exp and the sum gates the final log, so both reductions sit on the
         // critical path, where O(log N) dependency depth beats a running fold's
         // O(N). (`reduce_array` copies, so `values` is still intact after this.)
-        let m = algorithms::reduce_array(values, |a, b| a.max(b));
+        let m = algorithms::reduce_array(
+            values,
+            #[inline(always)]
+            |a, b| a.max(b),
+        );
 
         let mut r;
 
@@ -1915,7 +1880,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
                 i += 1;
             }
 
-            algorithms::reduce_in_place(&mut values, |a, b| a + b);
+            algorithms::reduce_in_place(
+                &mut values,
+                #[inline(always)]
+                |a, b| a + b,
+            );
 
             r = m + Self::ln::<P>(values[0]);
         } else {
@@ -1943,7 +1912,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
                 i += 1;
             }
 
-            algorithms::reduce_in_place(&mut values, |a, b| a + b);
+            algorithms::reduce_in_place(
+                &mut values,
+                #[inline(always)]
+                |a, b| a + b,
+            );
 
             r = m + Self::ln_1p::<P>(values[0]);
         }
@@ -1993,18 +1966,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         }
 
         if let Some((a, b)) = edges {
-            let xa = t - a;
-            let ba = b - a;
-
-            t = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
-                xa * ba.rcp()
-            } else {
-                xa / ba
-            };
+            t = (t - a).approx_div_p::<P>(b - a);
         }
 
         if const { P::POLICY.check_overflow } {
-            t = t.clamp(Self::ZERO, Self::ONE);
+            t = clamp_unit_keep_nan(t);
         }
 
         if const { N == 0 } {
@@ -2072,13 +2038,8 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             let xa = t - a;
             let ba = b - a;
 
-            (dt_dx, t) = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
-                let bar = ba.rcp();
-
-                (bar, xa * bar)
-            } else {
-                (ba.approx_reciprocal_p::<P>(), xa / ba)
-            };
+            dt_dx = ba.approx_reciprocal_p::<P>();
+            t = xa.approx_div_p::<P>(ba);
         }
 
         if const { N == 0 } {
@@ -2563,10 +2524,3 @@ const fn binomial(a: i32, b: i32) -> crate::LargeInt {
 
     res
 }
-
-// /// Provides specialized math routines for the given element type.
-// ///
-// /// Vectors implementing this will automatically have the [`Math`] and [`MathWithPolicy`] traits
-// /// implemented for them.
-// pub trait SpecializedMath<E>: SpecializedCoreMath<E> {
-//     fn erf<P: Policy>(self) -> Self;

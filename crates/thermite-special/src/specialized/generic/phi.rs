@@ -135,7 +135,7 @@ where
         while k <= terms {
             term *= z * V::splat(E::from_ratio(1, (n + k) as LargeInt));
             s += term;
-            if const { ADAPTIVE } && term.abs().cmp_le(tol * s.abs()).all() {
+            if const { ADAPTIVE } && (term.abs().cmp_le(tol * s.abs()) | !near).all() {
                 if grace == 0 {
                     break;
                 }
@@ -266,7 +266,7 @@ where
         while k <= terms {
             term *= z * V::splat(E::from_ratio(1, (N + k) as LargeInt));
             s += term;
-            if const { ADAPTIVE } && term.abs().cmp_le(tol * s.abs()).all() {
+            if const { ADAPTIVE } && (term.abs().cmp_le(tol * s.abs()) | !near).all() {
                 if grace == 0 {
                     break;
                 }

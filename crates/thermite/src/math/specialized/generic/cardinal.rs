@@ -4,19 +4,19 @@ use super::super::*;
 
 pub trait SincPiConsts: FloatConsts {
     const FRAC_PI_SQR_OVER_6: Self;
-    const FRAC_120_OVER_PI_SQR: Self;
+    const FRAC_120_OVER_PI_4: Self;
     const FRAC_PI_4_OVER_120: Self;
 }
 
 impl SincPiConsts for f32 {
     const FRAC_PI_SQR_OVER_6: Self = 1.6449340668482264364724151666460251892189499012068; // pi^2/6
-    const FRAC_120_OVER_PI_SQR: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^2
+    const FRAC_120_OVER_PI_4: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^4
     const FRAC_PI_4_OVER_120: Self = 0.81174242528335364363700277240587592708106321393905; // pi^4/120
 }
 
 impl SincPiConsts for f64 {
     const FRAC_PI_SQR_OVER_6: Self = 1.6449340668482264364724151666460251892189499012068; // pi^2/6
-    const FRAC_120_OVER_PI_SQR: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^2
+    const FRAC_120_OVER_PI_4: Self = 1.2319178705621202226983339920542432970193362224366; // 120/pi^4
     const FRAC_PI_4_OVER_120: Self = 0.81174242528335364363700277240587592708106321393905; // pi^4/120
 }
 
@@ -43,17 +43,10 @@ where
 
     // if branching, use Taylor series for tiny x without calling sine.
     if const { !P::POLICY.avoid_branching } && crate::unlikely(is_tiny.all()) {
-        if const { P::POLICY.precision.le(PrecisionPolicy::Average) } {
-            // use fma instead of division then subtraction, for improved performance
-            // at the cost of a tiny bit of precision with the 120 denominator
-            return x2.mul_adde(
-                x2.mul_sube(V::splat(FloatElement::from_ratio(1, 120)), V::FRAC_1_6),
-                V::ONE,
-            );
-        }
-
-        let res = x2 / V::splat(const { E::ConstInt::<{ 120 }>::VALUE });
-        return x2.mul_adde(res - V::FRAC_1_6, V::ONE);
+        return x2.mul_adde(
+            x2.mul_sube(V::splat(const { E::ConstRatio::<1, 120>::VALUE }), V::FRAC_1_6),
+            V::ONE,
+        );
     }
 
     // For very small x, sinc(x) ~ 1 - x^2/6 + x^4/120
@@ -108,17 +101,10 @@ where
 
     // if branching, use the Taylor series for tiny x without calling sinh.
     if const { !P::POLICY.avoid_branching } && crate::unlikely(is_tiny.all()) {
-        if const { P::POLICY.precision.le(PrecisionPolicy::Average) } {
-            // one FMA instead of a divide then an add, at the cost of a little accuracy
-            // in the 120 denominator
-            return x2.mul_adde(
-                x2.mul_adde(V::splat(FloatElement::from_ratio(1, 120)), V::FRAC_1_6),
-                V::ONE,
-            );
-        }
-
-        let res = x2 / V::splat(const { E::ConstInt::<{ 120 }>::VALUE });
-        return x2.mul_adde(res + V::FRAC_1_6, V::ONE);
+        return x2.mul_adde(
+            x2.mul_adde(V::splat(const { E::ConstRatio::<1, 120>::VALUE }), V::FRAC_1_6),
+            V::ONE,
+        );
     }
 
     // For very small x, sinhc(x) ~ 1 + x^2/6 + x^4/120
@@ -173,7 +159,7 @@ where
     }
 
     let pi_2_frac_6: V = V::splat(E::FRAC_PI_SQR_OVER_6);
-    let frac_120_pi_4: V = V::splat(E::FRAC_120_OVER_PI_SQR);
+    let frac_120_pi_4: V = V::splat(E::FRAC_120_OVER_PI_4);
 
     let is_tiny = x.abs().cmp_le(V::FOURTH_ROOT_EPSILON);
 
@@ -240,15 +226,10 @@ where
 
     // if branching, use the Taylor series for tiny x without calling atanh.
     if const { !P::POLICY.avoid_branching } && crate::unlikely(is_tiny.all()) {
-        if const { P::POLICY.precision.le(PrecisionPolicy::Average) } {
-            return x2.mul_adde(
-                x2.mul_adde(V::splat(FloatElement::from_ratio(1, 5)), V::FRAC_1_3),
-                V::ONE,
-            );
-        }
-
-        let res = x2 / V::splat(const { E::ConstInt::<{ 5 }>::VALUE });
-        return x2.mul_adde(res + V::FRAC_1_3, V::ONE);
+        return x2.mul_adde(
+            x2.mul_adde(V::splat(const { E::ConstRatio::<1, 5>::VALUE }), V::FRAC_1_3),
+            V::ONE,
+        );
     }
 
     // For very small x, atanhc(x) ~ 1 + x^2/3 + x^4/5

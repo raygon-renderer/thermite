@@ -127,10 +127,9 @@ where
     // -5.4e-10.
     si = ax.cmp_gt(V::splat(cutoff)).select(V::FRAC_PI_2, si);
 
-    // At an actual infinity both limits have to be named: `rx` is 0, so `f` and `g`
-    // vanish, but `sin_cos(inf)` is a NaN that would otherwise multiply through.
+    // At an actual infinity, `Ci` must also be named: `Si` is already clamped above,
+    // while `Ci`'s `sin_cos(inf)` is a NaN that would otherwise multiply through.
     let inf = ax.cmp_eq(V::INFINITY);
-    si = inf.select(V::FRAC_PI_2, si);
     ci = inf.select(V::ZERO, ci);
 
     (si.copysign(x), ci)

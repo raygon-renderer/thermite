@@ -65,7 +65,7 @@ where
     let seam = V::splat(<E as FloatElement>::ConstRatio::<-222, 100>::VALUE);
     let low = y.cmp_lt(seam);
     let x0 = low.select(
-        (y + V::EULER_GAMMA).approx_reciprocal_p::<LessPrecision<P>>().neg(),
+        (y + V::EULER_GAMMA).approx_reciprocal_p::<P>().neg(),
         ey + V::HALF,
     );
 

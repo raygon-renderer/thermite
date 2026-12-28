@@ -226,7 +226,14 @@ where
 {
     // See the policy note above: below Average this is the whole function.
     if const { P::POLICY.precision.le(PrecisionPolicy::Medium) } {
-        return V::ln_1p::<P>(x) - x;
+        let mut d = V::ln_1p::<P>(x) - x;
+
+        if const { P::POLICY.check_overflow } {
+            // `inf - inf`, where `x` outgrows its logarithm.
+            d = x.cmp_eq(V::INFINITY).select(V::NEG_INFINITY, d);
+        }
+
+        return d;
     }
 
     let near = x.cmp_le(V::ONE) & x.cmp_ge(V::splat(const { E::ConstRatio::<{ -1 }, 2>::VALUE }));

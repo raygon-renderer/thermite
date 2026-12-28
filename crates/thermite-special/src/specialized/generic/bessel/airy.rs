@@ -138,11 +138,6 @@ where
         + BesselDetails<V>,
     P: Policy,
 {
-    // Which Bessel pass each half of the request needs. Order 1/3 carries the values, order
-    // 2/3 the derivatives, and the two share nothing.
-    let values = const { WANT_AI || WANT_BI };
-    let derivs = const { WANT_AIP || WANT_BIP };
-
     let ax = x.abs();
     let root = ax.sqrt();
 
@@ -221,7 +216,7 @@ where
     // rotation, so unlike the positive branch there is nothing the mask can drop inside a
     // pass, only whole passes.
     if neg.any() {
-        if values {
+        if const { WANT_AI || WANT_BI } {
             let (j1, y1) = super::jy_real::bessel_jy_real::<P, E, V, NH, NE, NO, FN, FD>(third, zeta, zeta_lo, t);
 
             // J_{-1/3} = J_{1/3}/2 - (sqrt3/2) Y_{1/3}. Written folded, so `J + J_{-}` and
@@ -230,7 +225,7 @@ where
             bi = -root_third * (j1.mul_adde(V::HALF, half_sqrt3 * y1));
         }
 
-        if derivs {
+        if const { WANT_AIP || WANT_BIP } {
             let (j2, y2) = super::jy_real::bessel_jy_real::<P, E, V, NH, NE, NO, FN, FD>(two_third, zeta, zeta_lo, t);
 
             // At 2/3 the cosine flips sign, so the two combinations swap which one is the sum.
@@ -277,7 +272,7 @@ where
             V::ZERO
         };
 
-        if values {
+        if const { WANT_AI || WANT_BI } {
             // `Ai` is `K_{1/3}` alone, so a caller asking only for it skips `I` entirely,
             // which is the continued fraction and the asymptotic series both.
             let (i1, k1) =
@@ -287,7 +282,7 @@ where
             bi = pos.select(root_third * refl.mul_adde(k1, i1 + i1) * ep_half * ep_half, bi);
         }
 
-        if derivs {
+        if const { WANT_AIP || WANT_BIP } {
             let (i2, k2) =
                 super::ik_real::bessel_ik_real::<P, E, V, V, NE, NO, true, WANT_BIP>(two_third, zeta, t, far_threshold);
 

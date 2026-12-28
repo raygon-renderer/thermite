@@ -114,8 +114,7 @@ where
     // never forms as one value, but `h * h` forms it anyway: at z = 142.75 (f64) that is
     // 10^308.8, an overflow to +inf, before `denom` (~1e-64, which would bring it back
     // into range) is applied. So `denom` is folded in BETWEEN the two halves. Same instruction count as `(h * h) * denom`.
-    let hd = h * denom;
-    let mut normal_res = very_large.select(hd * h, hd);
+    let mut normal_res = very_large.select(crate::strict::times_twice(denom, h), denom * h);
 
     if const { P::POLICY.check_overflow } {
         // Past `int_cap` the answer exceeds the format, and the arithmetic above cannot
@@ -176,7 +175,8 @@ where
     V: FloatVectorWithBits<Element = E> + SpecializedSpecialMath<E>,
 {
     let mut z = z_in.flush_denormals_p::<P>();
-    let mut signum = V::ONE;
+    // Gamma(-0.0) = -inf, so lgamma_r(-0.0) has signum -1.0.
+    let mut signum = (z.is_zero() & z.is_negative()).select(V::NEG_ONE, V::ONE);
 
     // Strictly below zero: `-0` must take the `+0` path (lgamma(-0) = +inf), and
     // the reflection at `-0` would evaluate `inf * 0`.
@@ -220,7 +220,19 @@ where
 
     let res = a.mul_adde(b, c);
 
-    let y = reflect.select(V::LN_PI - res, res);
+    let mut y = reflect.select(V::LN_PI - res, res);
+
+    // z sin(pi z) ~ pi z^2 underflows for tiny negative z, where |Gamma(z)| ~ 1 / |z|.
+    let tiny_neg = reflect & z.cmp_lt(V::SQRT_EPSILON);
+    if thermite::unlikely(tiny_neg.any()) {
+        y = tiny_neg.select(-z.ln_p::<P>(), y);
+    }
+
+    if const { P::POLICY.check_overflow } {
+        let inf = z.is_infinite();
+        y = inf.select(V::INFINITY, y);
+        signum = inf.select(V::ONE, signum);
+    }
 
     (y, signum)
 }
@@ -328,7 +340,8 @@ where
         result *= first * (second * denom);
 
         if const { P::POLICY.check_overflow } {
-            result = is_valid.select(result, V::NAN);
+            let sum_over = is_valid & a.is_finite() & b.is_finite() & cgh.is_infinite();
+            result = sum_over.select(V::ZERO, is_valid.select(result, V::NAN));
         }
 
         return result;
@@ -343,18 +356,15 @@ where
         .cmp_gt(V::splat(E::from_f64(1e10)))
         .select(agh_d_cgh * bgh_d_cgh, agh_p_bgh / cgh_p_cgh);
 
-    let denom = if const { P::POLICY.precision.gt(PrecisionPolicy::Average) } {
-        V::SQRT_E / bgh.sqrt()
-    } else {
-        // bump up the precision a little to improve beta function accuracy
-        V::SQRT_E * bgh.inverse_sqrt_p::<ExtraPrecision<P>>()
-    };
+    // bump up the precision a little to improve beta function accuracy
+    let denom = V::SQRT_E * bgh.inverse_sqrt_p::<ExtraPrecision<P>>();
 
     // encourage instruction-level parallelism
     result *= agh_d_cgh.powf_p::<P>(a - V::HALF - b) * (base.powf_p::<P>(b) * denom);
 
     if const { P::POLICY.check_overflow } {
-        result = is_valid.select(result, V::NAN);
+        let sum_over = is_valid & a.is_finite() & b.is_finite() & cgh.is_infinite();
+        result = sum_over.select(V::ZERO, is_valid.select(result, V::NAN));
     }
 
     result
