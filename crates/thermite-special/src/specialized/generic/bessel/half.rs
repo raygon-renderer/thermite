@@ -61,7 +61,7 @@ where
     P: Policy,
 {
     // `m` is whole and non-negative: the number of recurrence steps up from order 1/2.
-    let m = super::ik::cap_count::<E, V>(a - V::HALF);
+    let (m, m_exceeded) = super::ik::cap_count::<P, E, V>(a - V::HALF);
     let two_over_x = V::TWO / x;
 
     // ---- upward, for Y always and for J while the order stays under x --------------------
@@ -70,6 +70,7 @@ where
     // the minimal one and upward is safe only below `x`. The lanes where it is not are
     // overwritten by the downward arm below.
     let use_fwd = x.cmp_gt(a);
+    let run_j_fwd = use_fwd & !m_exceeded;
 
     let mut jp = j_lo;
     let mut jc = j_hi;
@@ -82,8 +83,10 @@ where
     let mut step = V::ONE;
 
     loop {
-        let live = step.cmp_le(m);
-        if live.none() {
+        let in_range = step.cmp_le(m);
+        let live_y = in_range & yc.is_finite();
+        let live_j = in_range & run_j_fwd;
+        if (live_y | live_j).none() {
             break;
         }
         V::_loop_hint();
@@ -91,12 +94,12 @@ where
         let coeff = two_over_x * h;
 
         let jn = coeff.mul_sube(jc, jp);
-        jp = live.select(jc, jp);
-        jc = live.select(jn, jc);
+        jp = live_j.select(jc, jp);
+        jc = live_j.select(jn, jc);
 
         let yn = coeff.mul_sube(yc, yp);
-        yp = live.select(yc, yp);
-        yc = live.select(yn, yc);
+        yp = live_y.select(yc, yp);
+        yc = live_y.select(yn, yc);
 
         h += V::ONE;
         step += V::ONE;
@@ -106,7 +109,9 @@ where
     // `m` steps `cur` holds order `m + 1/2`, and at `m = 0` the loop never ran and it is still
     // the seed. (`bessel_jy_real`'s walk reads its `prev` instead, since its Temme seed pair starts
     // _at_ the base order rather than one below it.)
-    let (mut j_prev, mut j_a) = (jp, jc);
+    let j_fwd_bad = use_fwd & m_exceeded;
+    let mut j_prev = j_fwd_bad.select(V::NAN, jp);
+    let mut j_a = j_fwd_bad.select(V::NAN, jc);
 
     // ---- downward on ratios, where forward is unstable -----------------------------------
     //
@@ -114,14 +119,18 @@ where
     // `r_h = J_h/J_{h-1}` satisfies `r_h = 1/(2h/x - r_{h+1})`, seeded at zero well above the
     // wanted order and walked down. The trip count and its tier come from the same two
     // constants the integer kernel measured.
-    if !use_fwd.all() {
+    let a_prev = a - V::ONE;
+    let j_underflow = super::ik::underflow_order::<E, V>(x, a_prev);
+    let run_down = !use_fwd & !j_underflow;
+
+    if run_down.any() {
         let (cn, cd) = const { super::ik::recurrence_x_coeff(P::POLICY.precision) };
         let coeff = V::splat(E::from_ratio(cn, cd));
         let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
 
         // Start above the wanted order by the same margin, on the half-integer grid.
-        let start = super::ik::cap_count::<E, V>(x.mul_adde(coeff, a + margin).ceil());
-        let mut k = (!use_fwd).select(start + V::HALF, V::ZERO);
+        let (start, down_exceeded) = super::ik::cap_count::<P, E, V>(x.mul_adde(coeff, a + margin).ceil());
+        let mut k = (run_down & !down_exceeded).select(start + V::HALF, V::ZERO);
 
         let mut r = V::ZERO;
         let mut prod = V::ONE;
@@ -129,7 +138,6 @@ where
         let mut r_half = V::ONE;
 
         let three_halves = thermite::const_splat!(ratio <E>: 3 / 2);
-        let a_prev = a - V::ONE;
 
         loop {
             let active = k.cmp_ge(V::HALF);
@@ -159,19 +167,25 @@ where
         let use_lo = j_lo.abs().cmp_ge(j_hi.abs());
         let base = use_lo.select(j_lo * r_half, j_hi);
 
-        j_a = use_fwd.select(j_a, base * prod);
+        let down_bad = run_down & down_exceeded;
+        j_a = run_down.select(down_bad.select(V::NAN, base * prod), j_a);
         // At `a = 1/2` there is no order below `1/2` on this grid except the seed itself, and
         // `prod_prev` is then the empty product, so this is `base`, which is `J_{1/2}` and not
         // `J_{-1/2}`. The `m = 0` case is therefore the caller's to handle, and both callers
         // do: it is where the derivative identity reduces to a seed.
-        j_prev = use_fwd.select(j_prev, base * prod_prev);
+        j_prev = run_down.select(down_bad.select(V::NAN, base * prod_prev), j_prev);
     }
 
+    let j_zero = !use_fwd & j_underflow;
+    j_a = j_zero.select(V::ZERO, j_a);
+    j_prev = j_zero.select(V::ZERO, j_prev);
+
+    let y_exhausted = m_exceeded & yc.is_finite();
     (
         j_prev,
         j_a,
-        super::jy::saturate_y(x, yp),
-        super::jy::saturate_y(x, yc),
+        y_exhausted.select(V::NAN, super::jy::saturate_y(x, yp)),
+        y_exhausted.select(V::NAN, super::jy::saturate_y(x, yc)),
     )
 }
 
@@ -259,7 +273,7 @@ where
     V: FloatVector<Element = E> + TranscendentalMathWithPolicy,
     P: Policy,
 {
-    let m = super::ik::cap_count::<E, V>(a - V::HALF);
+    let (m, m_exceeded) = super::ik::cap_count::<P, E, V>(a - V::HALF);
     let two_over_x = V::TWO / x;
 
     // ---- K upward, always stable ---------------------------------------------------------
@@ -273,7 +287,7 @@ where
     let mut step = V::ONE;
 
     loop {
-        let live = step.cmp_le(m);
+        let live = step.cmp_le(m) & kc.is_finite();
         if live.none() {
             break;
         }
@@ -289,6 +303,10 @@ where
         step += V::ONE;
     }
 
+    let k_exhausted = m_exceeded & kc.is_finite();
+    kp = k_exhausted.select(V::NAN, kp);
+    kc = k_exhausted.select(V::NAN, kc);
+
     // ---- I: the asymptotic series at large x, the ratio recurrence below -------------------
     //
     // The handover keeps the tiered trip count safe. The recurrence starts at
@@ -301,20 +319,20 @@ where
     // where it takes over.
     let thresh = (a * a * V::splat(E::from_ratio(1, 3))).max(V::splat(E::from_int(40)));
     let use_asym = x.cmp_ge(thresh);
+    let a_prev = a - V::ONE;
+    let i_underflow = super::ik::underflow_order::<E, V>(x, a_prev);
+    let run_down = !use_asym & !i_underflow;
 
     let (cn, cd) = const { super::ik::recurrence_x_coeff(P::POLICY.precision) };
     let coeff = V::splat(E::from_ratio(cn, cd));
     let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
 
-    // Asymptotic lanes start at zero so they do not raise the loop's trip count, the same
-    // guard `bessel_iv_impl` uses.
-    let start = super::ik::cap_count::<E, V>(x.mul_adde(coeff, a + margin).ceil());
-    let mut k = (!use_asym).select(start + V::HALF, V::ZERO);
+    // Asymptotic, underflowing, and over-budget lanes start at zero.
+    let (start, down_exceeded) = super::ik::cap_count::<P, E, V>(x.mul_adde(coeff, a + margin).ceil());
+    let mut k = (run_down & !down_exceeded).select(start + V::HALF, V::ZERO);
     let mut r = V::ZERO;
     let mut prod = V::ONE;
     let mut prod_prev = V::ONE;
-
-    let a_prev = a - V::ONE;
 
     loop {
         let active = k.cmp_ge(V::HALF);
@@ -335,11 +353,15 @@ where
     // `prod` spans `h = 1/2 ..= a`, so it is `I_a / I_{-1/2}`. At `a = 1/2` the direct seed is
     // better than one continued-fraction step reproducing it, the same reason the integer
     // entry point selects its order-0 and order-1 closed forms out of the ladder.
-    let mut i_a = a.cmp_le(V::HALF).select(i_hi, i_lo * prod);
+    let down_bad = run_down & down_exceeded;
+    let mut i_a = i_underflow.select(
+        V::ZERO,
+        down_bad.select(V::NAN, a.cmp_le(V::HALF).select(i_hi, i_lo * prod)),
+    );
 
     // One order lower. At `a = 1/2` that is `I_{-1/2}`, which is the seed and where
     // `prod_prev` is the empty product, so the same expression covers it.
-    let mut i_prev = i_lo * prod_prev;
+    let mut i_prev = i_underflow.select(V::ZERO, down_bad.select(V::NAN, i_lo * prod_prev));
 
     if use_asym.any() {
         // `far_threshold` is only read on the unscaled path, and this one is scaled.

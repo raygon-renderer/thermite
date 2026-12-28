@@ -1680,3 +1680,45 @@ fn every_bessel_order_variant_resolves() {
         "Real(3.0) must downgrade to the integer path"
     );
 }
+
+/// Regression: huge/infinite runtime orders must terminate quickly via Stirling underflow,
+/// overflow early-exit, or `P::POLICY.max_iterations` instead of looping up to 2^52 times.
+#[test]
+fn huge_and_infinite_runtime_orders_terminate() {
+    use thermite::prelude::*;
+    type S = <V as GenericVector>::Signed;
+
+    let one = V::splat(1.0);
+    for ord in [
+        BesselOrder::Integer(S::splat(1_000_000_000_000)),
+        BesselOrder::Integer(S::splat(i64::MAX)),
+        BesselOrder::Real(V::splat(1e12)),
+    ] {
+        assert_eq!(one.bessel_p::<Precision, I>(ord).extract::<0>(), 0.0, "I(1)");
+        assert_eq!(one.bessel_p::<Precision, J>(ord).extract::<0>(), 0.0, "J(1)");
+        assert_eq!(one.bessel_p::<Precision, K>(ord).extract::<0>(), f64::INFINITY, "K(1)");
+        assert_eq!(one.bessel_p::<Precision, Y>(ord).extract::<0>(), f64::NEG_INFINITY, "Y(1)");
+    }
+
+    // Infinite real order terminates cleanly instead of hanging.
+    let inf_ord = BesselOrder::Real(V::splat(f64::INFINITY));
+    let _ = (
+        one.bessel_p::<Precision, I>(inf_ord).extract::<0>(),
+        one.bessel_p::<Precision, J>(inf_ord).extract::<0>(),
+        one.bessel_p::<Precision, K>(inf_ord).extract::<0>(),
+        one.bessel_p::<Precision, Y>(inf_ord).extract::<0>(),
+    );
+
+    // Half-integer huge order: fast underflow for J/I, overflow early-exit for Y/K.
+    let big_half = BesselOrder::HalfInteger(S::splat(1_000_000_001));
+    assert_eq!(one.bessel_p::<Precision, J>(big_half).extract::<0>(), 0.0);
+    assert_eq!(one.bessel_p::<Precision, I>(big_half).extract::<0>(), 0.0);
+    assert_eq!(one.bessel_p::<Precision, Y>(big_half).extract::<0>(), f64::NEG_INFINITY);
+    assert_eq!(one.bessel_p::<Precision, K>(big_half).extract::<0>(), f64::INFINITY);
+
+    // Turning-point huge order & argument (exceeds max_iterations without under/overflowing -> NaN).
+    let huge = V::splat(1e9);
+    let huge_ord = BesselOrder::Integer(S::splat(1_000_000_000));
+    assert!(huge.bessel_p::<Precision, J>(huge_ord).extract::<0>().is_nan(), "J_1e9(1e9)");
+    assert!(huge.bessel_p::<Precision, Y>(huge_ord).extract::<0>().is_nan(), "Y_1e9(1e9)");
+}

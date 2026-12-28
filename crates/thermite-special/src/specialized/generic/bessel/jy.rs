@@ -799,14 +799,14 @@ where
     let y0 = bessel_y_impl::<P, E, V, A1, A2, A3, AH, J1, J2, JH, false>(x, t0, tj0);
     let y1 = bessel_y_impl::<P, E, V, B1, B2, B3, BH, K1, K2, KH, true>(x, t1, tj1);
 
-    let n = super::ik::cap_count::<E, V>(n);
+    let (n_cap, exceeded) = super::ik::cap_count::<P, E, V>(n);
     let two_over_x = V::TWO / x;
     let mut prev = y0;
     let mut cur = y1;
     let mut step = V::ONE;
 
     loop {
-        let cont = step.cmp_lt(n);
+        let cont = step.cmp_lt(n_cap) & cur.is_finite();
         if cont.none() {
             break;
         }
@@ -816,7 +816,8 @@ where
         step += V::ONE;
     }
 
-    n.cmp_le(V::ZERO).select(y0, saturate_y(x, cur))
+    let res = n.cmp_le(V::ZERO).select(y0, saturate_y(x, cur));
+    (exceeded & cur.is_finite()).select(V::NAN, res)
 }
 
 /// `J_n(x)` with a **per-lane** order.
@@ -863,9 +864,10 @@ where
         let mut prev = j0;
         let mut cur = j1;
         let mut step = V::ONE;
-        let count = super::ik::cap_count::<E, V>(n);
+        let (count, exceeded) = super::ik::cap_count::<P, E, V>(n);
+        let run_fwd = use_fwd & !exceeded;
         loop {
-            let cont = step.cmp_lt(count) & use_fwd;
+            let cont = step.cmp_lt(count) & run_fwd;
             if cont.none() {
                 break;
             }
@@ -874,17 +876,21 @@ where
             cur = cont.select(next, cur);
             step += V::ONE;
         }
-        value = n.cmp_le(V::ZERO).select(j0, cur);
+        let fwd_val = n.cmp_le(V::ZERO).select(j0, cur);
+        value = (use_fwd & exceeded).select(V::NAN, fwd_val);
     }
 
-    if !use_fwd.all() {
+    let underflow = super::ik::underflow_order::<E, V>(ax, n);
+    let run_down = !use_fwd & !underflow;
+
+    if run_down.any() {
         let (cn, cd) = const { super::ik::recurrence_x_coeff(P::POLICY.precision) };
         let coeff = V::splat(E::from_ratio(cn, cd));
         let margin = V::splat(E::from_int(super::ik::RECURRENCE_MARGIN as _));
         let two_f = V::splat(E::from_int(2));
 
-        let start = super::ik::cap_count::<E, V>(ax.mul_adde(coeff, n + margin).ceil());
-        let mut k = (!use_fwd).select(start, V::ZERO);
+        let (start, exceeded) = super::ik::cap_count::<P, E, V>(ax.mul_adde(coeff, n + margin).ceil());
+        let mut k = (run_down & !exceeded).select(start, V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
         let mut r1 = V::ONE;
@@ -903,9 +909,10 @@ where
         let use_j0 = j0.abs().cmp_ge(j1.abs());
         let base = use_j0.select(j0 * r1, j1);
         // Order 0 has an empty product AND no `r_1` factor, so it is the seed itself.
-        let down = n.cmp_le(V::ZERO).select(j0, base * prod);
-        value = use_fwd.select(value, down);
+        let down = (run_down & exceeded).select(V::NAN, n.cmp_le(V::ZERO).select(j0, base * prod));
+        value = run_down.select(down, value);
     }
+    value = (!use_fwd & underflow).select(V::ZERO, value);
 
     let odd_order = (n * V::HALF).fract().cmp_gt(V::ZERO);
     value.neg_c(odd_order & x.is_negative())

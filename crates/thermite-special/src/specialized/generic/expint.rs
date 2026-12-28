@@ -312,76 +312,13 @@ const fn recurrence_threshold(n: usize) -> f64 {
 /// `$x > N$`. By the time it is accurate (`$x \approx 90$`) the fraction already converges in
 /// 7 iterations.
 #[inline(always)]
-fn expint_fraction_n<P, E, V, const N: usize>(x: V, exp_neg_x: V) -> V
+fn expint_fraction_n<P, E, V, const N: usize>(x: V, exp_neg_x: V, mask: V::Mask) -> V
 where
     P: Policy,
     E: FloatElementWithBits + ExpIntConsts<N>,
     V: FloatVectorWithBits<Element = E> + crate::specialized::SpecializedSpecialMath<E>,
 {
-    // Stated as a fraction of the format's mantissa rather than as an absolute figure, so
-    // the tiers mean the same thing in binary32 and binary64. An absolute constant does not
-    // survive the format change: 1e-8 is a real relaxation against a binary64 epsilon of
-    // 2.2e-16 and is _below_ a binary32 one of 1.2e-7, so binary32 would clamp straight back
-    // to full precision and the tier would have no effect.
-    let tol = if const { P::POLICY.precision.le(PrecisionPolicy::Worst) } {
-        // Half the mantissa: 1.5e-8 in binary64, 3.4e-4 in binary32.
-        <V as FloatConsts>::SQRT_EPSILON
-    } else if const { P::POLICY.precision.le(PrecisionPolicy::Medium) } {
-        // Three quarters of it: eps^(3/4) is eps^(1/2) * eps^(1/4), so the two constants
-        // FloatConsts already carries give it as a plain multiply rather than a root.
-        // 3.4e-12 in binary64, 3.6e-6 in binary32.
-        <V as FloatConsts>::SQRT_EPSILON * <V as FloatConsts>::FOURTH_ROOT_EPSILON
-    } else {
-        <V as FloatConsts>::EPSILON
-    };
-
-    let tiny = V::MIN_POSITIVE;
-    let two = V::TWO;
-    let n_large = const { N as thermite::LargeInt };
-
-    // b_0 = x + n, and the first convergent is 1/b_0. Both are positive for x > 0, so the
-    // opening reciprocal needs no guard.
-    let mut b = x + V::splat(E::from_int(n_large));
-    let mut c = V::MAX;
-    let mut d = V::ONE / b;
-    let mut h = d;
-
-    let mut active = <V::Mask as GenericMask>::TRUTHY;
-    let mut i = 1u32;
-
-    while i <= CF_MAX_ITER {
-        V::_loop_hint();
-
-        // a_i = -i(n + i - 1)
-        let a = V::splat(E::from_int(
-            -(i as thermite::LargeInt) * (n_large - 1 + i as thermite::LargeInt),
-        ));
-        b += two;
-
-        let den = a.mul_adde(d, b);
-        d = V::ONE / den.is_zero().select(tiny, den);
-
-        let num = b + a / c;
-        c = num.is_zero().select(tiny, num);
-
-        let delta = c * d;
-
-        // Frozen lanes keep the value they converged to. Continuing to multiply a converged
-        // lane by a delta that is only approximately one would walk it back off the answer.
-        h = active.select(h * delta, h);
-
-        // Converged once delta reaches one. Checked every fourth iteration so the reduction
-        // is amortized.
-        active &= (delta - V::ONE).abs().cmp_gt(tol);
-
-        if i.is_multiple_of(4) && active.none() {
-            break;
-        }
-
-        i += 1;
-    }
-
-    h * exp_neg_x
+    expint_fraction::<P, E, V>(x, exp_neg_x, N as u32, mask)
 }
 
 /// `$E_N(x)$` only. See [`expint_double_primal_n`] for the shape of the computation.
@@ -401,9 +338,9 @@ where
 // correctly rounded divisions the const impl folds, formed here per call. So the two forms
 // agree to the bit, which `tests/expint.rs` checks.
 
-/// The runtime-order twin of [`expint_fraction_n`].
+/// Modified Lentz continued fraction for `$E_n(x)$` on the active `mask` lanes.
 #[inline(always)]
-fn expint_fraction<P, E, V>(x: V, exp_neg_x: V, n: u32) -> V
+fn expint_fraction<P, E, V>(x: V, exp_neg_x: V, n: u32, mask: V::Mask) -> V
 where
     P: Policy,
     E: FloatElementWithBits,
@@ -426,7 +363,9 @@ where
     let mut d = V::ONE / b;
     let mut h = d;
 
-    let mut active = <V::Mask as GenericMask>::TRUTHY;
+    // Only track convergence on lanes that actually need the continued fraction; inactive
+    // lanes (e.g. small or negative x) can oscillate without converging and force 48 iters.
+    let mut active = mask;
     let mut i = 1u32;
 
     while i <= CF_MAX_ITER {
@@ -531,7 +470,7 @@ where
     let is_very_large = x.cmp_ge(V::splat(<E as ExpIntConsts<1>>::recurrence_threshold_dyn(n)));
 
     if n > 1 && thermite::unlikely(is_very_large.any()) {
-        e_n = is_very_large.select(expint_fraction::<P, E, V>(x, exp_neg_x, n), e_n);
+        e_n = is_very_large.select(expint_fraction::<P, E, V>(x, exp_neg_x, n, is_very_large), e_n);
 
         let back = (exp_neg_x - e_n.scale(E::from_int(n as thermite::LargeInt - 1))) / x;
         e_prev = is_very_large.select(back, e_prev);
@@ -685,7 +624,7 @@ where
     // Past the point where the forward recurrence still holds its digits, take the
     // continued fraction instead. See [`expint_fraction_n`] and [`recurrence_threshold`].
     if const { N > 1 } && thermite::unlikely(is_very_large.any()) {
-        e_n = is_very_large.select(expint_fraction_n::<P, E, V, N>(x, exp_neg_x), e_n);
+        e_n = is_very_large.select(expint_fraction_n::<P, E, V, N>(x, exp_neg_x, is_very_large), e_n);
 
         // The forward-carried `e_prev` came from a recurrence this branch just rejected
         // as unreliable, so re-derive it by inverting that recurrence instead:

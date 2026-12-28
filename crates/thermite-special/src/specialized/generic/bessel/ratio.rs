@@ -148,19 +148,78 @@ where
         .select(V::HALF / nu, c * (V::TWO - c) - two_nu_m1 * (V::ONE - c) / x)
 }
 
+/// Closed-form `$1/x$` Riccati asymptotic expansion of `$1 - A_\nu(x)$` for `$x \ge \max(8\nu, 1024)$`.
+///
+/// From the Riccati ODE `$A' = 1 - A^2 - (2\nu - 1)A/x$` with `$a = \nu - 1/2$`, `$t = a/x \le 1/8$`,
+/// `$r = \sqrt{1 + t^2}$`, and `$u = 1/x$`, expanding `$c = 1 - A = t \sum_{k=0}^5 p_k(t, r)\,u^k$`
+/// yields `< 1.3 ulp` in `f64` for every `$\nu \ge 1$` and `$x \ge \max(8\nu, 1024)$` up to `MAX`,
+/// with no loops and no intermediate overflow.
+#[inline(always)]
+fn riccati_1m_far<E, V>(x: V, nu: V) -> V
+where
+    E: FloatElement,
+    V: FloatVector<Element = E>,
+{
+    let a = nu - V::HALF;
+    let u = V::ONE / x;
+    let t = a * u;
+    let t2 = t * t;
+    let r2 = V::ONE + t2;
+    let r = r2.sqrt();
+    let inv_r2 = V::ONE / r2;
+    let inv_r4 = inv_r2 * inv_r2;
+    let inv_r6 = inv_r4 * inv_r2;
+    let inv_r8 = inv_r6 * inv_r2;
+    let inv_r12 = inv_r6 * inv_r6;
+    let tr = t * r;
+    let t4 = t2 * t2;
+    let t6 = t4 * t2;
+
+    let p0 = V::ONE - t / (V::ONE + r);
+    let p1 = (r - t) * (V::HALF * inv_r2);
+    let p2 = (V::splat(E::from_int(4))
+        - tr * V::splat(E::from_int(5))
+        + t2 * V::splat(E::from_int(4)))
+        * (inv_r6 * V::splat(E::from_ratio(1, 8)));
+    let p3 = (r * t2.mul_adde(V::splat(E::from_int(-13)), V::splat(E::from_int(12)))
+        + t * t2.mul_adde(V::splat(E::from_int(14)), V::splat(E::from_int(-16))))
+        * (inv_r8 * V::splat(E::from_ratio(1, 16)));
+    let p4 = ((t6 * V::splat(E::from_int(160))
+        + t4 * V::splat(E::from_int(-448))
+        + t2 * V::splat(E::from_int(-416))
+        + V::splat(E::from_int(192)))
+        + tr * (t4 * V::splat(E::from_int(-164))
+            + t2 * V::splat(E::from_int(685))
+            + V::splat(E::from_int(-256))))
+        * (inv_r12 * V::splat(E::from_ratio(1, 128)));
+    let p5 = (r * (t6 * V::splat(E::from_int(-484))
+        + t4 * V::splat(E::from_int(4799))
+        + t2 * V::splat(E::from_int(-5912))
+        + V::splat(E::from_int(960)))
+        + t * (t6 * V::splat(E::from_int(488))
+            + t4 * V::splat(E::from_int(-5072))
+            + t2 * V::splat(E::from_int(6752))
+            + V::splat(E::from_int(-1248))))
+        * (inv_r12 * inv_r2 * V::splat(E::from_ratio(1, 256)));
+
+    let poly = p5
+        .mul_adde(u, p4)
+        .mul_adde(u, p3)
+        .mul_adde(u, p2)
+        .mul_adde(u, p1)
+        .mul_adde(u, p0);
+    t * poly
+}
+
 /// `1 - A_nu(x)`, the complement of the ratio, accurate where `A` is within an ulp of 1.
 ///
-/// For `x >= max(8 nu, 20)` the complement is evaluated directly. The order is reduced to
-/// `nu_0 = nu - K` in `[1, 2)`, where the Hankel expansions of `I_{nu_0}` and `I_{nu_0 - 1}`
-/// converge to `e^{-2x}` (their smallest term is at `k ~ 2x`, 40 terms at `x = 20`, and
-/// the difference of the two series is formed term by term, so `1 - N/D` is never
-/// evaluated), then the ratio recurrence `A_{m+1} = 1/A_m - 2m/x` written for the
-/// complement, `c_{m+1} = 2m/x - c_m/(1 - c_m)`, walks the `K` orders up. The two terms
-/// of that step are `(2m)/x` and about `(2m-1)/(2x)`, so the subtraction costs a bit and
-/// the walk is stable as long as `c` stays small, which `x >= 8 nu` guarantees at every
-/// intermediate order. Elsewhere `c = 1 - A` from the forward: below `x = 8 nu` the
-/// complement is at least `1/8` and `1 - A` is within `8 eps`. In the corner `8 nu <= x < 20`
-/// (only `nu < 2.5`) it is within `2x eps / (2 nu - 1)`, forty ulp at worst.
+/// For `x >= max(8 nu, 1024)` a 6-term Riccati `1/x` expansion evaluates the complement in
+/// closed form with no loops and no overflow up to `MAX`. For `max(8 nu, 20) <= x < 1024`
+/// (`nu < 128`), the order is reduced to `nu_0 = nu - K` in `[1, 2)`, where the Hankel
+/// expansions of `I_{nu_0}` and `I_{nu_0 - 1}` converge to `e^{-2x}` (40 terms at `x = 20`,
+/// differenced term by term), then walked up (`nu^2 <= x`, at most 32 steps) or down from
+/// Amos's bound (`nu^2 > x`, at most 151 steps). Elsewhere `c = 1 - A` from the forward:
+/// below `x = 8 nu` the complement is at least `1/8` and `1 - A` is within `8 eps`.
 ///
 /// `A` is odd, so `c(-x) = 2 - c(x)`.
 #[inline(always)]
@@ -173,25 +232,38 @@ where
     let neg = x.is_negative();
     let x = x.abs();
 
-    let asym = x.cmp_ge(nu * V::splat(<E as FloatElement>::ConstInt::<8>::VALUE))
-        & x.cmp_ge(V::splat(<E as FloatElement>::ConstInt::<20>::VALUE));
+    let twenty = V::splat(<E as FloatElement>::ConstInt::<20>::VALUE);
+    let eighth = V::splat(<E as FloatElement>::ConstRatio::<1, 8>::VALUE);
+    let asym = x.is_finite() & nu.is_finite() & nu.cmp_le(x * eighth) & x.cmp_ge(twenty);
+    let asym_far = asym & x.cmp_ge(V::splat(<E as FloatElement>::ConstInt::<1024>::VALUE));
+    let asym_mid = asym & !asym_far;
 
     let mut c = V::ONE;
     if const { P::POLICY.avoid_branching } || !asym.all() {
         c = V::ONE - bessel_i_ratio_impl::<P, E, V>(asym.select(V::ONE, x), nu);
     }
 
-    if const { P::POLICY.avoid_branching } || asym.any() {
+    if const { P::POLICY.avoid_branching } || asym_far.any() {
+        let xf = asym_far.select(x, V::splat(<E as FloatElement>::ConstInt::<1024>::VALUE));
+        let nuf = asym_far.select(nu, V::ONE);
+        c = asym_far.select(riccati_1m_far::<E, V>(xf, nuf), c);
+    }
+
+    if const { P::POLICY.avoid_branching } || asym_mid.any() {
+        // Clamp inactive lanes so huge/non-finite lanes never poison the bounded [20, 1024) loops.
+        let xm = asym_mid.select(x, twenty);
+        let num = asym_mid.select(nu, V::ONE);
+
         // Reduce the order into [1, 2).
-        let k = (nu - V::ONE).floor();
-        let nu0 = nu - k;
+        let k = (num - V::ONE).floor();
+        let nu0 = num - k;
 
         // Hankel series of I_{nu0} (hi) and I_{nu0 - 1} (lo) in 1/x: a_j = a_{j-1} (mu - (2j-1)^2)/(8j),
         // alternating. `diff` accumulates D - N term by term, `d` accumulates D.
         let mu_hi = nu0 * nu0 * V::splat(<E as FloatElement>::ConstInt::<4>::VALUE);
         let nm1 = nu0 - V::ONE;
         let mu_lo = nm1 * nm1 * V::splat(<E as FloatElement>::ConstInt::<4>::VALUE);
-        let neg_xinv = -(V::ONE / x);
+        let neg_xinv = -(V::ONE / xm);
         let mut a_hi = V::ONE;
         let mut a_lo = V::ONE;
         let mut pw = V::ONE;
@@ -210,21 +282,16 @@ where
         }
         let mut cm = diff / d;
 
-        // The walk up, c_{m+1} = 2m/x - c_m/(1 - c_m), amplifies an error by 1/(1 - c_m)^2 per
-        // step, about e^{nu^2/x} over the whole walk: fine while nu^2 <= x, 1e6 at nu = 150
-        // and x = 3000. Above that the _downward_ map c_m = y/(1 + y), y = 2m/x - c_{m+1},
-        // contracts by (1 - c_m)^2 per step instead, so those lanes descend from an order
-        // M = nu + J high enough that the start's error has decayed by e^{-(M^2 - nu^2)/x}:
-        // J = ceil(sqrt(nu^2 + 32x) - nu), seeded with Amos's bound at M, whose own error
-        // is a few parts in a thousand and is what the 32 buys down to 1e-16.
-        let two_over_x = V::TWO / x;
-        let up = asym & (nu * nu).cmp_le(x);
-        let down = asym & !up;
+        // With `xm < 1024` and `num < 128`, `up` takes at most 32 steps and `down` at most 151,
+        // and neither `num * num` nor `xm * xm` can overflow.
+        let two_over_x = V::TWO / xm;
+        let up = asym_mid & (num * num).cmp_le(xm);
+        let down = asym_mid & !up;
 
         if const { P::POLICY.avoid_branching } || up.any() {
             let mut m = nu0;
             loop {
-                let live = up & m.cmp_lt(nu - V::HALF);
+                let live = up & m.cmp_lt(num - V::HALF);
                 if live.none() {
                     break;
                 }
@@ -235,21 +302,21 @@ where
         }
 
         if const { P::POLICY.avoid_branching } || down.any() {
-            let j = (nu
-                .mul_adde(nu, x * V::splat(<E as FloatElement>::ConstInt::<32>::VALUE))
+            let j = (num
+                .mul_adde(num, xm * V::splat(<E as FloatElement>::ConstInt::<32>::VALUE))
                 .sqrt()
-                - nu)
+                - num)
                 .ceil();
-            let mut m = nu + j;
+            let mut m = num + j;
             // Amos: A_M(x) ~ x / (M - 1/2 + sqrt((M + 1/2)^2 + x^2)), so
             // 1 - A_M = (M - 1/2 + (sqrt(...) - x)) / (M - 1/2 + sqrt(...)), with the
             // difference of the root and x as (M + 1/2)^2 / (sqrt(...) + x).
             let mh = m + V::HALF;
-            let root = mh.mul_adde(mh, x * x).sqrt();
+            let root = mh.mul_adde(mh, xm * xm).sqrt();
             let denom = m - V::HALF + root;
-            let mut cd = (m - V::HALF + mh * mh / (root + x)) / denom;
+            let mut cd = (m - V::HALF + mh * mh / (root + xm)) / denom;
             loop {
-                let live = down & m.cmp_gt(nu + V::HALF);
+                let live = down & m.cmp_gt(num + V::HALF);
                 if live.none() {
                     break;
                 }
@@ -260,7 +327,7 @@ where
             cm = down.select(cd, cm);
         }
 
-        c = asym.select(cm, c);
+        c = asym_mid.select(cm, c);
     }
 
     // c(0) = 1, c(inf) = 0, and the reflection.

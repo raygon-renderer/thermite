@@ -283,6 +283,29 @@ macro_rules! mixed_packet_test {
                 check(PolylogOrder::Real(2.5), &[0.1, -0.9, 1e6, -1e3], 1e-12);
                 check(PolylogOrder::Real(-1.5), &[0.5, 0.999, 30.0, -30.0], 1e-12);
             }
+
+            #[test]
+            fn polylog_nonfinite_lanes_do_not_poison_packet() {
+                // Non-finite lanes must return NaN without triggering MMAX=512 root sweeps
+                // or poisoning finite lanes in the same packet.
+                let mut mixed = W::splat(0.5);
+                if W::LANES >= 2 {
+                    mixed = mixed.insertv(1, f64::INFINITY);
+                }
+                if W::LANES >= 3 {
+                    mixed = mixed.insertv(2, f64::NAN);
+                }
+                if W::LANES >= 4 {
+                    mixed = mixed.insertv(3, f64::NEG_INFINITY);
+                }
+                let order = PolylogOrder::Real(1.5);
+                let got = mixed.polylog_p::<Precision>(order);
+                let want0 = W::splat(0.5).polylog_p::<Precision>(order).extract::<0>();
+                assert_eq!(got.extractv(0).to_bits(), want0.to_bits());
+                for i in 1..W::LANES {
+                    assert!(got.extractv(i).is_nan(), "lane {i} should be NaN, got {}", got.extractv(i));
+                }
+            }
         }
     };
 }

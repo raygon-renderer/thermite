@@ -630,10 +630,12 @@ where
     let q = a_in.mul_adde(a_in, b * b);
 
     // Region masks: series where 2 pi |z| < |mu|, unity where |mu| <= 2 pi T1, far otherwise.
+    // Non-finite inputs (NaN, +-inf) are excluded from `far` so they never trigger the far
+    // plan or drive `root_count` to MMAX = 512 only to be overwritten with NaN at the end.
     let tau_t1 = V::TAU * V::splat(t1::<E>());
     let use_series = ((z_in * z_in) * (V::TAU * V::TAU)).cmp_lt(q);
     let in_unity = q.cmp_le(tau_t1 * tau_t1);
-    let far = !(use_series | in_unity);
+    let far = z_in.is_finite() & !(use_series | in_unity);
 
     // Negative integer order: the series and unity arms serve as they stand (every
     // coefficient is a tabulated zeta value, the lead term is `(-n)! (-mu)^{n-1}`), and the
@@ -686,7 +688,9 @@ where
             // m-th roots, conjugate pairs folded: for k = 0..=m/2 the root's imaginary part
             // is (b + 2 pi k)/m, weighted 2 for a proper pair, 1 for the self-conjugate roots
             // at 0 and pi, 0 past pi.
-            let m_roots = root_count::<E>(a.max_element());
+            // Mask inactive lanes before max_element so an infinite/NaN lane in a mixed
+            // vector does not drive `root_count` to MMAX = 512.
+            let m_roots = root_count::<E>(use_far.select(a, V::ZERO).max_element());
             let inv_m = V::splat(E::ONE / int::<E>(m_roots));
             let a_m = a * inv_m;
             // Angle `j pi / m` for `j = 2k`, or `2k + 1` where `b` is pi.

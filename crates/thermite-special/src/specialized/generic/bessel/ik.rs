@@ -50,17 +50,43 @@ use crate::tables::bessel::{BesselI, BesselK};
 /// at the top tier (5.19e-15 to 2.08e-12, see [`recurrence_x_coeff`]), and 8 loses five.
 pub(super) const RECURRENCE_MARGIN: usize = 24;
 
-/// `n` capped to where a loop counter still steps by one exactly, on the half-integer grid
-/// too: past `2^24` an `f32` counter stops moving. Every function here has long since
-/// reached its limit in the order by then.
+/// `n` capped to `min(P::POLICY.max_iterations, MAX_LARGE_UINT / 2 - 1)` so a recurrence
+/// loop counter always steps by one and never exceeds the policy's iteration budget.
+/// Returns `(capped, exceeded)`.
 #[inline(always)]
-pub(super) fn cap_count<E, V>(n: V) -> V
+pub(super) fn cap_count<P, E, V>(n: V) -> (V, V::Mask)
+where
+    P: Policy,
+    E: FloatElement,
+    V: FloatVector<Element = E>,
+{
+    let limit = const {
+        let exact = (E::MAX_LARGE_UINT / 2 - 1) as usize;
+        if P::POLICY.max_iterations < exact {
+            P::POLICY.max_iterations
+        } else {
+            exact
+        }
+    };
+    let cap = V::splat(E::from_int(limit as thermite::LargeInt));
+    let exceeded = n.cmp_gt(cap);
+    (exceeded.select(cap, n), exceeded)
+}
+
+/// True where `n` is large enough relative to finite `ax = |x|` that `I_n(ax)`, `e^-ax I_n(ax)`,
+/// `|J_n(ax)|`, and their spherical counterparts are guaranteed to underflow below half the
+/// smallest subnormal (`(e x / 2n)^n e^{x^2 / 4n} < 2^-1075` in f64, `< 2^-150` in f32).
+#[inline(always)]
+pub(super) fn underflow_order<E, V>(ax: V, n: V) -> V::Mask
 where
     E: FloatElement,
     V: FloatVector<Element = E>,
 {
-    let cap = V::splat(E::from_int((E::MAX_LARGE_UINT / 2 - 1) as thermite::LargeInt));
-    n.cmp_gt(cap).select(cap, n)
+    let min_n = V::splat(E::from_int(const {
+        if E::MAX_LARGE_UINT <= (1 << 24) { 104 } else { 720 }
+    }));
+    let four: V = thermite::const_splat!(int <E>: 4);
+    ax.is_finite() & n.cmp_ge(ax * four) & n.cmp_ge(min_n)
 }
 
 /// Terms in the asymptotic series.
@@ -306,18 +332,20 @@ where
         let coeff = V::splat(E::from_ratio(cn, cd));
         let start_f = V::splat(E::from_int((m + RECURRENCE_MARGIN) as _));
         let n_f = V::splat(E::from_int(m as _));
+        let nm1_f = V::splat(E::from_int((m as i64) - 1));
 
-        // Each lane starts at its own `N + 24 + coeff*x`. Lanes on the asymptotic arm start at
-        // zero so they do not raise the loop's trip count. Otherwise one large `x` in the
-        // packet would cost every lane hundreds of divides.
-        let mut k = need_rec.select(ax.mul_adde(coeff, start_f).ceil(), V::ZERO);
+        // Each lane starts at its own `N + 24 + coeff*x`. Lanes on the asymptotic arm or
+        // guaranteed to underflow start at zero so they do not raise the loop's trip count.
+        let underflow = underflow_order::<E, V>(ax, nm1_f);
+        let run_rec = need_rec & !underflow;
+        let (start_cap, exceeded) = cap_count::<P, E, V>(ax.mul_adde(coeff, start_f).ceil());
+        let mut k = (run_rec & !exceeded).select(start_cap, V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
         // `I_{N-1}` from the same ladder, stopped one rung short. It lets `Dual` differentiate
         // without a second pass, since every derivative identity in this family uses the order
         // one BELOW, never above.
         let mut prod_prev = V::ONE;
-        let nm1_f = V::splat(E::from_int((m as i64) - 1));
 
         loop {
             // One mask, one reduction, reused for both the ratio update and the accumulate.
@@ -334,13 +362,13 @@ where
             k -= V::ONE;
         }
 
-        value = i0 * prod;
-        prev = i0 * prod_prev;
+        value = underflow.select(V::ZERO, i0 * prod);
+        prev = underflow.select(V::ZERO, i0 * prod_prev);
 
         if const { !SCALED } {
             // `I_0` can overflow where `I_N` is an ordinary number: there the scaled seed takes
             // half the exponential, and the product, which is small, the other half.
-            let far = need_rec & ax.cmp_ge(V::splat(t.far_threshold));
+            let far = run_rec & !exceeded & ax.cmp_ge(V::splat(t.far_threshold));
             if thermite::unlikely(far.any()) {
                 let half = (ax * V::HALF).exp_p::<P>();
                 let seed = bessel_i0_impl::<P, V, NS, NL, NF, true>(ax, t) * half;
@@ -348,6 +376,10 @@ where
                 prev = far.select(seed * (prod_prev * half), prev);
             }
         }
+
+        let bad = run_rec & exceeded;
+        value = bad.select(V::NAN, value);
+        prev = bad.select(V::NAN, prev);
     }
 
     // ---- Large-x asymptotic series --------------------------------------------------
@@ -916,15 +948,19 @@ where
     let two_over_x = V::TWO / ax;
     let mut value = V::ZERO;
 
-    if need_rec.any() {
+    let underflow = underflow_order::<E, V>(ax, n);
+    let run_rec = need_rec & !underflow;
+
+    if run_rec.any() {
         let i0 = bessel_i0_impl::<P, V, NS, NL, NF, SCALED>(ax, t);
 
         let (cn, cd) = const { recurrence_x_coeff(P::POLICY.precision) };
         let coeff = V::splat(E::from_ratio(cn, cd));
         let margin = V::splat(E::from_int(RECURRENCE_MARGIN as _));
 
-        // Asymptotic lanes start at zero so they do not raise the loop's trip count.
-        let mut k = need_rec.select(cap_count::<E, V>(ax.mul_adde(coeff, n + margin).ceil()), V::ZERO);
+        // Asymptotic, underflowing, and over-budget lanes start at zero.
+        let (start_cap, exceeded) = cap_count::<P, E, V>(ax.mul_adde(coeff, n + margin).ceil());
+        let mut k = (run_rec & !exceeded).select(start_cap, V::ZERO);
         let mut r = V::ZERO;
         let mut prod = V::ONE;
 
@@ -938,17 +974,19 @@ where
             k -= V::ONE;
         }
 
-        value = i0 * prod;
+        value = run_rec.select(i0 * prod, value);
 
         if const { !SCALED } {
             // As in the const form: `I_0` can overflow where `I_n` does not.
-            let far = need_rec & ax.cmp_ge(V::splat(t.far_threshold));
+            let far = run_rec & !exceeded & ax.cmp_ge(V::splat(t.far_threshold));
             if thermite::unlikely(far.any()) {
                 let half = (ax * V::HALF).exp_p::<P>();
                 let seed = bessel_i0_impl::<P, V, NS, NL, NF, true>(ax, t) * half;
                 value = far.select(seed * (prod * half), value);
             }
         }
+
+        value = (run_rec & exceeded).select(V::NAN, value);
     }
 
     if use_asym.any() {
@@ -1001,7 +1039,7 @@ where
 {
     let k0 = bessel_k0_impl::<P, E, V, AS, AD, AL, ALD, IS, IL, IF, SCALED>(x, t0, ti0);
     let k1 = bessel_k1_impl::<P, E, V, BS, BD, BL, BLD, JS, JL, JF, SCALED>(x, t1, ti1);
-    let kn = bessel_kv_recur::<E, V>(x, n, k0, k1);
+    let kn = bessel_kv_recur::<P, E, V>(x, n, k0, k1);
 
     if const { !SCALED } {
         // As in the const form: the seeds can underflow where `K_n` does not.
@@ -1010,7 +1048,7 @@ where
             let half = (-x * V::HALF).exp_p::<P>();
             let s0 = bessel_k0_impl::<P, E, V, AS, AD, AL, ALD, IS, IL, IF, true>(x, t0, ti0) * half;
             let s1 = bessel_k1_impl::<P, E, V, BS, BD, BL, BLD, JS, JL, JF, true>(x, t1, ti1) * half;
-            return far.select(bessel_kv_recur::<E, V>(x, n, s0, s1) * half, kn);
+            return far.select(bessel_kv_recur::<P, E, V>(x, n, s0, s1) * half, kn);
         }
     }
 
@@ -1019,22 +1057,21 @@ where
 
 /// The walk of [`bessel_kv_impl`] from its two seeds to order `n >= 0` per lane.
 #[inline(always)]
-fn bessel_kv_recur<E, V>(x: V, n: V, k0: V, k1: V) -> V
+fn bessel_kv_recur<P, E, V>(x: V, n: V, k0: V, k1: V) -> V
 where
+    P: Policy,
     E: FloatElement,
     V: FloatVector<Element = E>,
 {
-    let n = cap_count::<E, V>(n);
+    let (n_cap, exceeded) = cap_count::<P, E, V>(n);
     let two_over_x = V::TWO / x;
     let mut prev = k0;
     let mut cur = k1;
     let mut step = V::ONE;
 
     loop {
-        // Freeze BOTH halves on a lane that has reached its order. Advancing only `cur` would
-        // leave `prev` one rung behind and corrupt the next step, the same trap `hermitev`
-        // documents for its pair.
-        let cont = step.cmp_lt(n);
+        // Freeze BOTH halves on a lane that has reached its order or already overflowed.
+        let cont = step.cmp_lt(n_cap) & cur.is_finite();
         if cont.none() {
             break;
         }
@@ -1044,8 +1081,10 @@ where
         step += V::ONE;
     }
 
-    // Order 0 never entered the loop, so pick it out directly.
-    n.cmp_le(V::ZERO).select(k0, cur)
+    // Order 0 never entered the loop, so pick it out directly. If a lane exceeded
+    // `max_iterations` without overflowing, the walk is incomplete -> NaN.
+    let res = n.cmp_le(V::ZERO).select(k0, cur);
+    (exceeded & cur.is_finite()).select(V::NAN, res)
 }
 
 /// Where [`hankel_neighbour_ratio`] is accurate: `|x| >= max(T, nu^2)`.

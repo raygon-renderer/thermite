@@ -229,3 +229,24 @@ fn packets_mix_arms_bit_exactly() {
         assert_eq!(got[k].to_bits(), s.to_bits(), "inverse lane {k}");
     }
 }
+
+/// Regression: huge/infinite `x` or `nu` in `bessel_ratio_1m` must terminate in O(1)
+/// without overflowing or looping forever in the upward/downward walks.
+#[test]
+fn complement_huge_and_nonfinite_terminate() {
+    for &nu in &[1.0f64, 1e6, 1e16, 1e20] {
+        assert_eq!(D::splat(f64::INFINITY).bessel_ratio_1m::<I>(D::splat(nu)).extract::<0>(), 0.0);
+        assert_eq!(D::splat(f64::NEG_INFINITY).bessel_ratio_1m::<I>(D::splat(nu)).extract::<0>(), 2.0);
+    }
+
+    // Previously took ~1.6M downward steps or looped forever past 2^53.
+    for &(nu, x) in &[(1e6f64, 1e11), (1e10, 1e20), (1e100, 1e101), (1e307, 1e308)] {
+        let got = D::splat(x).bessel_ratio_1m::<I>(D::splat(nu)).extract::<0>();
+        assert!(got.is_finite() && got > 0.0 && got < 1.0, "nu={nu:e} x={x:e}: got {got}");
+    }
+
+    // f32 past 2^24 previously hung forever because `m += 1` stopped advancing.
+    assert_eq!(F::splat(f32::INFINITY).bessel_ratio_1m::<I>(F::splat(1e10)).extract::<0>(), 0.0);
+    let got_f32 = F::splat(1e20).bessel_ratio_1m::<I>(F::splat(1e18)).extract::<0>();
+    assert!(got_f32.is_finite() && got_f32 > 0.0 && got_f32 < 1.0, "f32 huge: got {got_f32}");
+}
