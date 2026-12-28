@@ -455,11 +455,11 @@ macro_rules! sh_value_columns {
             0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     };
     (@m $L:ident, $V:ident, $t:ident, $x:ident, $y:ident, $z:ident, $c:ident, $s:ident, $out:ident; $($mv:literal)*) => { $(
-        if $mv <= $L {
+        if const { $mv <= $L } {
             let q_diag = $V::splat(at(&$t.qmm, $mv));
             emit::<_, $L, N>($out,$mv, $mv, q_diag, $c, $s);
 
-            if $mv < $L {
+            if const { $mv < $L } {
                 let mut q_prev = q_diag;
                 let mut q_cur = ($z * q_prev) * $V::splat(at(&$t.em, $mv));
                 emit::<_, $L, N>($out,$mv + 1, $mv, q_cur, $c, $s);
@@ -476,7 +476,7 @@ macro_rules! sh_value_columns {
         }
     )* };
     (@l $L:ident, $V:ident, $t:ident, $z:ident, $c:ident, $s:ident, $out:ident, $mv:literal, $qp:ident, $qc:ident; $($lv:literal)*) => { $(
-        if $lv >= $mv + 2 && $lv <= $L {
+        if const { $lv >= $mv + 2 && $lv <= $L } {
             let q_next = ($z * $qc)
                 .mul_adde($V::splat(at(&$t.a, tri_slot::<$L, N>($lv, $mv))), $qp * $V::splat(at(&$t.nb, tri_slot::<$L, N>($lv, $mv))));
             emit::<_, $L, N>($out,$lv, $mv, q_next, $c, $s);
@@ -541,11 +541,11 @@ macro_rules! sh_q_columns {
         sh_q_columns!(@m $L, $V, $t, $z, $q; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     };
     (@m $L:ident, $V:ident, $t:ident, $z:ident, $q:ident; $($mv:literal)*) => { $(
-        if $mv <= $L {
+        if const { $mv <= $L } {
             let q_diag = $V::splat(at(&$t.qmm, $mv));
             put(&mut $q, tri_slot::<$L, N>($mv, $mv), q_diag);
 
-            if $mv < $L {
+            if const { $mv < $L } {
                 let mut q_prev = q_diag;
                 let mut q_cur = ($z * q_prev) * $V::splat(at(&$t.em, $mv));
                 put(&mut $q, tri_slot::<$L, N>($mv + 1, $mv), q_cur);
@@ -556,7 +556,7 @@ macro_rules! sh_q_columns {
         }
     )* };
     (@l $L:ident, $V:ident, $t:ident, $z:ident, $q:ident, $mv:literal, $qp:ident, $qc:ident; $($lv:literal)*) => { $(
-        if $lv >= $mv + 2 && $lv <= $L {
+        if const { $lv >= $mv + 2 && $lv <= $L } {
             let q_next = ($z * $qc)
                 .mul_adde($V::splat(at(&$t.a, tri_slot::<$L, N>($lv, $mv))), $qp * $V::splat(at(&$t.nb, tri_slot::<$L, N>($lv, $mv))));
             put(&mut $q, tri_slot::<$L, N>($lv, $mv), q_next);
@@ -579,13 +579,13 @@ macro_rules! sh_grad_columns {
             0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     };
     (@m $L:ident, $V:ident, $t:ident, $x:ident, $y:ident, $z:ident, $c:ident, $s:ident, $cp:ident, $sp:ident, $q:ident, $out:ident, $ddx:ident, $ddy:ident, $ddz:ident; $($mv:literal)*) => { $(
-        if $mv <= $L {
+        if const { $mv <= $L } {
             let mv = $V::splat(at(&$t.mf, $mv));
 
             sh_grad_columns!(@l $L, $V, $t, $c, $s, $cp, $sp, $q, $out, $ddx, $ddy, $ddz, $mv, mv;
                 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
 
-            if $mv < $L {
+            if const { $mv < $L } {
                 let c_next = $x.difference_of_products($c, $y, $s);
                 let s_next = $x.sum_of_products($s, $y, $c);
                 $cp = $c;
@@ -596,17 +596,17 @@ macro_rules! sh_grad_columns {
         }
     )* };
     (@l $L:ident, $V:ident, $t:ident, $c:ident, $s:ident, $cp:ident, $sp:ident, $q:ident, $out:ident, $ddx:ident, $ddy:ident, $ddz:ident, $mv:literal, $mfv:ident; $($lv:literal)*) => { $(
-        if $lv >= $mv && $lv <= $L {
+        if const { $lv >= $mv && $lv <= $L } {
             let k = tri_slot::<$L, N>($lv, $mv);
             let base = flat_pos::<$L, N>($lv, 0);
 
             let qv = at(&$q, k);
 
             // q_l^{m+1}, the z-derivative partner, zero on the diagonal.
-            let qn = if $mv == $lv { $V::ZERO } else { at(&$q, tri_slot::<$L, N>($lv, $mv + 1)) };
+            let qn = if const { $mv == $lv } { $V::ZERO } else { at(&$q, tri_slot::<$L, N>($lv, $mv + 1)) };
             let dq = $V::splat(at(&$t.f, k)) * qn;
 
-            if $mv == 0 {
+            if const { $mv == 0 } {
                 // Y_{l,0} = q_l^0(z): no x/y dependence in the polynomial form.
                 put($out, base, qv);
                 put($ddx, base, $V::ZERO);

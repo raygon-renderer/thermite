@@ -1142,6 +1142,72 @@ macro_rules! elliptic_tests {
                     );
                 }
             }
+
+            #[test]
+            fn jacobi_elliptic_tiny_u_does_not_overflow() {
+                // Normal tiny u where |sin(u*c)| < sqrt(MIN_POSITIVE) used to overflow t*w to NaN.
+                for &k in &[0.5_f64, 0.99] {
+                    for &u in &[1e-200_f64, -1e-200, 1e-300, f64::MIN_POSITIVE, 1e-18] {
+                        let (sn, cn, dn) = F64::jacobi_elliptic_p::<Precision>(v(u), v(k));
+                        let (sn, cn, dn) = (sn.extract::<0>(), cn.extract::<0>(), dn.extract::<0>());
+                        assert!(
+                            close(sn, u, 1e-13),
+                            "sn({u}, {k}) = {sn}, want {u}"
+                        );
+                        assert_eq!(cn, 1.0, "cn({u}, {k}) = {cn}");
+                        assert_eq!(dn, 1.0, "dn({u}, {k}) = {dn}");
+                    }
+                }
+
+                for &k in &[0.5_f32, 0.99] {
+                    for &u in &[1e-25_f32, -1e-25, f32::MIN_POSITIVE] {
+                        let (sn, cn, dn) = F32::jacobi_elliptic_p::<Precision>(F32::splat(u), F32::splat(k));
+                        let (sn, cn, dn) = (sn.extract::<0>(), cn.extract::<0>(), dn.extract::<0>());
+                        assert!(
+                            close(sn as f64, u as f64, 1e-5),
+                            "f32 sn({u}, {k}) = {sn}, want {u}"
+                        );
+                        assert_eq!(cn, 1.0, "f32 cn({u}, {k}) = {cn}");
+                        assert_eq!(dn, 1.0, "f32 dn({u}, {k}) = {dn}");
+                    }
+                }
+            }
+
+            #[test]
+            fn agm_and_carlson_preserve_nan_and_negative_inputs() {
+                let nan = v(f64::NAN);
+                let z = v(0.0);
+                let one = v(1.0);
+                let neg = v(-1.0);
+
+                // AGM must not overwrite NaN when the other operand is 0 or +inf.
+                assert!(agm(0.0, f64::NAN).is_nan());
+                assert!(agm(f64::NAN, 0.0).is_nan());
+                assert!(agm(f64::INFINITY, f64::NAN).is_nan());
+                assert!(agm(f64::NAN, f64::INFINITY).is_nan());
+
+                // Carlson R_F / R_D / R_G must not overwrite NaN or negative args at two zeros.
+                assert!(car(CarlsonRf { x: z, y: z, z: neg }).is_nan());
+                assert!(car(CarlsonRf { x: z, y: z, z: nan }).is_nan());
+                assert!(car(CarlsonRd { x: z, y: z, z: neg }).is_nan());
+                assert!(car(CarlsonRd { x: z, y: z, z: nan }).is_nan());
+                assert!(car(CarlsonRg { x: neg, y: z, z }).is_nan());
+                assert!(car(CarlsonRg { x: z, y: z, z: nan }).is_nan());
+                assert!(car(CarlsonRg { x: nan, y: z, z }).is_nan());
+
+                // Carlson R_J must not overwrite NaN or negative x/y/z at mid==0 or p==0.
+                assert!(car(CarlsonRj { x: neg, y: z, z, p: one }).is_nan());
+                assert!(car(CarlsonRj { x: z, y: z, z: nan, p: one }).is_nan());
+                assert!(car(CarlsonRj { x: one, y: v(2.0), z: nan, p: z }).is_nan());
+                assert!(car(CarlsonRj { x: neg, y: v(2.0), z: v(3.0), p: z }).is_nan());
+                assert!(car(CarlsonRj { x: z, y: z, z: one, p: nan }).is_nan());
+
+                // Valid Cauchy PV singularity at (0, 0, 1, -1) diverges to -inf.
+                assert_eq!(
+                    car(CarlsonRj { x: z, y: z, z: one, p: neg }),
+                    f64::NEG_INFINITY
+                );
+            }
         }
     };
 }

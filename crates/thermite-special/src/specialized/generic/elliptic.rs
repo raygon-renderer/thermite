@@ -371,25 +371,25 @@ where
         x = zero.select(V::ZERO, x);
         x = inf.select(V::INFINITY, x);
 
-        // Negative arguments, and the one indeterminate pairing (a zero against an
-        // infinity), where neither pin above is the limit.
-        let nan = a.cmp_lt(V::ZERO) | b.cmp_lt(V::ZERO) | (zero & inf);
+        // Negative arguments, NaN, and the indeterminate pairing (0, +inf).
+        let nan = !(a.cmp_ge(V::ZERO) & b.cmp_ge(V::ZERO)) | (zero & inf);
         x = nan.select(V::NAN, x);
     }
 
     x
 }
 
-/// True where at least two of three non-negative arguments are zero, the interior
-/// singularity shared by `R_F`, `R_D` and `R_J`, all of which diverge there while the
-/// duplication loop only walks toward the pole until it hits its iteration cap.
+/// True where all three arguments are non-negative (and non-NaN) and at least two are zero,
+/// the interior singularity shared by `R_F`, `R_D` and `R_J`, all of which diverge there
+/// while the duplication loop only walks toward the pole until it hits its iteration cap.
 ///
 /// Phrased as "the second-smallest argument is zero", which is exact. The cheaper-looking
 /// product test `x*y + x*z + y*z == 0` is not: three denormal arguments underflow every
 /// product to zero and would be misread as the singular case.
 #[inline(always)]
 fn two_or_more_zero<V: FloatVector>(x: V, y: V, z: V) -> V::Mask {
-    x.min(y).max(z.min(x.max(y))).is_zero()
+    let nonneg = x.cmp_ge(V::ZERO) & y.cmp_ge(V::ZERO) & z.cmp_ge(V::ZERO);
+    nonneg & x.min(y).max(z.min(x.max(y))).is_zero()
 }
 
 /// `(x, y, z)` sorted ascending, by three compare-swaps.
@@ -661,10 +661,10 @@ where
         .scale(const_element!(ratio <E>: 1 / 2));
 
     if const { P::POLICY.check_overflow } {
-        // Sorted, so `mid == 0` is exactly "two or more arguments are zero". There the general
-        // form is 0/0 and `rf`/`rd` are themselves infinite, but the integral is not: it
-        // collapses to sqrt(hi)/2.
-        mid.is_zero()
+        // Sorted, so `mid == 0` with `lo >= 0` and `hi >= 0` is exactly "all three non-negative
+        // (non-NaN) and at least two zero". There the general form is 0/0 and `rf`/`rd` are
+        // themselves infinite, but the integral collapses to sqrt(hi)/2.
+        (mid.is_zero() & lo.cmp_ge(V::ZERO) & hi.cmp_ge(V::ZERO))
             .select(hi.sqrt().scale(const_element!(ratio <E>: 1 / 2)), rg)
     } else {
         rg
@@ -892,10 +892,12 @@ where
     };
 
     if const { P::POLICY.check_overflow } {
-        // Two singular sets. `p == 0` mostly arrives on its own (the per-step `R_C(1, 0)` is
-        // infinite), but not when an argument is zero too: `dn` is then zero as well and the
-        // `R_C` argument becomes 0/0. Since `mid` is already sorted, both tests are a compare.
-        (mid.is_zero() | p.is_zero()).select(V::INFINITY, out)
+        // Two singular sets (guarded on non-negative x, y, z and non-NaN p so invalid or NaN
+        // inputs are never overwritten). `p == 0` mostly arrives on its own, but not when an
+        // argument is zero too (`R_C` becomes 0/0). For `mid == 0` with `p < 0`, the Cauchy PV
+        // integral diverges to -inf.
+        let valid = lo.cmp_ge(V::ZERO) & mid.cmp_ge(V::ZERO) & hi.cmp_ge(V::ZERO) & !p.is_nan();
+        (valid & (mid.is_zero() | p.is_zero())).select(neg.select(-V::INFINITY, V::INFINITY), out)
     } else {
         out
     }

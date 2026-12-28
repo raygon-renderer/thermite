@@ -108,8 +108,8 @@ where
     while k < N {
         // psi_{k+1} = sqrt(2/(k+1)) x psi_k - sqrt(k/(k+1)) psi_{k-1}, the subtraction
         // carried in the constant. p0 is two steps back, so its multiply is off the chain.
-        let ax = x * V::splat(a::<E>(k));
-        let next = ax.mul_adde(p1, p0 * V::splat(b::<E>(k)));
+        let ax = x * a::<E, V>(k);
+        let next = ax.mul_adde(p1, p0 * b::<E, V>(k));
         p0 = p1;
         p1 = next;
         k += 1;
@@ -154,8 +154,8 @@ where
     let n = n as usize;
     let mut k = 1;
     while k < n {
-        let ax = x * V::splat(a::<E>(k));
-        let next = ax.mul_adde(p1, p0 * V::splat(b::<E>(k)));
+        let ax = x * a::<E, V>(k);
+        let next = ax.mul_adde(p1, p0 * b::<E, V>(k));
         p0 = p1;
         p1 = next;
         k += 1;
@@ -192,29 +192,32 @@ where
     let (f, g0) = seed::<P, E, V, COMPOSITE_FMA>(x);
 
     if n == 1 {
-        return (f * V::splat(coeffs[0])) * g0;
+        return decayed::<P, V>(f * V::splat(coeffs[0]), g0);
     }
 
     let sqrt2_x = V::SQRT_2 * x;
     let fcn1 = f * V::splat(coeffs[n - 1]);
 
     if n == 2 {
-        return sqrt2_x.mul_adde(fcn1, f * V::splat(coeffs[0])) * g0;
+        return decayed::<P, V>(sqrt2_x.mul_adde(fcn1, f * V::splat(coeffs[0])), g0);
     }
 
     let mut y2 = fcn1;
-    let mut y1 = (x * V::splat(a::<E>(n - 2))).mul_adde(fcn1, f * V::splat(coeffs[n - 2]));
+    let mut y1 = (x * a::<E, V>(n - 2)).mul_adde(fcn1, f * V::splat(coeffs[n - 2]));
 
     let mut k = n - 2;
     while k > 1 {
         k -= 1;
-        let ax = x * V::splat(a::<E>(k));
-        let yk = ax.mul_adde(y1, y2.mul_adde(V::splat(b::<E>(k + 1)), f * V::splat(coeffs[k])));
+        let ax = x * a::<E, V>(k);
+        let yk = ax.mul_adde(y1, y2.mul_adde(b::<E, V>(k + 1), f * V::splat(coeffs[k])));
         y2 = y1;
         y1 = yk;
     }
 
-    sqrt2_x.mul_adde(y1, y2.mul_adde(-V::FRAC_1_SQRT_2, f * V::splat(coeffs[0]))) * g0
+    decayed::<P, V>(
+        sqrt2_x.mul_adde(y1, y2.mul_adde(-V::FRAC_1_SQRT_2, f * V::splat(coeffs[0]))),
+        g0,
+    )
 }
 
 /// Clenshaw summation of a Hermite-function series, `$\sum_{k=0}^{N-1} c_k \psi_k(x)$`.
@@ -245,7 +248,7 @@ where
 
     // S = c_0 psi_0
     if const { N == 1 } {
-        return (f * V::splat(coeffs[0])) * g0;
+        return decayed::<P, V>(f * V::splat(coeffs[0]), g0);
     }
 
     let sqrt2_x = V::SQRT_2 * x;
@@ -253,38 +256,45 @@ where
 
     // S = psi_0 (c_0 + c_1 sqrt(2) x)
     if const { N == 2 } {
-        return sqrt2_x.mul_adde(fcn1, f * V::splat(coeffs[0])) * g0;
+        return decayed::<P, V>(sqrt2_x.mul_adde(fcn1, f * V::splat(coeffs[0])), g0);
     }
 
     // Hoist the top two steps (zero seeds):
     //     k = N-1:  y = f c_{N-1}
     //     k = N-2:  y = f c_{N-2} + a_{N-2} x (f c_{N-1})
     let mut y2 = fcn1;
-    let mut y1 = (x * V::splat(a::<E>(N - 2))).mul_adde(fcn1, f * V::splat(coeffs[N - 2]));
+    let mut y1 = (x * a::<E, V>(N - 2)).mul_adde(fcn1, f * V::splat(coeffs[N - 2]));
 
     // k = N-3 down to 1.
     let mut k = N - 2;
     while k > 1 {
         k -= 1;
         // y_k = a_k x y_{k+1} + (f c_k + b_{k+1} y_{k+2}), b negative.
-        let ax = x * V::splat(a::<E>(k));
-        let yk = ax.mul_adde(y1, y2.mul_adde(V::splat(b::<E>(k + 1)), f * V::splat(coeffs[k])));
+        let ax = x * a::<E, V>(k);
+        let yk = ax.mul_adde(y1, y2.mul_adde(b::<E, V>(k + 1), f * V::splat(coeffs[k])));
         y2 = y1;
         y1 = yk;
     }
 
     // S = g0 * (sqrt(2) x y_1 + (f c_0 - sqrt(1/2) y_2)), with b_1 = -sqrt(1/2) = -1/sqrt(2).
-    sqrt2_x.mul_adde(y1, y2.mul_adde(-V::FRAC_1_SQRT_2, f * V::splat(coeffs[0]))) * g0
+    decayed::<P, V>(
+        sqrt2_x.mul_adde(y1, y2.mul_adde(-V::FRAC_1_SQRT_2, f * V::splat(coeffs[0]))),
+        g0,
+    )
 }
 
 /// `sqrt(2/(k+1))`, the coefficient of `x psi_k` in the step to `psi_{k+1}`.
+///
+/// Taken on the splat rather than via `FloatElement::sqrt` so dispatched kernels always lower
+/// to a target-feature-aware vector sqrt instead of falling back to `libm::sqrt` on `no_std`
+/// targets without baseline SIMD.
 #[inline(always)]
-fn a<E: FloatElement>(k: usize) -> E {
-    FloatElement::sqrt(E::from_ratio(2, (k + 1) as thermite::LargeInt))
+fn a<E: FloatElement, V: FloatVector<Element = E>>(k: usize) -> V {
+    V::splat(E::from_ratio(2, (k + 1) as thermite::LargeInt)).sqrt()
 }
 
 /// `-sqrt(k/(k+1))`, the coefficient of `psi_{k-1}` in the step to `psi_{k+1}`, negated.
 #[inline(always)]
-fn b<E: FloatElement>(k: usize) -> E {
-    -FloatElement::sqrt(E::from_ratio(k as thermite::LargeInt, (k + 1) as thermite::LargeInt))
+fn b<E: FloatElement, V: FloatVector<Element = E>>(k: usize) -> V {
+    -V::splat(E::from_ratio(k as thermite::LargeInt, (k + 1) as thermite::LargeInt)).sqrt()
 }

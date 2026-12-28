@@ -576,3 +576,20 @@ fn zernike_f32_matches_the_f64_path() {
         }
     }
 }
+
+#[test]
+fn zernike_r_f32_high_degree_does_not_overflow_from_ratio() {
+    // At n >= 204, 2 * (n-1) * n * (n-2) exceeds f32's 2^24 exact-int cap; forming the
+    // recurrence factors in f32 avoids tripping from_ratio's debug_assert (and 0 under spirv).
+    type F = Vector<f32>;
+
+    for &(n, m) in &[(204_u32, 0_u32), (206, 0), (210, 2), (250, 10)] {
+        let rim = F::splat(1.0).zernike_r(n, m).extract::<0>();
+        assert!(
+            rim.is_finite() && (rim - 1.0).abs() < 2e-3,
+            "f32 R_{n}^{m}(1.0) = {rim}, want ~1.0"
+        );
+        let mid = F::splat(0.5).zernike_r(n, m).extract::<0>();
+        assert!(mid.is_finite() && mid.abs() <= 1.05, "f32 R_{n}^{m}(0.5) = {mid}");
+    }
+}

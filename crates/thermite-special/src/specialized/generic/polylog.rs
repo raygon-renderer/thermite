@@ -149,11 +149,11 @@ impl<E: PolylogElement> PolylogPlan<E> {
     /// `s = n + eps` with `n >= 1`: the brackets of `Q_{n-1}`.
     #[inline(always)]
     fn brackets<P: Policy>(m: usize, eps: E) -> (E, E) {
-        let mut h_m = E::ZERO;
-        for k in 1..=m {
-            h_m = h_m + E::ONE / int::<E>(k);
-        }
         if eps == E::ZERO {
+            let mut h_m = E::ZERO;
+            for k in 1..=m {
+                h_m = h_m + E::ONE / int::<E>(k);
+            }
             return (h_m, E::ZERO);
         }
         let small = SignedElement::abs(eps) <= const_element!(ratio <E>: 1 / 10);
@@ -177,19 +177,22 @@ impl<E: PolylogElement> PolylogPlan<E> {
         // u's own series, u = eps (gamma - H_m) + sum_{j>=2} eps^j [zeta(j) + (-1)^j H_{m,j}] / j,
         // because lgamma near 1 and log1p do not hold the relative accuracy u/eps needs.
         let u = if small {
+            // Single pass over k = 1..=m accumulates H_m and H_{m,2..=18} with one division per k.
+            let mut h_m = E::ZERO;
+            let mut h = [E::ZERO; 19];
+            for k in 1..=m {
+                let r = E::ONE / int::<E>(k);
+                h_m = h_m + r;
+                let mut p = r;
+                for hj in &mut h[2..] {
+                    p = p * r;
+                    *hj = *hj + p;
+                }
+            }
             let mut acc = E::ZERO;
             let mut j = 18usize;
             while j >= 2 {
-                // H_{m,j} = sum_{k<=m} k^-j
-                let mut hmj = E::ZERO;
-                for k in 1..=m {
-                    let r = E::ONE / int::<E>(k);
-                    let mut p = r;
-                    for _ in 1..j {
-                        p = p * r;
-                    }
-                    hmj = hmj + p;
-                }
+                let hmj = h[j];
                 let zj = zeta_int::<E>(j as isize);
                 let coeff = if j.is_multiple_of(2) { zj + hmj } else { zj - hmj } / int::<E>(j);
                 acc = coeff + acc * eps;
@@ -212,7 +215,8 @@ impl<E: PolylogElement> PolylogPlan<E> {
     #[inline(always)]
     pub fn build<P: Policy, S: SignedIntegerElement>(order: PolylogOrder<E, S>, root_lanes: bool) -> Self {
         let bits = effective_bits::<E>(P::POLICY.precision);
-        let (integer, s, n): (bool, E, isize) = match order {
+        let bound = (KMAX * 4) as isize;
+        let (integer, s, n, too_large): (bool, E, isize, bool) = match order {
             PolylogOrder::Integer(k) => {
                 // The signed lane element's own sanctioned narrowing. Far beyond the table
                 // reach in either direction is the same "unsupported" as the cap below.
@@ -221,8 +225,9 @@ impl<E: PolylogElement> PolylogPlan<E> {
                     .unwrap_or(if k < S::ZERO { isize::MIN / 2 } else { isize::MAX / 2 });
                 (
                     true,
-                    E::from_int(n.clamp(-(KMAX as isize) * 4, (KMAX as isize) * 4) as LargeInt),
+                    E::from_int(n.clamp(-bound, bound) as LargeInt),
                     n,
+                    n > bound,
                 )
             }
             PolylogOrder::Real(s) => {
@@ -230,28 +235,29 @@ impl<E: PolylogElement> PolylogPlan<E> {
                 // |n| up to the table reach matters (beyond it the fused slot is outside the
                 // sweep and the lead term underflows), so the search is bounded.
                 let r = FloatElement::round(s);
+                let too_large = r > int::<E>(bound as usize);
                 let mut n = 0isize;
-                let bound = KMAX as isize * 4;
-                if r > E::ZERO {
-                    while n < bound && int::<E>(n as usize) < r {
-                        n += 1;
-                    }
-                } else {
-                    while n > -bound && -int::<E>((-n) as usize) > r {
-                        n -= 1;
+                if !too_large {
+                    if r > E::ZERO {
+                        while n < bound && int::<E>(n as usize) < r {
+                            n += 1;
+                        }
+                    } else {
+                        while n > -bound && -int::<E>((-n) as usize) > r {
+                            n -= 1;
+                        }
                     }
                 }
-                (false, s, n)
+                (false, s, n, too_large)
             }
         };
-        let eps = if integer {
+        let fused = !too_large && n >= 1;
+        let eps = if integer || too_large {
             E::ZERO
         } else {
             s - E::from_int(n as LargeInt)
         };
-        let fused = n >= 1;
         let m = if fused { (n - 1) as usize } else { 0 };
-        let m_capped = m.min(KMAX * 4);
 
         // Series lengths. The unity sweep is as long as the longest lane needs: 0.512 for a
         // packet that stays in region 2, the root arm's 0.6 otherwise. The inversion arm's
@@ -262,10 +268,13 @@ impl<E: PolylogElement> PolylogPlan<E> {
         let k2 = terms::<P, E>(bits, ln_inv_unity_ratio::<E>(root_lanes), s);
 
         let mut d = [E::ZERO; KMAX];
+        // Clamp integer exponent before narrowing to i32 so extreme orders (e.g. i64::MAX) do
+        // not wrap: 2^+-2048 already saturates binary64 (and binary32) to 0 or +inf.
+        let n_pow = n.clamp(-2048, 2048) as i32;
         for k in 1..=k1 {
             let kf = int::<E>(k);
             d[k - 1] = if integer {
-                kf.scalar_powi_p::<P>(-(n as i32))
+                kf.scalar_powi_p::<P>(-n_pow)
             } else {
                 kf.scalar_powf_p::<P>(-s)
             };
@@ -296,16 +305,18 @@ impl<E: PolylogElement> PolylogPlan<E> {
         // two factors overflow separately (binary32 at m = 35) while the ratio is fine.
         let mut ln_fact_m = E::ZERO;
         let mut fact_m = E::ONE;
-        for k in 1..=m_capped {
+        for k in 1..=m {
             ln_fact_m = ln_fact_m + int::<E>(k).scalar_ln_p::<P>();
             fact_m = fact_m * int::<E>(k);
         }
         let (b1, b2) = if fused {
-            Self::brackets::<P>(m_capped, eps)
+            Self::brackets::<P>(m, eps)
         } else {
             (E::ZERO, E::ZERO)
         };
-        let gamma_1ms = if fused {
+        // Gamma(1 - s) is strictly positive for s < 1/2, so 0 unambiguously marks the
+        // `too_large` regime where the lead term underflows to zero.
+        let gamma_1ms = if fused || too_large {
             E::ZERO
         } else {
             (E::ONE - s).scalar_tgamma_p::<P>()
@@ -366,7 +377,7 @@ impl<E: PolylogElement> PolylogPlan<E> {
             integer,
             inversion,
             fused,
-            m: m_capped,
+            m,
             k1,
             k_inv,
             k2,
@@ -535,17 +546,6 @@ where
     (a.nmul_adde(b2, b1), b * b2)
 }
 
-/// `(e^x - 1)/x`, exactly 1 at the origin.
-#[inline(always)]
-fn phi1<P, E, V>(x: V) -> V
-where
-    P: Policy,
-    E: FloatElement,
-    V: FloatVector<Element = E> + RealMathWithPolicy<Element = E>,
-{
-    x.cmp_eq(V::ZERO).select(V::ONE, x.exp_m1_p::<P>() / x)
-}
-
 /// The real part of the unity series at `mu = a + ib`, including the fused or plain lead
 /// term. `q = |mu|^2`. See the module docs for the identities.
 #[inline(always)]
@@ -556,36 +556,53 @@ where
     V: FloatVector<Element = E> + RealMathWithPolicy<Element = E>,
 {
     let (poly, _) = goertzel::<E, V>(&plan.c, plan.k2, a, b, q);
+    if !plan.fused && plan.gamma_1ms == E::ZERO {
+        // Order beyond the lead-term reach (s > 4*KMAX): r^{s-1}/Gamma(s) underflows to 0.
+        return poly;
+    }
 
     let ln_r = q.ln_p::<P>() * V::HALF;
-    // Angles as multiples of pi: exact on the axes, and the `_pi` trig is exact at
-    // half-integers, which the cut near z = 1 needs (see the module docs).
-    let theta_pi = (-b).atan2_p::<P>(-a) * V::FRAC_1_PI; // arg(-mu)/pi
+    // Fold into the right half-plane so one atan2 serves both arg(mu) and arg(-mu) at full
+    // precision near either axis. Angles are carried as multiples of pi so `_pi` trig is
+    // exact at half-integers on the branch cut near z = 1.
+    let alpha_pi = b.atan2_p::<P>(a.abs()) * V::FRAC_1_PI; // in [-1/2, 1/2]
+    let a_neg = a.cmp_lt(V::ZERO);
+    let theta_pi = a_neg.select(-alpha_pi, alpha_pi - V::ONE.copysign(b)); // arg(-mu)/pi
 
     if plan.fused {
         let m = V::splat(int::<E>(plan.m));
-        let phi_pi = b.atan2_p::<P>(a) * V::FRAC_1_PI; // arg(mu)/pi
         // r^m / m! as one exponential of a difference: neither factor need be representable.
         let r_m = (ln_r * m - V::splat(plan.ln_fact_m)).exp_p::<P>();
-        let (s_m, c_m) = (phi_pi * m).sincos_pi_p::<P>();
+        // phi_pi = alpha_pi for a >= 0, and (+-1 - alpha_pi) for a < 0:
+        //   sin(m pi (+-1 - alpha)) = -(-1)^m sin(m pi alpha)
+        //   cos(m pi (+-1 - alpha)) =  (-1)^m cos(m pi alpha)
+        let (mut s_m, mut c_m) = (alpha_pi * m).sincos_pi_p::<P>();
+        if plan.m.is_multiple_of(2) {
+            s_m = s_m.neg_c(a_neg);
+        } else {
+            c_m = c_m.neg_c(a_neg);
+        }
 
         let (q_re, q_im) = if plan.eps == E::ZERO {
             (V::splat(plan.b1) - ln_r, -(theta_pi * V::PI))
         } else {
             let eps = V::splat(plan.eps);
-            let r_eps = (ln_r * eps).exp_p::<P>();
+            let inv_eps = V::splat(E::ONE / plan.eps);
+            let lr_eps = ln_r * eps;
+            let r_eps = lr_eps.exp_p::<P>();
             let et_pi = theta_pi * eps;
             let (s_e, c_e) = et_pi.sincos_pi_p::<P>();
-            // D = (e^{eps L} - 1)/eps, spelled to be exact as eps -> 0: versin(x) = 2 sin^2(x/2)
-            // and sin(x)/x through sinc_pi.
-            let half_s = (et_pi * V::HALF).sin_pi_p::<P>();
-            let versin = (half_s * half_s) * V::TWO;
-            let d_re = (ln_r * phi1::<P, E, V>(ln_r * eps)).mul_sube(c_e, versin / eps);
-            let d_im = r_eps * (theta_pi * V::PI) * et_pi.sinc_pi_p::<P>();
+            // D = (e^{eps L} - 1)/eps, cancellation-free as eps -> 0.
+            // Since |eps| <= 1/2 and |theta_pi| <= 1, |et_pi| <= 1/2 so c_e >= 0 and
+            // versin(pi * et_pi) = 1 - c_e = s_e^2 / (1 + c_e).
+            let s_e_over_eps = s_e * inv_eps;
+            let versin_over_eps = (s_e_over_eps * s_e) / (V::ONE + c_e);
+            let d_re = (lr_eps.exp_m1_p::<P>() * inv_eps).mul_sube(c_e, versin_over_eps);
+            let d_im = r_eps * s_e_over_eps;
             let b2e = r_eps * V::splat(plan.b2);
-            (b2e.mul_adde(c_e, V::splat(plan.b1)) - d_re, b2e * s_e - d_im)
+            (b2e.mul_adde(c_e, V::splat(plan.b1)) - d_re, b2e.mul_sube(s_e, d_im))
         };
-        let lead = r_m * (c_m * q_re - s_m * q_im);
+        let lead = r_m * c_m.mul_sube(q_re, s_m * q_im);
         poly + lead
     } else {
         // Gamma(1-s) r^{s-1} cos((s-1) theta)
@@ -657,9 +674,14 @@ where
     let any_far = if branchy { use_far.any() } else { true };
     let plan = PolylogPlan::<E>::build::<P, E::Signed>(order, any_far);
 
-    let mut result = series::<E, V>(z, &plan.d, plan.k1);
+    let use_unity = !(use_series | use_far);
+    let mut result = if !branchy || use_series.any() {
+        series::<E, V>(z, &plan.d, plan.k1)
+    } else {
+        V::ZERO
+    };
 
-    if !branchy || !use_series.all() {
+    if !branchy || use_unity.any() {
         let u = unity_re::<P, E, V>(a, b, q, &plan);
         // z = 1 exactly: mu = 0 makes the lead term 0 * inf.
         let u = q.cmp_eq(V::ZERO).select(V::splat(plan.at_one), u);

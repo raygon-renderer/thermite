@@ -113,17 +113,22 @@ pub const MAX_DEGREE: usize = 16;
 /// path even where they are not folded away.
 #[inline(always)]
 fn q_coeffs<E: FloatElement>(k: thermite::LargeInt, m: thermite::LargeInt) -> (E, E, E) {
-    let c = 2 * k * (k + m) * (2 * k + m - 2);
+    // Convert linear factors first so the cubic products never exceed f32's 2^24 exact-int
+    // cap (which trips from_ratio at n >= 204), and share one reciprocal across all three.
+    let kf = E::from_int(k);
+    let km = E::from_int(k + m);
+    let mf = E::from_int(m);
+    let n0 = E::from_int(2 * k + m);
+    let n1 = E::from_int(2 * k + m - 1);
+    let n2 = E::from_int(2 * k + m - 2);
+    let two = E::from_int(2);
 
-    let an = (2 * k + m - 1) * (2 * k + m) * (2 * k + m - 2);
-    let bn = (2 * k + m - 1) * m * m;
-    let cn = 2 * (k - 1) * (k + m - 1) * (2 * k + m);
+    let inv_c = E::ONE / (two * kf * km * n2);
+    let an = n1 * n0 * n2;
+    let bn = n1 * mf * mf;
+    let cn = two * E::from_int(k - 1) * E::from_int(k + m - 1) * n0;
 
-    (
-        E::from_ratio(2 * an, c),
-        E::from_ratio(-(bn + an), c),
-        E::from_ratio(cn, c),
-    )
+    ((two * an) * inv_c, -(bn + an) * inv_c, cn * inv_c)
 }
 
 /// The reduced radial polynomial `$Q_{k,m}(s) = P_k^{(0,m)}(2s - 1)$` at runtime `(k, m)`.
@@ -176,20 +181,20 @@ fn put<T, const N: usize>(a: &mut [T; N], i: usize, v: T) {
     }
 }
 
-/// `$N_n^m$` for the requested normalization, as an element constant.
+/// `$N_n^m$` for the requested normalization, as a splatted vector constant.
 ///
-/// Folds to a literal at stamped `(n, m)`: `NORM` is a monomorphized constant and the
-/// `sqrt` is of an exactly-representable integer.
+/// Folds to a literal at stamped `(n, m)` and uses the vector `sqrt` so dispatched kernels
+/// stay target-feature-aware instead of falling back to `libm::sqrt` under `no_std`.
 #[inline(always)]
-fn norm<E: FloatElement, const NORM: u8>(n: usize, m: usize) -> E {
+fn norm<E: FloatElement, V: FloatVector<Element = E>, const NORM: u8>(n: usize, m: usize) -> V {
     if const { NORM == ZERNIKE_UNIT_PEAK } {
-        return <E as thermite::register::Element>::ONE;
+        return V::ONE;
     }
 
     // sqrt(2(n+1) / (1 + delta_{m,0}))
     let radicand = if m == 0 { n + 1 } else { 2 * (n + 1) };
 
-    FloatElement::sqrt(E::from_int(radicand as thermite::LargeInt))
+    V::splat(E::from_int(radicand as thermite::LargeInt)).sqrt()
 }
 
 /// Writes the one or two modes of degree `n` and azimuthal order `+-m`.
@@ -203,7 +208,7 @@ where
     E: FloatElement,
     V: FloatVector<Element = E>,
 {
-    let qn = q * V::splat(norm::<E, NORM>(n, m));
+    let qn = q * norm::<E, V, NORM>(n, m);
 
     if m == 0 {
         put(out, slot_pos::<N>(n, 0), qn);
@@ -241,7 +246,7 @@ fn emit_d<E, V, const N: usize, const NORM: u8>(
     E: FloatElement,
     V: FloatVector<Element = E>,
 {
-    let scale = V::splat(norm::<E, NORM>(n, m));
+    let scale = norm::<E, V, NORM>(n, m);
 
     let qn = q * scale;
     let dqn = dq * scale;
@@ -295,12 +300,12 @@ macro_rules! zernike_columns {
 
     (@m $L:ident, $E:ident, $V:ident, $NORM:ident, $s:ident, $x:ident, $y:ident,
      $u:ident, $v:ident, $out:ident; $($mv:literal)*) => { $(
-        if $mv <= $L {
+        if const { $mv <= $L } {
             // k = 0: Q = 1, so the mode is the azimuthal factor alone. This is the
             // n = |m| diagonal, R_m^m = rho^m.
             emit::<$E, $V, _, $NORM>($out, $mv, $mv, $V::ONE, $u, $v);
 
-            if $mv + 2 <= $L {
+            if const { $mv + 2 <= $L } {
                 // k = 1: Q_{1,m}(s) = (m+2)s - (m+1)
                 let mut q_prev = $V::ONE;
                 let mut q_cur = $s.mul_sube(
@@ -314,7 +319,7 @@ macro_rules! zernike_columns {
                     2 3 4 5 6 7 8);
             }
 
-            if $mv < $L {
+            if const { $mv < $L } {
                 // (u, v) *= (x + iy)
                 let u_next = $x.difference_of_products($u, $y, $v);
                 let v_next = $x.sum_of_products($v, $y, $u);
@@ -326,7 +331,7 @@ macro_rules! zernike_columns {
 
     (@k $L:ident, $E:ident, $V:ident, $NORM:ident, $s:ident, $u:ident, $v:ident, $out:ident,
      $mv:literal, $qp:ident, $qc:ident; $($kv:literal)*) => { $(
-        if $mv + 2 * $kv <= $L {
+        if const { $mv + 2 * $kv <= $L } {
             // Literal (k, m), so `q_coeffs` folds to three `.rodata` constants.
             let (ae, be, ce) = q_coeffs::<$E>($kv, $mv);
 
@@ -468,13 +473,13 @@ macro_rules! zernike_grad_columns {
     (@m $L:ident, $E:ident, $V:ident, $NORM:ident, $s:ident, $t:ident, $x:ident, $y:ident,
      $u:ident, $v:ident, $up:ident, $vp:ident, $out:ident, $ddx:ident, $ddy:ident;
      $($mv:literal)*) => { $(
-        if $mv <= $L {
+        if const { $mv <= $L } {
             // k = 0: Q = 1, dQ/ds = 0.
             emit_d::<$E, $V, _, $NORM>(
                 $out, $ddx, $ddy, $mv, $mv, $t, ($V::ONE, $V::ZERO), ($u, $v), ($up, $vp),
             );
 
-            if $mv + 2 <= $L {
+            if const { $mv + 2 <= $L } {
                 // k = 1: Q = (m+2)s - (m+1), dQ/ds = m+2.
                 let mut q_prev = $V::ONE;
                 let mut d_prev = $V::ZERO;
@@ -492,7 +497,7 @@ macro_rules! zernike_grad_columns {
                     $out, $ddx, $ddy, $mv, q_prev, q_cur, d_prev, d_cur; 2 3 4 5 6 7 8);
             }
 
-            if $mv < $L {
+            if const { $mv < $L } {
                 // (up, vp) = (u, v); (u, v) *= (x + iy)
                 let u_next = $x.difference_of_products($u, $y, $v);
                 let v_next = $x.sum_of_products($v, $y, $u);
@@ -508,7 +513,7 @@ macro_rules! zernike_grad_columns {
     (@k $L:ident, $E:ident, $V:ident, $NORM:ident, $s:ident, $t:ident,
      $u:ident, $v:ident, $up:ident, $vp:ident, $out:ident, $ddx:ident, $ddy:ident,
      $mv:literal, $qp:ident, $qc:ident, $dp:ident, $dc:ident; $($kv:literal)*) => { $(
-        if $mv + 2 * $kv <= $L {
+        if const { $mv + 2 * $kv <= $L } {
             let (ae, be, ce) = q_coeffs::<$E>($kv, $mv);
 
             let a = $V::splat(ae);

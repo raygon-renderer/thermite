@@ -130,10 +130,10 @@ where
     let (sin_u, cos_u) = (u * c).sin_cos_p::<P>();
 
     // The climb carries t = cot(amplitude) rather than the amplitude, which is what keeps it
-    // rational. A zero sine is a pole of the cotangent. Those lanes are recovered at the end,
-    // so all this has to do is keep the division finite.
-    let at_zero = sin_u.is_zero();
-    let sin_safe = at_zero.select(V::ONE, sin_u);
+    // rational. Near a zero of sin(u*c) (including |sin_u| < sqrt(MIN_POSITIVE)), t*w or w^2
+    // overflows to inf -> NaN; those lanes take the exact small-angle form below.
+    let tiny = sin_u.abs().cmp_le(c * <V as FloatVector>::EPSILON);
+    let sin_safe = tiny.select(V::ONE, sin_u);
 
     let mut t = cos_u.approx_div_p::<P>(sin_safe);
     let mut w = c * t;
@@ -161,11 +161,16 @@ where
     let mut sn = mag.copysign(sin_u);
     let mut cn = w * sn;
 
-    // Where the amplitude's sine vanished, the triple is (0, +-1, 1) exactly: the cotangent
-    // route cannot produce it, and cos_u is already the correct +-1.
-    sn = at_zero.select(V::ZERO, sn);
-    cn = at_zero.select(cos_u, cn);
-    dn = at_zero.select(V::ONE, dn);
+    // Where |sin(u*c)| <= c*eps, h = sin_u / c satisfies |h| <= eps so the O(h^3) terms are
+    // below precision (in both primal and Dual channels) and exact zero gives (+-0, +-1, 1).
+    if const { P::POLICY.avoid_branching } || thermite::unlikely(tiny.any()) {
+        let h = sin_u.approx_div_p::<P>(c);
+        let hh = (h * h) * half;
+        let sign = V::ONE.copysign(cos_u);
+        sn = tiny.select(h, sn);
+        cn = tiny.select(sign * (V::ONE - hh), cn);
+        dn = tiny.select((k * k).nmul_adde(hh, V::ONE), dn);
+    }
 
     if const { P::POLICY.check_overflow } {
         // k = 1 makes k' = 0: the ladder starts at its own fixed point and never converges,

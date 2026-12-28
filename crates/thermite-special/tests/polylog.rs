@@ -366,3 +366,60 @@ fn polylog_special_values() {
     assert!(li64::<Precision>(2.0, f64::NAN).is_nan());
     assert!(li64::<Precision>(2.0, f64::INFINITY).is_nan());
 }
+
+#[test]
+fn polylog_large_orders_beyond_table_reach() {
+    // Orders past 4*KMAX = 320 have a lead term that underflows to 0 (< 1e-480) and
+    // Li_s(z) = z + z^2 / 2^s + ... = z to full precision for |z| <= 1 (and 1 at z = 1).
+    let zs = [0.2_f64, 0.9, -0.7, 1.0];
+    let orders = [
+        PolylogOrder::Integer(400_i64),
+        PolylogOrder::Integer(i64::MAX),
+        PolylogOrder::Real(400.3_f64),
+        PolylogOrder::Real(1000.3_f64),
+    ];
+    for order in orders {
+        for &z in &zs {
+            let got = D::splat(z).polylog_p::<Precision>(order).extract::<0>();
+            let want = z;
+            assert!(
+                got.is_finite() && (got - want).abs() < 1e-14,
+                "Li_{order:?}({z}): got {got}, want {want}"
+            );
+        }
+    }
+
+    // f32 large orders as well.
+    let f32_orders = [PolylogOrder::Integer(400_i32), PolylogOrder::Real(400.3_f32)];
+    for order in f32_orders {
+        for &z in &[0.2_f32, 0.9, -0.7, 1.0] {
+            let got = F::splat(z).polylog_p::<Precision>(order).extract::<0>();
+            assert!(
+                got.is_finite() && (got - z).abs() < 1e-6,
+                "f32 Li_{order:?}({z}): got {got}, want {z}"
+            );
+        }
+    }
+}
+
+#[test]
+fn polylog_fused_tiny_eps_matches_integer_limit() {
+    // Exercises brackets() and unity_re()'s single-atan2 / versin / exp_m1 path across
+    // positive/negative unity and far-field root arms.
+    for &(n, eps) in &[(2_i64, 1e-12_f64), (3, -1e-12), (5, 1e-11)] {
+        for &z in &[0.9_f64, -0.8, 1.5, 10.0, -10.0] {
+            let at_int = D::splat(z)
+                .polylog_p::<Precision>(PolylogOrder::Integer(n))
+                .extract::<0>();
+            let at_near = D::splat(z)
+                .polylog_p::<Precision>(PolylogOrder::Real(n as f64 + eps))
+                .extract::<0>();
+            let rel = (at_near - at_int).abs() / at_int.abs().max(1.0);
+            assert!(
+                at_near.is_finite() && rel < 1e-9,
+                "Li_{}({z}) vs Li_{n}: got {at_near}, int {at_int} (rel {rel})",
+                n as f64 + eps
+            );
+        }
+    }
+}

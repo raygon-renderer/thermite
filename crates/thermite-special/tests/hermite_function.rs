@@ -342,3 +342,26 @@ fn f32_tracks_the_reference_including_high_degree() {
         assert!(got != 0.0 || want == 0.0, "f32 psi_{n}({x}) collapsed to zero");
     }
 }
+
+#[test]
+fn series_at_infinity_decays_to_zero_and_preserves_nan() {
+    let c1 = [2.5_f64];
+    let c2 = [2.5_f64, -1.25];
+    let c5 = [1.0_f64, -0.5, 0.25, -0.125, 0.0625];
+
+    for x in [f64::INFINITY, f64::NEG_INFINITY] {
+        let v = D::splat(x);
+        assert_eq!(v.hermite_function_series_n::<1>(&c1).extract::<0>(), 0.0);
+        assert_eq!(v.hermite_function_series_n::<2>(&c2).extract::<0>(), 0.0);
+        assert_eq!(v.hermite_function_series_n::<5>(&c5).extract::<0>(), 0.0);
+        assert_eq!(v.hermite_function_series(&c1).extract::<0>(), 0.0);
+        assert_eq!(v.hermite_function_series(&c2).extract::<0>(), 0.0);
+        assert_eq!(v.hermite_function_series(&c5).extract::<0>(), 0.0);
+    }
+
+    let nan = D::splat(f64::NAN);
+    assert!(nan.hermite_function_series_n::<2>(&c2).extract::<0>().is_nan());
+    assert!(nan.hermite_function_series_n::<5>(&c5).extract::<0>().is_nan());
+    assert!(nan.hermite_function_series(&c2).extract::<0>().is_nan());
+    assert!(nan.hermite_function_series(&c5).extract::<0>().is_nan());
+}

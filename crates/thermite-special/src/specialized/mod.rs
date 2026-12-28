@@ -1671,12 +1671,11 @@ pub trait SpecializedSpecialMath<E>: thermite::math::specialized::SpecializedTra
             return z;
         }
 
-        // N_n^m = sqrt(2(n+1) / (1 + delta_{m,0})). Both the radicand and the root are
-        // exact in the element type for any n a pupil fit will reach, and n is
-        // loop-invariant, so this is a splat of a constant rather than a vector sqrt.
+        // N_n^m = sqrt(2(n+1) / (1 + delta_{m,0})). Taken on the splat so dispatched kernels
+        // stay target-feature-aware rather than falling back to `libm::sqrt` under `no_std`.
         let radicand = if m == 0 { n + 1 } else { 2 * (n + 1) };
 
-        z * Self::splat(FloatElement::sqrt(E::from_int(radicand as thermite::LargeInt)))
+        z * Self::splat(E::from_int(radicand as thermite::LargeInt)).sqrt()
     }
 
     #[inline(always)]

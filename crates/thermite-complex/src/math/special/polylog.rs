@@ -87,6 +87,10 @@ where
         acc = acc * mu + real::<V>(cj);
     }
 
+    if !plan.fused && plan.gamma_1ms == V::Element::ZERO {
+        return acc;
+    }
+
     let l = (-mu).ln_p::<P>();
     if plan.fused {
         // mu^m / m! as one exponential of a difference: neither factor need be representable.
