@@ -34,6 +34,7 @@ pub struct BiquadCoefs<S> {
 
 coefs_storage!(BiquadCoefs { a1, a2, b0, b1, b2 });
 
+#[thermite::no_panic_all]
 impl<S> BiquadCoefs<S> {
     /// Arbitrary coefficients.
     #[inline(always)]
@@ -92,6 +93,7 @@ designs! {
     butter_bandpass / butter_bandpass_v => build_butter_bandpass(sample_rate: A, lo: B, hi: C) -> pair;
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> BiquadCoefs<V> {
     #[inline(always)]
     fn build_butter_lowpass(sample_rate: V, cutoff: V) -> Self {
@@ -309,6 +311,7 @@ pub struct Biquad<V, S = V> {
     y2: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: Copy> Biquad<V, S> {
     /// A section at rest.
     #[inline(always)]
@@ -329,6 +332,7 @@ impl<V: FloatVector, S: Copy> Biquad<V, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Biquad<V> {
     /// This section as an [`Svf`] with the same transfer function
     /// ([`SvfCoefs::from_biquad`]) and a state that continues the same output: the
@@ -378,6 +382,7 @@ filter_designs! {
 
 /// `$y = (b_0 + b_1 + b_2) x / (1 + a_1 + a_2)$`. The denominator cancels for poles near
 /// `z = 1` (low cutoffs): settle a [`Biquad::to_svf`] instead there.
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Settle<V> for Biquad<V, S> {
     #[inline(always)]
     fn settle(&mut self, x: V) -> V {
@@ -391,6 +396,7 @@ impl<V: FloatVector, S: IntoVector<V>> Settle<V> for Biquad<V, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Node<V> for Biquad<V, S> {
     // y1 -> y0 is one FMA (the feedforward part and y2 come first).
     const LATENCY: usize = 4;

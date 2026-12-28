@@ -17,6 +17,7 @@ use crate::node::Node;
 
 /// `1 / frames` per lane.
 #[inline(always)]
+#[thermite::no_panic]
 fn inv_frames<V: FloatVector>(frames: usize) -> V {
     V::ONE / V::splat(<V::Element as FloatElement>::from_int(frames as thermite::LargeInt))
 }
@@ -36,6 +37,7 @@ pub struct SvfRamp<V> {
     left: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SvfRamp<V> {
     /// A filter at rest with `coefs`.
     #[inline(always)]
@@ -71,6 +73,7 @@ impl<V: FloatVector> SvfRamp<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + IntoVector<V>> Node<V> for SvfRamp<V> {
     const LATENCY: usize = 17;
     const FMA_OPS: usize = 12;
@@ -110,6 +113,7 @@ pub struct BiquadRamp<V> {
     left: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> BiquadRamp<V> {
     /// A section at rest with `coefs`.
     #[inline(always)]
@@ -150,6 +154,7 @@ impl<V: FloatVector> BiquadRamp<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + IntoVector<V>> Node<V> for BiquadRamp<V> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 5;

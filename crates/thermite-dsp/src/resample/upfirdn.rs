@@ -197,8 +197,14 @@ fn extended<V: FloatVector>(x: &[V], idx: isize, mode: Extend<V>) -> V {
 }
 
 /// The length of [`upfirdn`]'s output: `((n - 1) up + taps - 1) / down + 1`.
+///
+/// # Panics
+///
+/// If `n`, `taps` or `down` is zero, or the undecimated length overflows `usize`.
 pub fn upfirdn_len(n: usize, taps: usize, up: usize, down: usize) -> usize {
-    ((n - 1) * up + taps - 1) / down + 1
+    assert!(n > 0 && taps > 0 && down > 0, "need taps, a signal and a nonzero factor");
+    let last = super::checked_len(n - 1, up).checked_add(taps - 1).expect("output length overflows usize");
+    last / down + 1
 }
 
 /// Upsamples `x` by `up` (zero stuffing), filters it with `h`, and keeps every `down`-th
@@ -244,7 +250,7 @@ fn gcd(a: usize, b: usize) -> usize {
 ///
 /// # Panics
 ///
-/// If `x` is empty or a factor is zero.
+/// If `x` or `taps` is empty, a factor is zero, or `x.len() * up` overflows `usize`.
 #[thermite::dispatch(V, outline)]
 pub fn resample_poly<V: TranscendentalMathWithPolicy>(
     x: &[V],
@@ -254,12 +260,13 @@ pub fn resample_poly<V: TranscendentalMathWithPolicy>(
     mode: Extend<V>,
 ) -> Vec<V> {
     assert!(!x.is_empty() && up > 0 && down > 0, "need a signal and nonzero factors");
+    assert!(!matches!(taps, Some([])), "need taps");
     let g = gcd(up, down);
     let (up, down) = (up / g, down / g);
     if up == 1 && down == 1 {
         return x.to_vec();
     }
-    let n_out = (x.len() * up).div_ceil(down);
+    let n_out = super::checked_len(x.len(), up).div_ceil(down);
     let mut h: Vec<V::Element> = match taps {
         Some(t) => t.to_vec(),
         None => {

@@ -727,6 +727,109 @@ mod adaptive {
         assert_eq!(ea, eb);
     }
 
+    // ---- unchecked forms: bit-identical to the checked ones ----
+
+    fn bits<V: FloatVector<Element = f64>>(v: V) -> Vec<u64> {
+        let mut o = vec![0.0; V::LANES];
+        v.copy_to_slice(&mut o);
+        o.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn rows<V: FloatVector<Element = f64>>(x: &[f64], t: usize) -> V {
+        V::from_slice(&x[t * V::LANES..][..V::LANES])
+    }
+
+    fn lms_unchecked_matches<V: FloatVector<Element = f64>>() {
+        let (m, n) = (5, 40);
+        let mut rng = Rng::new(31);
+        let x = rng.normals(n * V::LANES);
+        let d = rng.normals(n * V::LANES);
+        for kind in KINDS {
+            let (mut a, mut b) = (Lms::<V>::new(m, kind, 0.1), Lms::<V>::new(m, kind, 0.1));
+            let (mut ab, mut bb) = (vec![0.0; a.buffer_len()], vec![0.0; b.buffer_len()]);
+            for t in 0..n {
+                let (xv, dv) = (rows::<V>(&x, t), rows::<V>(&d, t));
+                if t % 4 == 3 {
+                    let ya = a.filter(&mut ab, xv);
+                    // SAFETY: `bb` holds `buffer_len()` elements.
+                    let yb = unsafe { b.filter_unchecked(&mut bb, xv) };
+                    assert_eq!(bits(ya), bits(yb), "{kind:?} filter t {t}");
+                } else {
+                    let (ya, ea) = a.adapt(&mut ab, xv, dv);
+                    // SAFETY: as above.
+                    let (yb, eb) = unsafe { b.adapt_unchecked(&mut bb, xv, dv) };
+                    assert_eq!((bits(ya), bits(ea)), (bits(yb), bits(eb)), "{kind:?} adapt t {t}");
+                }
+            }
+            assert_eq!(ab, bb, "{kind:?} buffers");
+        }
+    }
+
+    #[test]
+    fn lms_unchecked_matches_checked() {
+        lms_unchecked_matches::<V4>();
+        lms_unchecked_matches::<S>();
+    }
+
+    fn rls_unchecked_matches<V: FloatVector<Element = f64>>() {
+        let (m, n) = (4, 40);
+        let mut rng = Rng::new(32);
+        let x = rng.normals(n * V::LANES);
+        let d = rng.normals(n * V::LANES);
+        let (mut a, mut b) = (Rls::<V>::new(m, 0.97, 0.1), Rls::<V>::new(m, 0.97, 0.1));
+        let (mut ab, mut bb) = (vec![0.0; a.buffer_len()], vec![0.0; b.buffer_len()]);
+        for t in 0..n {
+            // A mid-run reset re-initializes `S` on the next sample.
+            if t == n / 2 {
+                a.reset(&mut ab);
+                b.reset(&mut bb);
+            }
+            let (xv, dv) = (rows::<V>(&x, t), rows::<V>(&d, t));
+            let (ya, ea) = a.adapt(&mut ab, xv, dv);
+            // SAFETY: `bb` holds `buffer_len()` elements.
+            let (yb, eb) = unsafe { b.adapt_unchecked(&mut bb, xv, dv) };
+            assert_eq!((bits(ya), bits(ea)), (bits(yb), bits(eb)), "t {t}");
+        }
+        assert_eq!(ab, bb);
+    }
+
+    #[test]
+    fn rls_unchecked_matches_checked() {
+        rls_unchecked_matches::<V4>();
+        rls_unchecked_matches::<S>();
+    }
+
+    fn lsl_unchecked_matches<V: FloatVector<Element = f64>>() {
+        use thermite_dsp::policy::DefaultDspPolicy as P;
+        let (m, n) = (5, 40);
+        let mut rng = Rng::new(33);
+        let x = rng.normals(n * V::LANES);
+        let d = rng.normals(n * V::LANES);
+        let mut f: [Lsl<V>; 4] = [Lsl::<V>::new(m, 0.97, 0.1); 4];
+        let mut bufs: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0; f[0].buffer_len()]);
+        for t in 0..n {
+            let (xv, dv) = (rows::<V>(&x, t), rows::<V>(&d, t));
+            let [a, b, c, e] = &mut f;
+            let [ab, bb, cb, eb] = &mut bufs;
+            let ra = a.adapt(ab, xv, dv);
+            let rc = c.adapt_p::<P>(cb, xv, dv);
+            // SAFETY: every buffer holds `buffer_len()` elements.
+            let (rb, re) = unsafe { (b.adapt_unchecked(bb, xv, dv), e.adapt_unchecked_p::<P>(eb, xv, dv)) };
+            for (name, r) in [("adapt_unchecked", rb), ("adapt_p", rc), ("adapt_unchecked_p", re)] {
+                assert_eq!((bits(ra.0), bits(ra.1)), (bits(r.0), bits(r.1)), "{name} t {t}");
+            }
+        }
+        for g in &bufs[1..] {
+            assert_eq!(&bufs[0], g);
+        }
+    }
+
+    #[test]
+    fn lsl_unchecked_matches_checked() {
+        lsl_unchecked_matches::<V4>();
+        lsl_unchecked_matches::<S>();
+    }
+
     // ---- FDAF ----
 
     const CONSTRAINTS: [Constraint; 3] = [Constraint::Full, Constraint::Alternating, Constraint::None];

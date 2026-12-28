@@ -19,6 +19,7 @@ use thermite::prelude::*;
 use crate::scan::prefix_sum_carry;
 
 #[inline(always)]
+#[thermite::no_panic]
 fn zero<V: NumericVector>() -> V::Element {
     V::ZERO.extractv(0)
 }
@@ -27,17 +28,20 @@ fn zero<V: NumericVector>() -> V::Element {
 /// `last`. The carries stay scalar: a splatted carry (`$c' = c +$` the broadcast last lane)
 /// adds two shuffles per stage to a ladder that is already shuffle-bound.
 #[inline(always)]
+#[thermite::no_panic]
 fn integrate<V: NumericVector>(carry: &mut [V::Element], v: V, last: usize) -> V {
     let mut v = v;
     for c in carry.iter_mut() {
         v = prefix_sum_carry(v, *c);
-        *c = v.extractv(last);
+        // Callers pass `last < LANES`.
+        *c = v.extractv(last.min(V::LANES - 1));
     }
     v
 }
 
 /// `buf` through the integrators `carry`, in place.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn integrate_in_place<V: NumericVector>(carry: &mut [V::Element], buf: &mut [V::Element]) {
     let w = V::LANES;
     let mut chunks = buf.chunks_exact_mut(w);
@@ -47,9 +51,13 @@ fn integrate_in_place<V: NumericVector>(carry: &mut [V::Element], buf: &mut [V::
     let tail = chunks.into_remainder();
     if !tail.is_empty() {
         let mut stage: GenericArray<V::Element, V::Lanes> = GenericArray::default();
-        stage[..tail.len()].copy_from_slice(tail);
+        for (s, &t) in stage.iter_mut().zip(tail.iter()) {
+            *s = t;
+        }
         integrate(carry, V::from_slice(&stage), tail.len() - 1).copy_to_slice(&mut stage);
-        tail.copy_from_slice(&stage[..tail.len()]);
+        for (t, &s) in tail.iter_mut().zip(stage.iter()) {
+            *t = s;
+        }
     }
 }
 
@@ -88,6 +96,7 @@ fn comb_passes<V: NumericVector>(comb: &mut [V::Element], m: usize, buf: &mut [V
 /// The integrators over `x`, keeping every `factor`-th integrator output (the first after
 /// `*wait` more inputs) at the front of `y`. Returns how many.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn integrate_and_pick<V: NumericVector>(
     carry: &mut [V::Element],
     factor: usize,
@@ -99,10 +108,13 @@ fn integrate_and_pick<V: NumericVector>(
     let mut out = 0;
     let mut at = *wait;
     let mut chunks = x.chunks_exact(w);
+    // `process` checked `y` against `outputs_for`.
     for chunk in &mut chunks {
         let v = integrate(carry, V::from_slice(chunk), w - 1);
         while at < w {
-            y[out] = v.extractv(at);
+            if let Some(o) = y.get_mut(out) {
+                *o = v.extractv(at);
+            }
             out += 1;
             at += factor;
         }
@@ -111,10 +123,14 @@ fn integrate_and_pick<V: NumericVector>(
     let tail = chunks.remainder();
     if !tail.is_empty() {
         let mut stage: GenericArray<V::Element, V::Lanes> = GenericArray::default();
-        stage[..tail.len()].copy_from_slice(tail);
+        for (s, &t) in stage.iter_mut().zip(tail.iter()) {
+            *s = t;
+        }
         let v = integrate(carry, V::from_slice(&stage), tail.len() - 1);
         while at < tail.len() {
-            y[out] = v.extractv(at);
+            if let Some(o) = y.get_mut(out) {
+                *o = v.extractv(at);
+            }
             out += 1;
             at += factor;
         }
@@ -144,19 +160,21 @@ pub struct CicStreamDecimator<V: NumericVector, const N: usize> {
     ext: Vec<V::Element>,
 }
 
+#[thermite::no_panic_all]
 impl<V: NumericVector, const N: usize> CicStreamDecimator<V, N> {
     /// A decimator by `factor` with differential delay `delay`, at rest.
     ///
     /// # Panics
     ///
-    /// If `N`, `factor` or `delay` is zero.
+    /// If `N`, `factor` or `delay` is zero, or `N * delay` overflows `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(factor: usize, delay: usize) -> Self {
         assert!(N > 0 && factor > 0 && delay > 0, "need stages, a factor and a delay");
         let z = zero::<V>();
         Self {
             integ: [z; N],
-            comb: alloc::vec![z; N * delay],
+            comb: alloc::vec![z; super::checked_len(N, delay)],
             delay,
             factor,
             wait: 0,
@@ -167,7 +185,8 @@ impl<V: NumericVector, const N: usize> CicStreamDecimator<V, N> {
     /// How many outputs the next `inputs` inputs produce.
     #[inline(always)]
     pub fn outputs_for(&self, inputs: usize) -> usize {
-        if inputs > self.wait { (inputs - self.wait - 1) / self.factor + 1 } else { 0 }
+        // `new` rejects a zero factor.
+        if inputs > self.wait { (inputs - self.wait - 1) / self.factor.max(1) + 1 } else { 0 }
     }
 
     /// Feeds `x` and writes the outputs it completes to the front of `y`, returning how
@@ -177,6 +196,7 @@ impl<V: NumericVector, const N: usize> CicStreamDecimator<V, N> {
     ///
     /// If `y` is shorter than [`outputs_for`](Self::outputs_for)`(x.len())`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, x: &[V::Element], y: &mut [V::Element]) -> usize {
         assert!(y.len() >= self.outputs_for(x.len()), "output too short");
         let out = integrate_and_pick::<V>(&mut self.integ, self.factor, &mut self.wait, x, y);
@@ -212,19 +232,21 @@ pub struct CicStreamInterpolator<V: NumericVector, const N: usize> {
     ext: Vec<V::Element>,
 }
 
+#[thermite::no_panic_all]
 impl<V: NumericVector, const N: usize> CicStreamInterpolator<V, N> {
     /// An interpolator by `factor` with differential delay `delay`, at rest.
     ///
     /// # Panics
     ///
-    /// If `N`, `factor` or `delay` is zero.
+    /// If `N`, `factor` or `delay` is zero, or `N * delay` overflows `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(factor: usize, delay: usize) -> Self {
         assert!(N > 0 && factor > 0 && delay > 0, "need stages, a factor and a delay");
         let z = zero::<V>();
         Self {
             integ: [z; N],
-            comb: alloc::vec![z; N * delay],
+            comb: alloc::vec![z; super::checked_len(N, delay)],
             delay,
             factor,
             low: Vec::new(),
@@ -239,9 +261,10 @@ impl<V: NumericVector, const N: usize> CicStreamInterpolator<V, N> {
     /// If `y` is shorter than `x.len() * factor`.
     // RULE ZERO: element copies and the dispatched `comb_passes` and
     // `integrate_in_place`, no `V` arithmetic.
+    #[may_panic]
     pub fn process(&mut self, x: &[V::Element], y: &mut [V::Element]) {
         let r = self.factor;
-        assert!(y.len() >= x.len() * r, "output too short");
+        assert!(super::holds_product(y.len(), x.len(), r), "output too short");
         self.low.clear();
         self.low.extend_from_slice(x);
         comb_passes::<V>(&mut self.comb, self.delay, &mut self.low, &mut self.ext);

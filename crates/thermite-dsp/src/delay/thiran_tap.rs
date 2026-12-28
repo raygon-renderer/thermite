@@ -38,6 +38,7 @@ pub struct TapThiran<V, const N: usize> {
     hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, const N: usize> TapThiran<V, N> {
     /// A tap reaching back up to `max_samples`, starting at the shortest delay.
     ///
@@ -45,11 +46,13 @@ impl<V: FloatVectorWithBits, const N: usize> TapThiran<V, N> {
     ///
     /// If `N` is 0.
     #[inline(always)]
+    #[may_panic]
     pub fn new(max_samples: usize) -> Self {
         assert!(N >= 1, "order at least 1");
         let lo = count::<V>(N) - V::HALF;
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, N + 2, N + 1);
         Self {
-            ring: LaneRing::with_reach(max_samples + N + 2, N + 1),
+            ring,
             delay: lo,
             y: [V::ZERO; N],
             lo,
@@ -58,6 +61,7 @@ impl<V: FloatVectorWithBits, const N: usize> TapThiran<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, const N: usize> SliceNode<V> for TapThiran<V, N>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -70,14 +74,23 @@ where
         self.ring.len::<V>()
     }
 
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
-        // Asserts `buf` holds the ring.
-        self.ring.push::<V>(buf, x);
+        assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: `buf` holds the ring, per this function's contract.
+        unsafe { self.ring.push_unchecked::<V>(buf, x) };
         let d = self.delay.max(self.lo).min(self.hi);
         let skip = (d - count::<V>(N) + V::HALF).floor();
         let a = thiran::<V, N>(d - skip);
-        // SAFETY: `push` checked the length, and the ring reaches `N + 1` samples. `near[r]`
+        // SAFETY: `buf` holds the ring, as above, and the ring reaches `N + 1` samples. `near[r]`
         // is the sample `skip + N - 1 - r` back, `far[0]` the one `skip + N` back.
         let (near, far) = unsafe {
             (
@@ -104,9 +117,10 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
         self.y = [V::ZERO; N];
     }
 }

@@ -32,6 +32,7 @@ pub struct FirstOrderCoefs<S> {
 
 coefs_storage!(FirstOrderCoefs { b0, b1, p });
 
+#[thermite::no_panic_all]
 impl<S> FirstOrderCoefs<S> {
     /// Arbitrary coefficients.
     #[inline(always)]
@@ -40,6 +41,7 @@ impl<S> FirstOrderCoefs<S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<F: FloatElement> FirstOrderCoefs<F> {
     /// Passes the input through unchanged ([`bypass_v`](Self::bypass_v) for vector storage).
     #[inline(always)]
@@ -48,6 +50,7 @@ impl<F: FloatElement> FirstOrderCoefs<F> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FirstOrderCoefs<V> {
     /// As [`bypass`](FirstOrderCoefs::bypass), in vector storage.
     #[inline(always)]
@@ -93,6 +96,7 @@ designs! {
     allpole / allpole_v => build_allpole(delay: A) -> coefs;
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> FirstOrderCoefs<V> {
     #[inline(always)]
     fn build_lowpole(sample_rate: V, cutoff: V) -> Self {
@@ -141,6 +145,7 @@ pub struct FirstOrder<V, S = V> {
     y1: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S> FirstOrder<V, S> {
     /// A section at rest.
     #[inline(always)]
@@ -176,6 +181,7 @@ filter_designs! {
 /// B = \begin{pmatrix} 1 \\ b_0 \end{pmatrix}, \quad
 /// C = \begin{pmatrix} b_1 & p \end{pmatrix}, \quad D = b_0.
 /// ```
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> LinearSystem<V> for FirstOrder<V, S> {
     type Order = U2;
     type Outputs = U1;
@@ -209,6 +215,7 @@ impl<V: FloatVector, S: IntoVector<V>> LinearSystem<V> for FirstOrder<V, S> {
 }
 
 /// `$y = (b_0 + b_1) x / (1 - p)$`, the DC gain times the input.
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Settle<V> for FirstOrder<V, S> {
     #[inline(always)]
     fn settle(&mut self, x: V) -> V {
@@ -220,6 +227,7 @@ impl<V: FloatVector, S: IntoVector<V>> Settle<V> for FirstOrder<V, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Node<V> for FirstOrder<V, S> {
     // y1 -> y is one FMA.
     const LATENCY: usize = 4;

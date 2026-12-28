@@ -25,6 +25,7 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn zero<V: FloatVector>() -> V::Element {
     <V::Element as FloatElement>::from_int(0)
 }
@@ -69,7 +70,22 @@ fn interpolate_stream_kernel<V: FloatVector>(
 ) {
     let w = V::LANES;
     let blocks = y.len() / w;
-    assert!(pad >= (branch - 1) * l && r.len() >= pad + blocks * w && table.len() >= patterns * branch * w);
+    // Checked, so the kernel is sound on its own: a wrapped size would pass short slices
+    // to the unchecked loads.
+    let lead = branch.saturating_sub(1).checked_mul(l);
+    let reach = match blocks.checked_mul(w) {
+        Some(e) => e.checked_add(pad),
+        None => None,
+    };
+    let entries = match patterns.checked_mul(branch) {
+        Some(e) => e.checked_mul(w),
+        None => None,
+    };
+    assert!(
+        matches!(lead, Some(e) if pad >= e)
+            && matches!(reach, Some(e) if r.len() >= e)
+            && matches!(entries, Some(e) if table.len() >= e)
+    );
     let (rp, tp) = (r.as_ptr(), table.as_ptr());
     let quads = branch / 4;
     let mut c = 0;
@@ -112,13 +128,13 @@ fn interpolate_stream_kernel<V: FloatVector>(
 ///
 /// # Panics
 ///
-/// If `h` or `x` is empty or `factor` is zero.
+/// If `h` or `x` is empty, `factor` is zero, or the output length overflows `usize`.
 // RULE ZERO: scalar staging. The filtering is the dispatched
 // `interpolate_stream_kernel`.
 pub fn interpolate_stream<V: FloatVector>(h: &[V::Element], factor: usize, x: &[V::Element]) -> Vec<V::Element> {
     assert!(!h.is_empty() && !x.is_empty() && factor > 0, "need taps, a signal and a factor");
     let (l, w, z) = (factor, V::LANES, zero::<V>());
-    let out_len = (x.len() - 1) * l + h.len();
+    let out_len = super::checked_len(x.len() - 1, l).checked_add(h.len()).expect("output length overflows usize");
     let (table, branch, patterns) = interp_table(h, l, w, z);
     let blocks = out_len.div_ceil(w);
     let pad = (branch - 1) * l;
@@ -153,6 +169,7 @@ pub struct StreamDecimator<V: FloatVector> {
     _v: PhantomData<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> StreamDecimator<V> {
     /// A decimator by `factor` with taps `h`, at rest.
     ///
@@ -160,6 +177,7 @@ impl<V: FloatVector> StreamDecimator<V> {
     ///
     /// If `h` is empty or `factor` is zero.
     // RULE ZERO: construction only (scalar tap tables, names `V` for its lane count).
+    #[may_panic]
     pub fn new(h: &[V::Element], factor: usize) -> Self {
         assert!(!h.is_empty() && factor > 0, "need taps and a nonzero factor");
         let z = zero::<V>();
@@ -184,7 +202,8 @@ impl<V: FloatVector> StreamDecimator<V> {
     /// How many outputs the next `inputs` inputs produce.
     #[inline(always)]
     pub fn outputs_for(&self, inputs: usize) -> usize {
-        if inputs > self.wait { (inputs - self.wait - 1) / self.factor + 1 } else { 0 }
+        // `new` rejects a zero factor.
+        if inputs > self.wait { (inputs - self.wait - 1) / self.factor.max(1) + 1 } else { 0 }
     }
 
     /// Feeds `x` and writes the outputs it completes to the front of `y`, returning how
@@ -195,6 +214,7 @@ impl<V: FloatVector> StreamDecimator<V> {
     /// If `y` is shorter than [`outputs_for`](Self::outputs_for)`(x.len())`.
     // RULE ZERO: scalar phase staging. The filtering is the dispatched
     // `decimate_stream_kernel`.
+    #[may_panic]
     pub fn process(&mut self, x: &[V::Element], y: &mut [V::Element]) -> usize {
         let n_out = self.outputs_for(x.len());
         assert!(y.len() >= n_out, "output too short");
@@ -243,6 +263,7 @@ pub struct StreamInterpolator<V: FloatVector> {
     _v: PhantomData<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> StreamInterpolator<V> {
     /// An interpolator by `factor` with taps `h`, at rest.
     ///
@@ -250,6 +271,7 @@ impl<V: FloatVector> StreamInterpolator<V> {
     ///
     /// If `h` is empty or `factor` is zero.
     // RULE ZERO: construction only (scalar tap tables, names `V` for its lane count).
+    #[may_panic]
     pub fn new(h: &[V::Element], factor: usize) -> Self {
         assert!(!h.is_empty() && factor > 0, "need taps and a nonzero factor");
         let z = zero::<V>();
@@ -279,10 +301,11 @@ impl<V: FloatVector> StreamInterpolator<V> {
     /// If `y` is shorter than `x.len() * factor`.
     // RULE ZERO: scalar hold staging. The filtering is the dispatched
     // `interpolate_stream_kernel`.
+    #[may_panic]
     pub fn process(&mut self, x: &[V::Element], y: &mut [V::Element]) {
         let (l, w, z) = (self.factor, V::LANES, zero::<V>());
+        assert!(super::holds_product(y.len(), x.len(), l), "output too short");
         let n_out = x.len() * l;
-        assert!(y.len() >= n_out, "output too short");
         let keep = self.hist.len();
         if n_out > 0 {
             let blocks = n_out.div_ceil(w);

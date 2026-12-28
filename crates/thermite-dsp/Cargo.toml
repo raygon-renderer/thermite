@@ -24,6 +24,9 @@ realfft = ["std", "dep:realfft"]
 # `conv::LaneUpols`: many-to-many convolution with inputs in lanes, on thermite-fft's
 # lane-batched real FFT.
 thermite-fft = ["alloc", "dep:thermite-fft"]
+# Forwards thermite's `no-panic`: a `#[thermite::no_panic]` function that can still
+# panic fails to link, in an optimized build.
+no-panic = ["thermite/no-panic"]
 
 [dependencies]
 thermite = { workspace = true }

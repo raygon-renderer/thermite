@@ -12,6 +12,7 @@ use crate::policy::DefaultDspPolicy;
 
 /// `$(re + j\,im)^M$` by repeated multiplication.
 #[inline(always)]
+#[thermite::no_panic]
 fn cpow<V: FloatVector, const M: usize>(re: V, im: V) -> Iq<V> {
     let (mut r, mut i) = (re, im);
     let mut k = 1;
@@ -22,14 +23,22 @@ fn cpow<V: FloatVector, const M: usize>(re: V, im: V) -> Iq<V> {
     (r, i)
 }
 
-/// `sum_k y_k^M` and `sum_k y_k^M (y_{k-1}^M)^*` over a block (lanes = channels).
+/// `sum_k y_k^M` and `sum_k y_k^M (y_{k-1}^M)^*` over a block (lanes = channels), up to a
+/// positive factor per lane: the block is scaled so its largest component is 1, which keeps
+/// the powers in range at any signal level.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn mth_power_sums<V: FloatVector, const M: usize>(re: &[V], im: &[V]) -> (Iq<V>, Iq<V>) {
     let (mut sr, mut si) = (V::ZERO, V::ZERO);
     let (mut cr, mut ci) = (V::ZERO, V::ZERO);
     let mut prev = (V::ZERO, V::ZERO);
+    let mut peak = V::MIN_POSITIVE;
     for (&r, &i) in re.iter().zip(im) {
-        let z = cpow::<V, M>(r, i);
+        peak = peak.max(r.abs().max(i.abs()));
+    }
+    let scale = V::ONE / peak;
+    for (&r, &i) in re.iter().zip(im) {
+        let z = cpow::<V, M>(r * scale, i * scale);
         sr += z.0;
         si += z.1;
         // z conj(prev)
@@ -138,6 +147,7 @@ pub struct Fll<V: FloatVectorWithBits, const M: usize> {
     freq0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + RealMathWithPolicy, const M: usize> Fll<V, M> {
     /// A loop starting at `freq` cycles per sample with gain `gain` in `(0, 1]` (1 jumps
     /// to the measured frequency in one step).
@@ -171,7 +181,10 @@ impl<V: FloatVectorWithBits + RealMathWithPolicy, const M: usize> Fll<V, M> {
         let (c, s) = self.nco.cos_sin_p::<P>();
         let yr = re.mul_adde(c, im * s);
         let yi = im.mul_adde(c, -(re * s));
-        let z = cpow::<V, M>(yr, yi);
+        // Only the angle of the power matters: scale the larger component to 1, so neither the
+        // power nor the product of two leaves the range. The floor keeps silence at 0.
+        let peak = yr.abs().max(yi.abs()).max(V::MIN_POSITIVE);
+        let z = cpow::<V, M>(yr / peak, yi / peak);
         let (pr, pi) = self.prev;
         // `+ ZERO` turns a -0 product sum into +0 so the first sample reads exactly 0.
         let xr = z.0.mul_adde(pr, z.1 * pi) + V::ZERO;

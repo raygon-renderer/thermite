@@ -14,6 +14,7 @@ pub struct Range<E> {
     pub max: Option<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: PartialOrd + Copy> Range<E> {
     /// At least `min`.
     pub fn at_least(min: E) -> Self {
@@ -58,6 +59,7 @@ pub struct PeakSpec<E> {
     pub plateau_size: Option<Range<usize>>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> Default for PeakSpec<E> {
     fn default() -> Self {
         Self {
@@ -266,6 +268,7 @@ fn neumaier<E: FloatElement>(it: impl Iterator<Item = E>) -> E {
 
 /// Removes the mean (`linear = false`) or the least-squares line (`linear = true`) from
 /// `x` in place, as `scipy.signal.detrend`.
+#[thermite::no_panic]
 pub fn detrend<E: FloatElement>(x: &mut [E], linear: bool) {
     let n = x.len();
     if n == 0 {
@@ -296,6 +299,7 @@ pub fn detrend<E: FloatElement>(x: &mut [E], linear: bool) {
 /// step is at least `discont` (and at least half the period) in size, whole periods are
 /// added or removed so the step lies within half a period, and the correction carries to
 /// every later sample. A step of exactly half a period keeps its sign.
+#[thermite::no_panic]
 pub fn unwrap<E: FloatElement>(p: &mut [E], discont: E, period: E) {
     let half = period / (E::ONE + E::ONE);
     let discont = if discont < half { half } else { discont };
@@ -330,6 +334,7 @@ pub fn unwrap<E: FloatElement>(p: &mut [E], discont: E, period: E) {
 /// falling back over the rest (`width = 1`: a rising ramp, `1/2`: a triangle, `0`:
 /// falling).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn sawtooth<V: FloatVector>(phase: V, width: V) -> V {
     let p = phase - phase.floor();
     // phase - floor(phase) can round up to 1, so keep the left limit just below it.
@@ -342,6 +347,7 @@ pub fn sawtooth<V: FloatVector>(phase: V, width: V) -> V {
 /// The square wave at `phase` (cycles, per lane), as `scipy.signal.square` at
 /// `2 pi phase`: 1 for the first `duty` of each cycle, -1 for the rest.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn square<V: FloatVector>(phase: V, duty: V) -> V {
     let p = phase - phase.floor();
     // phase - floor(phase) can round up to 1, so keep the left limit just below it.
@@ -353,6 +359,7 @@ pub fn square<V: FloatVector>(phase: V, duty: V) -> V {
 /// `$e^{-a t^2} \cos(2\pi f_c t)$` with `$a = -(\pi f_c b)^2 / (4 \ln r)$`, `b` the
 /// fractional bandwidth measured where the spectrum falls to `r` (`bwr` dB, negative). scipy's defaults are `b = 0.5` and -6 dB.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn gausspulse<V: thermite::math::TranscendentalMath>(t: V, fc: V, bw: V, bwr: V) -> V {
     // ln(10^(bwr / 20)) = bwr ln(10) / 20.
     let ln_ref = bwr * V::LN_10 / V::splat(<V::Element as FloatElement>::from_int(20));

@@ -183,16 +183,16 @@ impl<V: NumericVector, const N: usize> SharpenedCicDecimator<V, N> {
     ///
     /// # Panics
     ///
-    /// If `N`, `factor` or `delay` is zero.
+    /// If `N`, `factor` or `delay` is zero, or `3 N * delay` or `factor * delay` overflows `usize`.
     #[inline(always)]
     pub fn new(factor: usize, delay: usize) -> Self {
         assert!(N > 0 && factor > 0 && delay > 0, "need stages, a factor and a delay");
-        let (align, gain, dc) = Align::new(N, factor * delay);
+        let (align, gain, dc) = Align::new(N, super::checked_len(factor, delay));
         Self {
             integ: vec![V::ZERO; 3 * N],
             align,
-            comb2: vec![V::ZERO; 2 * N * delay],
-            comb3: vec![V::ZERO; 3 * N * delay],
+            comb2: vec![V::ZERO; super::checked_len(2 * N, delay)],
+            comb3: vec![V::ZERO; super::checked_len(3 * N, delay)],
             pos: 0,
             gain,
             dc,
@@ -373,7 +373,8 @@ impl<V: NumericVector> CicFirDecimator<V> {
     ///
     /// # Panics
     ///
-    /// If `stages` or `delay` is zero, `factors` is empty, or any factor is zero.
+    /// If `stages` or `delay` is zero, `factors` is empty, any factor is zero, or their product
+    /// overflows `usize`.
     // RULE ZERO: construction only. The tap products are the dispatched `boxcar_power`.
     pub fn new(stages: usize, factors: &[usize], delay: usize) -> Self {
         assert!(stages > 0 && delay > 0 && !factors.is_empty(), "need stages, factors and a delay");
@@ -390,7 +391,7 @@ impl<V: NumericVector> CicFirDecimator<V> {
         Self {
             stages: built,
             bufs: vec![Vec::new(); j - 1],
-            factor: factors.iter().product(),
+            factor: factors.iter().fold(1, |p, &r| super::checked_len(p, r)),
         }
     }
 
@@ -512,7 +513,8 @@ impl<V: NumericVector> CicFirInterpolator<V> {
     ///
     /// # Panics
     ///
-    /// If `stages` or `delay` is zero, `factors` is empty, or any factor is zero.
+    /// If `stages` or `delay` is zero, `factors` is empty, any factor is zero, or their product
+    /// overflows `usize`.
     // RULE ZERO: construction only. The tap products are the dispatched `boxcar_power`.
     pub fn new(stages: usize, factors: &[usize], delay: usize) -> Self {
         assert!(stages > 0 && delay > 0 && !factors.is_empty(), "need stages, factors and a delay");
@@ -528,7 +530,7 @@ impl<V: NumericVector> CicFirInterpolator<V> {
         Self {
             stages: built,
             bufs: vec![Vec::new(); factors.len() - 1],
-            factor: factors.iter().product(),
+            factor: factors.iter().fold(1, |p, &r| super::checked_len(p, r)),
         }
     }
 
@@ -546,7 +548,7 @@ impl<V: NumericVector> CicFirInterpolator<V> {
     // RULE ZERO: drives the dispatched `int_interp_block` stage by stage, no `V`
     // arithmetic.
     pub fn process(&mut self, x: &[V], y: &mut [V]) {
-        assert!(y.len() >= x.len() * self.factor, "output too short");
+        assert!(super::holds_product(y.len(), x.len(), self.factor), "output too short");
         let j = self.stages.len();
         if j == 1 {
             int_interp_block(&mut self.stages[0], x, y);
@@ -602,13 +604,13 @@ impl<V: NumericVector, const N: usize> SharpenedCicInterpolator<V, N> {
     ///
     /// # Panics
     ///
-    /// If `N`, `factor` or `delay` is zero.
+    /// If `N`, `factor` or `delay` is zero, or `3 N * delay` or `factor * delay` overflows `usize`.
     #[inline(always)]
     pub fn new(factor: usize, delay: usize) -> Self {
         assert!(N > 0 && factor > 0 && delay > 0, "need stages, a factor and a delay");
-        let (align, gain, dc) = Align::new(N, factor * delay);
+        let (align, gain, dc) = Align::new(N, super::checked_len(factor, delay));
         Self {
-            comb: vec![V::ZERO; 3 * N * delay],
+            comb: vec![V::ZERO; super::checked_len(3 * N, delay)],
             pos: 0,
             integ: vec![V::ZERO; 3 * N],
             align,
@@ -633,7 +635,7 @@ impl<V: NumericVector, const N: usize> SharpenedCicInterpolator<V, N> {
     /// If `y` is shorter than `x.len() * factor`.
     #[inline(always)]
     pub fn process(&mut self, x: &[V], y: &mut [V]) {
-        assert!(y.len() >= x.len() * self.factor, "output too short");
+        assert!(super::holds_product(y.len(), x.len(), self.factor), "output too short");
         sharpened_interp_block(self, x, y);
     }
 

@@ -24,12 +24,14 @@ pub enum Turns<E> {
     Float(E, E),
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Turns<E> {
     /// `num / den` turns.
     ///
     /// # Panics
     ///
     /// If `den` is zero or above [`MAX_TURNS_DENOMINATOR`].
+    #[may_panic]
     pub fn ratio(num: i64, den: u64) -> Self {
         assert!(
             (1..=MAX_TURNS_DENOMINATOR).contains(&den),
@@ -57,6 +59,7 @@ impl<E: FloatElement + ScalarMath> Turns<E> {
     }
 
     /// The fractional part of `self * p / 2` turns, in `[-1/2, 1/2]`.
+    #[may_panic]
     fn half_times(self, p: i128) -> E {
         match self {
             Self::Ratio(num, den) => {
@@ -84,6 +87,7 @@ impl<E: FloatElement + ScalarMath> Turns<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: Neg<Output = E>> Neg for Turns<E> {
     type Output = Self;
 
@@ -104,12 +108,14 @@ pub struct Polar<E> {
     pub angle: Turns<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Polar<E> {
     /// `$r e^{2\pi i t}$`.
     ///
     /// # Panics
     ///
     /// If `radius` is not positive and finite.
+    #[may_panic]
     pub fn new(radius: E, angle: Turns<E>) -> Self {
         assert!(
             radius > E::ZERO && radius < E::ONE / E::ZERO,
@@ -130,6 +136,7 @@ impl<E: FloatElement + ScalarMath> Polar<E> {
     /// # Panics
     ///
     /// If `$|p| \ge 2^{64}$`.
+    #[may_panic]
     pub fn pow_half(&self, p: i128) -> (E, E) {
         assert!(p.unsigned_abs() < 1 << 64, "pow_half exponent must be below 2^64 in magnitude");
         let (log, turns) = half_power(ln_radius(self.radius), self.angle, p);
@@ -147,6 +154,7 @@ pub struct Contour<E> {
     pub ratio: Polar<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Contour<E> {
     /// The spiral `$z_k = A W^{-k}$`.
     pub fn new(start: Polar<E>, ratio: Polar<E>) -> Self {
@@ -159,6 +167,7 @@ impl<E: FloatElement + ScalarMath> Contour<E> {
     /// # Panics
     ///
     /// If `m` is zero.
+    #[may_panic]
     pub fn dft(m: usize) -> Self {
         assert!(m >= 1, "DFT length must be positive");
         Self::arc(Turns::Ratio(0, 1), Turns::ratio(1, m as u64))
@@ -182,6 +191,7 @@ impl<E: FloatElement + ScalarMath> Contour<E> {
     /// # Panics
     ///
     /// If `m` is zero or `fs` is not positive and finite.
+    #[may_panic]
     pub fn zoom(m: usize, f1: E, f2: E, fs: E, endpoint: bool) -> Self {
         assert!(m >= 1, "zoom length must be positive");
         assert!(fs > E::ZERO && fs < E::ONE / E::ZERO, "sample rate must be positive and finite");
@@ -198,6 +208,8 @@ impl<E: FloatElement + ScalarMath> Contour<E> {
     }
 
     /// The point `$z_k = A W^{-k}$` as (real, imaginary).
+    // `half_times` asserts the turns denominator.
+    #[may_panic]
     pub fn point(&self, k: usize) -> (E, E) {
         let k = k as i128;
         let (la, ta) = half_power(ln_radius(self.start.radius), self.start.angle, 2);
@@ -281,6 +293,7 @@ pub struct Czt<E, F> {
 
 /// The smallest power of two (at least 2) that holds the linear convolution of a
 /// chirp-z transform of `n` samples to `m` points: `n + m - 1` rounded up.
+#[thermite::no_panic]
 pub fn czt_fft_len(n: usize, m: usize) -> usize {
     (n + m - 1).max(2).next_power_of_two()
 }
@@ -450,17 +463,20 @@ impl<E: FloatElement + ScalarMath, F: FftBackend<E>> Czt<E, F> {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn cmul<E: FloatElement>(ar: E, ai: E, br: E, bi: E) -> (E, E) {
     (ar.mul_sube(br, ai * bi), ar.mul_adde(bi, ai * br))
 }
 
 /// `x` minus the nearest integer: exact, in `[-1/2, 1/2]`.
 #[inline(always)]
+#[thermite::no_panic]
 fn reduce<E: FloatElement>(x: E) -> E {
     x - <E as FloatElement>::round(x)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn ln_radius<E: FloatElement + ScalarMath>(r: E) -> E {
     if r == E::ONE { E::ZERO } else { r.scalar_ln() }
 }
@@ -480,6 +496,7 @@ fn half_power<E: FloatElement + ScalarMath>(ln_r: E, angle: Turns<E>, p: i128) -
 
 /// `$e^{\text{log}} e^{2\pi i t}$` as (real, imaginary), for `t` in `[-1, 1]`.
 #[inline(always)]
+#[thermite::no_panic]
 fn cart<E: FloatElement + ScalarMath>(log: E, turns: E) -> (E, E) {
     let (s, c) = (turns + turns).scalar_sincos_pi();
     if log == E::ZERO {
@@ -494,6 +511,7 @@ fn cart<E: FloatElement + ScalarMath>(log: E, turns: E) -> (E, E) {
 /// `p` is split into 16-bit chunks `c_i`, each product `$t 2^{16 i} c_i$` is formed
 /// exactly as a rounded value plus its FMA residual, and only the fractional parts of
 /// those are summed. The error is a few ulps of one half, whatever `p`.
+#[thermite::no_panic]
 fn frac_times<E: FloatElement>(t: E, mut p: u128) -> E {
     let chunk = E::from_int(1 << 16);
     let mut s = reduce(t);
@@ -511,6 +529,7 @@ fn frac_times<E: FloatElement>(t: E, mut p: u128) -> E {
 }
 
 /// `u` in `E`, correct to within an ulp or two (21-bit chunks, each exact).
+#[thermite::no_panic]
 fn uint_to_e<E: FloatElement>(u: u128) -> E {
     const BITS: u32 = 21;
     let top = (128 - u.leading_zeros()).div_ceil(BITS);
@@ -525,6 +544,7 @@ fn uint_to_e<E: FloatElement>(u: u128) -> E {
 
 /// `a - b` as an exact (rounded, error) pair (Knuth's 2Sum).
 #[inline(always)]
+#[thermite::no_panic]
 fn two_diff<E: FloatElement>(a: E, b: E) -> (E, E) {
     let s = a - b;
     let bb = s - a;
@@ -534,6 +554,7 @@ fn two_diff<E: FloatElement>(a: E, b: E) -> (E, E) {
 /// The double-word quotient `n / d` of double-word values, good to about `$\epsilon^2$`
 /// relative.
 #[inline(always)]
+#[thermite::no_panic]
 fn dw_div<E: FloatElement>(n: (E, E), d: (E, E)) -> (E, E) {
     let q = n.0 / d.0;
     // n.0 - q d.0 exactly (the residual of a correctly rounded quotient is representable).

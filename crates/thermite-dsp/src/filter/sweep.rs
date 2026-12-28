@@ -41,12 +41,17 @@ pub struct SvfSweep<V> {
     pub q: V,
     rate: V,
     cutoff: V,
+    /// The sweep in progress: `start + step * done` after `done` samples, then `target`.
+    start: V,
+    target: V,
     step: V,
+    done: V,
     left: usize,
     refresh: usize,
     count: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> SvfSweep<V> {
     /// A filter at `cutoff` Hz, quality `q`, sample rate `rate`, refreshing its
     /// coefficients every `refresh` samples.
@@ -55,6 +60,7 @@ impl<V: TranscendentalMath> SvfSweep<V> {
     ///
     /// If `refresh` is zero.
     #[inline(always)]
+    #[may_panic]
     pub fn new(mode: SvfMode, rate: V, cutoff: V, q: V, refresh: usize) -> Self {
         assert!(refresh > 0, "refresh at least every sample");
         let coefs = Self::design(mode, rate, cutoff, q);
@@ -64,7 +70,10 @@ impl<V: TranscendentalMath> SvfSweep<V> {
             q,
             rate,
             cutoff,
+            start: cutoff,
+            target: cutoff,
             step: V::ZERO,
+            done: V::ZERO,
             left: 0,
             refresh,
             count: 0,
@@ -89,7 +98,8 @@ impl<V: TranscendentalMath> SvfSweep<V> {
         self.cutoff
     }
 
-    /// Moves the cutoff to `target` over the next `frames` samples (linearly in Hz).
+    /// Moves the cutoff to `target` over the next `frames` samples (linearly in Hz), landing on
+    /// it exactly.
     #[inline(always)]
     pub fn sweep(&mut self, target: V, frames: usize) {
         if frames == 0 {
@@ -100,11 +110,14 @@ impl<V: TranscendentalMath> SvfSweep<V> {
         let n = V::splat(<V::Element as thermite::element::FloatElement>::from_int(
             frames as thermite::LargeInt,
         ));
+        (self.start, self.target) = (self.cutoff, target);
         self.step = (target - self.cutoff) / n;
+        self.done = V::ZERO;
         self.left = frames;
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Node<V> for SvfSweep<V> {
     const LATENCY: usize = 17;
     const FMA_OPS: usize = 8;
@@ -120,8 +133,10 @@ impl<V: TranscendentalMath> Node<V> for SvfSweep<V> {
             self.count + 1
         };
         if self.left > 0 {
-            self.cutoff += self.step;
+            // From the start each time: a step under half an ulp of the cutoff would vanish.
+            self.done += V::ONE;
             self.left -= 1;
+            self.cutoff = if self.left == 0 { self.target } else { self.step.mul_adde(self.done, self.start) };
         }
         self.svf.tick_p::<P>(x)
     }

@@ -48,6 +48,7 @@ pub struct History<V> {
     pub slope: Iq<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> History<V> {
     /// All zero.
     #[inline(always)]
@@ -75,12 +76,14 @@ pub trait TimingErrorDetector<V> {
 
 /// The hard decision on one arm: `+1`, `-1`, or `0` for an exact zero.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn slice<V: FloatVector>(x: V) -> V {
     x.cmp_gt(V::ZERO).select(V::ONE, x.cmp_lt(V::ZERO).select(-V::ONE, V::ZERO))
 }
 
 /// `$\mathrm{Re}\{a\, b^*\}$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn re_mul_conj<V: FloatVector>(a: Iq<V>, b: Iq<V>) -> V {
     a.0.mul_adde(b.0, a.1 * b.1)
 }
@@ -95,6 +98,7 @@ fn re_mul_conj<V: FloatVector>(a: Iq<V>, b: Iq<V>) -> V {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gardner;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TimingErrorDetector<V> for Gardner {
     #[inline(always)]
     fn error(&self, h: &History<V>) -> V {
@@ -109,6 +113,7 @@ impl<V: FloatVector> TimingErrorDetector<V> for Gardner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZeroCrossing;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TimingErrorDetector<V> for ZeroCrossing {
     #[inline(always)]
     fn error(&self, h: &History<V>) -> V {
@@ -125,6 +130,7 @@ impl<V: FloatVector> TimingErrorDetector<V> for ZeroCrossing {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EarlyLate;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TimingErrorDetector<V> for EarlyLate {
     #[inline(always)]
     fn error(&self, h: &History<V>) -> V {
@@ -143,6 +149,7 @@ impl<V: FloatVector> TimingErrorDetector<V> for EarlyLate {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MuellerMuller;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TimingErrorDetector<V> for MuellerMuller {
     #[inline(always)]
     fn error(&self, h: &History<V>) -> V {
@@ -167,6 +174,7 @@ impl<V: FloatVector> TimingErrorDetector<V> for MuellerMuller {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MaximumLikelihood;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TimingErrorDetector<V> for MaximumLikelihood {
     const USES_SLOPE: bool = true;
 
@@ -206,6 +214,7 @@ impl<V: FloatVector> TimingErrorDetector<V> for MaximumLikelihood {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MaximumLikelihoodDd;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> TimingErrorDetector<V> for MaximumLikelihoodDd {
     const USES_SLOPE: bool = true;
 
@@ -220,6 +229,7 @@ impl<V: FloatVector> TimingErrorDetector<V> for MaximumLikelihoodDd {
 /// 4\pi^2 R(1) = \pi^2\beta/2$` (unit symbols on one arm). On the roll-off band, `$f =
 /// 1/2 + x$`, `$G(f)G(1 - f) = \frac14\cos^2(\pi x/\beta)$`, whose integral over
 /// `$|x| \le \beta/2$` is `$\beta/8$`. Equivalently `$-g''(0) - \sum_q g'(q)^2$`.
+#[thermite::no_panic]
 pub fn ml_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
     E::PI * E::PI * beta * E::FRAC_1_2
 }
@@ -228,6 +238,7 @@ pub fn ml_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
 /// \pi^2/3 + \beta^2(\pi^2 - 8)$` (unit symbols on one arm), from the Taylor series
 /// `$g(t) = 1 + t^2(4\beta^2 - \pi^2/6 - \pi^2\beta^2/2) + O(t^4)$` of the product of
 /// `$\operatorname{sinc} t$`, `$\cos \pi\beta t$` and `$1/(1 - 4\beta^2 t^2)$`.
+#[thermite::no_panic]
 pub fn ml_dd_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
     let pi2 = E::PI * E::PI;
     pi2 / E::from_int(3) + beta * beta * (pi2 - E::from_int(8))
@@ -239,18 +250,21 @@ pub fn ml_dd_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
 /// 1/2 + x$`, `$G(f)G(1 - f) = \frac14\cos^2(\pi x/\beta)$` and `$\sin \pi f = \cos \pi x$`,
 /// so `$G_R = \frac14\int_{-\beta/2}^{\beta/2} \cos^2(\pi x/\beta)\cos(\pi x)\,dx =
 /// \sin(\pi\beta/2) / (\pi(4 - \beta^2))$`.
+#[thermite::no_panic]
 pub fn gardner_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
     E::from_int(8) * (beta * E::FRAC_1_2).scalar_sin_pi() / (E::from_int(4) - beta * beta)
 }
 
 /// [`ZeroCrossing`]'s (and [`EarlyLate`]'s) gain for a raised-cosine pulse: `$K_d =
 /// -2 g'(1/2)$` (unit symbols on one arm).
+#[thermite::no_panic]
 pub fn zero_crossing_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
     -(E::ONE + E::ONE) * raised_cosine_derivative(E::FRAC_1_2, beta)
 }
 
 /// [`MuellerMuller`]'s gain for a raised-cosine pulse: `$K_d = -g'(1)$`, the slope `s(0)`
 /// of Mueller and Muller's Table I (unit symbols on one arm).
+#[thermite::no_panic]
 pub fn mueller_muller_gain<E: FloatElement + ScalarMath>(beta: E) -> E {
     -raised_cosine_derivative(E::ONE, beta)
 }

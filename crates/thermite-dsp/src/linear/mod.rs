@@ -40,6 +40,7 @@ pub struct StateSpace<E, K: ArrayLength, I: ArrayLength = U1, O: ArrayLength = U
     pub d: GenericArray<GenericArray<E, I>, O>,
 }
 
+#[thermite::no_panic_all]
 impl<E: Element, K: ArrayLength, I: ArrayLength, O: ArrayLength> Default for StateSpace<E, K, I, O> {
     /// All-zero matrices.
     fn default() -> Self {
@@ -73,6 +74,7 @@ pub trait LinearSystem<V: FloatVector> {
     fn set_state(&mut self, lane: usize, x: GenericArray<V::Element, Self::Order>);
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement, K: ArrayLength, O: ArrayLength> StateSpace<E, K, U1, O> {
     /// The steady state for a unit constant input, and the steady outputs: the solution
     /// of `$(A - I) x = -B$` (in the stored delta form, so no cancellation against `I` for

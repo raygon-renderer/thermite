@@ -19,6 +19,7 @@ pub trait Settle<V>: Node<V> {
     fn settle(&mut self, x: V) -> V;
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Settle<V> for Gain<V> {
     #[inline(always)]
     fn settle(&mut self, x: V) -> V {
@@ -28,6 +29,7 @@ impl<V: FloatVector> Settle<V> for Gain<V> {
 
 macro_rules! impl_settle_tuple {
     ($($T:ident . $i:tt),+) => {
+        #[thermite::no_panic_all]
         impl<V, $($T: Settle<V>),+> Settle<V> for ($($T,)+) {
             #[inline(always)]
             fn settle(&mut self, x: V) -> V {

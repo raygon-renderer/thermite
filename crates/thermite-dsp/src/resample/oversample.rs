@@ -91,6 +91,7 @@ pub struct Oversampler<V, X> {
     j: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, X> Oversampler<V, X> {
     /// Oversampling with the minimum-phase halfband (low delay).
     #[inline(always)]
@@ -142,6 +143,7 @@ impl<V: FloatVector, X> Oversampler<V, X> {
 
 /// `HALFBAND_MIN[k]` as a lane value.
 #[inline(always)]
+#[thermite::no_panic]
 fn tap<V: FloatVector>(k: usize) -> V {
     V::splat(V::Element::from_ratio(HALFBAND_MIN_E14[k], 100_000_000_000_000))
 }

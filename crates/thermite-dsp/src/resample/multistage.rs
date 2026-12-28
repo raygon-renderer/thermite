@@ -78,6 +78,7 @@ pub enum Quality {
     VeryHigh,
 }
 
+#[thermite::no_panic_all]
 impl Quality {
     /// The preset's specification.
     pub fn spec<E: FloatElement>(self) -> ResampleSpec<E> {
@@ -148,16 +149,26 @@ fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+/// `done * f` if it divides `total` (`done, f > 0`), else `None`.
+const fn next_factor(total: usize, done: usize, f: usize) -> Option<usize> {
+    match done.checked_mul(f) {
+        Some(p) if total.is_multiple_of(p) => Some(p),
+        _ => None,
+    }
+}
+
 fn divisors(n: usize) -> Vec<usize> {
     (1..=n).filter(|d| n.is_multiple_of(*d)).collect()
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
 
 /// `ceil(x)` for `0 <= x < 2^24` by a binary ladder (no float-to-int casts).
+#[thermite::no_panic]
 fn ceil_count<E: FloatElement>(x: E) -> usize {
     if x <= E::ZERO {
         return 0;
@@ -177,6 +188,7 @@ fn ceil_count<E: FloatElement>(x: E) -> usize {
 /// Multiplies per `u` outputs of a polyphase stage with `n` symmetric taps: branch `p`
 /// holds taps `p, p + u, ...` (`ceil((n - p) / u)` of them) and is its own mirror image
 /// when `2p = n - 1 (mod u)`, so its symmetric pairs share one multiply (folding).
+#[thermite::no_panic]
 fn folded_multiplies(n: usize, u: usize) -> usize {
     (0..u.min(n))
         .map(|p| {
@@ -198,7 +210,9 @@ struct Ctx<E> {
     dp: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Ctx<E> {
+    #[may_panic]
     fn new(up: usize, down: usize, spec: ResampleSpec<E>) -> Self {
         let one = E::ONE;
         assert!(up > 0 && down > 0, "factors must be nonzero");
@@ -255,7 +269,8 @@ impl<E: FloatElement + ScalarMath> Ctx<E> {
         let share = (one + self.dp).scalar_powf(one / int::<E>(k)) - one;
         let dev = if share < self.ds { share } else { self.ds };
         let atten = -E::from_int(20) * dev.scalar_ln() / E::LN_10;
-        let out_per_final = int::<E>(a * u * self.down) / int::<E>(b * d * self.up);
+        // Factor by factor: the integer products pass what a float (or `usize`) holds exactly.
+        let out_per_final = (int::<E>(a) * int::<E>(u) * int::<E>(self.down)) / (int::<E>(b) * int::<E>(d) * int::<E>(self.up));
         // Kaiser window: N - 1 >= (A - 7.95) / (2.285 2 pi (s - fp) / r), odd N.
         let x = (atten - E::from_ratio(795, 100)) / (E::from_ratio(2285, 1000) * (E::PI + E::PI) * (s - self.fp) / r);
         let n = 2 * ceil_count(x * E::FRAC_1_2) + 1;
@@ -397,10 +412,10 @@ impl<E: FloatElement + ScalarMath> ResamplePlan<E> {
                 return None;
             }
             let sharp = if l > m { i == 0 } else { i == k - 1 };
+            let (na, nb) = (next_factor(l, a, u)?, next_factor(m, b, d)?);
             let st = ctx.stage(a, b, u, d, k, sharp)?;
-            a *= u;
-            b *= d;
-            if !l.is_multiple_of(a) || !m.is_multiple_of(b) || !ctx.rate_ok(a, b) {
+            (a, b) = (na, nb);
+            if !ctx.rate_ok(a, b) {
                 return None;
             }
             cost = cost + st.cost;
@@ -634,8 +649,10 @@ struct RationalStage<V> {
     phi: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> RationalStage<V> {
     // RULE ZERO: construction only (scalar tap analysis, splats into a Vec).
+    #[may_panic]
     fn new(h: &[V::Element], up: usize, down: usize) -> Self {
         let len = h.len().div_ceil(up);
         let gain = int::<V::Element>(up);
@@ -678,7 +695,8 @@ impl<V: FloatVector> RationalStage<V> {
 
     #[inline(always)]
     fn max_outputs(&self, inputs: usize) -> usize {
-        (inputs * self.up).div_ceil(self.down) + 1
+        // Stages are built with `down > 0`.
+        (inputs * self.up).div_ceil(self.down.max(1)) + 1
     }
 
     #[inline(always)]
@@ -690,26 +708,38 @@ impl<V: FloatVector> RationalStage<V> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn rational_block<V: FloatVector, P: Policy>(s: &mut RationalStage<V>, x: &[V], y: &mut [V]) -> usize {
     let len = s.len;
     let mut out = 0;
+    // Invariants: `hist` holds `2 len` with `pos < len`, `t < up` indexes `runs`, `sym`
+    // and the `len`-tap rows of `branches`, each run is within `0..=len`, and `y` holds
+    // `max_outputs`.
     for &v in x {
-        s.hist[s.pos] = v;
-        s.hist[s.pos + len] = v;
+        if let Some(h) = s.hist.get_mut(s.pos) {
+            *h = v;
+        }
+        if let Some(h) = s.hist.get_mut(s.pos + len) {
+            *h = v;
+        }
         s.pos = if s.pos + 1 == len { 0 } else { s.pos + 1 };
-        let window = &s.hist[s.pos..s.pos + len];
+        let window = s.hist.get(s.pos..s.pos + len).unwrap_or_default();
         while s.t < s.up {
             let p = s.t;
-            let (lo, hi) = s.runs[p];
-            let taps = &s.branches[p * len..][..len];
-            let (t, w) = (&taps[lo..hi], &window[lo..hi]);
-            y[out] = if const { crate::policy::accurate::<P>() } {
-                if s.sym[p] { dot2_folded(t, w) } else { crate::policy::dot2(t, w) }
-            } else if s.sym[p] {
+            let (lo, hi) = s.runs.get(p).copied().unwrap_or((0, 0));
+            let sym = s.sym.get(p).copied().unwrap_or(false);
+            let taps = s.branches.get(p * len..(p + 1) * len).unwrap_or_default();
+            let (t, w) = (taps.get(lo..hi).unwrap_or_default(), window.get(lo..hi).unwrap_or_default());
+            let r = if const { crate::policy::accurate::<P>() } {
+                if sym { dot2_folded(t, w) } else { crate::policy::dot2(t, w) }
+            } else if sym {
                 dot_folded(t, w)
             } else {
                 dot(t, w)
             };
+            if let Some(o) = y.get_mut(out) {
+                *o = r;
+            }
             out += 1;
             s.t += s.down;
         }
@@ -738,8 +768,10 @@ struct HalfbandDown<V> {
     odd: bool,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> HalfbandDown<V> {
     // RULE ZERO: construction only. Splats the taps into a Vec once.
+    #[may_panic]
     fn new(h: &[V::Element]) -> Self {
         let n = h.len();
         debug_assert!(n % 4 == 3);
@@ -772,19 +804,25 @@ impl<V: FloatVector> HalfbandDown<V> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn halfband_down_block<V: FloatVector, P: Policy>(s: &mut HalfbandDown<V>, x: &[V], y: &mut [V]) -> usize {
     let k = s.even.len();
     let m = s.b.len();
     let mut out = 0;
+    // Invariants: `a` holds `2k` with `apos < k`, `bpos < m`, and `y` holds `max_outputs`.
     for &v in x {
         if s.odd {
             // Output at upsampled index t = this input's index (odd: the centre 2m - 1 is
             // odd, so phi = 1). Even taps reach x[t - 2i], the centre x[t - (2m - 1)],
             // which is the oldest of the other parity's last m samples.
-            s.a[s.apos] = v;
-            s.a[s.apos + k] = v;
+            if let Some(a) = s.a.get_mut(s.apos) {
+                *a = v;
+            }
+            if let Some(a) = s.a.get_mut(s.apos + k) {
+                *a = v;
+            }
             s.apos = if s.apos + 1 == k { 0 } else { s.apos + 1 };
-            let w = &s.a[s.apos..s.apos + k];
+            let w = s.a.get(s.apos..s.apos + k).unwrap_or_default();
             let acc = if const { crate::policy::accurate::<P>() } {
                 if s.sym { dot2_folded(&s.even, w) } else { crate::policy::dot2(&s.even, w) }
             } else if s.sym {
@@ -792,10 +830,15 @@ fn halfband_down_block<V: FloatVector, P: Policy>(s: &mut HalfbandDown<V>, x: &[
             } else {
                 dot(&s.even, w)
             };
-            y[out] = s.centre.mul_adde(s.b[s.bpos], acc);
+            let oldest = s.b.get(s.bpos).copied().unwrap_or(V::ZERO);
+            if let Some(o) = y.get_mut(out) {
+                *o = s.centre.mul_adde(oldest, acc);
+            }
             out += 1;
         } else {
-            s.b[s.bpos] = v;
+            if let Some(b) = s.b.get_mut(s.bpos) {
+                *b = v;
+            }
             s.bpos = if s.bpos + 1 == m { 0 } else { s.bpos + 1 };
         }
         s.odd = !s.odd;
@@ -808,8 +851,11 @@ fn halfband_down_block<V: FloatVector, P: Policy>(s: &mut HalfbandDown<V>, x: &[
 /// Half the multiplies of [`dot`]. The sums are grouped differently, so results differ
 /// from it by rounding.
 #[inline(always)]
+#[thermite::no_panic]
 fn dot_folded<V: FloatVector>(t: &[V], w: &[V]) -> V {
-    let n = w.len();
+    // Callers pass equal lengths.
+    let n = w.len().min(t.len());
+    let (t, w) = (&t[..n], &w[..n]);
     let h = n / 2;
     let (tf, tr) = t[..h].as_chunks::<4>();
     let (wf, wr) = w[..h].as_chunks::<4>();
@@ -826,8 +872,10 @@ fn dot_folded<V: FloatVector>(t: &[V], w: &[V]) -> V {
     for ((t, f), b) in tr.iter().zip(wr).zip(br.iter().rev()) {
         acc[0] = t.mul_adde(*f + *b, acc[0]);
     }
-    if n % 2 == 1 {
-        acc[1] = t[h].mul_adde(w[h], acc[1]);
+    if n % 2 == 1
+        && let (Some(&th), Some(&wh)) = (t.get(h), w.get(h))
+    {
+        acc[1] = th.mul_adde(wh, acc[1]);
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3])
 }
@@ -836,20 +884,26 @@ fn dot_folded<V: FloatVector>(t: &[V], w: &[V]) -> V {
 /// and both parts multiplied exactly (2Product), so every term is carried to twice the
 /// working precision.
 #[inline(always)]
+#[thermite::no_panic]
 fn dot2_folded<V: FloatVector>(t: &[V], w: &[V]) -> V {
     use crate::policy::{two_prod, two_sum};
-    let n = w.len();
+    // Callers pass equal lengths.
+    let n = w.len().min(t.len());
+    let (t, w) = (&t[..n], &w[..n]);
     let h = n / 2;
     let (mut s, mut c) = (V::ZERO, V::ZERO);
-    for i in 0..h {
-        let (ps, pe) = two_sum(w[i], w[n - 1 - i]);
-        let (p, e1) = two_prod(t[i], ps);
+    // Pairs `(w[i], w[n - 1 - i])` for `i < h`.
+    for ((&ti, &wf), &wb) in t[..h].iter().zip(&w[..h]).zip(w[n - h..].iter().rev()) {
+        let (ps, pe) = two_sum(wf, wb);
+        let (p, e1) = two_prod(ti, ps);
         let (s2, e2) = two_sum(s, p);
         s = s2;
-        c += e1 + e2 + t[i] * pe;
+        c += e1 + e2 + ti * pe;
     }
-    if n % 2 == 1 {
-        let (p, e1) = two_prod(t[h], w[h]);
+    if n % 2 == 1
+        && let (Some(&th), Some(&wh)) = (t.get(h), w.get(h))
+    {
+        let (p, e1) = two_prod(th, wh);
         let (s2, e2) = two_sum(s, p);
         s = s2;
         c += e1 + e2;
@@ -859,6 +913,7 @@ fn dot2_folded<V: FloatVector>(t: &[V], w: &[V]) -> V {
 
 /// `sum_i a[i] b[i]` in four chains.
 #[inline(always)]
+#[thermite::no_panic]
 fn dot<V: FloatVector>(a: &[V], b: &[V]) -> V {
     let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
     let mut acc = [V::ZERO; 4];
@@ -881,6 +936,7 @@ enum Stage<V: FloatVector> {
     Arbitrary(ArbitraryResampler<V>),
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Stage<V> {
     #[inline(always)]
     fn max_outputs(&self, inputs: usize) -> usize {
@@ -892,6 +948,7 @@ impl<V: FloatVector> Stage<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn process<P: Policy>(&mut self, x: &[V], y: &mut [V]) -> usize {
         match self {
             Stage::Rational(s) => rational_block::<V, P>(s, x, y),
@@ -1023,6 +1080,7 @@ pub struct MultiStageResampler<V: FloatVector> {
     delay_samples: V::Element,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> MultiStageResampler<V> {
     /// A resampler running `filters` (from [`ResamplePlan::design`]) in order, at rest.
     ///
@@ -1030,6 +1088,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
     ///
     /// If a stage has no taps, an even tap count, or a zero factor.
     // RULE ZERO: construction only (scalar delay bookkeeping, stage constructors).
+    #[may_panic]
     pub fn new(filters: &[StageFilter<V::Element>]) -> Self {
         let mut stages = Vec::with_capacity(filters.len());
         // Delay: stage i delays floor(c / d) of its own outputs. In final outputs that is
@@ -1065,6 +1124,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
     /// The cascade of an [`ArbitraryPlan`]: its integer stages designed (see
     /// [`ResamplePlan::design`]) and its [`ArbitraryResampler`], in plan order.
     // RULE ZERO: construction only (scalar delay bookkeeping, stage constructors).
+    #[may_panic]
     pub fn from_arbitrary_plan(plan: &ArbitraryPlan<V::Element>) -> Self
     where
         V: TranscendentalMathWithPolicy,
@@ -1097,6 +1157,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
     /// Designs `plan`'s stages (see [`ResamplePlan::design`]) and runs
     /// them.
     // RULE ZERO: construction only. Forwards to the plan's design and `new`.
+    #[may_panic]
     pub fn from_plan(plan: &ResamplePlan<V::Element>) -> Self
     where
         V: TranscendentalMathWithPolicy,
@@ -1122,6 +1183,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
     /// Sizes the intermediate buffers for blocks of up to `max_block` inputs, so that
     /// [`process`](Self::process) never allocates for such blocks.
     // RULE ZERO: buffer sizing only, no `V` arithmetic.
+    #[may_panic]
     pub fn reserve(&mut self, max_block: usize) {
         let mut n = max_block;
         let k = self.stages.len();
@@ -1135,6 +1197,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
 
     /// [`reserve`](Self::reserve)`(max_block)` on `self`, for construction chains.
     // RULE ZERO: construction only. Forwards to `reserve`.
+    #[may_panic]
     pub fn with_max_block(mut self, max_block: usize) -> Self {
         self.reserve(max_block);
         self
@@ -1148,6 +1211,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
     ///
     /// If `y` is shorter than [`max_outputs`](Self::max_outputs)`(x.len())`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, x: &[V], y: &mut [V]) -> usize {
         self.process_p::<crate::policy::DefaultDspPolicy>(x, y)
     }
@@ -1162,6 +1226,7 @@ impl<V: FloatVector> MultiStageResampler<V> {
     /// As [`process`](Self::process).
     // RULE ZERO: drives the stages' dispatched block kernels through scratch buffers,
     // with no `V` arithmetic of its own.
+    #[may_panic]
     pub fn process_p<P: Policy>(&mut self, x: &[V], y: &mut [V]) -> usize {
         assert!(y.len() >= self.max_outputs(x.len()), "output too short");
         let k = self.stages.len();

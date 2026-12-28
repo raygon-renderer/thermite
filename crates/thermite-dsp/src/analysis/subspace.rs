@@ -8,6 +8,7 @@ use thermite::math::ScalarMath;
 use thermite::prelude::*;
 
 use super::dpss::eigh_tridiagonal_top;
+use super::linalg::pow2_normalize;
 
 /// The `count` largest eigenvalues (decreasing) and their unit eigenvectors (rows of `n`)
 /// of the symmetric `n x n` matrix `a` (row-major, only the lower triangle is read):
@@ -27,6 +28,8 @@ pub fn eigh_top<E: FloatElement + ScalarMath>(a: &[E], n: usize, count: usize) -
             m[j * n + i] = a[i * n + j];
         }
     }
+    // Squared entries leave the range long before the entries do.
+    let (undo, scalings) = pow2_normalize(&mut m);
     let mut off = vec![E::ZERO; n.saturating_sub(1)];
     // Householder vectors, one per step k (acting on entries k + 1..n).
     let mut reflectors: Vec<Vec<E>> = Vec::new();
@@ -75,7 +78,12 @@ pub fn eigh_top<E: FloatElement + ScalarMath>(a: &[E], n: usize, count: usize) -
         off[n - 2] = m[(n - 1) * n + n - 2];
     }
     let diag: Vec<E> = (0..n).map(|i| m[i * n + i]).collect();
-    let eig = eigh_tridiagonal_top(&diag, &off, count);
+    let mut eig = eigh_tridiagonal_top(&diag, &off, count);
+    for v in &mut eig.values {
+        for _ in 0..scalings {
+            *v = *v * undo;
+        }
+    }
     let mut vectors = eig.vectors;
     // Back-transform: Q w with Q = H_0 H_1 ..., so the last reflection applies first.
     for c in 0..count {

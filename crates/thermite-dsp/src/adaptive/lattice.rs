@@ -64,16 +64,20 @@ pub struct Lsl<V> {
     fresh: bool,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Lsl<V> {
     /// A lattice of `len` stages per lane with forgetting factor `lambda` and
     /// regularization `delta` on every lane.
     ///
     /// # Panics
     ///
-    /// If `len` is zero, `lambda` is not in `(0, 1]` or `delta` is not positive.
+    /// If `len` is zero, `lambda` is not in `(0, 1]`, `delta` is not positive or
+    /// [`buffer_len`](Self::buffer_len) would overflow `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(len: usize, lambda: V::Element, delta: V::Element) -> Self {
         assert!(len > 0, "at least one stage");
+        assert!(len.checked_mul(STAGE * V::LANES).is_some(), "buffer length overflows usize");
         assert!(lambda > V::Element::ZERO && lambda <= V::Element::ONE, "lambda must be in (0, 1]");
         assert!(delta > V::Element::ZERO, "delta must be positive");
         Self {
@@ -105,17 +109,54 @@ impl<V: FloatVector> Lsl<V> {
     /// Takes input `x` and desired `d` per lane and updates the lattice to the least
     /// squares solution including this sample. Returns the order-`M` a priori estimate
     /// `y` and error `e = d - y` (from the solution before the update).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`adapt_unchecked`](Self::adapt_unchecked) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn adapt(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
-        self.step::<DefaultDspPolicy>(buf, x, d, None)
+        self.adapt_p::<DefaultDspPolicy>(buf, x, d)
+    }
+
+    /// [`adapt`](Self::adapt) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn adapt_unchecked(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
+        // SAFETY: this function's contract.
+        unsafe { self.step_unchecked::<DefaultDspPolicy>(buf, x, d, None) }
     }
 
     /// [`adapt`](Self::adapt) under policy `P`: below `Best` precision the forward
     /// reflection update multiplies by the stage's stored `1 / B` instead of dividing
     /// (relative error of the update term about two roundings). `Best` divides.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`adapt_unchecked_p`](Self::adapt_unchecked_p) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn adapt_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
-        self.step::<P>(buf, x, d, None)
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than buffer_len()");
+        // SAFETY: just checked.
+        unsafe { self.step_unchecked::<P>(buf, x, d, None) }
+    }
+
+    /// [`adapt_p`](Self::adapt_p) with no bounds checks on `buf`: nothing in it can
+    /// panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn adapt_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
+        // SAFETY: this function's contract.
+        unsafe { self.step_unchecked::<P>(buf, x, d, None) }
     }
 
     /// [`adapt`](Self::adapt), also writing the a priori error of every order: row `m`
@@ -124,17 +165,27 @@ impl<V: FloatVector> Lsl<V> {
     ///
     /// # Panics
     ///
-    /// If `errors.len() != len() * V::LANES`.
+    /// If `errors.len() != len() * V::LANES` or `buf` is shorter than
+    /// [`buffer_len`](Self::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn adapt_orders(&mut self, buf: &mut [V::Element], x: V, d: V, errors: &mut [V::Element]) -> (V, V) {
         assert_eq!(errors.len(), self.len * V::LANES, "one row of errors per order");
-        self.step::<DefaultDspPolicy>(buf, x, d, Some(errors))
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than buffer_len()");
+        // SAFETY: just checked.
+        unsafe { self.step_unchecked::<DefaultDspPolicy>(buf, x, d, Some(errors)) }
     }
 
+    /// One sample through every stage; `errors`, when given, takes one row per order.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
     #[inline(always)]
-    fn step<P: Policy>(&mut self, buf: &mut [V::Element], x: V, d: V, mut errors: Option<&mut [V::Element]>) -> (V, V) {
+    unsafe fn step_unchecked<P: Policy>(&mut self, buf: &mut [V::Element], x: V, d: V, errors: Option<&mut [V::Element]>) -> (V, V) {
         let l = V::LANES;
-        let buf = &mut buf[..STAGE * self.len * l];
+        // SAFETY: this function's contract (`new` rules out overflow).
+        let buf = unsafe { buf.get_unchecked_mut(..STAGE * self.len * l) };
         if self.fresh {
             init_stages::<V>(buf, self.delta, self.lambda);
             self.fresh = false;
@@ -143,10 +194,12 @@ impl<V: FloatVector> Lsl<V> {
         // Order-0 errors are the input itself (forward and backward) and `d`, and the
         // conversion factor of the empty regressor is 1.
         let mut c = (x, x, V::ONE, d);
-        for (m, st) in buf.chunks_exact_mut(STAGE * l).enumerate() {
+        // One row per stage (`adapt_orders` checks the length).
+        let mut rows = errors.map(|e| e.chunks_exact_mut(l));
+        for st in buf.chunks_exact_mut(STAGE * l) {
             c = stage::<V, P>(st, lambda, lo, c);
-            if let Some(errs) = errors.as_deref_mut() {
-                c.3.copy_to_slice(&mut errs[m * l..][..l]);
+            if let Some(row) = rows.as_mut().and_then(Iterator::next) {
+                c.3.copy_to_slice(row);
             }
         }
         (d - c.3, c.3)
@@ -160,12 +213,14 @@ impl<V: FloatVector> Lsl<V> {
     ///
     /// If the lengths differ or are not whole rows.
     #[inline(always)]
+    #[may_panic]
     pub fn run(&mut self, buf: &mut [V::Element], x: &[V::Element], d: &[V::Element], e: &mut [V::Element]) {
         run_lsl::<V, DefaultDspPolicy>(self, buf, x, d, e);
     }
 
     /// [`run`](Self::run) under policy `P` (see [`adapt_p`](Self::adapt_p)).
     #[inline(always)]
+    #[may_panic]
     pub fn run_p<P: Policy>(&mut self, buf: &mut [V::Element], x: &[V::Element], d: &[V::Element], e: &mut [V::Element]) {
         run_lsl::<V, P>(self, buf, x, d, e);
     }
@@ -181,8 +236,13 @@ impl<V: FloatVector> Lsl<V> {
 /// One stage's time update: the order-`m` errors and conversion factor `(eta, beta, gamma,
 /// alpha)` in, stage state `st` updated, the order-`m + 1` ones out.
 #[inline(always)]
+#[thermite::no_panic]
 fn stage<V: FloatVector, P: Policy>(st: &mut [V::Element], lambda: V, lo: V, (eta, beta, gamma, alpha): (V, V, V, V)) -> (V, V, V, V) {
     let l = V::LANES;
+    // Callers pass whole `STAGE * l` chunks; the guard lets the offsets below be proven.
+    let Some(st) = st.get_mut(..STAGE * l) else {
+        return (eta, beta, gamma, alpha);
+    };
     let (gf, gb, fe, be) = (load::<V>(st, GF), load::<V>(st, GB), load::<V>(st, FE), load::<V>(st, BE));
     let (bp, cp, kappa) = (load::<V>(st, BP), load::<V>(st, CP), load::<V>(st, KAPPA));
     let fe_new = (cp * eta).mul_adde(eta, lambda * fe).max(lo);
@@ -218,25 +278,29 @@ fn stage<V: FloatVector, P: Policy>(st: &mut [V::Element], lambda: V, lo: V, (et
 
 /// Quantity `q` of one stage.
 #[inline(always)]
+#[thermite::no_panic]
 fn load<V: FloatVector>(st: &[V::Element], q: usize) -> V {
     let l = V::LANES;
     V::from_slice(&st[q * l..][..l])
 }
 
 /// Initial stage state: zero coefficients and errors, conversion factors 1, forward
-/// energies `delta` and backward energy `m` equal to `delta lambda^{-m}`.
+/// energies `delta` and backward energy `m` equal to `delta lambda^{-m}`, held at
+/// `1 / MIN_POSITIVE` so that it and its reciprocal stay finite and nonzero.
 #[inline(always)]
+#[thermite::no_panic]
 fn init_stages<V: FloatVector>(buf: &mut [V::Element], delta: V, lambda: V) {
     let l = V::LANES;
     buf.fill(V::Element::ZERO);
     let inv_lambda = V::ONE / lambda;
+    let cap = V::ONE / V::MIN_POSITIVE;
     let mut b0 = delta;
     for st in buf.chunks_exact_mut(STAGE * l) {
         delta.copy_to_slice(&mut st[FE * l..][..l]);
         b0.copy_to_slice(&mut st[BE * l..][..l]);
         (V::ONE / b0).copy_to_slice(&mut st[IBE * l..][..l]);
         V::ONE.copy_to_slice(&mut st[CP * l..][..l]);
-        b0 *= inv_lambda;
+        b0 = (b0 * inv_lambda).min(cap);
     }
 }
 
@@ -281,7 +345,7 @@ fn run_lsl<V: FloatVector, P: Policy>(lsl: &mut Lsl<V>, buf: &mut [V::Element], 
     }
     if rows % 2 == 1 {
         let t = (rows - 1) * l;
-        let (_, err) = lsl.step::<P>(buf, V::from_slice(&x[t..][..l]), V::from_slice(&d[t..][..l]), None);
+        let (_, err) = lsl.adapt_p::<P>(buf, V::from_slice(&x[t..][..l]), V::from_slice(&d[t..][..l]));
         err.copy_to_slice(&mut e[t..][..l]);
     }
 }

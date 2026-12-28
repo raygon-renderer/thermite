@@ -55,6 +55,7 @@ pub fn filtfilt_p<V: FloatVector, N: Settle<V> + Clone, P: Policy>(filter: &N, x
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn pass<V: FloatVector, N: Settle<V>, P: Policy>(f: &mut N, buf: &mut [V]) {
     for v in buf.iter_mut() {
         *v = f.tick_p::<P>(*v);

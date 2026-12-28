@@ -161,7 +161,9 @@ struct Spec<E> {
     sample_rate: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Spec<E> {
+    #[may_panic]
     fn new(edges: Edges<E>, pass_db: E, stop_db: E, sample_rate: E) -> Self {
         assert!(pass_db > E::ZERO && stop_db > pass_db, "need 0 < pass_db < stop_db");
         let warp = |f: E| (E::PI * f / sample_rate).scalar_tan();
@@ -214,6 +216,7 @@ impl<E: FloatElement + ScalarMath> Spec<E> {
 }
 
 /// `$\min_i |(s_i^2 - p_0 p_1) / (s_i (p_0 - p_1))|$`.
+#[thermite::no_panic]
 fn bandpass_nat<E: FloatElement + ScalarMath>(p: [E; 2], s: [E; 2]) -> E {
     let f = |si: E| abs((si * si - p[0] * p[1]) / (si * (p[0] - p[1])));
     let (a, b) = (f(s[0]), f(s[1]));
@@ -221,6 +224,7 @@ fn bandpass_nat<E: FloatElement + ScalarMath>(p: [E; 2], s: [E; 2]) -> E {
 }
 
 /// `$\min_i |s_i (p_0 - p_1) / (s_i^2 - p_0 p_1)|$`.
+#[thermite::no_panic]
 fn bandstop_nat<E: FloatElement + ScalarMath>(p: [E; 2], s: [E; 2]) -> E {
     let f = |si: E| abs(si * (p[0] - p[1]) / (si * si - p[0] * p[1]));
     let (a, b) = (f(s[0]), f(s[1]));
@@ -230,6 +234,7 @@ fn bandstop_nat<E: FloatElement + ScalarMath>(p: [E; 2], s: [E; 2]) -> E {
 /// The two positive roots `$x$` of `$x^2 \mp b x - c = 0$` (`b, c > 0`), the band edges
 /// symmetric in `$\log$` about `$\sqrt c$`: `$x = \sqrt{b^2 / 4 + c} \mp b / 2$`, the smaller
 /// one from `$c / x_{\text{large}}$` so it does not cancel.
+#[thermite::no_panic]
 fn edge_pair<E: FloatElement + ScalarMath>(b: E, c: E) -> (E, E) {
     let half = b / two::<E>();
     let hi = (half * half + c).scalar_sqrt() + half;
@@ -263,6 +268,7 @@ fn golden_max<E: FloatElement + ScalarMath>(lo: E, hi: E, f: impl Fn(E) -> E) ->
 }
 
 /// The smallest order `>= 1` not below `x`, found by counting (no float-to-int cast).
+#[thermite::no_panic]
 fn ceil_order<E: FloatElement>(x: E) -> usize {
     let mut n = 1;
     while int::<E>(n) < x && n < 10_000 {
@@ -271,14 +277,17 @@ fn ceil_order<E: FloatElement>(x: E) -> usize {
     n
 }
 
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
 
+#[thermite::no_panic]
 fn two<E: FloatElement>() -> E {
     E::ONE + E::ONE
 }
 
+#[thermite::no_panic]
 fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }

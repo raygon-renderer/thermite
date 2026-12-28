@@ -31,6 +31,7 @@ pub trait StreamNode<W: GenericVector> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<W: GenericVector, A: StreamNode<W>, B: StreamNode<W>> StreamNode<W> for (A, B) {
     #[inline(always)]
     fn process_p<P: Policy>(&mut self, buf: &mut [W::Element]) {
@@ -45,6 +46,7 @@ impl<W: GenericVector, A: StreamNode<W>, B: StreamNode<W>> StreamNode<W> for (A,
     }
 }
 
+#[thermite::no_panic_all]
 impl<W: GenericVector, A: StreamNode<W>, B: StreamNode<W>, C: StreamNode<W>> StreamNode<W> for (A, B, C) {
     #[inline(always)]
     fn process_p<P: Policy>(&mut self, buf: &mut [W::Element]) {
@@ -61,6 +63,7 @@ impl<W: GenericVector, A: StreamNode<W>, B: StreamNode<W>, C: StreamNode<W>> Str
     }
 }
 
+#[thermite::no_panic_all]
 impl<W: GenericVector, A: StreamNode<W>, B: StreamNode<W>, C: StreamNode<W>, D: StreamNode<W>> StreamNode<W>
     for (A, B, C, D)
 {
@@ -90,6 +93,7 @@ impl<W: GenericVector, A: StreamNode<W>, B: StreamNode<W>, C: StreamNode<W>, D: 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Memoryless<N>(pub N);
 
+#[thermite::no_panic_all]
 impl<W: GenericVector, N: Node<W>> StreamNode<W> for Memoryless<N> {
     #[inline(always)]
     fn process_p<P: Policy>(&mut self, buf: &mut [W::Element]) {

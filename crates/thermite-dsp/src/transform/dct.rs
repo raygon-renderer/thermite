@@ -44,6 +44,7 @@ pub enum Kind {
 /// The FFT length a transform of `n` points of `kind` needs (sine transforms with `sine`).
 /// Backends that only take even lengths, such as [`RealFft`](crate::conv::RealFft), then
 /// need even `n` for types II and III and `n` a multiple of 4 for type IV.
+#[thermite::no_panic]
 pub fn fft_len(kind: Kind, n: usize, sine: bool) -> usize {
     match (kind, sine) {
         (Kind::I, false) => 2 * (n - 1),
@@ -137,6 +138,7 @@ pub fn dst<E: FloatElement + ScalarMath>(kind: Kind, x: &[E], out: &mut [E], fft
 
 /// `cos` and `sin` of `pi num / den`.
 #[inline(always)]
+#[thermite::no_panic]
 fn cis<E: FloatElement + ScalarMath>(num: usize, den: usize) -> (E, E) {
     let t = E::from_int(num as thermite::LargeInt) / E::from_int(den as thermite::LargeInt);
     (t.scalar_cos_pi(), t.scalar_sin_pi())

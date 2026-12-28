@@ -71,10 +71,18 @@ struct Lens {
     scratch: usize,
 }
 
+#[thermite::no_panic_all]
 impl Lens {
     #[inline(always)]
     fn total(self) -> usize {
-        self.windows + self.fdl + self.filters + self.acc + self.sum + self.time + self.scratch
+        // Saturating, like the region sizes: if any wrapped, `aligned_blocks` rejects it.
+        self.windows
+            .saturating_add(self.fdl)
+            .saturating_add(self.filters)
+            .saturating_add(self.acc)
+            .saturating_add(self.sum)
+            .saturating_add(self.time)
+            .saturating_add(self.scratch)
     }
 }
 
@@ -93,8 +101,13 @@ struct Regions<'a, V> {
 #[inline(always)]
 fn aligned_blocks<V: FloatVector>(buf: &mut [V::Element], n: usize) -> &mut [Complex<V>] {
     let off = buf.as_ptr().align_offset(align_of::<Complex<V>>());
+    // Checked: a wrapped element count would pass a short buffer to `from_raw_parts_mut`.
+    let end = match n.checked_mul(2 * V::LANES) {
+        Some(e) => e.checked_add(off),
+        None => None,
+    };
     assert!(
-        off != usize::MAX && off + n * 2 * V::LANES <= buf.len(),
+        off != usize::MAX && matches!(end, Some(e) if e <= buf.len()),
         "buffer too short for the convolver"
     );
     // SAFETY: `Complex<V>` is `#[repr(C)] { re: V, im: V }` and `V` is `LANES` elements
@@ -105,12 +118,14 @@ fn aligned_blocks<V: FloatVector>(buf: &mut [V::Element], n: usize) -> &mut [Com
 
 /// The elements of `blocks`: block `k` is `[re lanes, im lanes]`.
 #[inline(always)]
+#[thermite::no_panic]
 fn scalars_mut<V: FloatVector>(blocks: &mut [Complex<V>]) -> &mut [V::Element] {
     // SAFETY: as `aligned_blocks`, the other way round.
     unsafe { core::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<V::Element>(), blocks.len() * 2 * V::LANES) }
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn scalars<V: FloatVector>(blocks: &[Complex<V>]) -> &[V::Element] {
     // SAFETY: as `scalars_mut`.
     unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<V::Element>(), blocks.len() * 2 * V::LANES) }
@@ -154,6 +169,7 @@ where
 
     /// Partitions per response.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn parts(&self) -> usize {
         self.parts
     }
@@ -161,23 +177,27 @@ where
     /// (output, input group) pairs with a nonzero response, the ones the
     /// multiply-accumulate visits.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn active_pairs(&self) -> usize {
         self.active.iter().filter(|&&a| a).count()
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     fn bins(&self) -> usize {
         self.block + 1
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     fn lens(&self) -> Lens {
         let (h, bins) = (self.block, self.bins());
+        let fdl = self.groups.saturating_mul(self.parts).saturating_mul(bins);
         Lens {
-            windows: self.groups * h,
-            fdl: self.groups * self.parts * bins,
-            filters: self.outputs * self.groups * self.parts * bins,
-            acc: self.out_groups * bins,
+            windows: self.groups.saturating_mul(h),
+            fdl,
+            filters: self.outputs.saturating_mul(fdl),
+            acc: self.out_groups.saturating_mul(bins),
             sum: bins,
             time: h,
             scratch: h,
@@ -238,6 +258,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RealFloatVector> BlockSliceNode<V> for LaneUpols<V>
 where
     V::Element: FftReal,
@@ -261,10 +282,11 @@ where
     fn buffer_len(&self) -> usize {
         // Slack to reach the first aligned address.
         let slack = align_of::<Complex<V>>() / size_of::<V::Element>();
-        self.lens().total() * 2 * V::LANES + slack
+        self.lens().total().saturating_mul(2 * V::LANES).saturating_add(slack)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn process_p<P: Policy>(&mut self, buf: &mut [V::Element], input: &[V::Element], output: &mut [V::Element]) {
         let (b, i_n, o_n) = (self.block, self.inputs, self.outputs);
         assert_eq!(input.len(), b * i_n, "input must be one block of frames");
@@ -274,7 +296,9 @@ where
         self.slot = if self.slot + 1 == self.parts { 0 } else { self.slot + 1 };
     }
 
+    // `regions` asserts the caller's buffer is long enough.
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         let r = self.regions(buf);
         scalars_mut::<V>(r.windows).fill(V::Element::ZERO);
@@ -397,6 +421,7 @@ where
 /// X[slot - p][j] H[p][j]` as lane vectors (each sum loaded and stored once per `K`
 /// partitions).
 #[inline(always)]
+#[thermite::no_panic]
 fn mac_parts<V: RealFloatVector, const K: usize>(
     line: &[Complex<V>],
     resp: &[Complex<V>],
@@ -411,10 +436,17 @@ fn mac_parts<V: RealFloatVector, const K: usize>(
     for k in 0..K {
         let p = p0 + k;
         let s = if slot >= p { slot - p } else { slot + parts - p };
-        xs[k] = &line[s * bins..][..bins];
-        ys[k] = &resp[p * bins..][..bins];
+        let (Some(x), Some(y)) = (
+            line.get(s * bins..).and_then(|x| x.get(..bins)),
+            resp.get(p * bins..).and_then(|y| y.get(..bins)),
+        ) else {
+            return;
+        };
+        (xs[k], ys[k]) = (x, y);
     }
-    let sum = &mut sum[..bins];
+    let Some(sum) = sum.get_mut(..bins) else {
+        return;
+    };
     for j in 0..bins {
         let (mut re, mut im) = (sum[j].re, sum[j].im);
         for k in 0..K {

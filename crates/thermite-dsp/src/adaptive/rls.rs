@@ -45,16 +45,24 @@ pub struct Rls<V> {
     fresh: bool,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Rls<V> {
     /// A filter of `len` taps per lane (all zero until set) with forgetting factor
     /// `lambda` and regularization `delta` on every lane.
     ///
     /// # Panics
     ///
-    /// If `len` is zero, `lambda` is not in `(0, 1]` or `delta` is not positive.
+    /// If `len` is zero, `lambda` is not in `(0, 1]`, `delta` is not positive or
+    /// [`buffer_len`](Self::buffer_len) would overflow `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(len: usize, lambda: V::Element, delta: V::Element) -> Self {
         assert!(len > 0, "at least one tap");
+        // `buffer_len` is at most `5 len^2 V::LANES`.
+        assert!(
+            len.checked_mul(len).and_then(|n| n.checked_mul(5 * V::LANES)).is_some(),
+            "buffer length overflows usize"
+        );
         assert!(lambda > V::Element::ZERO && lambda <= V::Element::ONE, "lambda must be in (0, 1]");
         assert!(delta > V::Element::ZERO, "delta must be positive");
         let s0 = V::ONE / V::splat(delta).sqrt();
@@ -99,6 +107,7 @@ impl<V: FloatVector> Rls<V> {
     ///
     /// If `taps` is longer than `len` or `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn set_taps(&self, buf: &mut [V::Element], lane: usize, taps: &[V::Element]) {
         let l = V::LANES;
         assert!(taps.len() <= self.len && lane < l, "too many taps or lane out of range");
@@ -114,6 +123,7 @@ impl<V: FloatVector> Rls<V> {
     ///
     /// If `out.len() != len` or `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn taps(&self, buf: &[V::Element], lane: usize, out: &mut [V::Element]) {
         let l = V::LANES;
         assert!(out.len() == self.len && lane < l, "wrong tap count or lane out of range");
@@ -125,30 +135,61 @@ impl<V: FloatVector> Rls<V> {
     /// Takes input `x` and desired `d` per lane and updates the taps to the least
     /// squares solution including this sample. Returns the a priori output `y` and
     /// error `e = d - y` (from the taps before the update).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`adapt_unchecked`](Self::adapt_unchecked) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn adapt(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
-        let (l, m) = (V::LANES, self.len);
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than buffer_len()");
+        // SAFETY: just checked.
+        unsafe { self.adapt_unchecked(buf, x, d) }
+    }
+
+    /// [`adapt`](Self::adapt) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn adapt_unchecked(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
+        let (l, m, pos) = (V::LANES, self.len, self.pos);
         let tri = self.tri();
-        let (w, rest) = buf.split_at_mut(m * l);
-        let (hist, rest) = rest.split_at_mut(2 * m * l);
-        let (s, rest) = rest.split_at_mut(tri * l);
-        let kg = &mut rest[..m * l];
-        let w = &mut w[..m * l];
+        // SAFETY: `buf` holds `(4 m + tri) l` elements (contract; `new` rules out
+        // overflow): taps `m l`, history `2 m l`, `S` `tri l`, gain `m l`, in order.
+        let (w, hist, s, kg) = unsafe {
+            let (w, rest) = buf.split_at_mut_unchecked(m * l);
+            let (hist, rest) = rest.split_at_mut_unchecked(2 * m * l);
+            let (s, rest) = rest.split_at_mut_unchecked(tri * l);
+            (w, hist, s, rest.get_unchecked_mut(..m * l))
+        };
         if self.fresh {
             init_factor::<V>(s, m, self.s0);
             self.fresh = false;
         }
 
-        x.copy_to_slice(&mut hist[self.pos * l..][..l]);
-        x.copy_to_slice(&mut hist[(self.pos + m) * l..][..l]);
-        let u = &hist[(self.pos + 1) * l..][..m * l];
-        self.pos = if self.pos + 1 == m { 0 } else { self.pos + 1 };
+        let h = hist.as_mut_ptr();
+        // SAFETY: `hist` holds `2 m l` elements and `pos < m` (0 in `new` and `reset`,
+        // wrapped at `m` on every advance), so both rows end by `2 m l`.
+        unsafe {
+            x.store_unaligned(h.add(pos * l));
+            x.store_unaligned(h.add((pos + m) * l));
+        }
+        // SAFETY: as above, the regressor ends at `(pos + 1 + m) l <= 2 m l`.
+        let u = unsafe { hist.get_unchecked((pos + 1) * l..(pos + 1 + m) * l) };
+        self.pos = if pos + 1 == m { 0 } else { pos + 1 };
 
         let mut y = V::ZERO;
-        for k in 0..m {
-            y = V::from_slice(&w[k * l..][..l]).mul_adde(V::from_slice(&u[k * l..][..l]), y);
+        for (wk, uk) in w.chunks_exact(l).zip(u.chunks_exact(l)) {
+            y = V::from_slice(wk).mul_adde(V::from_slice(uk), y);
         }
         let e = d - y;
+
+        // Column `j` of `S` is entries `col..col + m - j` (`col` the sum of the earlier
+        // columns' `m - j'`), all below `tri`; `u` and `kg` hold `m` entries.
+        let (sp, up, kp) = (s.as_mut_ptr(), u.as_ptr(), kg.as_mut_ptr());
 
         // `a^T = lambda^{-1/2} u^T S` goes into `kg`, which the rotations then rebuild
         // from the bottom up: rotation `j` reads `a_j` and leaves rows `j..` of the gain.
@@ -156,9 +197,12 @@ impl<V: FloatVector> Rls<V> {
         for j in 0..m {
             let mut a = V::ZERO;
             for i in j..m {
-                a = V::from_slice(&s[(col + i - j) * l..][..l]).mul_adde(V::from_slice(&u[i * l..][..l]), a);
+                // SAFETY: entry `col + i - j` is in column `j` of `S`, and `i < m`.
+                let (si, ui) = unsafe { (V::load_unaligned(sp.add((col + i - j) * l)), V::load_unaligned(up.add(i * l))) };
+                a = si.mul_adde(ui, a);
             }
-            (a * self.inv_sqrt_lambda).copy_to_slice(&mut kg[j * l..][..l]);
+            // SAFETY: `j < m`.
+            unsafe { (a * self.inv_sqrt_lambda).store_unaligned(kp.add(j * l)) };
             col += m - j;
         }
 
@@ -166,30 +210,34 @@ impl<V: FloatVector> Rls<V> {
         let mut x0 = V::ONE;
         for j in (0..m).rev() {
             col -= m - j;
-            let aj = V::from_slice(&kg[j * l..][..l]);
+            // SAFETY: `j < m`.
+            let aj = unsafe { V::load_unaligned(kp.add(j * l)) };
             let r = x0.mul_adde(x0, aj * aj).sqrt();
             let inv = V::ONE / r;
             let (c, sn) = (x0 * inv, aj * inv);
             x0 = r;
             // Row `j` of the gain starts at zero (its slot held `a_j`).
-            let sij = V::from_slice(&s[col * l..][..l]) * isl;
-            (c * sij).max(-cap).min(cap).copy_to_slice(&mut s[col * l..][..l]);
-            (sn * sij).copy_to_slice(&mut kg[j * l..][..l]);
+            // SAFETY: entry `col` heads column `j` of `S`, and `j < m`.
+            unsafe {
+                let sij = V::load_unaligned(sp.add(col * l)) * isl;
+                (c * sij).max(-cap).min(cap).store_unaligned(sp.add(col * l));
+                (sn * sij).store_unaligned(kp.add(j * l));
+            }
             for i in j + 1..m {
                 let at = (col + i - j) * l;
-                let sij = V::from_slice(&s[at..][..l]) * isl;
-                let gi = V::from_slice(&kg[i * l..][..l]);
-                c.mul_sube(sij, sn * gi).max(-cap).min(cap).copy_to_slice(&mut s[at..][..l]);
-                c.mul_adde(gi, sn * sij).copy_to_slice(&mut kg[i * l..][..l]);
+                // SAFETY: entry `col + i - j` is in column `j` of `S`, and `i < m`.
+                unsafe {
+                    let sij = V::load_unaligned(sp.add(at)) * isl;
+                    let gi = V::load_unaligned(kp.add(i * l));
+                    c.mul_sube(sij, sn * gi).max(-cap).min(cap).store_unaligned(sp.add(at));
+                    c.mul_adde(gi, sn * sij).store_unaligned(kp.add(i * l));
+                }
             }
         }
 
         let step = e / x0;
-        for k in 0..m {
-            let wk = &mut w[k * l..][..l];
-            V::from_slice(&kg[k * l..][..l])
-                .mul_adde(step, V::from_slice(wk))
-                .copy_to_slice(wk);
+        for (wk, gk) in w.chunks_exact_mut(l).zip(kg.chunks_exact(l)) {
+            V::from_slice(gk).mul_adde(step, V::from_slice(wk)).copy_to_slice(wk);
         }
         (y, e)
     }
@@ -201,13 +249,19 @@ impl<V: FloatVector> Rls<V> {
     ///
     /// If the lengths differ or are not whole rows.
     #[inline(always)]
+    #[may_panic]
     pub fn run(&mut self, buf: &mut [V::Element], x: &[V::Element], d: &[V::Element], e: &mut [V::Element]) {
         run_rls::<V>(self, buf, x, d, e);
     }
 
     /// Clears the history and returns `S` to `delta^{-1/2} I` (the least squares problem
     /// restarts), keeping the taps as the new `w(0)`.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self, buf: &mut [V::Element]) {
         let l = V::LANES;
         buf[self.len * l..3 * self.len * l].fill(V::Element::ZERO);
@@ -218,13 +272,21 @@ impl<V: FloatVector> Rls<V> {
 
 /// `S = s0 I`, packed lower triangle by columns.
 #[inline(always)]
+#[thermite::no_panic]
 fn init_factor<V: FloatVector>(s: &mut [V::Element], m: usize, s0: V) {
     let l = V::LANES;
     s.fill(V::Element::ZERO);
-    let mut col = 0;
+    // Column `j` holds `m - j` entries, the diagonal first. `s` holds the whole
+    // triangle, so the early return is unreachable.
+    let mut rest = s;
     for j in 0..m {
-        s0.copy_to_slice(&mut s[col * l..][..l]);
-        col += m - j;
+        let Some((col, tail)) = core::mem::take(&mut rest).split_at_mut_checked((m - j) * l) else {
+            return;
+        };
+        if let Some(diag) = col.get_mut(..l) {
+            s0.copy_to_slice(diag);
+        }
+        rest = tail;
     }
 }
 

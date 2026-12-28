@@ -257,16 +257,19 @@ impl<E: FloatElement> Dwt<E> {
     }
 
     /// The lifting steps, in forward order.
+    #[thermite::no_panic]
     pub fn steps(&self) -> &[LiftingStep<E>] {
         &self.steps
     }
 
     /// The scales `$(k_s, k_d)$` of the approximation and detail bands.
+    #[thermite::no_panic]
     pub fn scales(&self) -> (E, E) {
         (self.ks, self.kd)
     }
 
     /// The border rule.
+    #[thermite::no_panic]
     pub fn border(&self) -> Border {
         self.border
     }
@@ -353,7 +356,7 @@ impl<E: FloatElement> Dwt<E> {
 
     /// One lifting step on the bands of a level of `n` samples. `negate` runs it backwards.
     #[inline(always)]
-    fn step<V: FloatVector<Element = E>>(&self, s: &mut [V], d: &mut [V], n: usize, st: &LiftingStep<E>, negate: bool) {
+    fn step<V:FloatVector<Element = E>>(&self, s: &mut [V], d: &mut [V], n: usize, st: &LiftingStep<E>, negate: bool) {
         let c = if negate { [-st.coefs[0], -st.coefs[1]] } else { st.coefs };
         match st.kind {
             StepKind::Predict => {
@@ -434,6 +437,7 @@ impl<E: FloatElement> Dwt<E> {
 
     /// The stationary band scales and their inverses, `[ks, kd, 1/ks, 1/kd]`, as
     /// [`swt_forward`](Self::swt_forward) (or, with `modwt`, [`modwt_forward`](Self::modwt_forward)) uses them.
+    #[thermite::no_panic]
     pub(crate) fn stationary_scales(&self, modwt: bool) -> [E; 4] {
         if modwt {
             let r = frac_1_sqrt2::<E>();
@@ -637,6 +641,7 @@ impl<E: FloatElement> Dwt<E> {
         }
     }
 
+    #[thermite::no_panic]
     fn modwt_inverse_scales(&self) -> (E, E) {
         let r = sqrt2::<E>();
         (self.inv_ks * r, self.inv_kd * r)
@@ -690,11 +695,13 @@ pub const fn max_levels(n: usize, border: Border) -> usize {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn sqrt2<E: FloatElement>() -> E {
     const_element!(ratio <E>: 6369051672525773 / 4503599627370496)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn frac_1_sqrt2<E: FloatElement>() -> E {
     const_element!(ratio <E>: 6369051672525773 / 9007199254740992)
 }
@@ -705,6 +712,7 @@ pub(crate) fn check_levels(n: usize, levels: usize, border: Border) {
 
 /// The dilation `$2^j$` of SWT level `j + 1`, reduced mod `n` (taps at `m + 2 D o`
 /// only matter mod `n`).
+#[thermite::no_panic]
 fn dilation(j: usize, n: usize) -> usize {
     let mut d = 1 % n;
     for _ in 0..j {
@@ -832,6 +840,7 @@ fn lift_circular<V: FloatVector>(t: &mut [V], u: &[V], r: [usize; 2], c: [V::Ele
 
 /// `$s \mathrel{*}= k_s$`, `$d \mathrel{*}= k_d$`, skipping unit scales.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn scale_pass<V: FloatVector>(s: &mut [V], d: &mut [V], ks: V::Element, kd: V::Element) {
     for (band, k) in [(s, ks), (d, kd)] {
         if k != V::Element::ONE {
@@ -964,18 +973,21 @@ fn lift53_int<V: SignedIntegerVector>(s: &mut [V], d: &mut [V], n: usize, border
 
 /// `$\lfloor (a + b) / 2 \rfloor$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn half_sum<V: SignedIntegerVector>(a: V, b: V) -> V {
     (a + b).srai::<1>()
 }
 
 /// `$\lfloor (a + b + 2) / 4 \rfloor$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn quarter_sum<V: SignedIntegerVector>(a: V, b: V) -> V {
     (a + b + V::TWO).srai::<2>()
 }
 
 /// `a - b` when `sub`, else `a + b`.
 #[inline(always)]
+#[thermite::no_panic]
 fn pm<V: SignedIntegerVector>(a: V, b: V, sub: bool) -> V {
     if sub { a - b } else { a + b }
 }

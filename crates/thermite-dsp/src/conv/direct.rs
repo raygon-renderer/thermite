@@ -32,6 +32,7 @@ fn split<E>(buf: &mut [E], lens: [usize; 3]) -> [&mut [E]; 3] {
     [taps, hist, &mut rest[..lens[2]]]
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> DirectFir<V> {
     /// `outputs` responses of `taps` taps each, processed `block` frames per call. Load
     /// each response with [`set_taps`](Self::set_taps) before the first call.
@@ -41,6 +42,7 @@ impl<V: FloatVector> DirectFir<V> {
     /// If `taps` or `outputs` is zero, or `block` is not a nonzero multiple of
     /// `V::LANES`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(taps: usize, outputs: usize, block: usize) -> Self {
         assert!(taps > 0 && outputs > 0, "taps and outputs must be nonzero");
         assert!(
@@ -70,6 +72,7 @@ impl<V: FloatVector> DirectFir<V> {
     ///
     /// If `output` is out of range or `h` is too long.
     #[inline(always)]
+    #[may_panic]
     pub fn set_taps(&mut self, buf: &mut [V::Element], output: usize, h: &[V::Element]) {
         assert!(output < self.outputs, "output out of range");
         assert!(h.len() <= self.taps, "more taps than the filter holds");
@@ -80,6 +83,7 @@ impl<V: FloatVector> DirectFir<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> BlockSliceNode<V> for DirectFir<V> {
     #[inline(always)]
     fn inputs(&self) -> usize {
@@ -102,6 +106,7 @@ impl<V: FloatVector> BlockSliceNode<V> for DirectFir<V> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn process_p<P: Policy>(&mut self, buf: &mut [V::Element], input: &[V::Element], output: &mut [V::Element]) {
         let (b, c_n, len) = (self.block, self.outputs, self.taps);
         assert_eq!(input.len(), b, "input must be one block");
@@ -123,7 +128,9 @@ impl<V: FloatVector> BlockSliceNode<V> for DirectFir<V> {
         }
     }
 
+    // Splits the caller's buffer, checked.
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         let [_, hist, planar] = split(buf, self.lens());
         hist.fill(V::Element::ZERO);
@@ -156,11 +163,12 @@ fn fir<V: FloatVector>(h: &[V::Element], hist: &[V::Element], y: &mut [V::Elemen
 
 /// [`fir`] for `K` output vectors from sample `n`, sharing each tap's broadcast.
 #[inline(always)]
+#[thermite::no_panic]
 fn fir_tile<V: FloatVector, const K: usize>(h: &[V::Element], hist: &[V::Element], y: &mut [V::Element], n: usize) {
     let (l, len) = (V::LANES, h.len());
     let mut acc = [V::ZERO; K];
-    for k in 0..len {
-        let tap = V::splat(h[k]);
+    for (k, &hk) in h.iter().enumerate() {
+        let tap = V::splat(hk);
         // SAFETY: `fir` asserted `hist.len() >= len - 1 + y.len()`, and `n + K l <=
         // y.len()`, so the `K l` elements from `n + len - 1 - k` are in range.
         unsafe {
@@ -170,7 +178,7 @@ fn fir_tile<V: FloatVector, const K: usize>(h: &[V::Element], hist: &[V::Element
             }
         }
     }
-    for q in 0..K {
-        acc[q].copy_to_slice(&mut y[n + q * l..][..l]);
+    for (a, out) in acc.iter().zip(y.get_mut(n..).unwrap_or_default().chunks_exact_mut(l)) {
+        a.copy_to_slice(out);
     }
 }

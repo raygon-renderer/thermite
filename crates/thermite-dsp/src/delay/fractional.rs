@@ -28,6 +28,7 @@ use crate::node::{Node, Settle, SliceNode};
 /// are a unit impulse at integer `d` in `0..TAPS`. Products of `(d - k)` before and after
 /// each `n` are shared, so the cost is linear in `TAPS`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn lagrange<V: FloatVector, const TAPS: usize>(d: V) -> [V; TAPS] {
     // prefix[n] = prod_{k < n} (d - k), suffix built from the top.
     let mut h = [V::ONE; TAPS];
@@ -50,6 +51,7 @@ pub fn lagrange<V: FloatVector, const TAPS: usize>(d: V) -> [V; TAPS] {
 
 /// `$(-1)^{N-n} / (n! (N-n)!)$`, the barycentric weight of node `n` of `0..=N`.
 #[inline(always)]
+#[thermite::no_panic]
 fn lagrange_weight<E: FloatElement>(n: usize, order: usize) -> E {
     let mut w = E::ONE;
     let mut k = 1;
@@ -66,6 +68,7 @@ fn lagrange_weight<E: FloatElement>(n: usize, order: usize) -> E {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn count<V: FloatVector>(n: usize) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt))
 }
@@ -74,6 +77,7 @@ pub(super) fn count<V: FloatVector>(n: usize) -> V {
 /// whole number of samples skipped (as a float) and the local delay, between `centre -
 /// 1/2` and `centre + 1/2` with `centre = (TAPS - 1) / 2`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn split<V: FloatVector>(d: V, taps: usize) -> (V, V) {
     let centre = count::<V>(taps - 1) * V::HALF;
     let skip = (d - centre + V::HALF).floor();
@@ -82,6 +86,7 @@ pub(super) fn split<V: FloatVector>(d: V, taps: usize) -> (V, V) {
 
 /// The shortest delay with every tap in the line: `centre - 1/2`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn shortest<V: FloatVector>(taps: usize) -> V {
     count::<V>(taps - 1) * V::HALF - V::HALF
 }
@@ -99,6 +104,7 @@ pub struct TapLagrange<V, const TAPS: usize> {
     hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, const TAPS: usize> TapLagrange<V, TAPS> {
     /// A tap reaching back up to `max_samples`, starting at the shortest delay.
     ///
@@ -106,11 +112,13 @@ impl<V: FloatVectorWithBits, const TAPS: usize> TapLagrange<V, TAPS> {
     ///
     /// If `TAPS < 2`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(max_samples: usize) -> Self {
         assert!(TAPS >= 2, "at least two taps");
         let lo = shortest::<V>(TAPS);
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, TAPS + 1, TAPS);
         Self {
-            ring: LaneRing::with_reach(max_samples + TAPS + 1, TAPS),
+            ring,
             delay: lo,
             lo,
             hi: count::<V>(max_samples).max(lo),
@@ -118,6 +126,7 @@ impl<V: FloatVectorWithBits, const TAPS: usize> TapLagrange<V, TAPS> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, const TAPS: usize> SliceNode<V> for TapLagrange<V, TAPS>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -130,13 +139,22 @@ where
         self.ring.len::<V>()
     }
 
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
-        // Asserts `buf` holds the ring.
-        self.ring.push::<V>(buf, x);
+        assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: `buf` holds the ring, per this function's contract.
+        unsafe { self.ring.push_unchecked::<V>(buf, x) };
         let (skip, local) = split(self.delay.max(self.lo).min(self.hi), TAPS);
         let h = lagrange::<V, TAPS>(local);
-        // SAFETY: `push` checked the length, and the ring reaches `TAPS` samples.
+        // SAFETY: `buf` holds the ring, as above, and the ring reaches `TAPS` samples.
         let y = unsafe { read::<V, TAPS>(&self.ring, buf, skip) };
         let mut out = V::ZERO;
         let mut n = 0;
@@ -148,9 +166,10 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
     }
 }
 
@@ -161,12 +180,13 @@ where
 ///
 /// `buf` holds the ring, which reaches `TAPS` samples.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) unsafe fn read<V: FloatVectorWithBits, const TAPS: usize>(ring: &LaneRing, buf: &[V::Element], skip: V) -> [V; TAPS]
 where
     <V::Bits as GenericVector>::Element: NumCast,
 {
-    let start = (V::Bits::splat(int((ring.i as u32).wrapping_sub(TAPS as u32 - 1))) - skip.cast::<V::Bits>())
-        & V::Bits::splat(int((ring.rows - 1) as u32));
+    let start = (V::Bits::splat(int(ring.position_u32().wrapping_sub(TAPS as u32 - 1))) - skip.cast::<V::Bits>())
+        & V::Bits::splat(int(ring.mask_u32()));
     unsafe { ring.window::<V, TAPS>(buf, start) }
 }
 
@@ -182,6 +202,7 @@ where
 ///
 /// Stable for `delay > N - 1`, most accurate from `N - 1/2` to `N + 1/2`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn thiran<V: FloatVector, const N: usize>(delay: V) -> [V; N] {
     let mut a = [V::ZERO; N];
     let mut prev = V::ONE;
@@ -210,6 +231,7 @@ pub struct Thiran<V, const N: usize> {
     y: [V; N],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Thiran<V, N> {
     /// A filter at rest delaying by `delay` samples per lane (`delay > N - 1`).
     #[inline(always)]
@@ -234,6 +256,7 @@ impl<V: FloatVector, const N: usize> Thiran<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Node<V> for Thiran<V, N> {
     const LATENCY: usize = 4 * N;
     const FMA_OPS: usize = 2 * N;
@@ -269,6 +292,7 @@ impl<V: FloatVector, const N: usize> Node<V> for Thiran<V, N> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Settle<V> for Thiran<V, N> {
     /// Unit gain at DC: every past input and output equals `x`.
     #[inline(always)]

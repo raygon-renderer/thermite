@@ -64,6 +64,7 @@ pub const fn crude<P: Policy>() -> bool {
 /// `V: FloatVector` bound suffices.
 #[inline(always)]
 #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+#[thermite::no_panic]
 pub(crate) fn two_sum<V: thermite::prelude::FloatVector>(a: V, b: V) -> (V, V) {
     let words = thermite::with_bits!([a, b]: [V; 2] as fn(v: [W; _]) -> [V; 2] {
         let [a, b] = v;
@@ -80,6 +81,7 @@ pub(crate) fn two_sum<V: thermite::prelude::FloatVector>(a: V, b: V) -> (V, V) {
 /// Elsewhere the plain product with a zero error.
 #[inline(always)]
 #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+#[thermite::no_panic]
 pub(crate) fn two_prod<V: thermite::prelude::FloatVector>(a: V, b: V) -> (V, V) {
     let words = thermite::with_bits!([a, b]: [V; 2] as fn(v: [W; _]) -> [V; 2] {
         let [a, b] = v;
@@ -95,6 +97,7 @@ pub(crate) fn two_prod<V: thermite::prelude::FloatVector>(a: V, b: V) -> (V, V) 
 /// Knuth's 2Sum on scalar elements.
 #[inline(always)]
 #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+#[thermite::no_panic]
 pub(crate) fn two_sum_e<E: thermite::element::FloatElement>(a: E, b: E) -> (E, E) {
     let s = a + b;
     let bb = s - a;
@@ -106,6 +109,7 @@ pub(crate) fn two_sum_e<E: thermite::element::FloatElement>(a: E, b: E) -> (E, E
 /// in twice the working precision, rounded once.
 #[inline(always)]
 #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+#[thermite::no_panic]
 pub(crate) fn dot2_splat<V: thermite::prelude::FloatVector>(h: &[V::Element], w: &[V]) -> V {
     let (mut s, mut c) = (V::ZERO, V::ZERO);
     for (&k, &v) in h.iter().zip(w) {
@@ -120,6 +124,7 @@ pub(crate) fn dot2_splat<V: thermite::prelude::FloatVector>(h: &[V::Element], w:
 /// `sum_i a[i] b[i]` as a compensated dot product (see [`dot2_splat`]), lane-wise.
 #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn dot2<V: thermite::prelude::FloatVector>(a: &[V], b: &[V]) -> V {
     let (mut s, mut c) = (V::ZERO, V::ZERO);
     for (&x, &y) in a.iter().zip(b) {

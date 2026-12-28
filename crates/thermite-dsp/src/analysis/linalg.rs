@@ -10,28 +10,33 @@ use thermite::prelude::*;
 use thermite_complex::{Complex, RealValue};
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn max<E: FloatElement>(a: E, b: E) -> E {
     if b > a { b } else { a }
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn min<E: FloatElement>(a: E, b: E) -> E {
     if b < a { b } else { a }
 }
 
 /// `|a|` with the sign of `b`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sign<E: FloatElement>(a: E, b: E) -> E {
     if b < E::ZERO { -abs(a) } else { abs(a) }
 }
 
 /// `|z|` without overflow or underflow in the squares.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn cabs<E: FloatElement + ScalarMath + RealValue>(z: Complex<E>) -> E {
     let (a, b) = (abs(z.re), abs(z.im));
     let (hi, lo) = (max(a, b), min(a, b));
@@ -45,6 +50,7 @@ pub(crate) fn cabs<E: FloatElement + ScalarMath + RealValue>(z: Complex<E>) -> E
 /// `a / b` by Smith's scaling (R. L. Smith, "Algorithm 116: Complex division", Commun.
 /// ACM 5(8), 1962), which does not overflow or underflow in `$|b|^2$`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(crate) fn cdiv<E: FloatElement + ScalarMath + RealValue>(a: Complex<E>, b: Complex<E>) -> Complex<E> {
     if abs(b.re) >= abs(b.im) {
         let r = b.im / b.re;
@@ -84,13 +90,18 @@ impl core::fmt::Display for NoConvergence {
 ///
 /// # Errors
 ///
-/// [`NoConvergence`] if an eigenvalue has not deflated after 30 iterations.
+/// [`NoConvergence`] if an eigenvalue has not deflated after 30 iterations, or if an entry is
+/// not finite.
 ///
 /// # Panics
 ///
 /// If `a.len() != n * n`.
 pub fn eigvals<E: FloatElement + ScalarMath + RealValue>(a: &[E], n: usize) -> Result<Vec<Complex<E>>, NoConvergence> {
     assert!(a.len() == n * n, "a must be n x n");
+    // Balancing divides an infinite column sum forever.
+    if a.iter().any(|&x| x - x != E::ZERO) {
+        return Err(NoConvergence);
+    }
     let mut h = a.to_vec();
     // Products of entries (the 2 x 2 deflation, the shifts) overflow above about the
     // square root of the largest float and lose everything near the subnormals: scale by
@@ -110,7 +121,8 @@ pub fn eigvals<E: FloatElement + ScalarMath + RealValue>(a: &[E], n: usize) -> R
 /// Scales `h` by a power of two (in steps of `$2^{16}$`, exact) so its largest magnitude
 /// lies in `$[2^{-16}, 2^{16})$`, and returns the step and count that undo it. A zero or
 /// non-finite matrix is left alone.
-fn pow2_normalize<E: FloatElement>(h: &mut [E]) -> (E, usize) {
+#[thermite::no_panic]
+pub(super) fn pow2_normalize<E: FloatElement>(h: &mut [E]) -> (E, usize) {
     let mut m = h.iter().fold(E::ZERO, |m, &x| max(m, abs(x)));
     let big = E::from_int(1 << 16);
     let small = E::ONE / big;
@@ -394,6 +406,7 @@ fn hqr<E: FloatElement + ScalarMath + RealValue>(a: &mut [E], n: usize) -> Resul
 
 /// `$\sqrt{z}$`, principal branch.
 #[inline(always)]
+#[thermite::no_panic]
 fn csqrt<E: FloatElement + ScalarMath + RealValue>(z: Complex<E>) -> Complex<E> {
     let r = cabs(z);
     if r == E::ZERO {
@@ -406,6 +419,7 @@ fn csqrt<E: FloatElement + ScalarMath + RealValue>(z: Complex<E>) -> Complex<E> 
 
 /// `|re| + |im|`, the cheap modulus for deflation tests.
 #[inline(always)]
+#[thermite::no_panic]
 fn cabs1<E: FloatElement + RealValue>(z: Complex<E>) -> E {
     abs(z.re) + abs(z.im)
 }
@@ -715,6 +729,12 @@ pub fn eigh_top_complex<E: FloatElement + ScalarMath + RealValue>(
             m[j * n + i] = a[i * n + j].conj();
         }
     }
+    // Squared entries leave the range long before the entries do.
+    let mut parts: Vec<E> = m.iter().flat_map(|z| [z.re, z.im]).collect();
+    let (undo, scalings) = pow2_normalize(&mut parts);
+    for (z, p) in m.iter_mut().zip(parts.chunks_exact(2)) {
+        *z = Complex::new(p[0], p[1]);
+    }
     // Householder vectors (unit, acting on entries k + 1..n); H = I - 2 v v^H.
     let mut reflectors: Vec<Vec<Complex<E>>> = Vec::new();
     for k in 0..n.saturating_sub(2) {
@@ -773,7 +793,12 @@ pub fn eigh_top_complex<E: FloatElement + ScalarMath + RealValue>(
         off[k] = r;
         d[k + 1] = if r == E::ZERO { d[k] } else { d[k] * e * (E::ONE / r) };
     }
-    let eig = super::eigh_tridiagonal_top(&diag, &off, count);
+    let mut eig = super::eigh_tridiagonal_top(&diag, &off, count);
+    for v in &mut eig.values {
+        for _ in 0..scalings {
+            *v = *v * undo;
+        }
+    }
     let mut out: Vec<Complex<E>> = Vec::with_capacity(count * n);
     for c in 0..count {
         let y = &eig.vectors[c * n..(c + 1) * n];

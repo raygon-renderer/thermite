@@ -22,6 +22,7 @@
 //!   ([`McNormalization`]) normalization.
 
 mod fdaf;
+mod gram_layout;
 mod lattice;
 mod lms;
 mod mcfdaf;

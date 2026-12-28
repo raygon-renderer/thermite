@@ -26,6 +26,7 @@ use crate::random::{Rng, SeedLanes, WordRng};
 
 /// `$\Delta \cdot \mathrm{round}(x / \Delta)$` per lane (ties to even).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn quantize<V: FloatVector>(x: V, step: V) -> V {
     let q = x / step;
     // Beyond 1 / EPSILON every float is already an integer multiple.
@@ -38,14 +39,26 @@ pub fn quantize<V: FloatVector>(x: V, step: V) -> V {
 #[derive(Debug, Clone)]
 pub struct Tpdf<V: RandomVector, G = Rng<V>> {
     rng: G,
+    rng0: G,
     half: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> Tpdf<V, G> {
     /// Dither for step `step`, from `rng`.
     #[inline(always)]
     pub fn new(step: V, rng: G) -> Self {
-        Self { rng, half: step * V::HALF }
+        Self {
+            rng0: rng.clone(),
+            rng,
+            half: step * V::HALF,
+        }
+    }
+
+    /// Back to the generator it was built with.
+    #[inline(always)]
+    pub fn reset(&mut self) {
+        self.rng = self.rng0.clone();
     }
 
     /// Lane `i` seeded from `seed + i`.
@@ -79,6 +92,7 @@ pub struct NoiseShaper<V: RandomVector, const K: usize, G = Rng<V>> {
     levels: Option<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, const K: usize, G: WordRng<V::Bits>> NoiseShaper<V, K, G> {
     /// A shaper to `step` with NTF coefficients `c` (`c[k]` multiplies `$z^{-(k+1)}$`) and
     /// `dither` (or none).
@@ -104,6 +118,7 @@ impl<V: RandomVector, const K: usize, G: WordRng<V::Bits>> NoiseShaper<V, K, G> 
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, const K: usize, G: WordRng<V::Bits>> Node<V> for NoiseShaper<V, K, G> {
     const LATENCY: usize = 4 * K + 4;
     const FMA_OPS: usize = K + 2;
@@ -138,15 +153,20 @@ impl<V: RandomVector, const K: usize, G: WordRng<V::Bits>> Node<V> for NoiseShap
         y
     }
 
+    /// Clears the error history and returns the dither to where construction left it.
     #[inline(always)]
     fn reset(&mut self) {
         self.err = [V::ZERO; K];
+        if let Some(t) = &mut self.dither {
+            t.reset();
+        }
     }
 }
 
 /// The NTF coefficients of an order-`K` sigma-delta modulator, `$(1 - z^{-1})^K$` without
 /// its leading 1: `$c_k = (-1)^k \binom{K}{k}$`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn sigma_delta_ntf<V: FloatVector, const K: usize>() -> [V; K] {
     let mut c = [V::ZERO; K];
     let mut b = V::ONE;

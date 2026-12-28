@@ -18,7 +18,9 @@ use crate::node::Node;
 /// Positions are held as an integer index plus a fraction in 0...1, so the fraction
 /// keeps full precision however long the table. `speed` is per lane, in table samples
 /// per tick, and must lie in `0 <= speed < len` (forward playback, at most one wrap per
-/// tick). A source: the input is ignored.
+/// tick). A source: the input is ignored. A one-shot voice at a negative position (a
+/// start below 0) holds the first sample until its position reaches 0, and a NaN start
+/// or speed gives NaN.
 #[derive(Debug, Clone, Copy)]
 pub struct TablePlayer<'a, V: GenericVector> {
     table: &'a [V::Element],
@@ -31,6 +33,7 @@ pub struct TablePlayer<'a, V: GenericVector> {
     start: V,
 }
 
+#[thermite::no_panic_all]
 impl<'a, V: FloatVectorWithBits> TablePlayer<'a, V> {
     /// Voices at `start` (table samples, per lane) moving `speed` samples per tick.
     ///
@@ -39,6 +42,7 @@ impl<'a, V: FloatVectorWithBits> TablePlayer<'a, V> {
     /// If `table` is empty, or longer than the element type counts exactly (`2^24`
     /// for `f32`, `2^53` for `f64`).
     #[inline(always)]
+    #[may_panic]
     pub fn new(table: &'a [V::Element], start: V, speed: V, looping: bool) -> Self {
         let bits = <V::Element as FloatElementWithBits>::MANTISSA_BITS + 1;
         assert!(!table.is_empty(), "empty table");
@@ -64,7 +68,9 @@ impl<'a, V: FloatVectorWithBits> TablePlayer<'a, V> {
     #[inline(always)]
     pub fn restart(&mut self, m: V::Mask, start: V) {
         let start = if self.looping {
-            start - (start / self.len).floor() * self.len
+            // A start just below a multiple of the length rounds up to the length itself.
+            let wrapped = start - (start / self.len).floor() * self.len;
+            wrapped.cmp_ge(self.len).select(V::ZERO, wrapped)
         } else {
             start
         };
@@ -86,6 +92,7 @@ impl<'a, V: FloatVectorWithBits> TablePlayer<'a, V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for TablePlayer<'_, V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -104,11 +111,15 @@ where
         } else {
             next
         };
-        // Clamped so a finished one-shot voice still reads in bounds.
-        let s0 = V::gather(self.table, self.index.min(last).cast::<V::Bits>());
+        // Clamped so a finished one-shot voice still reads in bounds. A negative index
+        // reads entry 0 and a NaN one some in-bounds entry: nothing is ever zeroed.
+        let (i0, i1) = (self.index.min(last), next.min(last));
+        let i0 = i0.cmp_ge(V::ZERO).select(i0, V::ZERO);
+        let i1 = i1.cmp_ge(V::ZERO).select(i1, V::ZERO);
+        let s0 = V::gather_or_zero(self.table, i0.cast::<V::Bits>());
         let s1 = next
             .cmp_lt(self.len)
-            .select(V::gather(self.table, next.min(last).cast::<V::Bits>()), V::ZERO);
+            .select(V::gather_or_zero(self.table, i1.cast::<V::Bits>()), V::ZERO);
         let mut out = self.frac.mul_adde(s1 - s0, s0);
 
         let f = self.frac + self.speed;

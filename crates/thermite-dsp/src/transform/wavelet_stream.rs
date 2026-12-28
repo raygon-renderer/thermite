@@ -26,11 +26,13 @@ impl<V> Subbands<V> {
 
     /// The number of levels.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn levels(&self) -> usize {
         self.details.len()
     }
 
     /// Empties every band, keeping the allocations.
+    #[thermite::no_panic]
     pub fn clear(&mut self) {
         for d in &mut self.details {
             d.clear();
@@ -53,6 +55,7 @@ struct Reach {
 
 /// The positions a step reads relative to the sample it changes: `s_{i+o}` from `d_i` is
 /// `2o - 1`, `d_{i+o}` from `s_i` is `2o + 1`. A second tap is 2 further.
+#[thermite::no_panic]
 fn step_offsets<E: FloatElement>(st: &LiftingStep<E>) -> (isize, isize) {
     let first = match st.kind {
         StepKind::Predict => 2 * st.offset - 1,
@@ -100,6 +103,7 @@ impl Reach {
 
     /// Analysis pairs `(s_i, d_i)` final after `m` samples of a level: a prefix of pairs
     /// whose values depend on no position past `m - 1`.
+    #[thermite::no_panic]
     fn analysis_pairs(&self, m: usize) -> usize {
         let last = m as isize - 1;
         let mut i = 0;
@@ -116,6 +120,7 @@ impl Reach {
 
     /// Synthesis samples final given `q` coefficient pairs of a level (positions
     /// `0..2q`): a prefix of samples depending on no position past `2q - 1`.
+    #[thermite::no_panic]
     fn synthesis_samples(&self, q: usize) -> usize {
         let last = 2 * q as isize - 1;
         if let Some(p) = self.start.iter().position(|&e| e > last) {
@@ -133,6 +138,7 @@ impl Reach {
 
 /// The even window start keeping `next` (the first position still to emit) computable at
 /// the end of the stream, and at least two of the `m` positions seen.
+#[thermite::no_panic]
 fn window_start(next: usize, total: isize, m: usize) -> usize {
     let ws = (next as isize - total).min(m as isize - 2).max(0) as usize;
     ws & !1
@@ -194,6 +200,7 @@ impl<V: FloatVector> DwtAnalyzer<V> {
 
     /// The number of levels.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn levels(&self) -> usize {
         self.levels.len()
     }
@@ -225,6 +232,7 @@ impl<V: FloatVector> DwtAnalyzer<V> {
 
     /// Forgets the stream.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn reset(&mut self) {
         for lv in &mut self.levels {
             lv.buf.clear();
@@ -357,6 +365,7 @@ impl<V: FloatVector> DwtSynthesizer<V> {
 
     /// The number of levels.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn levels(&self) -> usize {
         self.levels.len()
     }
@@ -389,6 +398,7 @@ impl<V: FloatVector> DwtSynthesizer<V> {
 
     /// Forgets the stream.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn reset(&mut self) {
         for lv in &mut self.levels {
             lv.s.clear();

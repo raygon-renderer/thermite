@@ -79,6 +79,7 @@ pub struct RemezOptions {
     pub refine: bool,
 }
 
+#[thermite::no_panic_all]
 impl Default for RemezOptions {
     fn default() -> Self {
         Self {
@@ -351,6 +352,7 @@ fn precision_bound<E: FloatElement + ScalarMath>(
 }
 
 /// The number of cosine coefficients `r` of a design.
+#[thermite::no_panic]
 fn coefficients(taps: usize, odd: bool) -> usize {
     if taps % 2 == 1 && !odd { taps / 2 + 1 } else { taps / 2 }
 }
@@ -367,7 +369,7 @@ fn solve<E: FloatElement + ScalarMath, V: FloatVector<Element = E>>(
     iterations: &mut usize,
 ) -> Result<Remez<E>, RemezError<E>> {
     let r = coefficients(taps, odd);
-    let grid = Grid::new(taps, bands, odd, options.grid_density, spec);
+    let grid = Grid::new(taps, bands, odd, options.grid_density, spec, V::LANES);
     assert!(grid.f.len() > r, "grid too small for the number of taps");
     let start = if r > options.scaling_above {
         // Same type at about half the coefficients (taps - 2 r keeps the parity), on its
@@ -417,7 +419,7 @@ fn uniform(points: usize, r: usize) -> Vec<usize> {
 
 /// The dense grid: relative frequencies, `x = cos 2 pi f` (as [`Abscissa`] columns), and
 /// the desired value and weight of the cosine problem. The columns `u`, `v`, `d`, `w` are
-/// padded with copies of the last point to a multiple of [`PAD`], so the error kernel
+/// padded with copies of the last point to [`padded_len`], so the error kernel
 /// only sees full vectors. `f.len()` is the real point count.
 struct Grid<E> {
     f: Vec<E>,
@@ -429,15 +431,31 @@ struct Grid<E> {
     band_start: Vec<usize>,
 }
 
-/// Grid columns are padded to a multiple of this (the widest vector's lane count).
+/// Grid columns are padded to a multiple of this, or of a wider vector's lane count.
 const PAD: usize = 16;
+
+/// The least multiple of `max(PAD, lanes)` that is at least `n`. Lane counts are powers of two,
+/// so `lanes` divides it.
+#[thermite::no_panic]
+fn padded_len(n: usize, lanes: usize) -> usize {
+    let unit = if lanes > PAD { lanes } else { PAD };
+    n.div_ceil(unit) * unit
+}
 
 impl<E: FloatElement + ScalarMath> Grid<E> {
     /// scipy's grid: spacing `0.5 / (density r)` from each band's lower edge, the last
     /// point at or below the upper edge moved onto it. For odd symmetry a first point
     /// below one spacing moves up to it (`Q(0) = 0`), and for types II and III a last
     /// point within one spacing of 1/2 is dropped (`Q(1/2) = 0`).
-    fn new(taps: usize, bands: &[[E; 2]], odd: bool, density: usize, spec: &impl Fn(usize, E) -> (E, E)) -> Self {
+    /// The columns are padded for vectors of `lanes` lanes ([`padded_len`]).
+    fn new(
+        taps: usize,
+        bands: &[[E; 2]],
+        odd: bool,
+        density: usize,
+        spec: &impl Fn(usize, E) -> (E, E),
+        lanes: usize,
+    ) -> Self {
         let r = coefficients(taps, odd);
         let delf = E::FRAC_1_2 / int::<E>(density * r);
         let (mut f, mut d, mut w) = (Vec::new(), Vec::new(), Vec::new());
@@ -474,7 +492,7 @@ impl<E: FloatElement + ScalarMath> Grid<E> {
             w.pop();
         }
         band_start.push(f.len());
-        let padded = f.len().div_ceil(PAD) * PAD;
+        let padded = padded_len(f.len(), lanes);
         let (mut u, mut v) = (Vec::with_capacity(padded), Vec::with_capacity(padded));
         for i in 0..f.len() {
             let q = q_factor(f[i], taps, odd);
@@ -594,6 +612,7 @@ impl<E: FloatElement + ScalarMath> Grid<E> {
 }
 
 /// `Q(f)` of the type: 1, `cos pi f`, `sin 2 pi f` or `sin pi f`.
+#[thermite::no_panic]
 fn q_factor<E: FloatElement + ScalarMath>(f: E, taps: usize, odd: bool) -> E {
     match (taps % 2 == 1, odd) {
         (true, false) => E::ONE,
@@ -684,10 +703,10 @@ impl<E: FloatElement + ScalarMath> Level<E> {
     }
 
     /// `P` at each relative frequency of `f` by the second barycentric form, into
-    /// `out[..f.len()]` (`out` is resized to a multiple of [`PAD`]).
+    /// `out[..f.len()]` (`out` is resized to [`padded_len`]).
     // RULE ZERO: scalar staging, then the dispatched `error_kernel`; no `V` arithmetic.
     fn eval_many<V: FloatVector<Element = E>>(&self, f: &[E], out: &mut Vec<E>) {
-        let padded = f.len().div_ceil(PAD) * PAD;
+        let padded = padded_len(f.len(), V::LANES);
         let (mut u, mut v) = (Vec::with_capacity(padded), Vec::with_capacity(padded));
         for &p in f {
             let x = Abscissa::at(p);
@@ -1125,8 +1144,8 @@ fn alpha_by_solve<E: FloatElement>(level: &Level<E>, r: usize) -> Vec<E> {
 
 /// `err[i] = w_i (d_i - P(x_i))` for grid columns `g = [u, v, d, w]` and the interpolant's
 /// nodes `n = [u, v, a, y]`, lanes = grid points: the second barycentric form at
-/// `V::LANES` points at once, the nodes broadcast one by one. `err.len()` is a multiple
-/// of [`PAD`], which every lane count up to 16 divides.
+/// `V::LANES` points at once, the nodes broadcast one by one. `err.len()` is a
+/// [`padded_len`], which `V::LANES` divides.
 #[thermite::dispatch(V, outline)]
 fn error_kernel<V: FloatVector>(g: [&[V::Element]; 4], n: [&[V::Element]; 4], err: &mut [V::Element]) {
     assert!(err.len().is_multiple_of(V::LANES), "grid padded to whole vectors");
@@ -1161,15 +1180,18 @@ fn error_kernel<V: FloatVector>(g: [&[V::Element]; 4], n: [&[V::Element]; 4], er
     }
 }
 
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
 
+#[thermite::no_panic]
 fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }
 
 
+#[thermite::no_panic]
 fn max<E: FloatElement>(a: E, b: E) -> E {
     if b > a { b } else { a }
 }
@@ -1184,6 +1206,7 @@ struct Abscissa<E> {
     v: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> Abscissa<E> {
     fn at(f: E) -> Self {
         let (s, c) = (f.scalar_sin_pi(), f.scalar_cos_pi());

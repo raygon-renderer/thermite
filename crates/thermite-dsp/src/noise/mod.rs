@@ -28,6 +28,7 @@ pub use procedural::{Ease, Eased, FractalEaseNoise, FractalNoise, Interpolation,
 
 /// Keeps the low 32 bits, so 64-bit lanes follow the same sequence as 32-bit ones.
 #[inline(always)]
+#[thermite::no_panic]
 fn low32<B: UnsignedIntegerVector>(x: B) -> B
 where
     B::Element: NumCast,
@@ -42,6 +43,7 @@ where
 /// A 32-bit hash after degski: three rounds of
 /// `(x ^ (x >> 16)) * 0x45d9f3b`, on 32-bit values.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn hash32x<B: UnsignedIntegerVector>(x: B) -> B
 where
     B::Element: NumCast,
@@ -63,6 +65,7 @@ pub struct Noise<V: FloatVectorWithBits> {
     state0: V::Bits,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Clone for Noise<V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -72,6 +75,7 @@ impl<V: FloatVectorWithBits> Clone for Noise<V> {
 
 impl<V: FloatVectorWithBits> Copy for Noise<V> {}
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Noise<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -91,6 +95,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for Noise<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -114,6 +119,7 @@ where
 
 /// Pink noise (falling 3 dB per octave): white noise through [`Pinkpass`].
 #[inline(always)]
+#[thermite::no_panic]
 pub fn pink<V: FloatVectorWithBits>(seed: u64) -> (Noise<V>, Pinkpass<V>)
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -124,6 +130,7 @@ where
 /// Brown noise (falling 6 dB per octave): white noise through a 10 Hz one-pole lowpass,
 /// scaled by an empirical 13.7.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn brown<V: FloatVectorWithBits + TranscendentalMath>(sample_rate: V, seed: u64) -> (Noise<V>, FirstOrder<V>)
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -171,6 +178,7 @@ pub type GaussNoise<V> = Gauss<V, Rng<V>>;
 /// [`GaussFast`] on the default generator.
 pub type GaussFastNoise<V> = GaussFast<V, Rng<V>>;
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> White<V, G> {
     /// Noise drawn from `rng`, one word per lane per sample.
     #[inline(always)]
@@ -192,6 +200,7 @@ impl<V: RandomVector, G: WordRng<V::Bits>> White<V, G> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> Gauss<V, G> {
     /// Noise drawn from `rng`.
     #[inline(always)]
@@ -214,6 +223,7 @@ impl<V: RandomVector, G: WordRng<V::Bits>> Gauss<V, G> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> GaussFast<V, G> {
     /// Noise drawn from `rng`, one word per lane per sample.
     #[inline(always)]
@@ -235,6 +245,7 @@ impl<V: RandomVector, G: WordRng<V::Bits>> GaussFast<V, G> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> Node<V> for White<V, G> {
     // xoshiro's state update: a handful of integer ops, no FMAs.
     const LATENCY: usize = 2;
@@ -251,6 +262,7 @@ impl<V: RandomVector, G: WordRng<V::Bits>> Node<V> for White<V, G> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V> for Gauss<V, G> {
     const LATENCY: usize = 2;
     const FMA_OPS: usize = 30;
@@ -274,6 +286,7 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector, G: WordRng<V::Bits>> Node<V> for GaussFast<V, G> {
     const LATENCY: usize = 2;
     const FMA_OPS: usize = 1;
@@ -359,6 +372,7 @@ pub struct Mls<V: FloatVectorWithBits> {
     s0: V::Bits,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Clone for Mls<V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -370,6 +384,7 @@ impl<V: FloatVectorWithBits> Clone for Mls<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Mls<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -377,6 +392,7 @@ where
     /// Register length `n` (1...31). Lane `i` starts at `1 + h % (2^n - 1)` for a 32-bit
     /// hash `h` of `seed + i`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(n: u32, seed: u64) -> Self {
         assert!((1..=31).contains(&n), "register length 1...31");
         let len = (1u32 << n) - 1;
@@ -391,6 +407,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for Mls<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -435,6 +452,7 @@ pub struct Hold<V: FloatVectorWithBits> {
     rng0: V::Bits,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Hold<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -456,6 +474,7 @@ where
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for Hold<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -467,10 +486,13 @@ where
     fn tick_p<P: Policy>(&mut self, x: V) -> V {
         self.rng = low32(self.rng + V::Bits::splat(int(1)));
         let r = hash32x(self.rng).shri::<8>().cast::<V>() * thermite::const_splat!(ratio <V::Element>: 1 / 16777216);
-        let due = self.remaining.cmp_lt(self.sample_duration * V::HALF);
+        // A sample taken at frequency 0 has no end: take the next one once there is a rate.
+        let stalled = self.frequency.cmp_gt(V::ZERO) & !self.remaining.is_finite();
+        let remaining = stalled.select(V::ZERO, self.remaining);
+        let due = remaining.cmp_lt(self.sample_duration * V::HALF);
         let interval = r.mix(V::ONE - self.variability, V::ONE + self.variability) / self.frequency;
         self.hold = due.select(x, self.hold);
-        self.remaining = due.select(self.remaining + interval, self.remaining) - self.sample_duration;
+        self.remaining = due.select(remaining + interval, remaining) - self.sample_duration;
         self.hold
     }
 

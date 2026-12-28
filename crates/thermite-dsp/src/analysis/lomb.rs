@@ -64,7 +64,7 @@ pub struct LombScargle<E> {
     t: Vec<E>,
     w: Vec<E>,
     wy: Vec<E>,
-    /// `Y = sum w y`.
+    /// `Y = sum w y` (of the centred data with a floating mean).
     y_mean: E,
     /// `YY`, less `Y^2` with a floating mean.
     yy: E,
@@ -118,9 +118,16 @@ impl<E: FloatElement> LombScargle<E> {
         for v in &mut w {
             *v = *v * inv;
         }
-        let wy: Vec<E> = w.iter().zip(y).map(|(&a, &b)| a * b).collect();
+        // With a fitted offset the data's own mean drops out of the fit. Removing it first keeps
+        // `yy` from cancelling. `y_mean` is then what rounding left of it.
+        let offset = if floating_mean {
+            w.iter().zip(y).fold(E::ZERO, |s, (&a, &b)| a.mul_add(b, s))
+        } else {
+            E::ZERO
+        };
+        let wy: Vec<E> = w.iter().zip(y).map(|(&a, &b)| a * (b - offset)).collect();
         let y_mean = wy.iter().fold(E::ZERO, |s, &v| s + v);
-        let mut yy = wy.iter().zip(y).fold(E::ZERO, |s, (&a, &b)| a.mul_add(b, s));
+        let mut yy = wy.iter().zip(y).fold(E::ZERO, |s, (&a, &b)| a.mul_add(b - offset, s));
         if floating_mean {
             yy = (-y_mean).mul_add(y_mean, yy);
         }
@@ -135,16 +142,19 @@ impl<E: FloatElement> LombScargle<E> {
     }
 
     /// Number of samples.
+    #[thermite::no_panic]
     pub fn len(&self) -> usize {
         self.t.len()
     }
 
     /// No samples (never true: [`new`](Self::new) rejects empty data).
+    #[thermite::no_panic]
     pub fn is_empty(&self) -> bool {
         self.t.is_empty()
     }
 
     /// The scale applied to `p` for `normalization`.
+    #[thermite::no_panic]
     fn scale(&self, normalization: LombNormalization) -> E {
         match normalization {
             LombNormalization::Power => E::from_int(self.t.len() as thermite::LargeInt) * E::FRAC_1_4,
@@ -296,6 +306,7 @@ impl<E: FloatElement> LombScargle<E> {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn from_usize<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
@@ -320,6 +331,7 @@ fn nufft_strengths<V: RealMath>(
 
 /// Sine and cosine of a scalar through the vector math (one lane).
 #[inline(always)]
+#[thermite::no_panic]
 fn sincos_scalar<V: RealMath>(x: V::Element) -> (V::Element, V::Element) {
     let (s, c) = V::splat(x).sin_cos();
     (s.extractv(0), c.extractv(0))
@@ -334,6 +346,7 @@ struct EsKernel<E> {
     beta: E,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> EsKernel<E> {
     fn new(tolerance: E) -> Self {
         // Smallest w with 10^w * tolerance >= 10, i.e. ceil(log10(10 / tolerance)).
@@ -539,6 +552,7 @@ enum Output<'a, E> {
 
 /// Accumulates the sums for one sample's sine and cosine.
 #[inline(always)]
+#[thermite::no_panic]
 fn accumulate<V: RealMath>(acc: &mut Sums<V>, w: V, wy: V, s: V, c: V) {
     let wc = w * c;
     acc.c += wc;
@@ -550,6 +564,7 @@ fn accumulate<V: RealMath>(acc: &mut Sums<V>, w: V, wy: V, s: V, c: V) {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn zero_sums<V: RealMath>() -> Sums<V> {
     Sums {
         c: V::ZERO,
@@ -563,6 +578,7 @@ fn zero_sums<V: RealMath>() -> Sums<V> {
 
 /// Solves the decoupled least-squares fit from the sums.
 #[inline(always)]
+#[thermite::no_panic]
 fn solve<V: RealMath>(m: &Sums<V>, y_mean: V, floating_mean: bool) -> Fit<V> {
     let ss_raw = V::ONE - m.cc;
     let (mut cc, mut ss, mut cs) = (m.cc, ss_raw, m.cs);
@@ -634,6 +650,7 @@ fn store_lanes<V: GenericVector>(v: V, out: &mut [V::Element]) {
 
 /// Loads `count <= LANES` values, the rest padded with the last.
 #[inline(always)]
+#[thermite::no_panic]
 fn load_lanes<V: GenericVector>(x: &[V::Element]) -> V {
     if x.len() == V::LANES {
         V::from_slice(x)

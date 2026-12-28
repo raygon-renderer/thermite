@@ -47,6 +47,7 @@ impl<V: FloatVector, F: FftBackend<V::Element>> MimoUpols<V, F> {
 
     /// Partitions per response.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn parts(&self) -> usize {
         self.seg.parts()
     }

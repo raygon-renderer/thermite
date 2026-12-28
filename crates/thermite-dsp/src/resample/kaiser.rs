@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use thermite::math::ScalarMath;
 
 /// `I0(x)`, the modified Bessel function of order 0 (power series, for Kaiser windows).
+#[thermite::no_panic]
 fn bessel_i0(x: f64) -> f64 {
     let (mut sum, mut term, q) = (1.0, 1.0, x * x / 4.0);
     let mut k = 1.0;
@@ -36,12 +37,15 @@ pub struct Resampler {
     half: usize,
 }
 
+#[thermite::no_panic_all]
 impl Resampler {
     /// Weights for signals of `len_in` samples from rate `from` to rate `to`, with
     /// `half` taps each side and Kaiser `beta`.
+    #[may_panic]
     pub fn new(len_in: usize, from: f64, to: f64, half: usize, beta: f64) -> Self {
         let ratio = to / from;
-        let len = (len_in as f64 * ratio).ceil() as usize;
+        // Not through the rounded ratio, which would put a whole length just above itself.
+        let len = (len_in as f64 * to / from).ceil() as usize;
         let fc = 0.97 * if ratio < 1.0 { ratio } else { 1.0 };
         let norm = bessel_i0(beta);
         let width = 2 * half;
@@ -88,6 +92,7 @@ impl Resampler {
     ///
     /// If `x` is not the length this resampler was made for, or `out` is not
     /// `len_out()`.
+    #[may_panic]
     pub fn process(&self, x: &[f64], out: &mut [f64]) {
         assert!(
             x.len() == self.len_in && out.len() == self.len_out(),

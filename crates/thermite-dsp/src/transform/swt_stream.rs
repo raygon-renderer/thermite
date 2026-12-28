@@ -10,6 +10,7 @@ use super::wavelet_stream::Subbands;
 
 /// `[lo, hi]` hull of two ranges.
 #[inline(always)]
+#[thermite::no_panic]
 fn hull(a: (isize, isize), b: (isize, isize)) -> (isize, isize) {
     (a.0.min(b.0), a.1.max(b.1))
 }
@@ -17,6 +18,7 @@ fn hull(a: (isize, isize), b: (isize, isize)) -> (isize, isize) {
 /// The positions the outputs of one stationary level at dilation `dil` depend on, relative
 /// to the output position: `(analysis approx, analysis detail, synthesis output)`. Analysis
 /// reads the level input, and synthesis reads both coefficient bands.
+#[thermite::no_panic]
 fn level_ranges<E: FloatElement>(dwt: &Dwt<E>, dil: usize) -> ((isize, isize), (isize, isize), (isize, isize)) {
     let dil = dil as isize;
     let taps = |o: isize, two: bool| {
@@ -48,6 +50,7 @@ fn level_ranges<E: FloatElement>(dwt: &Dwt<E>, dil: usize) -> ((isize, isize), (
 }
 
 /// Lookahead `max(hi, 0)` and history `max(hi, 0) - min(lo, 0)` of a range.
+#[thermite::no_panic]
 fn look(r: (isize, isize)) -> (usize, usize) {
     let a = r.1.max(0) as usize;
     (a, a + (-r.0.min(0)) as usize)
@@ -120,6 +123,7 @@ impl<V: FloatVector> SwtAnalyzer<V> {
 
     /// The number of levels.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn levels(&self) -> usize {
         self.levels.len()
     }
@@ -178,6 +182,7 @@ impl<V: FloatVector> SwtAnalyzer<V> {
 
     /// Forgets the stream (zero state).
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn reset(&mut self) {
         for lv in &mut self.levels {
             lv.hist.fill(V::ZERO);
@@ -271,12 +276,14 @@ impl<V: FloatVector> SwtSynthesizer<V> {
 
     /// The number of levels.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn levels(&self) -> usize {
         self.levels.len()
     }
 
     /// The delay in samples from an analyzer's input to this synthesizer's output.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn latency(&self) -> usize {
         self.latency
     }
@@ -329,6 +336,7 @@ impl<V: FloatVector> SwtSynthesizer<V> {
 
     /// Forgets the stream (zero state).
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn reset(&mut self) {
         for lv in &mut self.levels {
             lv.hs.fill(V::ZERO);

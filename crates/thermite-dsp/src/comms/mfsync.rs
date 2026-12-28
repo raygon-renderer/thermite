@@ -45,6 +45,7 @@ pub struct FarrowBank<E> {
     coef: Vec<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> FarrowBank<E> {
     /// The bank for the response `h` (a function of `u` in input samples), `taps` taps
     /// (even) and degree `degree`: interval `k` covers `$u \in [k - L/2, k - L/2 + 1)$`.
@@ -52,6 +53,7 @@ impl<E: FloatElement + ScalarMath> FarrowBank<E> {
     /// # Panics
     ///
     /// If `taps` is zero or odd.
+    #[may_panic]
     pub fn from_response<F: Fn(E) -> E>(h: F, taps: usize, degree: usize) -> Self {
         assert!(taps > 0 && taps.is_multiple_of(2), "taps must be even and positive");
         let n = degree + 1;
@@ -106,6 +108,7 @@ impl<E: FloatElement + ScalarMath> FarrowBank<E> {
     /// the sample period `1 / sps` so that root-raised-cosine symbols at unit amplitude
     /// come out as raised-cosine symbols at unit amplitude (the continuous convolution,
     /// exact for sampling above the pulse bandwidth `(1 + beta) / 2`).
+    #[may_panic]
     pub fn root_raised_cosine(beta: E, sps: E, span: usize, degree: usize) -> Self {
         let mut taps = 0usize;
         let span_e = E::from_int(span as thermite::LargeInt);
@@ -118,6 +121,7 @@ impl<E: FloatElement + ScalarMath> FarrowBank<E> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: Copy> FarrowBank<E> {
     /// The number of taps `L`.
     pub fn taps(&self) -> usize {
@@ -130,6 +134,7 @@ impl<E: Copy> FarrowBank<E> {
     }
 
     /// The coefficient `$c_m[k]$`.
+    #[may_panic]
     pub fn coefficient(&self, m: usize, k: usize) -> E {
         self.coef[m * self.taps + k]
     }
@@ -148,15 +153,21 @@ struct Bank<V> {
     w: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Bank<V> {
     #[inline(always)]
     fn push(&mut self, re: V, im: V) {
         let l = self.taps;
         let w = self.w;
-        self.re[w] = re;
-        self.re[w + l] = re;
-        self.im[w] = im;
-        self.im[w + l] = im;
+        // The rings hold `2L` with `w < L`.
+        for (ring, v) in [(&mut self.re, re), (&mut self.im, im)] {
+            if let Some(x) = ring.get_mut(w) {
+                *x = v;
+            }
+            if let Some(x) = ring.get_mut(w + l) {
+                *x = v;
+            }
+        }
         self.w = if w + 1 == l { 0 } else { w + 1 };
     }
 
@@ -164,9 +175,10 @@ impl<V: FloatVector> Bank<V> {
     #[inline(always)]
     fn branch(&self, m: usize) -> Iq<V> {
         let l = self.taps;
-        let c = &self.rev[m * l..(m + 1) * l];
-        let xr = &self.re[self.w..self.w + l];
-        let xi = &self.im[self.w..self.w + l];
+        // `m <= degree` rows of `rev`, and the rings hold `2L` with `w < L`.
+        let c = self.rev.get(m * l..(m + 1) * l).unwrap_or_default();
+        let xr = self.re.get(self.w..self.w + l).unwrap_or_default();
+        let xi = self.im.get(self.w..self.w + l).unwrap_or_default();
         let (mut r0, mut r1, mut i0, mut i1) = (V::ZERO, V::ZERO, V::ZERO, V::ZERO);
         let (cc, ct) = c.as_chunks::<2>();
         let (rc, rt) = xr.as_chunks::<2>();
@@ -185,6 +197,7 @@ impl<V: FloatVector> Bank<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Window<V> for Bank<V> {
     #[inline(always)]
     fn eval<const SLOPE: bool>(&self, mu: V) -> (Iq<V>, Iq<V>) {
@@ -222,6 +235,7 @@ pub struct MatchedSync<V: GenericVector, D> {
     core: TimingLoop<V, D>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, D: TimingErrorDetector<V>> MatchedSync<V, D> {
     /// A loop through `bank` for `sps` input samples per symbol (the rate the bank was
     /// designed for), the first interpolant (a strobe) `offset` samples after input
@@ -232,6 +246,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>> MatchedSync<V, D> {
     /// As [`SymbolSync::new`](super::SymbolSync::new).
     // RULE ZERO: construction only; splats the bank into a Vec once. Move into a
     // dispatched helper if it grows vector arithmetic.
+    #[may_panic]
     pub fn new(bank: &FarrowBank<V::Element>, detector: D, sps: V, offset: V, proportional: V, integral: V, max_dev: V) -> Self {
         let l = bank.taps;
         let n = bank.degree + 1;
@@ -259,6 +274,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>> MatchedSync<V, D> {
     /// bandwidth `bn_t` (times the symbol period), damping `zeta` and detector gain `kd`.
     #[allow(clippy::too_many_arguments)]
     // RULE ZERO: construction only; two splats, then `new`.
+    #[may_panic]
     pub fn with_bandwidth(bank: &FarrowBank<V::Element>, detector: D, sps: V, offset: V, bn_t: V::Element, zeta: V::Element, kd: V::Element, max_dev: V) -> Self {
         let one = <V::Element as thermite::element::Element>::ONE;
         let g = loop_gains(bn_t, zeta, kd, one);
@@ -274,6 +290,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>> MatchedSync<V, D> {
     /// One unfiltered input sample per lane, `re + j im`. Returns the interpolants (matched
     /// filter outputs) of this tick, as [`SymbolSync::tick`](super::SymbolSync::tick).
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, re: V, im: V) -> [Interpolant<V>; 2] {
         self.bank.push(re, im);
         self.core.tick(&self.bank)

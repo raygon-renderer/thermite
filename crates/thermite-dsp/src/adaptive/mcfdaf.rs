@@ -7,6 +7,7 @@ use thermite::math::policy::Policy;
 use thermite::prelude::*;
 
 use super::Constraint;
+use super::gram_layout::GramLayout;
 use super::fdaf::{add, conj_mul, mac, normalize, project, regions, scale, two_filter};
 use crate::conv::FftBackend;
 use crate::node::BlockSliceNode;
@@ -415,7 +416,12 @@ impl<V: FloatVector, F: FftBackend<V::Element>> BlockSliceNode<V> for McFdaf<V, 
                 output[2 * t + 1] = y;
                 ef = ef + e * e;
             }
-            two_filter(&mut self.energy_b, &mut self.energy_f, &mut self.better, Self::HOLD, w, fore, eb, ef);
+            if two_filter(&mut self.energy_b, &mut self.energy_f, &mut self.better, Self::HOLD, w, fore, eb, ef) {
+                // The restored weights step on their own error, not the discarded ones'.
+                for t in 0..b {
+                    time[b + t] = output[2 * t];
+                }
+            }
         }
 
         if self.mu != V::Element::ZERO {
@@ -510,23 +516,36 @@ impl<V: FloatVector, F: FftBackend<V::Element>> BlockSliceNode<V> for McFdaf<V, 
     }
 }
 
-/// Real and imaginary offsets of entry `e` of a per-bin complex matrix.
+/// Entry `e` of a list of `[re; bins][im; bins]` spectra, as its two halves.
 #[inline(always)]
-fn at(e: usize, bins: usize, j: usize) -> (usize, usize) {
-    (e * 2 * bins + j, e * 2 * bins + bins + j)
+#[thermite::no_panic]
+fn spectrum<E>(x: &[E], e: usize, bins: usize) -> Option<(&[E], &[E])> {
+    x.get(e * 2 * bins..)?.get(..2 * bins)?.split_at_checked(bins)
+}
+
+/// [`spectrum`], mutable.
+#[inline(always)]
+#[thermite::no_panic]
+fn spectrum_mut<E>(x: &mut [E], e: usize, bins: usize) -> Option<(&mut [E], &mut [E])> {
+    x.get_mut(e * 2 * bins..)?.get_mut(..2 * bins)?.split_at_mut_checked(bins)
 }
 
 /// `S_ik = beta S_ik + (1 - beta) conj(X_i) X_k` per bin over the newest spectra of all
 /// channels. `S` holds every entry, `[re; bins][im; bins]` per entry, row-major.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn cross_power<V: FloatVector>(fdl: &[V::Element], s: &mut [V::Element], slot: usize, parts: usize, bins: usize, ch: usize, beta: V) {
     let l = V::LANES;
-    let line = parts * 2 * bins;
+    // Channel `i`'s newest spectrum is entry `i * parts + slot` of `fdl`. The regions
+    // hold every entry, so the early returns are unreachable.
     for i in 0..ch {
-        let (xir, xii) = fdl[i * line + slot * 2 * bins..][..2 * bins].split_at(bins);
+        let Some((xir, xii)) = spectrum(fdl, i * parts + slot, bins) else {
+            return;
+        };
         for k in 0..ch {
-            let (xkr, xki) = fdl[k * line + slot * 2 * bins..][..2 * bins].split_at(bins);
-            let (sre, sim) = s[(i * ch + k) * 2 * bins..][..2 * bins].split_at_mut(bins);
+            let (Some((xkr, xki)), Some((sre, sim))) = (spectrum(fdl, k * parts + slot, bins), spectrum_mut(s, i * ch + k, bins)) else {
+                return;
+            };
             let rows = xir.chunks_exact(l).zip(xii.chunks_exact(l)).zip(xkr.chunks_exact(l).zip(xki.chunks_exact(l)));
             for (((ar, ai), (br, bi)), (sr, si)) in rows.zip(sre.chunks_exact_mut(l).zip(sim.chunks_exact_mut(l))) {
                 let (ar, ai) = (V::from_slice(ar), V::from_slice(ai));
@@ -546,79 +565,107 @@ fn cross_power<V: FloatVector>(fdl: &[V::Element], s: &mut [V::Element], slot: u
 /// are floored at `sqrt(epsilon)` times the trace). `K = 0` in bins where `S` has zero trace.
 #[thermite::dispatch(V, outline)]
 #[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 fn invert<V: FloatVector>(s: &[V::Element], k: &mut [V::Element], bins: usize, ch: usize, c: V, delta: V, mu: V) {
     let l = V::LANES;
     let lo = super::lms::floor::<V>();
     let eps = V::splat(V::Element::SQRT_EPSILON);
+    // The region shapes the caller carves. Checked once here so the bin loop below
+    // needs no bounds checks; the early return is unreachable from the caller.
+    let g = GramLayout::new(ch, bins);
+    let ok = matches!(g, Some(g) if s.len() >= g.total() && k.len() >= g.total()) && bins.is_multiple_of(l);
+    debug_assert!(ok, "invert: region shapes do not match");
+    let (true, Some(g)) = (ok, g) else {
+        return;
+    };
+    let (sp, kp) = (s.as_ptr(), k.as_mut_ptr());
     for j in (0..bins).step_by(l) {
-        let mut trace = V::ZERO;
-        for e in 0..ch * ch {
-            let (pr, pi) = at(e, bins, j);
-            let (mut re, im) = (c * V::from_slice(&s[pr..][..l]), c * V::from_slice(&s[pi..][..l]));
-            if e % (ch + 1) == 0 {
-                trace += re;
-                re += delta;
-            }
-            re.copy_to_slice(&mut k[pr..][..l]);
-            im.copy_to_slice(&mut k[pi..][..l]);
-        }
-        let live = trace.cmp_gt(V::ZERO);
-        let floor = ((trace + delta * V::splat(V::Element::from_int(ch as thermite::LargeInt))) * eps).max(lo);
-        for p in 0..ch {
-            let (dr, di) = at(p * ch + p, bins, j);
-            let inv = V::ONE / V::from_slice(&k[dr..][..l]).max(floor);
-            V::ONE.copy_to_slice(&mut k[dr..][..l]);
-            V::ZERO.copy_to_slice(&mut k[di..][..l]);
-            for q in 0..ch {
-                let (qr, qi) = at(p * ch + q, bins, j);
-                (V::from_slice(&k[qr..][..l]) * inv).copy_to_slice(&mut k[qr..][..l]);
-                (V::from_slice(&k[qi..][..l]) * inv).copy_to_slice(&mut k[qi..][..l]);
-            }
-            for r in 0..ch {
-                if r == p {
-                    continue;
+        // SAFETY: every offset below is `g.at(e, j, l)` for an entry `e` below
+        // `g.entries()` (`g.entry(p, q)` with `p, q < ch` is one), and `j + l <= bins`
+        // (`bins` is a whole number of vectors), so each load and store ends inside
+        // `g.total()` elements (proved in `gram_layout`), which both `s` and `k` hold
+        // (checked above).
+        unsafe {
+            let mut trace = V::ZERO;
+            for e in 0..g.entries() {
+                let (pr, pi) = g.at(e, j, l);
+                let (mut re, im) = (c * V::load_unaligned(sp.add(pr)), c * V::load_unaligned(sp.add(pi)));
+                // Diagonal entries. Saturating, so the divisor is visibly nonzero.
+                if e % ch.saturating_add(1) == 0 {
+                    trace += re;
+                    re += delta;
                 }
-                let (fr_at, fi_at) = at(r * ch + p, bins, j);
-                let (fr, fi) = (V::from_slice(&k[fr_at..][..l]), V::from_slice(&k[fi_at..][..l]));
-                V::ZERO.copy_to_slice(&mut k[fr_at..][..l]);
-                V::ZERO.copy_to_slice(&mut k[fi_at..][..l]);
+                re.store_unaligned(kp.add(pr));
+                im.store_unaligned(kp.add(pi));
+            }
+            let live = trace.cmp_gt(V::ZERO);
+            let floor = ((trace + delta * V::splat(V::Element::from_int(ch as thermite::LargeInt))) * eps).max(lo);
+            for p in 0..ch {
+                let (dr, di) = g.at(g.entry(p, p), j, l);
+                let inv = V::ONE / V::load_unaligned(kp.add(dr)).max(floor);
+                V::ONE.store_unaligned(kp.add(dr));
+                V::ZERO.store_unaligned(kp.add(di));
                 for q in 0..ch {
-                    let (pr, pi) = at(p * ch + q, bins, j);
-                    let (ar, ai) = (V::from_slice(&k[pr..][..l]), V::from_slice(&k[pi..][..l]));
-                    let (rr, ri) = at(r * ch + q, bins, j);
-                    let (br, bi) = (V::from_slice(&k[rr..][..l]), V::from_slice(&k[ri..][..l]));
-                    // b -= f a
-                    let nr = fr.nmul_adde(ar, fi.mul_adde(ai, br));
-                    let ni = fr.nmul_adde(ai, fi.nmul_adde(ar, bi));
-                    nr.copy_to_slice(&mut k[rr..][..l]);
-                    ni.copy_to_slice(&mut k[ri..][..l]);
+                    let (qr, qi) = g.at(g.entry(p, q), j, l);
+                    (V::load_unaligned(kp.add(qr)) * inv).store_unaligned(kp.add(qr));
+                    (V::load_unaligned(kp.add(qi)) * inv).store_unaligned(kp.add(qi));
+                }
+                for r in 0..ch {
+                    if r == p {
+                        continue;
+                    }
+                    let (fr_at, fi_at) = g.at(g.entry(r, p), j, l);
+                    let (fr, fi) = (V::load_unaligned(kp.add(fr_at)), V::load_unaligned(kp.add(fi_at)));
+                    V::ZERO.store_unaligned(kp.add(fr_at));
+                    V::ZERO.store_unaligned(kp.add(fi_at));
+                    for q in 0..ch {
+                        let (pr, pi) = g.at(g.entry(p, q), j, l);
+                        let (ar, ai) = (V::load_unaligned(kp.add(pr)), V::load_unaligned(kp.add(pi)));
+                        let (rr, ri) = g.at(g.entry(r, q), j, l);
+                        let (br, bi) = (V::load_unaligned(kp.add(rr)), V::load_unaligned(kp.add(ri)));
+                        // b -= f a
+                        let nr = fr.nmul_adde(ar, fi.mul_adde(ai, br));
+                        let ni = fr.nmul_adde(ai, fi.nmul_adde(ar, bi));
+                        nr.store_unaligned(kp.add(rr));
+                        ni.store_unaligned(kp.add(ri));
+                    }
                 }
             }
-        }
-        for e in 0..ch * ch {
-            let (pr, pi) = at(e, bins, j);
-            live.select(V::from_slice(&k[pr..][..l]) * mu, V::ZERO).copy_to_slice(&mut k[pr..][..l]);
-            live.select(V::from_slice(&k[pi..][..l]) * mu, V::ZERO).copy_to_slice(&mut k[pi..][..l]);
+            for e in 0..g.entries() {
+                let (pr, pi) = g.at(e, j, l);
+                live.select(V::load_unaligned(kp.add(pr)) * mu, V::ZERO).store_unaligned(kp.add(pr));
+                live.select(V::load_unaligned(kp.add(pi)) * mu, V::ZERO).store_unaligned(kp.add(pi));
+            }
         }
     }
 }
 
 /// `v_i = sum_k K_ik u_k` per bin. `u` and `v` hold `ch` spectra.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn mat_vec<V: FloatVector>(k: &[V::Element], u: &[V::Element], v: &mut [V::Element], bins: usize, ch: usize) {
     let l = V::LANES;
-    let w = 2 * bins;
-    v[..ch * w].fill(V::Element::ZERO);
+    // Spectra are carved with `get`: the regions hold every entry, so the early returns
+    // are unreachable.
+    let Some(v) = v.get_mut(..ch * 2 * bins) else {
+        return;
+    };
+    v.fill(V::Element::ZERO);
     let mut i = 0;
     // Two output rows at once: independent accumulator chains per bin chunk.
     while i + 2 <= ch {
-        let (va, vb) = v[i * w..][..2 * w].split_at_mut(w);
-        let (var, vai) = va.split_at_mut(bins);
-        let (vbr, vbi) = vb.split_at_mut(bins);
+        let Some((va, vb)) = v.get_mut(i * 2 * bins..).and_then(|r| r.split_at_mut_checked(2 * bins)) else {
+            return;
+        };
+        let (Some((var, vai)), Some((vbr, vbi))) = (spectrum_mut(va, 0, bins), spectrum_mut(vb, 0, bins)) else {
+            return;
+        };
         for q in 0..ch {
-            let (ur, ui) = u[q * w..][..w].split_at(bins);
-            let (kar, kai) = k[(i * ch + q) * w..][..w].split_at(bins);
-            let (kbr, kbi) = k[((i + 1) * ch + q) * w..][..w].split_at(bins);
+            let (Some((ur, ui)), Some((kar, kai)), Some((kbr, kbi))) =
+                (spectrum(u, q, bins), spectrum(k, i * ch + q, bins), spectrum(k, (i + 1) * ch + q, bins))
+            else {
+                return;
+            };
             let ks = kar.chunks_exact(l).zip(kai.chunks_exact(l)).zip(kbr.chunks_exact(l).zip(kbi.chunks_exact(l)));
             let us = ur.chunks_exact(l).zip(ui.chunks_exact(l));
             let va = var.chunks_exact_mut(l).zip(vai.chunks_exact_mut(l));
@@ -638,10 +685,13 @@ fn mat_vec<V: FloatVector>(k: &[V::Element], u: &[V::Element], v: &mut [V::Eleme
         i += 2;
     }
     if i < ch {
-        let (var, vai) = v[i * w..][..w].split_at_mut(bins);
+        let Some((var, vai)) = spectrum_mut(v, i, bins) else {
+            return;
+        };
         for q in 0..ch {
-            let (ur, ui) = u[q * w..][..w].split_at(bins);
-            let (kr, ki) = k[(i * ch + q) * w..][..w].split_at(bins);
+            let (Some((ur, ui)), Some((kr, ki))) = (spectrum(u, q, bins), spectrum(k, i * ch + q, bins)) else {
+                return;
+            };
             let ks = kr.chunks_exact(l).zip(ki.chunks_exact(l));
             let us = ur.chunks_exact(l).zip(ui.chunks_exact(l));
             let vs = var.chunks_exact_mut(l).zip(vai.chunks_exact_mut(l));

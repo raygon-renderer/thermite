@@ -41,6 +41,7 @@ pub struct MovingStats<V> {
     sum_valid: bool,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> MovingStats<V> {
     /// Statistics over windows of `window` samples, empty.
     ///
@@ -48,6 +49,7 @@ impl<V: FloatVector> MovingStats<V> {
     ///
     /// If `window` is zero.
     #[inline(always)]
+    #[may_panic]
     pub fn new(window: usize) -> Self {
         assert!(window > 0, "window must be nonzero");
         Self {
@@ -88,8 +90,9 @@ impl<V: FloatVector> MovingStats<V> {
         }
         self.sum_valid = false;
         let w = self.ring.len();
-        let old = self.ring[self.pos];
-        self.ring[self.pos] = x;
+        // `pos < w` always, so the early return is never taken.
+        let Some(slot) = self.ring.get_mut(self.pos) else { return };
+        let old = core::mem::replace(slot, x);
         self.pos = if self.pos + 1 == w { 0 } else { self.pos + 1 };
         if self.count < w {
             // Growing: Welford's insertion.
@@ -104,7 +107,9 @@ impl<V: FloatVector> MovingStats<V> {
             self.m2 = (x - old).mul_adde((x - self.mean) + (old - mean), self.m2);
         }
         self.since += 1;
-        if self.since >= if crate::policy::crude::<P>() { 16 * w } else { w } {
+        let every = if crate::policy::crude::<P>() { 16 * w } else { w };
+        // A non-finite sample poisons the running values: sum again as soon as it leaves.
+        if self.since >= every || !old.is_finite().all() {
             self.resync();
         }
     }
@@ -116,8 +121,9 @@ impl<V: FloatVector> MovingStats<V> {
             self.resync();
         }
         let w = self.ring.len();
-        let old = self.ring[self.pos];
-        self.ring[self.pos] = x;
+        // `pos < w` always, so the early return is never taken.
+        let Some(slot) = self.ring.get_mut(self.pos) else { return };
+        let old = core::mem::replace(slot, x);
         self.pos = if self.pos + 1 == w { 0 } else { self.pos + 1 };
         let mean = self.mean;
         let (s, e1) = two_sum(self.sum, x);
@@ -136,7 +142,7 @@ impl<V: FloatVector> MovingStats<V> {
         self.m2 = m;
         self.m2_lo += e;
         self.since += 1;
-        if self.since >= w {
+        if self.since >= w || !old.is_finite().all() {
             self.resync();
         }
     }
@@ -173,7 +179,9 @@ impl<V: FloatVector> MovingStats<V> {
             return V::splat(V::Element::ZERO / V::Element::ZERO);
         }
         let d = V::splat(<V::Element as FloatElement>::from_int(self.count as thermite::LargeInt - ddof as thermite::LargeInt));
-        (self.m2 + self.m2_lo).max(V::ZERO) / d
+        // Not `max`, which can turn a NaN into 0.
+        let m2 = self.m2 + self.m2_lo;
+        m2.cmp_lt(V::ZERO).select(V::ZERO, m2) / d
     }
 
     /// The window RMS, `$\sqrt{\sigma^2 + \bar x^2}$`.
@@ -189,17 +197,24 @@ impl<V: FloatVector> MovingStats<V> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn moving_resync<V: FloatVector>(s: &mut MovingStats<V>) {
     s.since = 0;
     let w = s.ring.len();
     let count = s.count;
     // The live samples are the last `count`, ending before `pos`: oldest first, the run
     // from `start` to the end of the ring, then the wrapped run from 0.
-    let start = (s.pos + w - count) % w;
-    let (head, wrapped) = if start + count <= w {
-        (&s.ring[start..start + count], &s.ring[..0])
+    // `w > 0`, `pos < w` and `count <= w` always, so neither fallback below is taken:
+    // the spellings only keep a bounds-check panic out of the kernel.
+    if w == 0 {
+        return;
+    }
+    let start = (s.pos + w).wrapping_sub(count) % w;
+    let ring = s.ring.as_slice();
+    let (head, wrapped): (&[V], &[V]) = if start + count <= w {
+        (ring.get(start..start + count).unwrap_or(&[]), &[])
     } else {
-        (&s.ring[start..], &s.ring[..start + count - w])
+        (ring.get(start..).unwrap_or(&[]), ring.get(..start + count - w).unwrap_or(&[]))
     };
     // Compensated: `sum` is the plain running sum (2Sum's high word), `lo` its error.
     let (mut sum, mut lo) = (V::ZERO, V::ZERO);
@@ -227,5 +242,6 @@ fn moving_resync<V: FloatVector>(s: &mut MovingStats<V>) {
     }
     // Second-pass correction for the mean's rounding.
     s.mean = mean + corr / n;
-    s.m2 = (corr * corr).nmul_adde(V::ONE / n, m2).max(V::ZERO);
+    let m2 = (corr * corr).nmul_adde(V::ONE / n, m2);
+    s.m2 = m2.cmp_lt(V::ZERO).select(V::ZERO, m2);
 }

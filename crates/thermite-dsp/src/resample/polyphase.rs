@@ -30,6 +30,7 @@ pub struct FirDecimator<V> {
     wait: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FirDecimator<V> {
     /// A decimator by `factor` with taps `h`, at rest.
     ///
@@ -37,6 +38,7 @@ impl<V: FloatVector> FirDecimator<V> {
     ///
     /// If `h` is empty or `factor` is zero.
     // RULE ZERO: construction only. Splats the taps into a Vec once.
+    #[may_panic]
     pub fn new(h: &[V::Element], factor: usize) -> Self {
         assert!(!h.is_empty() && factor > 0, "need taps and a nonzero factor");
         let k = h.len();
@@ -58,7 +60,8 @@ impl<V: FloatVector> FirDecimator<V> {
     /// How many outputs the next `inputs` inputs produce.
     #[inline(always)]
     pub fn outputs_for(&self, inputs: usize) -> usize {
-        if inputs > self.wait { (inputs - self.wait - 1) / self.factor + 1 } else { 0 }
+        // `new` rejects a zero factor.
+        if inputs > self.wait { (inputs - self.wait - 1) / self.factor.max(1) + 1 } else { 0 }
     }
 
     /// Feeds `x` and writes the outputs it completes to the front of `y`, returning
@@ -68,6 +71,7 @@ impl<V: FloatVector> FirDecimator<V> {
     ///
     /// If `y` is shorter than [`outputs_for`](Self::outputs_for)`(x.len())`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, x: &[V], y: &mut [V]) -> usize {
         self.process_p::<crate::policy::DefaultDspPolicy>(x, y)
     }
@@ -80,6 +84,7 @@ impl<V: FloatVector> FirDecimator<V> {
     ///
     /// As [`process`](Self::process).
     #[inline(always)]
+    #[may_panic]
     pub fn process_p<P: thermite::math::policy::Policy>(&mut self, x: &[V], y: &mut [V]) -> usize {
         assert!(y.len() >= self.outputs_for(x.len()), "output too short");
         decimate_block::<V, P>(self, x, y)
@@ -94,17 +99,26 @@ impl<V: FloatVector> FirDecimator<V> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn decimate_block<V: FloatVector, P: thermite::math::policy::Policy>(d: &mut FirDecimator<V>, x: &[V], y: &mut [V]) -> usize {
     let k = d.taps.len();
     let mut out = 0;
+    // `hist` holds `2k` with `pos < k`, and `process_p` checked `y`.
     for &v in x {
-        d.hist[d.pos] = v;
-        d.hist[d.pos + k] = v;
+        if let Some(s) = d.hist.get_mut(d.pos) {
+            *s = v;
+        }
+        if let Some(s) = d.hist.get_mut(d.pos + k) {
+            *s = v;
+        }
         d.pos = if d.pos + 1 == k { 0 } else { d.pos + 1 };
         if d.wait == 0 {
             // The latest k inputs, oldest first, are hist[pos .. pos + k].
-            let w = &d.hist[d.pos..d.pos + k];
-            y[out] = if const { crate::policy::accurate::<P>() } { crate::policy::dot2(&d.taps, w) } else { dot(&d.taps, w) };
+            let w = d.hist.get(d.pos..d.pos + k).unwrap_or_default();
+            let r = if const { crate::policy::accurate::<P>() } { crate::policy::dot2(&d.taps, w) } else { dot(&d.taps, w) };
+            if let Some(o) = y.get_mut(out) {
+                *o = r;
+            }
             out += 1;
             d.wait = d.factor;
         }
@@ -128,6 +142,7 @@ pub struct FirInterpolator<V> {
     pos: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FirInterpolator<V> {
     /// An interpolator by `factor` with taps `h` (zero-padded to a multiple of
     /// `factor`), at rest.
@@ -136,9 +151,10 @@ impl<V: FloatVector> FirInterpolator<V> {
     ///
     /// If `h` is empty or `factor` is zero.
     // RULE ZERO: construction only. Splats the taps into a Vec once.
+    #[may_panic]
     pub fn new(h: &[V::Element], factor: usize) -> Self {
         assert!(!h.is_empty() && factor > 0, "need taps and a nonzero factor");
-        let len = h.len().div_ceil(factor);
+        let len =h.len().div_ceil(factor);
         let mut branches = vec![V::ZERO; factor * len];
         for p in 0..factor {
             for j in 0..len {
@@ -168,6 +184,7 @@ impl<V: FloatVector> FirInterpolator<V> {
     ///
     /// If `y` is shorter than `x.len() * factor`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, x: &[V], y: &mut [V]) {
         self.process_p::<crate::policy::DefaultDspPolicy>(x, y);
     }
@@ -179,8 +196,9 @@ impl<V: FloatVector> FirInterpolator<V> {
     ///
     /// As [`process`](Self::process).
     #[inline(always)]
+    #[may_panic]
     pub fn process_p<P: thermite::math::policy::Policy>(&mut self, x: &[V], y: &mut [V]) {
-        assert!(y.len() >= x.len() * self.factor, "output too short");
+        assert!(super::holds_product(y.len(), x.len(), self.factor), "output too short");
         interpolate_block::<V, P>(self, x, y);
     }
 
@@ -193,22 +211,29 @@ impl<V: FloatVector> FirInterpolator<V> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn interpolate_block<V: FloatVector, P: thermite::math::policy::Policy>(d: &mut FirInterpolator<V>, x: &[V], y: &mut [V]) {
-    let (len, l) = (d.len, d.factor);
-    for (n, &v) in x.iter().enumerate() {
-        d.hist[d.pos] = v;
-        d.hist[d.pos + len] = v;
+    let len = d.len;
+    // `hist` holds `2 len` with `pos < len`, `branches` `factor` rows of `len` (both > 0),
+    // and `process_p` checked `y` holds `x.len() * factor`.
+    for (&v, out) in x.iter().zip(y.chunks_mut(d.factor.max(1))) {
+        if let Some(s) = d.hist.get_mut(d.pos) {
+            *s = v;
+        }
+        if let Some(s) = d.hist.get_mut(d.pos + len) {
+            *s = v;
+        }
         d.pos = if d.pos + 1 == len { 0 } else { d.pos + 1 };
-        let window = &d.hist[d.pos..d.pos + len];
-        for p in 0..l {
-            let br = &d.branches[p * len..][..len];
-            y[n * l + p] = if const { crate::policy::accurate::<P>() } { crate::policy::dot2(br, window) } else { dot(br, window) };
+        let window = d.hist.get(d.pos..d.pos + len).unwrap_or_default();
+        for (o, br) in out.iter_mut().zip(d.branches.chunks_exact(len.max(1))) {
+            *o = if const { crate::policy::accurate::<P>() } { crate::policy::dot2(br, window) } else { dot(br, window) };
         }
     }
 }
 
 /// `sum_i a[i] b[i]` in four chains.
 #[inline(always)]
+#[thermite::no_panic]
 fn dot<V: FloatVector>(a: &[V], b: &[V]) -> V {
     let ((ca, ra), (cb, rb)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
     let mut acc = [V::ZERO; 4];
@@ -300,6 +325,7 @@ pub(super) fn split_phases<E: Copy>(
 }
 
 /// Keeps the last `hist.len()` samples of `hist` followed by `x` in `hist`.
+#[thermite::no_panic]
 pub(super) fn carry_tail<E: Copy>(hist: &mut [E], x: &[E]) {
     let k = hist.len();
     if x.len() >= k {
@@ -323,8 +349,13 @@ pub(super) fn decimate_stream_kernel<V: FloatVector>(
     y: &mut [V::Element],
 ) {
     let l = V::LANES;
+    // Checked, so the kernel is sound on its own: a wrapped size would pass short slices
+    // to the unchecked loads.
     assert!(
-        pad + 1 >= branch && pad + y.len() <= plen && phases.len() >= m * plen && taps.len() >= m * branch,
+        pad >= branch.saturating_sub(1)
+            && matches!(pad.checked_add(y.len()), Some(e) if e <= plen)
+            && matches!(m.checked_mul(plen), Some(e) if phases.len() >= e)
+            && matches!(m.checked_mul(branch), Some(e) if taps.len() >= e),
         "phase layout too short"
     );
     for (b, out) in y.chunks_exact_mut(l).enumerate() {

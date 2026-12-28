@@ -3,6 +3,7 @@
 use thermite::math::policy::Policy;
 use thermite::prelude::*;
 
+use super::lane_fir_index::LaneFirIndex;
 use crate::node::SliceNode;
 
 /// One FIR of up to `len` taps per lane, lanes = voices: each voice has its own taps
@@ -20,10 +21,11 @@ use crate::node::SliceNode;
 /// write position. The taps survive.
 #[derive(Debug, Clone, Copy)]
 pub struct LaneFir {
-    len: usize,
-    pos: usize,
+    /// Write position and layout; the unchecked accesses trust it.
+    index: LaneFirIndex,
 }
 
+#[thermite::no_panic_all]
 impl LaneFir {
     /// A filter of `len` taps per lane (all zero until set).
     ///
@@ -31,21 +33,24 @@ impl LaneFir {
     ///
     /// If `len` is zero.
     #[inline(always)]
+    #[may_panic]
     pub fn new(len: usize) -> Self {
         assert!(len > 0, "at least one tap");
-        Self { len, pos: 0 }
+        Self {
+            index: LaneFirIndex::new(len),
+        }
     }
 
     /// Taps per lane.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.len
+        self.index.len()
     }
 
     /// Always `false`: [`new`](Self::new) rejects zero taps.
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.index.len() == 0
     }
 
     /// Loads `taps` (`len` or fewer, the rest zero) as lane `lane`'s filter, for
@@ -55,19 +60,21 @@ impl LaneFir {
     ///
     /// If `taps` is longer than `len` or `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn set_taps<V: GenericVector>(&self, buf: &mut [V::Element], lane: usize, taps: &[V::Element]) {
-        let lanes = V::LANES;
+        let (lanes, len) = (V::LANES, self.index.len());
         assert!(
-            taps.len() <= self.len && lane < lanes,
+            taps.len() <= len && lane < lanes,
             "too many taps or lane out of range"
         );
         let zero = V::default().extractv(0);
-        for k in 0..self.len {
-            buf[(self.len - 1 - k) * lanes + lane] = if k < taps.len() { taps[k] } else { zero };
+        for k in 0..len {
+            buf[(len - 1 - k) * lanes + lane] = if k < taps.len() { taps[k] } else { zero };
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SliceNode<V> for LaneFir {
     // The four chains' sum. The history write is the only recurrence.
     const LATENCY: usize = 4;
@@ -75,17 +82,19 @@ impl<V: FloatVector> SliceNode<V> for LaneFir {
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        3 * self.len * V::LANES
+        self.index.buffer_len_for(V::LANES)
     }
 
+    // Indexes the caller's buffer, checked. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
-        let (l, len) = (V::LANES, self.len);
-        let (taps, hist) = buf.split_at_mut(len * l);
-        let hist = &mut hist[..2 * len * l];
-        x.copy_to_slice(&mut hist[self.pos * l..][..l]);
-        x.copy_to_slice(&mut hist[(self.pos + len) * l..][..l]);
-        let (taps, window) = (&taps[..len * l], &hist[(self.pos + 1) * l..][..len * l]);
+        let (l, len) = (V::LANES, self.index.len());
+        let buf = &mut buf[..self.index.buffer_len_for(l)];
+        let (row, copy) = self.index.newest(l);
+        x.copy_to_slice(&mut buf[row..][..l]);
+        x.copy_to_slice(&mut buf[copy..][..l]);
+        let (taps, window) = (&buf[..len * l], &buf[self.index.window(l)..][..len * l]);
         let mut acc = [V::ZERO; 4];
         let mut k = 0;
         while k + 4 <= len {
@@ -99,14 +108,48 @@ impl<V: FloatVector> SliceNode<V> for LaneFir {
             acc[0] = V::from_slice(&taps[k * l..][..l]).mul_adde(V::from_slice(&window[k * l..][..l]), acc[0]);
             k += 1;
         }
-        self.pos = if self.pos + 1 == len { 0 } else { self.pos + 1 };
+        self.index.advance();
         (acc[0] + acc[1]) + (acc[2] + acc[3])
     }
 
     #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        let (l, len) = (V::LANES, self.index.len());
+        let taps = buf.as_mut_ptr();
+        // SAFETY (every access below): `buf` holds `buffer_len` elements per this
+        // function's contract, which therefore did not saturate (no buffer holds
+        // `usize::MAX` of them). The two history rows from `newest`, the `len` rows from
+        // `window` and each `row(k)` (`k < len`) of the taps and of the window then end
+        // inside it (proved in `lane_fir_index`).
+        let window = unsafe {
+            let (row, copy) = self.index.newest(l);
+            x.store_unaligned(taps.add(row));
+            x.store_unaligned(taps.add(copy));
+            taps.add(self.index.window(l))
+        };
+        let mut acc = [V::ZERO; 4];
+        let mut k = 0;
+        while k + 4 <= len {
+            for j in 0..4 {
+                let at = self.index.row(l, k + j);
+                acc[j] = unsafe { V::load_unaligned(taps.add(at)).mul_adde(V::load_unaligned(window.add(at)), acc[j]) };
+            }
+            k += 4;
+        }
+        while k < len {
+            let at = self.index.row(l, k);
+            acc[0] = unsafe { V::load_unaligned(taps.add(at)).mul_adde(V::load_unaligned(window.add(at)), acc[0]) };
+            k += 1;
+        }
+        self.index.advance();
+        (acc[0] + acc[1]) + (acc[2] + acc[3])
+    }
+
+    #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        let l = V::LANES;
-        buf[self.len * l..3 * self.len * l].fill(V::Element::ZERO);
-        self.pos = 0;
+        let (start, end) = self.index.history(V::LANES);
+        buf[start..end].fill(V::Element::ZERO);
+        self.index.rewind();
     }
 }

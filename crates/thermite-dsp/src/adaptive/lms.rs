@@ -61,16 +61,19 @@ pub struct Lms<V> {
     delta: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Lms<V> {
     /// A filter of `len` taps per lane (all zero until set) with rule `kind` and step
     /// `mu` on every lane, no leakage, and the default regularization.
     ///
     /// # Panics
     ///
-    /// If `len` is zero.
+    /// If `len` is zero or [`buffer_len`](Self::buffer_len) would overflow `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(len: usize, kind: LmsKind, mu: V::Element) -> Self {
         assert!(len > 0, "at least one tap");
+        assert!(len.checked_mul(3 * V::LANES).is_some(), "buffer length overflows usize");
         let delta = V::splat(V::Element::EPSILON * V::Element::from_int(len as thermite::LargeInt));
         Self {
             len,
@@ -133,6 +136,7 @@ impl<V: FloatVector> Lms<V> {
     ///
     /// If `taps` is longer than `len` or `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn set_taps(&self, buf: &mut [V::Element], lane: usize, taps: &[V::Element]) {
         let l = V::LANES;
         assert!(taps.len() <= self.len && lane < l, "too many taps or lane out of range");
@@ -148,6 +152,7 @@ impl<V: FloatVector> Lms<V> {
     ///
     /// If `out.len() != len` or `lane` is out of range.
     #[inline(always)]
+    #[may_panic]
     pub fn taps(&self, buf: &[V::Element], lane: usize, out: &mut [V::Element]) {
         let l = V::LANES;
         assert!(out.len() == self.len && lane < l, "wrong tap count or lane out of range");
@@ -158,27 +163,56 @@ impl<V: FloatVector> Lms<V> {
 
     /// Pushes `x` into the history and returns the window of the last `len` inputs,
     /// oldest first, with the taps.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
     #[inline(always)]
-    fn push<'a>(&mut self, buf: &'a mut [V::Element], x: V) -> (&'a mut [V::Element], &'a [V::Element]) {
-        let (l, len) = (V::LANES, self.len);
-        let (taps, hist) = buf.split_at_mut(len * l);
-        let hist = &mut hist[..2 * len * l];
-        x.copy_to_slice(&mut hist[self.pos * l..][..l]);
-        x.copy_to_slice(&mut hist[(self.pos + len) * l..][..l]);
-        let window = &hist[(self.pos + 1) * l..][..len * l];
-        self.pos = if self.pos + 1 == len { 0 } else { self.pos + 1 };
-        (&mut taps[..len * l], window)
+    unsafe fn push_unchecked<'a>(&mut self, buf: &'a mut [V::Element], x: V) -> (&'a mut [V::Element], &'a [V::Element]) {
+        let (l, len, pos) = (V::LANES, self.len, self.pos);
+        // SAFETY: `buf` holds `3 len l` elements (contract; `new` rules out overflow).
+        let (taps, hist) = unsafe { buf.split_at_mut_unchecked(len * l) };
+        let h = hist.as_mut_ptr();
+        // SAFETY: `hist` holds `2 len l` elements and `pos < len` (0 in `new` and
+        // `reset`, wrapped at `len` on every advance), so both rows end by `2 len l`.
+        unsafe {
+            x.store_unaligned(h.add(pos * l));
+            x.store_unaligned(h.add((pos + len) * l));
+        }
+        // SAFETY: as above, the window ends at `(pos + 1 + len) l <= 2 len l`.
+        let window = unsafe { hist.get_unchecked((pos + 1) * l..(pos + 1 + len) * l) };
+        self.pos = if pos + 1 == len { 0 } else { pos + 1 };
+        (taps, window)
     }
 
     /// Takes input `x` and desired `d` per lane and adapts the taps once. Returns the
     /// a priori output `y = w^T x` and error `e = d - y` (both from the taps before the
     /// update).
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`adapt_unchecked`](Self::adapt_unchecked) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn adapt(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
-        let (l, len) = (V::LANES, self.len);
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than buffer_len()");
+        // SAFETY: just checked.
+        unsafe { self.adapt_unchecked(buf, x, d) }
+    }
+
+    /// [`adapt`](Self::adapt) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn adapt_unchecked(&mut self, buf: &mut [V::Element], x: V, d: V) -> (V, V) {
+        let l = V::LANES;
         let kind = self.kind;
-        let (taps, window) = self.push(buf, x);
-        let (y, p) = dot_power::<V>(taps, window, len, l, kind == LmsKind::Nlms);
+        // SAFETY: this function's contract.
+        let (taps, window) = unsafe { self.push_unchecked(buf, x) };
+        let (y, p) = dot_power::<V>(taps, window, kind == LmsKind::Nlms);
         let e = d - y;
         let g = match kind {
             LmsKind::Lms | LmsKind::SignData => self.mu * e,
@@ -204,11 +238,29 @@ impl<V: FloatVector> Lms<V> {
     }
 
     /// Takes input `x` per lane without adapting and returns the output `w^T x`.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`filter_unchecked`](Self::filter_unchecked) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn filter(&mut self, buf: &mut [V::Element], x: V) -> V {
-        let (l, len) = (V::LANES, self.len);
-        let (taps, window) = self.push(buf, x);
-        dot_power::<V>(taps, window, len, l, false).0
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than buffer_len()");
+        // SAFETY: just checked.
+        unsafe { self.filter_unchecked(buf, x) }
+    }
+
+    /// [`filter`](Self::filter) with no bounds checks on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn filter_unchecked(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: this function's contract.
+        let (taps, window) = unsafe { self.push_unchecked(buf, x) };
+        dot_power::<V>(taps, window, false).0
     }
 
     /// [`adapt`](Self::adapt) over time-major rows of `V::LANES` samples: `x` and `d`
@@ -218,15 +270,36 @@ impl<V: FloatVector> Lms<V> {
     ///
     /// If the lengths differ or are not whole rows.
     #[inline(always)]
+    #[may_panic]
     pub fn run(&mut self, buf: &mut [V::Element], x: &[V::Element], d: &[V::Element], e: &mut [V::Element]) {
         run_lms::<V>(self, buf, x, d, e);
     }
 
     /// Clears the history, keeping the taps and parameters.
+    ///
+    /// # Panics
+    ///
+    /// If `buf` is shorter than [`buffer_len`](Self::buffer_len).
+    /// [`reset_unchecked`](Self::reset_unchecked) is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self, buf: &mut [V::Element]) {
+        assert!(buf.len() >= self.buffer_len(), "buffer shorter than buffer_len()");
+        // SAFETY: just checked.
+        unsafe { self.reset_unchecked(buf) }
+    }
+
+    /// [`reset`](Self::reset) with no bounds check on `buf`: nothing in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    pub unsafe fn reset_unchecked(&mut self, buf: &mut [V::Element]) {
         let l = V::LANES;
-        buf[self.len * l..3 * self.len * l].fill(V::Element::ZERO);
+        // SAFETY: the history is `len l .. 3 len l`, inside `buffer_len()` (contract;
+        // `new` rules out overflow).
+        unsafe { buf.get_unchecked_mut(self.len * l..3 * self.len * l) }.fill(V::Element::ZERO);
         self.pos = 0;
     }
 }
@@ -253,12 +326,14 @@ fn run_lms<V: FloatVector>(
 /// Least normalization denominator, `MIN_POSITIVE / EPSILON`: a step `mu e / den` stays
 /// finite for any `|mu e|` below `MAX * MIN_POSITIVE / EPSILON` (about `3.4e7` in f32).
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn floor<V: FloatVector>() -> V {
     V::MIN_POSITIVE / V::splat(V::Element::EPSILON)
 }
 
 /// `-1`, `0` or `+1` per lane (zero and NaN map to zero).
 #[inline(always)]
+#[thermite::no_panic]
 fn sign<V: FloatVector>(v: V) -> V {
     let neg = v.cmp_lt(V::ZERO).select(-V::ONE, V::ZERO);
     v.cmp_gt(V::ZERO).select(V::ONE, neg)
@@ -266,19 +341,26 @@ fn sign<V: FloatVector>(v: V) -> V {
 
 /// `taps . window` and, when `power`, `window . window`, in four chains each.
 #[inline(always)]
-fn dot_power<V: FloatVector>(taps: &[V::Element], window: &[V::Element], len: usize, l: usize, power: bool) -> (V, V) {
+#[thermite::no_panic]
+fn dot_power<V: FloatVector>(taps: &[V::Element], window: &[V::Element], power: bool) -> (V, V) {
+    // `l` must be the constant lane count here, not a parameter: the no_panic closure
+    // captures parameters as runtime values, which leaves `chunks_exact` its zero-size
+    // panic and every `from_slice` its length check.
+    let l = V::LANES;
     let mut acc = [V::ZERO; 4];
     let mut pw = [V::ZERO; 4];
-    // Whole-chunk iteration: the per-tap loads carry no bounds checks.
-    let (taps, window) = (&taps[..len * l], &window[..len * l]);
+    // Callers pass equal lengths; whole-chunk iteration keeps the loads unchecked.
+    let n = taps.len().min(window.len());
+    let (taps, window) = (&taps[..n], &window[..n]);
     let mut tq = taps.chunks_exact(4 * l);
     let mut wq = window.chunks_exact(4 * l);
     for (t4, w4) in (&mut tq).zip(&mut wq) {
-        for j in 0..4 {
-            let xk = V::from_slice(&w4[j * l..][..l]);
-            acc[j] = V::from_slice(&t4[j * l..][..l]).mul_adde(xk, acc[j]);
+        let rows = t4.chunks_exact(l).zip(w4.chunks_exact(l));
+        for ((tk, xk), (a, p)) in rows.zip(acc.iter_mut().zip(pw.iter_mut())) {
+            let xk = V::from_slice(xk);
+            *a = V::from_slice(tk).mul_adde(xk, *a);
             if power {
-                pw[j] = xk.mul_adde(xk, pw[j]);
+                *p = xk.mul_adde(xk, *p);
             }
         }
     }

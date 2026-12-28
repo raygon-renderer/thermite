@@ -64,6 +64,7 @@ impl<T: FftNum> FftBackend<T> for RealFft<T> {
 
     fn inverse(&mut self, re: &[T], im: &[T], output: &mut [T]) {
         let bins = self.spectrum.len();
+        let output = &mut output[..self.input.len()];
         let (re, im) = (&re[..bins], &im[..bins]);
         for k in 0..bins {
             self.spectrum[k] = Complex::new(re[k], im[k]);

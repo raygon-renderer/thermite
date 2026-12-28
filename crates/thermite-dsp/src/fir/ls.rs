@@ -129,6 +129,7 @@ pub fn firls<V: TranscendentalMathWithPolicy>(
 
 /// `$(\sin x - x \cos x) / x^2$`, by its series below 1 (where the difference cancels).
 #[inline(always)]
+#[thermite::no_panic]
 fn g<V: TranscendentalMathWithPolicy>(x: V) -> V {
     let (s, c) = x.sin_cos();
     let closed = x.nmul_adde(c, s) / (x * x);
@@ -180,6 +181,7 @@ fn cholesky_solve<V: FloatVector>(q: &mut [V], rhs: &mut [V], n: usize) {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn int<V: FloatVector>(n: usize) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt))
 }

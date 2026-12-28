@@ -53,9 +53,11 @@ pub struct SvfCascade<V> {
     pub first: Option<FirstOrderCoefs<V>>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SvfCascade<V> {
     /// The cascade as a filter at rest.
     // RULE ZERO: construction only; copies coefficients into filter state.
+    #[may_panic]
     pub fn filter(&self) -> Cascade<V> {
         Cascade {
             sections: self.sections.iter().map(|c| Svf::new(*c)).collect(),
@@ -69,6 +71,7 @@ impl<V: FloatVector> SvfCascade<V> {
     /// gain (scipy puts the whole gain in the first section). For interop: near DC the
     /// direct form loses its poles to rounding, so run the cascade itself.
     // RULE ZERO: one-shot conversion; a negation and a copy per section.
+    #[may_panic]
     pub fn to_sos(&self) -> Vec<BiquadCoefs<V>> {
         let mut out = Vec::with_capacity(self.sections.len() + 1);
         if let Some(f) = &self.first {
@@ -98,6 +101,7 @@ pub struct Zpk<V> {
     pub gain: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue> SvfCascade<V> {
     /// The cascade's zeros, poles and gain. Each SVF section's roots come from its analog
     /// form (`$s'^2 + k s' + 1$` and `$n_2 s'^2 + n_1 s' + n_0$`, `$s' = s / g$`) through
@@ -105,6 +109,7 @@ impl<V: TranscendentalMath + RealValue> SvfCascade<V> {
     /// `z = 1` keep their precision. An analog zero at infinity lands at `z = -1`.
     // RULE ZERO: one-shot analysis, a few dozen vector ops per section. Move into a
     // dispatched helper if it grows.
+    #[may_panic]
     pub fn zpk(&self) -> Zpk<V> {
         let mut out = Zpk {
             zeros: Vec::new(),
@@ -145,6 +150,7 @@ impl<V: TranscendentalMath + RealValue> SvfCascade<V> {
 /// pair for a negative discriminant, otherwise the larger-magnitude real root
 /// `$-(b + \mathrm{sign}(b) \sqrt{d}) / 2a$` and `$c / (a x_1)$` so neither cancels.
 #[inline(always)]
+#[thermite::no_panic]
 fn roots<V: TranscendentalMath + RealValue>(a: V, b: V, c: V) -> [Complex<V>; 2] {
     let two_a = a + a;
     let d = b.mul_adde(b, -((two_a + two_a) * c));
@@ -169,6 +175,7 @@ fn roots<V: TranscendentalMath + RealValue>(a: V, b: V, c: V) -> [Complex<V>; 2]
 }
 
 /// The product of the sections' responses.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue> FrequencyResponse<V> for SvfCascade<V> {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {
@@ -184,6 +191,7 @@ impl<V: TranscendentalMath + RealValue> FrequencyResponse<V> for SvfCascade<V> {
 }
 
 /// The sum of the sections' delays.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue> GroupDelay<V> for SvfCascade<V> {
     #[inline(always)]
     fn group_delay_at(&self, bin: &Bin<V>) -> V {
@@ -211,6 +219,7 @@ pub struct Cascade<V> {
 }
 
 /// Each section settles at the previous one's steady output.
+#[thermite::no_panic_all]
 impl<V: FloatVector + IntoVector<V>> Settle<V> for Cascade<V> {
     #[inline(always)]
     fn settle(&mut self, x: V) -> V {
@@ -225,6 +234,7 @@ impl<V: FloatVector + IntoVector<V>> Settle<V> for Cascade<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector + IntoVector<V>> Node<V> for Cascade<V> {
     const LATENCY: usize = <Svf<V> as Node<V>>::LATENCY;
     const FMA_OPS: usize = <Svf<V> as Node<V>>::FMA_OPS;
@@ -487,13 +497,18 @@ fn bessel_roots<V: TranscendentalMath + RealValue>(a: &[V]) -> Vec<Complex<V>> {
 
 /// The polynomial `$\sum_k a_k s^k$` and its derivative at `s`.
 #[inline(always)]
+#[thermite::no_panic]
 fn horner<V: TranscendentalMath + RealValue>(a: &[V], s: Complex<V>) -> (Complex<V>, Complex<V>) {
-    let n = a.len() - 1;
-    let mut f = Complex::real(a[n]);
+    // Highest power first. An empty `a` is the zero polynomial.
+    let mut coeffs = a.iter().rev();
+    let Some(&top) = coeffs.next() else {
+        return (Complex::<V>::ZERO, Complex::<V>::ZERO);
+    };
+    let mut f = Complex::real(top);
     let mut fp = Complex::<V>::ZERO;
-    for k in (0..n).rev() {
+    for &ak in coeffs {
         fp = fp * s + f;
-        f = f * s + Complex::real(a[k]);
+        f = f * s + Complex::real(ak);
     }
     (f, fp)
 }
@@ -501,6 +516,7 @@ fn horner<V: TranscendentalMath + RealValue>(a: &[V], s: Complex<V>) -> (Complex
 /// The frequency where `$|H(j\omega)|^2 = 1/2$` for the all-pole prototype with these
 /// roots (`$H(0) = 1$`), by Newton's method on `$\ln |H|^2 + \ln 2$` from 1.5.
 #[inline(always)]
+#[thermite::no_panic]
 fn half_power<V: TranscendentalMath + RealValue>(roots: &[Complex<V>]) -> V {
     let mut w = V::splat(<V::Element as FloatElement>::from_int(3)) / V::TWO;
     let mut log_dc = V::ZERO;
@@ -523,11 +539,13 @@ fn half_power<V: TranscendentalMath + RealValue>(roots: &[Complex<V>]) -> V {
 
 /// `$\phi_m = \pi (2m + 1) / (2N)$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn angle<V: TranscendentalMath>(m: usize, order: usize) -> V {
     V::PI * int::<V>(2 * m + 1) / int::<V>(2 * order)
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn int<V: FloatVector>(n: usize) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt))
 }
@@ -550,6 +568,7 @@ struct Second<V> {
     n: [V; 3],
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue> Second<V> {
     /// The section with upper pole `p` (so `$w_0 = |p|$`, `$k = -2\,\mathrm{Re}(p) / |p|$`).
     #[inline(always)]
@@ -601,8 +620,10 @@ enum Ref<V> {
     Jw(V),
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue> Prototype<V> {
     #[inline(always)]
+    #[may_panic]
     fn empty() -> Self {
         Self {
             pairs: Vec::new(),
@@ -615,6 +636,7 @@ impl<V: TranscendentalMath + RealValue> Prototype<V> {
     /// The prototype at `band`, bilinear-mapped at `sample_rate`. Called only from the
     /// four dispatched design functions.
     #[inline(always)]
+    #[may_panic]
     fn design(&self, band: Band<V>, sample_rate: V) -> SvfCascade<V> {
         // Prewarped edges in units of 2 fs: tan(pi f / fs).
         let warp = |f: V| (V::PI * f / sample_rate).tan();
@@ -747,6 +769,7 @@ impl<V: TranscendentalMath + RealValue> Prototype<V> {
 /// does not cancel, and `$r_2 = c / r_1$`. Both are returned in the upper half plane
 /// (each stands for a conjugate pair).
 #[inline(always)]
+#[thermite::no_panic]
 fn quadratic<V: TranscendentalMath + RealValue>(b: Complex<V>, c: V) -> (Complex<V>, Complex<V>) {
     let four = V::TWO * V::TWO;
     let disc = b * b - Complex::real(four * c);
@@ -764,6 +787,7 @@ fn quadratic<V: TranscendentalMath + RealValue>(b: Complex<V>, c: V) -> (Complex
 
 /// `z` or its conjugate, whichever has `Im >= 0`.
 #[inline(always)]
+#[thermite::no_panic]
 fn upper<V: TranscendentalMath + RealValue>(z: Complex<V>) -> Complex<V> {
     Complex {
         re: z.re,
@@ -774,6 +798,7 @@ fn upper<V: TranscendentalMath + RealValue>(z: Complex<V>) -> Complex<V> {
 /// The principal square root, `$\sqrt{(|z| + x) / 2} + j\,\mathrm{sign}(y) \sqrt{(|z| - x) /
 /// 2}$`, with the smaller part from `y / (2 \cdot \text{larger})` to avoid cancellation.
 #[inline(always)]
+#[thermite::no_panic]
 fn csqrt<V: TranscendentalMath + RealValue>(z: Complex<V>) -> Complex<V> {
     let r = z.norm_sqr().sqrt();
     let half = V::ONE / V::TWO;

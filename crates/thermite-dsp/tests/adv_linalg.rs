@@ -235,6 +235,29 @@ fn eig_trivial_sizes() {
 }
 
 #[test]
+fn eigvals_rejects_non_finite_entries() {
+    assert!(eigvals(&[0.0, f64::INFINITY, 1.0, 0.0], 2).is_err());
+    assert!(eigvals(&[0.0, f64::NAN, 1.0, 0.0], 2).is_err());
+}
+
+/// Entries whose squares leave the f32 range: a scaled matrix has scaled eigenvalues and the
+/// same vectors. diag(3, 2, 1) rotated by a Householder reflection of (1, 1, 1).
+#[test]
+fn eigh_top_extreme_f32_scales() {
+    let d = [3.0f32, 2.0, 1.0];
+    let h = |i: usize, j: usize| if i == j { 1.0 / 3.0 } else { -2.0f32 / 3.0 };
+    for scale in [1e25f32, 1e-25] {
+        let a: Vec<f32> = (0..9).map(|e| (0..3).map(|k| h(e / 3, k) * d[k] * h(k, e % 3)).sum::<f32>() * scale).collect();
+        let (values, vectors) = eigh_top(&a, 3, 2);
+        for k in 0..2 {
+            assert!((values[k] / (d[k] * scale) - 1.0).abs() < 1e-5, "{scale:e}: {values:?}");
+            let dot: f32 = (0..3).map(|i| vectors[k * 3 + i] * h(i, k)).sum();
+            assert!((dot.abs() - 1.0).abs() < 1e-5, "{scale:e}: {vectors:?}");
+        }
+    }
+}
+
+#[test]
 #[should_panic(expected = "n x n")]
 fn eig_size_mismatch_panics() {
     let _ = eigvals(&[1.0f64; 5], 2);
@@ -606,6 +629,11 @@ fn svd_f32_and_nan() {
     assert!((d.s[0] - 4.0).abs() < 1e-6 && (d.s[1] - 3.0).abs() < 1e-6, "{:?}", d.s);
     let d = svd(&[1e15f32, 0.0, 0.0, 1e-15], 2, 2);
     assert!((d.s[0] / 1e15 - 1.0).abs() < 1e-6 && (d.s[1] / 1e-15 - 1.0).abs() < 1e-6, "{:?}", d.s);
+    // Squared column norms are finite, their product is not. [[1, 1], [0, 1]] has the golden
+    // ratio and its reciprocal as singular values.
+    let d = svd(&[1e10f32, 1e10, 0.0, 1e10], 2, 2);
+    let phi = (1.0 + 5f32.sqrt()) / 2.0;
+    assert!((d.s[0] / (1e10 * phi) - 1.0).abs() < 1e-6 && (d.s[1] * phi / 1e10 - 1.0).abs() < 1e-6, "{:?}", d.s);
     // NaN input terminates.
     let _ = svd(&[1.0, f64::NAN, 3.0, 4.0], 2, 2);
     let _ = svd(&[f64::INFINITY, 1.0, 3.0, 4.0], 2, 2);

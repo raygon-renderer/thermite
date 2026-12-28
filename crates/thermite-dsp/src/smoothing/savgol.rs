@@ -202,6 +202,7 @@ fn savgol_kernel<V: FloatVector>(
 
 /// `sum_j h[j] w[j]` in one chain, in order, compensated when `comp`.
 #[inline(always)]
+#[thermite::no_panic]
 fn savgol_dot<V: FloatVector>(h: &[V::Element], w: &[V], comp: bool) -> V {
     if comp {
         return crate::policy::dot2_splat(h, w);

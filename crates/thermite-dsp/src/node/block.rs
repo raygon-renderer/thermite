@@ -50,6 +50,7 @@ pub trait BlockSliceNode<V: GenericVector> {
 /// Elements of buffer [`BorrowedBlock`] needs for `node`: the node's own buffer, then
 /// one block of input and one of output staging.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn stream_len<V: GenericVector, A: BlockSliceNode<V>>(node: &A) -> usize {
     node.buffer_len() + node.block() * (node.inputs() + node.outputs())
 }
@@ -99,6 +100,8 @@ pub struct BorrowedBlock<'a, V: GenericVector, A> {
     fill: usize,
 }
 
+// Not marked `no_panic_all`: every method but `latency` runs the wrapped node's own
+// block code or slices by a length that node reports.
 impl<'a, V: GenericVector, A: BlockSliceNode<V>> BorrowedBlock<'a, V, A> {
     /// Streams `node` in `buf`, as the buffer was left. Load coefficients through
     /// [`parts`](Self::parts) before the first call.
@@ -165,6 +168,7 @@ pub struct OwnedBlock<V: GenericVector, A> {
 }
 
 #[cfg(feature = "alloc")]
+// Not marked, as for `BorrowedBlock`.
 impl<V: GenericVector, A: BlockSliceNode<V>> OwnedBlock<V, A> {
     /// Allocates a zeroed buffer of [`stream_len`]`(&node)` elements. Load coefficients
     /// through [`parts`](Self::parts) before the first call.

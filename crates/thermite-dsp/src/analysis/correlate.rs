@@ -31,11 +31,13 @@ use thermite::prelude::*;
 use crate::conv::FftBackend;
 
 #[inline(always)]
+#[thermite::no_panic]
 fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn from_usize<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
@@ -205,7 +207,8 @@ impl<E: FloatElement + ScalarMath, F: FftBackend<E>> Correlator<E, F> {
             CorrelationScaling::Biased => inv_len / from_usize::<E>(m.max(n)),
             CorrelationScaling::Coeff => {
                 let energy = |v: &[E]| v.iter().fold(E::ZERO, |s, &a| a.mul_add(a, s));
-                let d = (energy(x) * energy(y)).scalar_sqrt();
+                // Separate roots: the product of two energies overflows long before either.
+                let d = energy(x).scalar_sqrt() * energy(y).scalar_sqrt();
                 if d > E::ZERO { inv_len / d } else { E::ZERO }
             }
         };
@@ -352,6 +355,7 @@ pub struct GccPeak<E> {
 /// `$\delta = (y_{-1} - y_1) / (2 (y_{-1} - 2 y_0 + y_1))$`, in `[-1/2, 1/2]` when `y0`
 /// is the largest. Zero when the three points do not curve downwards.
 #[inline]
+#[thermite::no_panic]
 pub fn parabolic_peak<E: FloatElement>(ym1: E, y0: E, yp1: E) -> E {
     let curve = ym1 - (y0 + y0) + yp1;
     if curve < E::ZERO {
@@ -366,6 +370,7 @@ pub fn parabolic_peak<E: FloatElement>(ym1: E, y0: E, yp1: E) -> E {
 /// `$\delta = (\ln y_1 - \ln y_{-1}) / (2 (2 \ln y_0 - \ln y_1 - \ln y_{-1}))$`. Falls back
 /// to [`parabolic_peak`] when a value is not positive.
 #[inline]
+#[thermite::no_panic]
 pub fn gaussian_peak<E: FloatElement + ScalarMath>(ym1: E, y0: E, yp1: E) -> E {
     if ym1 > E::ZERO && y0 > E::ZERO && yp1 > E::ZERO {
         parabolic_peak(ym1.scalar_ln(), y0.scalar_ln(), yp1.scalar_ln())
@@ -540,9 +545,10 @@ impl<E: FloatElement + ScalarMath, F: FftBackend<E>> Gcc<E, F> {
     pub fn coherence(&self, out: &mut [E]) {
         assert_eq!(out.len(), self.g11.len(), "one coherence per bin");
         for (k, o) in out.iter_mut().enumerate() {
-            let d = self.g11[k] * self.g22[k];
-            let c = self.s_re[k].mul_adde(self.s_re[k], self.s_im[k] * self.s_im[k]);
-            *o = if d > E::ZERO { c / d } else { E::ZERO };
+            // Normalized before squaring: products of two powers leave the range early.
+            let d = self.g11[k].scalar_sqrt() * self.g22[k].scalar_sqrt();
+            let (r, i) = (self.s_re[k] / d, self.s_im[k] / d);
+            *o = if d > E::ZERO { r.mul_adde(r, i * i) } else { E::ZERO };
         }
     }
 
@@ -569,7 +575,7 @@ impl<E: FloatElement + ScalarMath, F: FftBackend<E>> Gcc<E, F> {
             let psi = match weighting {
                 GccWeighting::Cc => E::ONE,
                 GccWeighting::Roth => ratio(E::ONE, g11),
-                GccWeighting::Scot => ratio(E::ONE, (g11 * g22).scalar_sqrt()),
+                GccWeighting::Scot => ratio(E::ONE, g11.scalar_sqrt() * g22.scalar_sqrt()),
                 GccWeighting::Phat => ratio(E::ONE, den),
                 GccWeighting::PhatBeta(beta) => {
                     if den > E::ZERO {
@@ -579,7 +585,8 @@ impl<E: FloatElement + ScalarMath, F: FftBackend<E>> Gcc<E, F> {
                     }
                 }
                 GccWeighting::HannanThomson { max_coherence } => {
-                    let c2 = ratio(mag * mag, g11 * g22);
+                    let c = ratio(mag, g11.scalar_sqrt() * g22.scalar_sqrt());
+                    let c2 = c * c;
                     let c2 = if c2 > max_coherence { max_coherence } else { c2 };
                     ratio(c2, den * (E::ONE - c2))
                 }
@@ -587,7 +594,7 @@ impl<E: FloatElement + ScalarMath, F: FftBackend<E>> Gcc<E, F> {
                     let floor = E::ONE - max_coherence;
                     let n1 = max(g11 - mag, floor * g11);
                     let n2 = max(g22 - mag, floor * g22);
-                    ratio(mag, n1 * n2)
+                    ratio(ratio(mag, n1), n2)
                 }
             };
             self.w_re[k] = psi * sr;

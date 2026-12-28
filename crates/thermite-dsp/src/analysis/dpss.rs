@@ -527,6 +527,7 @@ pub fn eigh_tridiagonal_top<E: FloatElement + ScalarMath>(diag: &[E], off: &[E],
 }
 
 /// Number of eigenvalues below `x` (Sturm sequence of the LDL^T pivots).
+#[thermite::no_panic]
 fn sturm_count<E: FloatElement>(diag: &[E], off2: &[E], x: E, pivmin: E) -> usize {
     let mut count = 0;
     let mut q = diag[0] - x;
@@ -617,6 +618,7 @@ fn orthogonalize<E: FloatElement>(x: &mut [E], done: &[E], n: usize) {
 
 /// Scales `x` to unit 2-norm (rescaling first, so a huge inverse-iteration growth cannot
 /// overflow the sum of squares).
+#[thermite::no_panic]
 fn normalize<E: FloatElement + ScalarMath>(x: &mut [E]) {
     let big = x.iter().fold(E::ZERO, |m, &v| max(m, abs(v)));
     if big == E::ZERO {
@@ -648,6 +650,7 @@ fn dot<E: FloatElement>(a: &[E], b: &[E]) -> E {
     t
 }
 
+#[thermite::no_panic]
 fn clamp01<E: FloatElement>(x: E) -> E {
     if x < E::ZERO {
         E::ZERO
@@ -658,18 +661,22 @@ fn clamp01<E: FloatElement>(x: E) -> E {
     }
 }
 
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
 
+#[thermite::no_panic]
 fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }
 
+#[thermite::no_panic]
 fn max<E: FloatElement>(a: E, b: E) -> E {
     if b > a { b } else { a }
 }
 
+#[thermite::no_panic]
 fn min<E: FloatElement>(a: E, b: E) -> E {
     if b < a { b } else { a }
 }

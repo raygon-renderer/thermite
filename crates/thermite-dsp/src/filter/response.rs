@@ -29,6 +29,7 @@ pub struct Bin<V> {
     pub z2: Complex<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue> Bin<V> {
     /// The bin at `w` radians per sample.
     #[inline(always)]
@@ -75,6 +76,7 @@ impl<V: TranscendentalMath + RealValue> Bin<V> {
 /// impulse response. Short responses (shelves, gentle EQ, first-order sections) fit in a
 /// modest pad. A high-Q resonance rings for a long time and wraps around the frame
 /// (time aliasing) unless the pad covers its decay.
+#[thermite::no_panic_all]
 pub trait FrequencyResponse<V: TranscendentalMath + RealValue> {
     /// `$H(e^{j\omega})$` at `bin`.
     fn response_at(&self, bin: &Bin<V>) -> Complex<V>;
@@ -106,12 +108,14 @@ pub trait FrequencyResponse<V: TranscendentalMath + RealValue> {
     ///
     /// If `re` and `im` differ in length.
     #[inline(always)]
+    #[may_panic]
     fn apply_split(&self, re: &mut [V::Element], im: &mut [V::Element], fft_len: usize) {
         apply_split_p::<V, Self, DefaultDspPolicy>(self, re, im, fft_len);
     }
 
     /// [`apply_split`](Self::apply_split) with math functions evaluated under policy `P`.
     #[inline(always)]
+    #[may_panic]
     fn apply_split_p<P: Policy>(&self, re: &mut [V::Element], im: &mut [V::Element], fft_len: usize) {
         apply_split_p::<V, Self, P>(self, re, im, fft_len);
     }
@@ -119,11 +123,13 @@ pub trait FrequencyResponse<V: TranscendentalMath + RealValue> {
 
 /// Bin spacing `$2\pi / n$` in radians per sample.
 #[inline(always)]
+#[thermite::no_panic]
 fn bin_spacing<V: FloatVector>(fft_len: usize) -> V {
     V::TAU / V::splat(<V::Element as FloatElement>::from_int(fft_len as thermite::LargeInt))
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn apply_bins_p<V: TranscendentalMath + RealValue, F: FrequencyResponse<V> + ?Sized, P: Policy>(
     f: &F,
     bins: &mut [Complex<V>],
@@ -184,6 +190,7 @@ fn apply_split_p<V: TranscendentalMath + RealValue, F: FrequencyResponse<V> + ?S
 }
 
 /// `$H = \frac{b_0 + b_1 z^{-1} + b_2 z^{-2}}{1 + a_1 z^{-1} + a_2 z^{-2}}$`.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> for BiquadCoefs<S> {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {
@@ -202,6 +209,7 @@ impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> f
 }
 
 /// `$H = \frac{b_0 + b_1 z^{-1}}{1 - p z^{-1}}$`.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> for FirstOrderCoefs<S> {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {
@@ -223,6 +231,7 @@ impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> f
 /// frequency: `$H = m_0 + (m_1 s + m_2) / (s^2 + k s + 1)$`. Numerator and denominator are
 /// scaled by `$(g \cos(\omega / 2))^2$`, so the response stays well-conditioned near DC
 /// (no cancellation against `$z = 1$`) and finite at Nyquist (`$H = m_0$`).
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> for SvfCoefs<S> {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {
@@ -247,6 +256,7 @@ impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> FrequencyResponse<V> f
 ///
 /// At a zero of `H` on the unit circle (a notch frequency) the phase jumps and the delay
 /// is not finite there.
+#[thermite::no_panic_all]
 pub trait GroupDelay<V: TranscendentalMath + RealValue>: FrequencyResponse<V> {
     /// `$\tau(\omega)$` at `bin`, in samples.
     fn group_delay_at(&self, bin: &Bin<V>) -> V;
@@ -260,6 +270,7 @@ pub trait GroupDelay<V: TranscendentalMath + RealValue>: FrequencyResponse<V> {
 
 /// `$\mathrm{Re}(x / y)$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn re_ratio<V: FloatVector + RealValue>(x: Complex<V>, y: Complex<V>) -> V {
     x.re.mul_adde(y.re, x.im * y.im) / y.norm_sqr()
 }
@@ -268,6 +279,7 @@ fn re_ratio<V: FloatVector + RealValue>(x: Complex<V>, y: Complex<V>) -> V {
 /// z^{-n} / P)$`, so `$\tau = \mathrm{Re}(B_w / B) - \mathrm{Re}(A_w / A)$` with the
 /// index-weighted sums `$B_w = b_1 z^{-1} + 2 b_2 z^{-2}$` and `$A_w = a_1 z^{-1} + 2 a_2
 /// z^{-2}$`.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> GroupDelay<V> for BiquadCoefs<S> {
     #[inline(always)]
     fn group_delay_at(&self, bin: &Bin<V>) -> V {
@@ -295,6 +307,7 @@ impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> GroupDelay<V> for Biqu
 }
 
 /// `$\tau = \mathrm{Re}(b_1 z^{-1} / B) + \mathrm{Re}(p z^{-1} / (1 - p z^{-1}))$`.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> GroupDelay<V> for FirstOrderCoefs<S> {
     #[inline(always)]
     fn group_delay_at(&self, bin: &Bin<V>) -> V {
@@ -332,6 +345,7 @@ impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> GroupDelay<V> for Firs
 /// numerator (`$n_1 = 0$`: lowpass, highpass, notch) is real on the axis and adds no delay,
 /// so these delays stay finite on the whole band. `$n_1$` is computed unfused, so the
 /// designs whose `$m_1$` is `$-m_0 k$` give exactly 0.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> GroupDelay<V> for SvfCoefs<S> {
     #[inline(always)]
     fn group_delay_at(&self, bin: &Bin<V>) -> V {
@@ -362,6 +376,7 @@ impl<V: TranscendentalMath + RealValue, S: IntoVector<V>> GroupDelay<V> for SvfC
 }
 
 /// A cascade: the sum of the delays.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, F: GroupDelay<V>, const N: usize> GroupDelay<V> for [F; N] {
     #[inline(always)]
     fn group_delay_at(&self, bin: &Bin<V>) -> V {
@@ -374,6 +389,7 @@ impl<V: TranscendentalMath + RealValue, F: GroupDelay<V>, const N: usize> GroupD
 }
 
 /// A cascade of two: the sum of the delays.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, A: GroupDelay<V>, B: GroupDelay<V>> GroupDelay<V> for (A, B) {
     #[inline(always)]
     fn group_delay_at(&self, bin: &Bin<V>) -> V {
@@ -384,12 +400,14 @@ impl<V: TranscendentalMath + RealValue, A: GroupDelay<V>, B: GroupDelay<V>> Grou
 /// `$H(e^{j\omega_k})$` on the grid `$\omega_k = \pi k / n$`, `k = 0..n` with `n =
 /// out.len()` (DC up to, not including, Nyquist), each lane its own filter.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn freqz<V: TranscendentalMath + RealValue, F: FrequencyResponse<V> + ?Sized>(f: &F, out: &mut [Complex<V>]) {
     freqz_p::<V, F, DefaultDspPolicy>(f, out);
 }
 
 /// [`freqz`] with math functions evaluated under policy `P`.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub fn freqz_p<V: TranscendentalMath + RealValue, F: FrequencyResponse<V> + ?Sized, P: Policy>(
     f: &F,
     out: &mut [Complex<V>],
@@ -404,12 +422,14 @@ pub fn freqz_p<V: TranscendentalMath + RealValue, F: FrequencyResponse<V> + ?Siz
 
 /// The group delay on [`freqz`]'s grid, in samples.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn group_delay_grid<V: TranscendentalMath + RealValue, F: GroupDelay<V> + ?Sized>(f: &F, out: &mut [V]) {
     group_delay_grid_p::<V, F, DefaultDspPolicy>(f, out);
 }
 
 /// [`group_delay_grid`] with math functions evaluated under policy `P`.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub fn group_delay_grid_p<V: TranscendentalMath + RealValue, F: GroupDelay<V> + ?Sized, P: Policy>(f: &F, out: &mut [V]) {
     let step = V::PI / V::splat(<V::Element as FloatElement>::from_int(out.len() as thermite::LargeInt));
     let mut k = V::ZERO;
@@ -420,6 +440,7 @@ pub fn group_delay_grid_p<V: TranscendentalMath + RealValue, F: GroupDelay<V> + 
 }
 
 /// A cascade: the product of the responses.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, F: FrequencyResponse<V>, const N: usize> FrequencyResponse<V> for [F; N] {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {
@@ -432,6 +453,7 @@ impl<V: TranscendentalMath + RealValue, F: FrequencyResponse<V>, const N: usize>
 }
 
 /// A cascade of two: the product of the responses.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath + RealValue, A: FrequencyResponse<V>, B: FrequencyResponse<V>> FrequencyResponse<V> for (A, B) {
     #[inline(always)]
     fn response_at(&self, bin: &Bin<V>) -> Complex<V> {

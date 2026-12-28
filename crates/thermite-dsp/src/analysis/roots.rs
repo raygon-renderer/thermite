@@ -12,6 +12,7 @@ use super::linalg::{abs, cabs, cdiv};
 
 /// `$e^{2\pi i t}$`.
 #[inline(always)]
+#[thermite::no_panic]
 fn cis_turns<E: FloatElement + ScalarMath + RealValue>(t: E) -> Complex<E> {
     let a = t + t;
     Complex::new(a.scalar_cos_pi(), a.scalar_sin_pi())
@@ -141,6 +142,7 @@ pub fn poly_roots_complex<E: FloatElement + ScalarMath + RealValue>(coeffs: &[Co
 
 /// `(s, e)` with `s = fl(a + b)` and `a + b = s + e` exactly (Knuth's TwoSum).
 #[inline(always)]
+#[thermite::no_panic]
 fn two_sum<E: FloatElement>(a: E, b: E) -> (E, E) {
     let s = a + b;
     let bb = s - a;
@@ -149,6 +151,7 @@ fn two_sum<E: FloatElement>(a: E, b: E) -> (E, E) {
 
 /// `(p, e)` with `p = fl(a b)` and `a b = p + e` exactly (one fused multiply-add).
 #[inline(always)]
+#[thermite::no_panic]
 fn two_prod<E: FloatElement>(a: E, b: E) -> (E, E) {
     let p = a * b;
     (p, a.mul_add(b, -p))

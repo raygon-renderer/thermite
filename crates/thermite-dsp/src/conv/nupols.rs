@@ -35,6 +35,7 @@ pub struct CostModel {
     pub fft_den: u64,
 }
 
+#[thermite::no_panic_all]
 impl Default for CostModel {
     /// 4 per `N log2 N`: an estimate for a vectorized real FFT against the AVX2
     /// multiply-accumulate, not a measurement.
@@ -44,6 +45,7 @@ impl Default for CostModel {
     }
 }
 
+#[thermite::no_panic_all]
 impl Partitioning {
     /// Segments `(size, parts)` in order over base block `block`.
     ///
@@ -52,6 +54,7 @@ impl Partitioning {
     /// If `block` is zero, there are no or more than [`MAX_SEGMENTS`] segments, a size
     /// is not a nonzero multiple of `block`, a segment has no partitions, or a segment
     /// starts before `size - block`.
+    #[may_panic]
     pub fn new(block: usize, segments: &[(usize, usize)]) -> Self {
         assert!(block > 0, "block must be nonzero");
         assert!(
@@ -80,6 +83,8 @@ impl Partitioning {
     }
 
     /// One segment of `ceil(len / block)` partitions of `block`: [`Upols`](super::Upols).
+    // Asserts through `new`.
+    #[may_panic]
     pub fn uniform(block: usize, len: usize) -> Self {
         Self::new(block, &[(block, len.div_ceil(block).max(1))])
     }
@@ -92,6 +97,7 @@ impl Partitioning {
     /// # Panics
     ///
     /// If `block` or `per_size` is zero, or `max_size < block`.
+    #[may_panic]
     pub fn gardner(block: usize, len: usize, per_size: usize, max_size: usize) -> Self {
         assert!(
             block > 0 && per_size > 0 && max_size >= block,
@@ -125,6 +131,7 @@ impl Partitioning {
     ///
     /// If `block`, `outputs` or `cost.fft_den` is zero, or `max_size < block`.
     #[cfg(feature = "alloc")]
+    #[may_panic]
     pub fn optimal(block: usize, len: usize, outputs: usize, max_size: usize, cost: CostModel) -> Self {
         assert!(
             block > 0 && outputs > 0 && cost.fft_den > 0 && max_size >= block,
@@ -208,6 +215,7 @@ impl Partitioning {
     ///
     /// If `j >= count()`.
     #[inline(always)]
+    #[may_panic]
     pub fn segment(&self, j: usize) -> (usize, usize, usize) {
         assert!(j < self.count, "segment out of range");
         let offset = (0..j).map(|i| self.sizes[i] * self.parts[i]).sum();
@@ -218,7 +226,7 @@ impl Partitioning {
     #[inline(always)]
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        (0..self.count).map(|i| self.sizes[i] * self.parts[i]).sum()
+        self.sizes.iter().zip(&self.parts).take(self.count).map(|(s, p)| s * p).sum()
     }
 }
 
@@ -454,19 +462,26 @@ impl<V: FloatVector, F: FftBackend<V::Element>> BlockSliceNode<V> for Nupols<V, 
 
 /// Writes `x` into `ring` from `at`, wrapping.
 #[inline(always)]
+#[thermite::no_panic]
 fn ring_write<E: Copy>(ring: &mut [E], at: usize, x: &[E]) {
-    let first = (ring.len() - at).min(x.len());
-    ring[at..at + first].copy_from_slice(&x[..first]);
-    ring[..x.len() - first].copy_from_slice(&x[first..]);
+    let (head, tail) = ring.split_at_mut(at.min(ring.len()));
+    let first = tail.len().min(x.len());
+    let (xa, xb) = x.split_at(first);
+    tail[..first].copy_from_slice(xa);
+    let n = xb.len().min(head.len());
+    head[..n].copy_from_slice(&xb[..n]);
 }
 
 /// Fills `out` from `ring` starting at `at`, wrapping.
 #[inline(always)]
+#[thermite::no_panic]
 fn ring_read<E: Copy>(ring: &[E], at: usize, out: &mut [E]) {
-    let first = (ring.len() - at).min(out.len());
-    let n = out.len();
-    out[..first].copy_from_slice(&ring[at..at + first]);
-    out[first..].copy_from_slice(&ring[..n - first]);
+    let (head, tail) = ring.split_at(at.min(ring.len()));
+    let first = tail.len().min(out.len());
+    let (oa, ob) = out.split_at_mut(first);
+    oa.copy_from_slice(&tail[..first]);
+    let n = ob.len().min(head.len());
+    ob[..n].copy_from_slice(&head[..n]);
 }
 
 /// `dst += src` over whole vectors (both lengths a multiple of the lane count).

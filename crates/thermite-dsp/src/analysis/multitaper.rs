@@ -326,11 +326,13 @@ impl<E: FloatElement + ScalarMath> Eigencoefficients<E> {
     }
 
     /// Number of tapers `K`.
+    #[thermite::no_panic]
     pub fn count(&self) -> usize {
         self.count
     }
 
     /// Number of bins, `L / 2 + 1`. Bin `j` is frequency `j / L`.
+    #[thermite::no_panic]
     pub fn bins(&self) -> usize {
         self.bins
     }
@@ -1012,6 +1014,7 @@ fn curb<E: FloatElement>(v: &mut [E]) {
 }
 
 /// `floor(min(v, cap))` as an integer, 0 for negative or NaN `v`.
+#[thermite::no_panic]
 fn floor_to<E: FloatElement>(v: E, cap: usize) -> usize {
     // Also catches NaN.
     if v.partial_cmp(&E::ONE).is_none_or(|o| o == core::cmp::Ordering::Less) {
@@ -1235,11 +1238,11 @@ impl<E: FloatElement + ScalarMath> Eigencoefficients<E> {
         let bins = self.bins;
         let (mut cr, mut ci, mut msc) = (vec![E::ZERO; bins], vec![E::ZERO; bins], vec![E::ZERO; bins]);
         for j in 0..bins {
-            let p = sxx[j] * syy[j];
-            let s = E::ONE / p.scalar_sqrt();
-            cr[j] = re[j] * s;
-            ci[j] = im[j] * s;
-            msc[j] = (re[j] * re[j] + im[j] * im[j]) / p;
+            // Separate roots: products of two powers leave the range early.
+            let s = sxx[j].scalar_sqrt() * syy[j].scalar_sqrt();
+            cr[j] = re[j] / s;
+            ci[j] = im[j] / s;
+            msc[j] = cr[j] * cr[j] + ci[j] * ci[j];
         }
         MultitaperCoherence {
             cross_re: re,
@@ -1288,7 +1291,9 @@ impl<E: FloatElement + ScalarMath> Eigencoefficients<E> {
                 let mut mean = E::ZERO;
                 for (t, p) in theta.iter_mut().zip(&parts) {
                     let (sxx, syy, cr, ci) = (tot.0 - p.0, tot.1 - p.1, tot.2 - p.2, tot.3 - p.3);
-                    let g = ((cr * cr + ci * ci) / (sxx * syy)).scalar_sqrt();
+                    let s = sxx.scalar_sqrt() * syy.scalar_sqrt();
+                    let (cr, ci) = (cr / s, ci / s);
+                    let g = (cr * cr + ci * ci).scalar_sqrt();
                     // artanh g = ln_1p(2g / (1 - g)) / 2
                     *t = ((g + g) / (E::ONE - g)).scalar_ln_1p() * E::FRAC_1_2;
                     mean = mean + *t;
@@ -1560,11 +1565,13 @@ impl<E: FloatElement + ScalarMath> QuadraticInverse<E> {
     }
 
     /// Number of tapers `K`.
+    #[thermite::no_panic]
     pub fn count(&self) -> usize {
         self.count
     }
 
     /// The half bandwidth `W` (cycles per sample).
+    #[thermite::no_panic]
     pub fn half_bandwidth(&self) -> E {
         self.half_bandwidth
     }
@@ -1573,6 +1580,7 @@ impl<E: FloatElement + ScalarMath> QuadraticInverse<E> {
     /// (inner band only), `$\hat S$` the multitaper estimate of [`QuadraticFit`]:
     /// `$m = \frac{1}{2K} \sum_k \int_{-W}^{W} \xi^2 |V_k(\xi)|^2 d\xi / \lambda_k$`. Close
     /// to the flat-band `$W^2/6$` of Prieto et al. when `$K \approx 2NW$`.
+    #[thermite::no_panic]
     pub fn curvature_moment(&self) -> E {
         self.moment
     }
@@ -1625,6 +1633,7 @@ impl<E: FloatElement + ScalarMath> QuadraticInverse<E> {
 
     /// The singular values `$\gamma_l$` of the quadratic-inverse basis, decreasing,
     /// `$K^2$` of them (some zero or at rounding level: the basis rank is below `$K^2$`).
+    #[thermite::no_panic]
     pub fn singular_values(&self) -> &[E] {
         &self.gamma
     }
@@ -2014,14 +2023,17 @@ fn dotp<E: FloatElement>(a: &[E], b: &[E]) -> E {
     t
 }
 
+#[thermite::no_panic]
 fn abs<E: FloatElement>(x: E) -> E {
     if x < E::ZERO { -x } else { x }
 }
 
+#[thermite::no_panic]
 fn max<E: FloatElement>(a: E, b: E) -> E {
     if b > a { b } else { a }
 }
 
+#[thermite::no_panic]
 fn int<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }

@@ -15,6 +15,7 @@ use crate::node::Node;
 /// Per-stage coefficient for a three-stage follower that reaches halfway in `samples`
 /// samples. Measured in f64: within 0.2% from 10 to 100k samples, 0.77% at 500k.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn halfway_coeff<V: TranscendentalMath>(samples: V) -> V {
     let r0 = samples.max(V::ONE).ln() - const_splat!(ratio <V::Element>: 861624594696583 / 1000000000000000);
     let r1 = V::ONE / (V::ONE + (-r0).exp());
@@ -37,10 +38,12 @@ pub struct Follow<V> {
     v2: V,
     v3: V,
     coeff: V,
-    /// 1 for the first sample after a reset, then `coeff`.
+    /// 1 for the first sample after a reset (unless [`set_value`](Follow::set_value) gave the
+    /// value to start from), then `coeff`.
     coeff_now: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Follow<V> {
     /// A smoother reaching halfway in `response_time` seconds.
     #[inline(always)]
@@ -76,6 +79,7 @@ impl<V: TranscendentalMath> Follow<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Follow<V> {
     /// Current output.
     #[inline(always)]
@@ -83,10 +87,11 @@ impl<V: FloatVector> Follow<V> {
         self.v3
     }
 
-    /// Jumps to `x` immediately.
+    /// Jumps to `x` immediately and follows from there.
     #[inline(always)]
     pub fn set_value(&mut self, x: V) {
         (self.v1, self.v2, self.v3) = (x, x, x);
+        self.coeff_now = self.coeff;
     }
 
     /// Clears the state. The next sample jumps to its input.
@@ -97,6 +102,7 @@ impl<V: FloatVector> Follow<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Follow<V> {
     // Each stage's v -> v is a sub and an FMA.
     const LATENCY: usize = 7;
@@ -132,6 +138,7 @@ pub struct AFollow<V> {
     rcoeff_now: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> AFollow<V> {
     /// A smoother reaching halfway in `attack_time` seconds rising and `release_time`
     /// seconds falling.
@@ -168,6 +175,7 @@ impl<V: TranscendentalMath> AFollow<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> AFollow<V> {
     /// Current output.
     #[inline(always)]
@@ -175,10 +183,11 @@ impl<V: FloatVector> AFollow<V> {
         self.v3
     }
 
-    /// Jumps to `x` immediately.
+    /// Jumps to `x` immediately and follows from there.
     #[inline(always)]
     pub fn set_value(&mut self, x: V) {
         (self.v1, self.v2, self.v3) = (x, x, x);
+        (self.acoeff_now, self.rcoeff_now) = (self.acoeff, self.rcoeff);
     }
 
     /// Clears the state. The next sample jumps to its input.
@@ -198,6 +207,7 @@ impl<V: FloatVector> AFollow<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for AFollow<V> {
     // Each stage's v -> v is a sub, compare, blend and FMA.
     const LATENCY: usize = 11;
@@ -237,6 +247,7 @@ pub struct LinearRamp<V> {
     left: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> LinearRamp<V> {
     /// A ramp holding `value`.
     #[inline(always)]
@@ -305,6 +316,7 @@ impl<V: FloatVector> LinearRamp<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for LinearRamp<V> {
     const LATENCY: usize = 3;
     const FMA_OPS: usize = 1;

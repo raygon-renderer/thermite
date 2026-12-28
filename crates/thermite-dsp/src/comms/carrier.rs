@@ -27,6 +27,7 @@ pub trait PhaseDetector<V> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CostasBpsk;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PhaseDetector<V> for CostasBpsk {
     #[inline(always)]
     fn error(&self, re: V, im: V) -> V {
@@ -41,6 +42,7 @@ impl<V: FloatVector> PhaseDetector<V> for CostasBpsk {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecisionBpsk;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PhaseDetector<V> for DecisionBpsk {
     #[inline(always)]
     fn error(&self, re: V, im: V) -> V {
@@ -57,6 +59,7 @@ impl<V: FloatVector> PhaseDetector<V> for DecisionBpsk {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecisionQpsk;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> PhaseDetector<V> for DecisionQpsk {
     #[inline(always)]
     fn error(&self, re: V, im: V) -> V {
@@ -73,6 +76,7 @@ impl<V: FloatVector> PhaseDetector<V> for DecisionQpsk {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecisionAngleQpsk;
 
+#[thermite::no_panic_all]
 impl<V: RealMathWithPolicy> PhaseDetector<V> for DecisionAngleQpsk {
     #[inline(always)]
     fn error(&self, re: V, im: V) -> V {
@@ -89,6 +93,7 @@ impl<V: RealMathWithPolicy> PhaseDetector<V> for DecisionAngleQpsk {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecisionAngleBpsk;
 
+#[thermite::no_panic_all]
 impl<V: RealMathWithPolicy> PhaseDetector<V> for DecisionAngleBpsk {
     #[inline(always)]
     fn error(&self, re: V, im: V) -> V {
@@ -100,6 +105,7 @@ impl<V: RealMathWithPolicy> PhaseDetector<V> for DecisionAngleBpsk {
 /// `atan2(y, x) / 2 pi`. Subnormal pairs are first scaled up by their larger magnitude
 /// (the angle is scale-free), since atan2 loses them to underflow.
 #[inline(always)]
+#[thermite::no_panic]
 fn angle_cycles<V: RealMathWithPolicy>(y: V, x: V) -> V {
     let m = y.abs().max(x.abs());
     let m = m.cmp_lt(V::MIN_POSITIVE).select(m.cmp_gt(V::ZERO).select(m, V::ONE), V::ONE);
@@ -116,6 +122,7 @@ pub struct CarrierLoop<V: FloatVectorWithBits, D> {
     detector: D,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + RealMathWithPolicy, D: PhaseDetector<V>> CarrierLoop<V, D> {
     /// A loop around an oscillator at `freq` cycles per sample and `phase` cycles with
     /// gains `$K_1$`, `$K_2$`.
@@ -153,6 +160,7 @@ impl<V: FloatVectorWithBits + RealMathWithPolicy, D: PhaseDetector<V>> CarrierLo
     /// Derotates `re + j im`, measures and updates. Returns the derotated sample and the
     /// phase error in cycles.
     #[inline(always)]
+    #[may_panic]
     pub fn tick_p<P: Policy>(&mut self, re: V, im: V) -> (V, V, V) {
         let (c, s) = self.pll.nco().cos_sin_p::<P>();
         let yr = re.mul_adde(c, im * s);
@@ -164,6 +172,7 @@ impl<V: FloatVectorWithBits + RealMathWithPolicy, D: PhaseDetector<V>> CarrierLo
 
     /// [`tick_p`](Self::tick_p) under [`DefaultDspPolicy`].
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, re: V, im: V) -> (V, V, V) {
         self.tick_p::<DefaultDspPolicy>(re, im)
     }

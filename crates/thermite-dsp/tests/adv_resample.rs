@@ -333,6 +333,22 @@ fn cic_register_bits_closed_form() {
     assert_eq!(cic_register_bits(4, 16, 1, 16), 16 + 16);
     assert_eq!(cic_register_bits(3, 5, 1, 12), 12 + 7); // 125 -> 7 bits
     assert_eq!(cic_register_bits(1, 1, 1, 8), 8);
+    // Gains past u128: exact for a power of two, else at least ceil(7 log2 300000) = 128.
+    assert_eq!(cic_register_bits(8, 65536, 1, 16), 144);
+    assert!((128 + 16..=7 * 19 + 16).contains(&cic_register_bits(7, 300_000, 1, 16)));
+}
+
+#[test]
+fn kaiser_resample_length_is_the_exact_ceiling() {
+    for (len, from, to, want) in [(441, 44100.0, 48000.0, 480), (147, 44100.0, 48000.0, 160), (147, 88200.0, 48000.0, 80), (148, 44100.0, 48000.0, 162)] {
+        assert_eq!(resample(&vec![0.0; len], from, to).len(), want, "{len} samples {from} to {to}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "need taps")]
+fn resample_poly_empty_taps_panics() {
+    resample_poly(&sv(&xs(8)), 2, 1, Some(&[]), Extend::Edge);
 }
 
 #[test]
@@ -364,6 +380,60 @@ fn arbitrary_resampler_block_independent_and_dc() {
     // sums to 1 within the stopband ripple, 60 dB -> 1e-3).
     for v in &ya[a.taps()..na] {
         assert!((v.extractv(0) - 1.0).abs() < 2e-3, "dc {}", v.extractv(0));
+    }
+}
+
+/// `try_process` is `process` with room to spare, and an error (not a panic) once `y` runs
+/// out: 600 inputs complete more than `taps` outputs (the DC test above reads them).
+#[test]
+fn arbitrary_try_process() {
+    let mut a = ArbitraryResampler::<S>::new(0.73, 60.0, 0.8);
+    let mut b = a.clone();
+    let mut c = a.clone();
+    let x = vec![S::splat(1.0); 600];
+    let mut ya = vec![S::ZERO; a.max_outputs(600)];
+    let mut yb = ya.clone();
+    let na = a.process(&x, &mut ya);
+    assert_eq!(b.try_process(&x, &mut yb), Ok(na));
+    assert_eq!(ya[..na].iter().map(|v| v.extractv(0)).collect::<Vec<_>>(), yb[..na].iter().map(|v| v.extractv(0)).collect::<Vec<_>>());
+    assert_eq!(c.try_process(&x, &mut []).unwrap_err().written, 0);
+
+    // One input at a time into a one-slot buffer that is full at first: the output it had no
+    // room for is delivered by the next call.
+    let mut d = ArbitraryResampler::<S>::new(0.73, 60.0, 0.8);
+    let first = x.iter().position(|v| d.try_process(core::slice::from_ref(v), &mut []).is_err()).unwrap();
+    let mut slot = [S::ZERO];
+    assert_eq!(d.try_process(&[], &mut slot), Ok(1));
+    assert_eq!(slot[0].extractv(0), ya[0].extractv(0), "due at input {first}");
+}
+
+/// Continuing at `taken` after every full buffer gives the outputs of one large call.
+#[test]
+fn arbitrary_resumes_after_a_full_output() {
+    let x: Vec<S> = (0..600).map(|n| S::splat((n as f64 * 0.37).sin())).collect();
+    for ratio in [0.73, 2.6] {
+        let mut whole = ArbitraryResampler::<S>::new(ratio, 60.0, 0.8);
+        let mut pieces = whole.clone();
+        let mut want = vec![S::ZERO; whole.max_outputs(x.len())];
+        let n = whole.process(&x, &mut want);
+        let (mut got, mut rest, mut buf) = (Vec::new(), &x[..], [S::ZERO; 7]);
+        loop {
+            match pieces.try_process(rest, &mut buf) {
+                Ok(k) => {
+                    got.extend_from_slice(&buf[..k]);
+                    break;
+                }
+                Err(full) => {
+                    assert_eq!(full.written, buf.len());
+                    got.extend_from_slice(&buf);
+                    rest = &rest[full.taken..];
+                }
+            }
+        }
+        assert_eq!(got.len(), n, "ratio {ratio}");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.extractv(0), w.extractv(0), "ratio {ratio}, output {i}");
+        }
     }
 }
 

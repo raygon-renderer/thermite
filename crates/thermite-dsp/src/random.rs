@@ -38,6 +38,7 @@ pub trait SeedLanes: Sized {
     }
 }
 
+#[thermite::no_panic_all]
 impl<B: UnsignedIntegerVector<Element = u32>> WordRng<B> for Xoshiro128PlusPlus<B> {
     #[inline(always)]
     fn next_word(&mut self) -> B {
@@ -45,6 +46,7 @@ impl<B: UnsignedIntegerVector<Element = u32>> WordRng<B> for Xoshiro128PlusPlus<
     }
 }
 
+#[thermite::no_panic_all]
 impl<B: UnsignedIntegerVector<Element = u32>> SeedLanes for Xoshiro128PlusPlus<B> {
     #[inline(always)]
     fn from_lane_seeds(seeds: &[u64]) -> Self {
@@ -52,6 +54,7 @@ impl<B: UnsignedIntegerVector<Element = u32>> SeedLanes for Xoshiro128PlusPlus<B
     }
 }
 
+#[thermite::no_panic_all]
 impl<B: UnsignedIntegerVector<Element = u64>> WordRng<B> for Xoshiro256PlusPlus<B> {
     #[inline(always)]
     fn next_word(&mut self) -> B {
@@ -59,6 +62,7 @@ impl<B: UnsignedIntegerVector<Element = u64>> WordRng<B> for Xoshiro256PlusPlus<
     }
 }
 
+#[thermite::no_panic_all]
 impl<B: UnsignedIntegerVector<Element = u64>> SeedLanes for Xoshiro256PlusPlus<B> {
     #[inline(always)]
     fn from_lane_seeds(seeds: &[u64]) -> Self {

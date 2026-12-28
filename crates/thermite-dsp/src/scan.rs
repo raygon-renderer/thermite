@@ -50,6 +50,7 @@ macro_rules! ladder {
 /// `$A_t$` round once per stage. For a fixed coefficient near 1 use [`AffineScan`], which
 /// keeps `$a - 1$` exact.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn scan_affine<W: FloatVector>(a: W, b: W) -> (W, W) {
     let (mut a, mut b) = (a, b);
     macro_rules! stage {
@@ -79,6 +80,7 @@ pub fn scan_affine<W: FloatVector>(a: W, b: W) -> (W, W) {
 /// lanes. On integer lanes the adds wrap, which is what a CIC integrator needs: wrapped
 /// two's-complement partial sums still give the exact output once the combs subtract.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn prefix_sum_carry<W: NumericVector>(v: W, carry: W::Element) -> W {
     v.prefix_sum() + W::splat(carry)
 }
@@ -103,6 +105,7 @@ pub struct AffineScan<W: FloatVector> {
     last: W,
 }
 
+#[thermite::no_panic_all]
 impl<W: FloatVector> AffineScan<W> {
     /// The recurrence with coefficient `$a = 1 + d$`, given `d` (`a_minus_one`).
     // RULE ZERO: construction only (six splats and a scalar power table).
@@ -175,6 +178,7 @@ impl<W: FloatVector> AffineScan<W> {
     ///
     /// If `buf.len()` is not a multiple of `W::LANES`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&self, buf: &mut [W::Element], carry: &mut W::Element) {
         run::<W>(self, buf, carry);
     }

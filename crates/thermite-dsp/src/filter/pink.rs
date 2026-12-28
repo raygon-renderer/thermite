@@ -14,6 +14,7 @@ pub struct Pinkpass<V> {
     b: [V; 7],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Pinkpass<V> {
     #[inline(always)]
     fn default() -> Self {
@@ -21,6 +22,7 @@ impl<V: FloatVector> Default for Pinkpass<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Pinkpass<V> {
     /// A filter at rest.
     #[inline(always)]
@@ -35,6 +37,7 @@ impl<V: FloatVector> Pinkpass<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Pinkpass<V> {
     // Each b[i] -> b[i] is one FMA, six one-poles of mul + FMA, then the output sum.
     const LATENCY: usize = 4;

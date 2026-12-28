@@ -45,6 +45,7 @@ mod farrow;
 #[cfg(feature = "alloc")]
 mod farrow_design;
 mod fractional;
+mod rings;
 mod thiran_tap;
 
 #[cfg(feature = "alloc")]
@@ -53,147 +54,92 @@ pub use farrow::{FarrowCoefs, TapFarrow};
 pub use farrow_design::{FarrowMinimax, FarrowMinimaxDesign};
 pub use thiran_tap::TapThiran;
 pub use fractional::{TapLagrange, Thiran, lagrange, thiran};
+pub(crate) use rings::RowCursor;
+pub use rings::{Delay, LaneRing, Ring};
 
-/// Fixed integer delay shared by every lane: the output is the
-/// input from `samples` samples ago (0 passes it through).
-#[derive(Debug, Clone, Copy)]
-pub struct Delay {
-    rows: usize,
-    i: usize,
-}
-
+#[thermite::no_panic_all]
 impl Delay {
-    /// A delay of `samples` samples (0 passes the input through).
-    #[inline(always)]
-    pub fn new(samples: usize) -> Self {
-        Self {
-            rows: samples + 1,
-            i: 0,
-        }
-    }
-
     /// A delay of `seconds` at `sample_rate` Hz, rounded to the nearest sample
     /// ([`seconds_to_samples`]).
     #[inline(always)]
+    #[may_panic]
     pub fn from_seconds<E: FloatElement + ToPrimitive>(seconds: E, sample_rate: E) -> Self {
         Self::new(seconds_to_samples(seconds, sample_rate))
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: GenericVector> SliceNode<V> for Delay {
     const LATENCY: usize = 1;
     const FMA_OPS: usize = 1;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.rows * V::LANES
+        self.cursor.buffer_len_for(V::LANES)
     }
 
+    // Indexes the caller's buffer, checked. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let l = V::LANES;
-        x.copy_to_slice(&mut buf[self.i * l..][..l]);
-        self.i += 1;
-        if self.i >= self.rows {
-            self.i = 0;
-        }
-        V::from_slice(&buf[self.i * l..][..l])
+        x.copy_to_slice(&mut buf[self.cursor.row() * l..][..l]);
+        self.cursor.step();
+        V::from_slice(&buf[self.cursor.row() * l..][..l])
     }
 
     #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        let l = V::LANES;
+        let p = buf.as_mut_ptr();
+        // SAFETY: `buf` holds `buffer_len` elements, which therefore did not saturate (no
+        // buffer holds `usize::MAX` of them), so `offset`'s row is inside it (proved in
+        // `rings`).
+        unsafe { x.store_unaligned(p.add(self.cursor.offset(l))) };
+        self.cursor.step();
+        // SAFETY: as above.
+        unsafe { V::load_unaligned(p.add(self.cursor.offset(l))) }
+    }
+
+    #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        buf[..self.rows * V::LANES].fill(V::Element::ZERO);
-        self.i = 0;
+        buf[..self.cursor.buffer_len_for(V::LANES)].fill(V::Element::ZERO);
+        self.cursor.rewind();
     }
 }
 
-/// Ring-buffer bookkeeping for `[row][lane]` rings: a power-of-two row count so
-/// wrapping is a mask.
-#[derive(Debug, Clone, Copy)]
-pub struct Ring {
-    /// Rows in the ring, a power of two.
-    pub rows: usize,
-    /// Current row.
-    pub i: usize,
-}
-
+#[thermite::no_panic_all]
 impl Ring {
-    /// A ring of at least `min_rows` rows (rounded up to a power of two), at row 0.
-    #[inline(always)]
-    pub fn new(min_rows: usize) -> Self {
-        Self {
-            rows: min_rows.next_power_of_two(),
-            i: 0,
-        }
-    }
-
     /// Element indices of rows `i - floor(delay) + offset` for each lane. Lane integer
-    /// arithmetic wraps and `rows` is a power of two at most `2^32`, so masking makes
-    /// the wrapped value right modulo `rows` for 32- and 64-bit lanes alike (a negative
-    /// `offset` enters as its 32-bit two's complement).
+    /// arithmetic wraps and `rows` is a power of two at most `2^32` (2^25 from
+    /// [`new`](Self::new)), so masking makes the wrapped value right modulo `rows` for
+    /// 32- and 64-bit lanes alike (a negative `offset` enters as its 32-bit two's
+    /// complement).
     #[inline(always)]
     pub fn indices<V: FloatVectorWithBits>(&self, floor: V::Bits, offset: i32) -> V::Bits
     where
         <V::Bits as GenericVector>::Element: NumCast,
     {
-        let row = V::Bits::splat(int(self.i as u32)) - floor + V::Bits::splat(int(offset as u32));
-        (row & V::Bits::splat(int((self.rows - 1) as u32))).mullo(V::Bits::splat(int(V::LANES as u32)))
+        let row = V::Bits::splat(int(self.position_u32())) - floor + V::Bits::splat(int(offset as u32));
+        (row & V::Bits::splat(int(self.mask_u32()))).mullo(V::Bits::splat(int(V::LANES as u32)))
             + V::Bits::indexed()
     }
 }
-/// A ring of `rows` samples (a power of two) per lane, laid out lane-major: lane `k`'s
-/// samples start at `k * stride`, `stride = rows + pad` with `pad = max(LANES, reach)`
-/// (`reach` 4 unless set by [`with_reach`](Self::with_reach)), and its first `pad - 1`
-/// samples are mirrored past `rows`, so any `pad` consecutive samples of a lane are
-/// contiguous. A cubic read is then one load per lane and a transpose instead of four
-/// gathers. Positions wrap by masking: lane integer arithmetic wraps and `rows` is a power
-/// of two at most `2^32`, so the masked value is right modulo `rows` for 32- and 64-bit
-/// lanes alike.
-#[derive(Debug, Clone, Copy)]
-pub struct LaneRing {
-    /// Samples per lane, a power of two.
-    pub rows: usize,
-    /// Position of the newest sample.
-    pub i: usize,
-    reach: usize,
-}
 
+#[thermite::no_panic_all]
 impl LaneRing {
-    /// A ring of at least `min_rows` samples per lane (rounded up to a power of two),
-    /// for reads of up to 4 consecutive samples.
-    #[inline(always)]
-    pub fn new(min_rows: usize) -> Self {
-        Self::with_reach(min_rows, 4)
-    }
-
-    /// A ring of at least `min_rows` samples per lane, for reads of up to `reach`
-    /// consecutive samples (interpolators with more than 4 taps).
-    #[inline(always)]
-    pub fn with_reach(min_rows: usize, reach: usize) -> Self {
-        Self {
-            rows: min_rows.next_power_of_two(),
-            i: 0,
-            reach,
-        }
-    }
-
-    /// Mirrored samples past `rows`, plus one.
-    #[inline(always)]
-    fn pad<V: GenericVector>(&self) -> usize {
-        if V::LANES > self.reach { V::LANES } else { self.reach }
-    }
-
     /// Elements per lane.
     #[inline(always)]
     pub fn stride<V: GenericVector>(&self) -> usize {
-        self.rows + self.pad::<V>()
+        self.stride_for(V::LANES)
     }
 
     /// Elements of memory the ring needs (never zero).
     #[inline(always)]
     #[allow(clippy::len_without_is_empty)]
     pub fn len<V: GenericVector>(&self) -> usize {
-        V::LANES * self.stride::<V>()
+        self.len_for(V::LANES)
     }
 
     /// Moves to the next position and stores `x` there (lane `k` into lane `k`'s ring).
@@ -202,19 +148,33 @@ impl LaneRing {
     ///
     /// If `buf` is shorter than [`len`](Self::len).
     #[inline(always)]
+    #[may_panic]
     pub fn push<V: FloatVector>(&mut self, buf: &mut [V::Element], x: V) {
+        assert!(buf.len() >= self.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.push_unchecked::<V>(buf, x) }
+    }
+
+    /// [`push`](Self::push) without the length test.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`len`](Self::len) elements.
+    #[inline(always)]
+    pub unsafe fn push_unchecked<V: FloatVector>(&mut self, buf: &mut [V::Element], x: V) {
         let (l, stride) = (V::LANES, self.stride::<V>());
-        assert!(buf.len() >= l * stride, "buffer shorter than the ring");
-        self.i = (self.i + 1) & (self.rows - 1);
-        let (p, mirror) = (buf.as_mut_ptr(), self.i + 1 < self.pad::<V>());
+        self.advance(1);
+        let (p, mirror) = (buf.as_mut_ptr(), self.mirrors(l));
         let mut k = 0;
         while k < l {
             let e = x.extractv(k);
-            // SAFETY: `i < rows`, so both stores land below `(k + 1) * stride`.
+            // SAFETY: `buf` holds `len` elements, which therefore did not saturate (no
+            // buffer holds `usize::MAX` of them), so both slots are below it (proved in
+            // `rings`).
             unsafe {
-                *p.add(k * stride + self.i) = e;
+                *p.add(self.slot(l, stride, k)) = e;
                 if mirror {
-                    *p.add(k * stride + self.rows + self.i) = e;
+                    *p.add(self.mirror_slot(l, stride, k)) = e;
                 }
             }
             k += 1;
@@ -227,15 +187,17 @@ impl LaneRing {
     ///
     /// # Safety
     ///
-    /// `buf` holds at least [`len`](Self::len) elements.
+    /// `buf` holds at least [`len`](Self::len) elements, and the ring's reach (4 unless set by
+    /// [`with_reach`](Self::with_reach) or [`for_delay`](Self::for_delay)) or `V::LANES` is at
+    /// least 4.
     #[inline(always)]
     pub unsafe fn cubic<V: FloatVectorWithBits>(&self, buf: &[V::Element], floor: V::Bits, frac: V) -> V
     where
         <V::Bits as GenericVector>::Element: NumCast,
     {
         // Oldest of the four samples: 2 before the one `floor` back.
-        let start = (V::Bits::splat(int((self.i as u32).wrapping_sub(2))) - floor)
-            & V::Bits::splat(int((self.rows - 1) as u32));
+        let start = (V::Bits::splat(int(self.position_u32().wrapping_sub(2))) - floor)
+            & V::Bits::splat(int(self.mask_u32()));
         let y = unsafe { self.window::<V, 4>(buf, start) };
         spline(y[3], y[2], y[1], y[0], frac)
     }
@@ -245,23 +207,27 @@ impl LaneRing {
     ///
     /// # Safety
     ///
-    /// `buf` holds at least [`len`](Self::len) elements.
+    /// `buf` holds at least [`len`](Self::len) elements, and `R` is at most the larger of the
+    /// ring's reach and `V::LANES`.
     #[inline(always)]
     unsafe fn window<V: FloatVectorWithBits, const R: usize>(&self, buf: &[V::Element], start: V::Bits) -> [V; R]
     where
         <V::Bits as GenericVector>::Element: NumCast,
     {
-        debug_assert!(R <= self.pad::<V>(), "read longer than the ring's reach");
+        debug_assert!(R <= self.pad_for(V::LANES), "read longer than the ring's reach");
         let (l, stride) = (V::LANES, self.stride::<V>());
         let mut out = [V::ZERO; R];
+        // SAFETY (both branches): `buf` holds `len` elements, which therefore did not
+        // saturate, and `s < rows` (masked by the callers), so the `pad` samples from
+        // `read_offset` are inside lane `k` (proved in `rings`); `LANES` and `R` are at
+        // most `pad`.
         if V::LANES >= R {
             // One load of `LANES` samples per lane, then a transpose.
             let mut m = thermite::generic_array::GenericArray::<V, V::Lanes>::default();
             let mut k = 0;
             while k < l {
                 let s = start.extractv(k).to_usize().unwrap_or(0);
-                // SAFETY: `s < rows` and `LANES <= pad`, so the load ends inside lane `k`.
-                m[k] = unsafe { V::load(buf.as_ptr().add(k * stride + s)) };
+                m[k] = unsafe { V::load(buf.as_ptr().add(self.read_offset(l, stride, k, s))) };
                 k += 1;
             }
             let y = V::transpose_lanes(m);
@@ -273,11 +239,10 @@ impl LaneRing {
         } else {
             let mut k = 0;
             while k < l {
-                let s = start.extractv(k).to_usize().unwrap_or(0);
+                let at = self.read_offset(l, stride, k, start.extractv(k).to_usize().unwrap_or(0));
                 let mut r = 0;
                 while r < R {
-                    // SAFETY: `s < rows` and `R <= pad`.
-                    out[r] = out[r].insertv(k, unsafe { *buf.as_ptr().add(k * stride + s + r) });
+                    out[r] = out[r].insertv(k, unsafe { *buf.as_ptr().add(at + r) });
                     r += 1;
                 }
                 k += 1;
@@ -292,20 +257,23 @@ impl LaneRing {
     ///
     /// # Safety
     ///
-    /// `buf` holds at least [`len`](Self::len) elements.
+    /// `buf` holds at least [`len`](Self::len) elements, and the ring's reach (4 unless set by
+    /// [`with_reach`](Self::with_reach) or [`for_delay`](Self::for_delay)) or `V::LANES` is at
+    /// least 2.
     #[inline(always)]
     pub unsafe fn linear<V: FloatVectorWithBits>(&self, buf: &[V::Element], floor: V::Bits, frac: V) -> V
     where
         <V::Bits as GenericVector>::Element: NumCast,
     {
-        let start = (V::Bits::splat(int((self.i as u32).wrapping_sub(1))) - floor)
-            & V::Bits::splat(int((self.rows - 1) as u32));
+        let start = (V::Bits::splat(int(self.position_u32().wrapping_sub(1))) - floor)
+            & V::Bits::splat(int(self.mask_u32()));
         let y = unsafe { self.window::<V, 2>(buf, start) };
         frac.mix(y[1], y[0])
     }
 
     /// Zeroes lane `lane`'s samples.
     #[inline(always)]
+    #[may_panic]
     pub fn clear_lane<V: GenericVector>(&self, buf: &mut [V::Element], lane: usize) {
         let stride = self.stride::<V>();
         buf[lane * stride..][..stride].fill(V::Element::ZERO);
@@ -322,17 +290,19 @@ pub struct Tap<V> {
     hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Tap<V> {
     /// A tap reaching back up to `max_samples`, starting at the shortest delay.
     #[inline(always)]
     pub fn new(max_samples: usize) -> Self {
         let lo: V = thermite::const_splat!(ratio <V::Element>: 100001 / 100000);
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, 3, 4);
         let hi = V::splat(<V::Element as FloatElement>::from_int(
             max_samples as thermite::LargeInt,
         ))
         .max(lo);
         Self {
-            ring: LaneRing::new(max_samples + 3),
+            ring,
             delay: lo,
             lo,
             hi,
@@ -342,6 +312,7 @@ impl<V: FloatVectorWithBits> Tap<V> {
     /// A tap reaching back at least `max_seconds` at `sample_rate` Hz (rounded up to
     /// whole samples), starting at the shortest delay.
     #[inline(always)]
+    #[may_panic]
     pub fn from_seconds(max_seconds: V::Element, sample_rate: V::Element) -> Self
     where
         V::Element: ToPrimitive,
@@ -350,6 +321,7 @@ impl<V: FloatVectorWithBits> Tap<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> SliceNode<V> for Tap<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -364,20 +336,30 @@ where
         self.ring.len::<V>()
     }
 
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
-        // Asserts `buf` holds the ring.
-        self.ring.push::<V>(buf, x);
+        assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: `buf` holds the ring, per this function's contract.
+        unsafe { self.ring.push_unchecked::<V>(buf, x) };
         let tap = self.delay.max(self.lo).min(self.hi);
         let floor = tap.floor();
-        // SAFETY: `push` checked the length.
+        // SAFETY: `buf` holds the ring, as above.
         unsafe { self.ring.cubic::<V>(buf, floor.cast::<V::Bits>(), tap - floor) }
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
     }
 }
 
@@ -390,15 +372,17 @@ pub struct TapLinear<V> {
     hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> TapLinear<V> {
     /// A tap reaching back up to `max_samples`, starting at no delay.
     #[inline(always)]
     pub fn new(max_samples: usize) -> Self {
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, 2, 4);
         let hi = V::splat(<V::Element as FloatElement>::from_int(
             max_samples as thermite::LargeInt,
         ));
         Self {
-            ring: LaneRing::new(max_samples + 2),
+            ring,
             delay: V::ZERO,
             hi,
         }
@@ -407,6 +391,7 @@ impl<V: FloatVectorWithBits> TapLinear<V> {
     /// A tap reaching back at least `max_seconds` at `sample_rate` Hz (rounded up to
     /// whole samples), starting at no delay.
     #[inline(always)]
+    #[may_panic]
     pub fn from_seconds(max_seconds: V::Element, sample_rate: V::Element) -> Self
     where
         V::Element: ToPrimitive,
@@ -415,6 +400,7 @@ impl<V: FloatVectorWithBits> TapLinear<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> SliceNode<V> for TapLinear<V>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -428,20 +414,30 @@ where
         self.ring.len::<V>()
     }
 
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
-        // Asserts `buf` holds the ring.
-        self.ring.push::<V>(buf, x);
+        assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: `buf` holds the ring, per this function's contract.
+        unsafe { self.ring.push_unchecked::<V>(buf, x) };
         let tap = self.delay.max(V::ZERO).min(self.hi);
         let floor = tap.floor();
-        // SAFETY: `push` checked the length.
+        // SAFETY: `buf` holds the ring, as above.
         unsafe { self.ring.linear::<V>(buf, floor.cast::<V::Bits>(), tap - floor) }
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
     }
 }
 
@@ -458,6 +454,7 @@ pub struct AllNest<V, X> {
     pub inner: X,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, X> AllNest<V, X> {
     /// An allpass of gain `eta` around `inner`, at rest.
     #[inline(always)]
@@ -467,6 +464,7 @@ impl<V: FloatVector, X> AllNest<V, X> {
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: FloatVector> AllNest<V, crate::node::Owned<V, Delay>> {
     /// Schroeder allpass of `samples` total delay (at least 1) and gain `eta` on every
     /// lane, its line allocated:
@@ -476,6 +474,7 @@ impl<V: FloatVector> AllNest<V, crate::node::Owned<V, Delay>> {
     ///
     /// If `samples` is 0.
     #[inline(always)]
+    #[may_panic]
     pub fn schroeder(eta: V::Element, samples: usize) -> Self {
         assert!(samples >= 1, "a Schroeder allpass needs at least one sample of delay");
         Self::new(V::splat(eta), crate::node::Owned::new(Delay::new(samples - 1)))
@@ -513,6 +512,7 @@ pub struct Feedback<V, X, U> {
     value: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, X, U> Feedback<V, X, U> {
     /// A loop of `forward` and `back`, at rest.
     #[inline(always)]
@@ -526,6 +526,7 @@ impl<V: FloatVector, X, U> Feedback<V, X, U> {
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: FloatVector> Feedback<V, crate::node::Owned<V, Delay>, crate::node::Gain<V>> {
     /// Feedback comb `y_n = x_{n-D+1} + gain y_{n-D}` of `samples = D` loop delay (at
     /// least 1) on every lane, its line allocated:
@@ -535,6 +536,7 @@ impl<V: FloatVector> Feedback<V, crate::node::Owned<V, Delay>, crate::node::Gain
     ///
     /// If `samples` is 0.
     #[inline(always)]
+    #[may_panic]
     pub fn comb(samples: usize, gain: V::Element) -> Self {
         assert!(samples >= 1, "a feedback comb needs at least one sample of delay");
         Self::new(

@@ -27,9 +27,11 @@ pub struct FarrowCoefs<E> {
     pub(super) c: Vec<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> FarrowCoefs<E> {
     /// Lagrange interpolation over `taps` samples as a Farrow structure (degree `taps -
     /// 1`): the exact polynomials of [`lagrange`](super::lagrange) in `$\mu$`.
+    #[may_panic]
     pub fn lagrange(taps: usize) -> Self {
         assert!(taps >= 2, "at least two taps");
         let order = taps - 1;
@@ -82,6 +84,7 @@ impl<E: FloatElement + ScalarMath> FarrowCoefs<E> {
     /// # Panics
     ///
     /// If `taps < 2` or the passband is not inside `(0, sample_rate / 2]`.
+    #[may_panic]
     pub fn least_squares(taps: usize, degree: usize, passband: E, sample_rate: E) -> Self {
         assert!(taps >= 2, "at least two taps");
         let two = E::from_int(2);
@@ -154,11 +157,13 @@ impl<E: FloatElement + ScalarMath> FarrowCoefs<E> {
     }
 
     /// `$C_{n,m}$`.
+    #[may_panic]
     pub fn coefficient(&self, n: usize, m: usize) -> E {
         self.c[n * (self.degree + 1) + m]
     }
 
     /// The taps `$h_n(\mu)$` for the delay `$c + \mu$`.
+    #[may_panic]
     pub fn taps_at(&self, mu: E) -> Vec<E> {
         let pow = self.degree + 1;
         (0..self.taps)
@@ -241,6 +246,7 @@ pub struct TapFarrow<V, const TAPS: usize, const POW: usize> {
     hi: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, const TAPS: usize, const POW: usize> TapFarrow<V, TAPS, POW> {
     /// A tap reaching back up to `max_samples` with branch filters `coefs`, starting at
     /// the shortest delay.
@@ -249,6 +255,7 @@ impl<V: FloatVectorWithBits, const TAPS: usize, const POW: usize> TapFarrow<V, T
     ///
     /// If `coefs` is not `TAPS` taps of degree `POW - 1`.
     // RULE ZERO: construction only; splats the coefficients once.
+    #[may_panic]
     pub fn new(coefs: &FarrowCoefs<V::Element>, max_samples: usize) -> Self {
         assert!(coefs.taps == TAPS && coefs.degree + 1 == POW, "coefficients do not match the tap");
         let mut c = [[V::ZERO; POW]; TAPS];
@@ -258,8 +265,9 @@ impl<V: FloatVectorWithBits, const TAPS: usize, const POW: usize> TapFarrow<V, T
             }
         }
         let lo = shortest::<V>(TAPS);
+        let (ring, max_samples) = LaneRing::for_delay(max_samples, TAPS + 1, TAPS);
         Self {
-            ring: LaneRing::with_reach(max_samples + TAPS + 1, TAPS),
+            ring,
             c,
             delay: lo,
             lo,
@@ -268,6 +276,7 @@ impl<V: FloatVectorWithBits, const TAPS: usize, const POW: usize> TapFarrow<V, T
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, const TAPS: usize, const POW: usize> SliceNode<V> for TapFarrow<V, TAPS, POW>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -280,13 +289,22 @@ where
         self.ring.len::<V>()
     }
 
+    // Checks the buffer once. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
-        // Asserts `buf` holds the ring.
-        self.ring.push::<V>(buf, x);
+        assert!(buf.len() >= self.ring.len::<V>(), "buffer shorter than the ring");
+        // SAFETY: just checked.
+        unsafe { self.tick_unchecked_p::<P>(buf, x) }
+    }
+
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        // SAFETY: `buf` holds the ring, per this function's contract.
+        unsafe { self.ring.push_unchecked::<V>(buf, x) };
         let (skip, local) = split(self.delay.max(self.lo).min(self.hi), TAPS);
         let mu = local - count::<V>(TAPS - 1) * V::HALF;
-        // SAFETY: `push` checked the length, and the ring reaches `TAPS` samples.
+        // SAFETY: `buf` holds the ring, as above, and the ring reaches `TAPS` samples.
         let y = unsafe { read::<V, TAPS>(&self.ring, buf, skip) };
         let mut out = V::ZERO;
         let mut m = POW;
@@ -304,8 +322,9 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         buf[..self.ring.len::<V>()].fill(V::Element::ZERO);
-        self.ring.i = 0;
+        self.ring.reset();
     }
 }

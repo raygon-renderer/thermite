@@ -23,7 +23,8 @@ use crate::node::Node;
 /// Looping voices wrap modulo the table length (the table is a ring). One-shot voices
 /// read 0 outside the table and park at its end. Positions are an integer index plus a
 /// fraction, so the fraction keeps full precision however long the table. A speed must
-/// stay below the table length.
+/// stay below the table length; past it, a looping read that lands outside the table
+/// reads entry 0 (as does a NaN position, whose output is NaN anyway).
 #[derive(Debug, Clone, Copy)]
 pub struct Resample<'a, V: GenericVector> {
     table: &'a [V::Element],
@@ -34,6 +35,7 @@ pub struct Resample<'a, V: GenericVector> {
     start: V,
 }
 
+#[thermite::no_panic_all]
 impl<'a, V: FloatVectorWithBits> Resample<'a, V> {
     /// Voices at position `start` (table samples, per lane, where fundsp's is 1).
     ///
@@ -41,6 +43,7 @@ impl<'a, V: FloatVectorWithBits> Resample<'a, V> {
     ///
     /// If `table` is empty or longer than the element type counts exactly.
     #[inline(always)]
+    #[may_panic]
     pub fn new(table: &'a [V::Element], start: V, looping: bool) -> Self {
         let bits = <V::Element as FloatElementWithBits>::MANTISSA_BITS + 1;
         assert!(!table.is_empty(), "empty table");
@@ -81,6 +84,8 @@ impl<'a, V: FloatVectorWithBits> Resample<'a, V> {
     }
 
     /// Sample `index + offset` per lane: wrapped when looping, else 0 outside the table.
+    /// A looping lane whose index is NaN or still outside the table after one wrap (a NaN
+    /// or too-fast speed) reads entry 0.
     #[inline(always)]
     fn sample(&self, offset: V) -> V
     where
@@ -91,15 +96,18 @@ impl<'a, V: FloatVectorWithBits> Resample<'a, V> {
         if self.looping {
             let i = i.cmp_lt(V::ZERO).select(i + self.len, i);
             let i = i.cmp_ge(self.len).select(i - self.len, i);
-            V::gather(self.table, i.cast::<V::Bits>())
+            let inside = i.cmp_ge(V::ZERO) & i.cmp_lt(self.len);
+            // Every index is in bounds after the select, so nothing is zeroed.
+            V::gather_or_zero(self.table, inside.select(i, V::ZERO).cast::<V::Bits>())
         } else {
             let inside = i.cmp_ge(V::ZERO) & i.cmp_lt(self.len);
-            let clamped = i.max(V::ZERO).min(self.len - V::ONE);
-            inside.select(V::gather(self.table, clamped.cast::<V::Bits>()), V::ZERO)
+            // Lanes outside (NaN included) are sent to index `len`, which reads 0.
+            V::gather_or_zero(self.table, inside.select(i, self.len).cast::<V::Bits>())
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Node<V> for Resample<'_, V>
 where
     <V::Bits as GenericVector>::Element: NumCast,

@@ -35,6 +35,7 @@ pub struct Phase<V> {
     phase0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Phase<V> {
     /// An accumulator at initial `phase` (in cycles), which [`reset`](Self::reset)
     /// returns to.
@@ -69,6 +70,7 @@ impl<V: FloatVector> Phase<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Sine<V>(Phase<V>);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Sine<V> {
     /// A sine at initial `phase` (in cycles).
     #[inline(always)]
@@ -77,6 +79,7 @@ impl<V: FloatVector> Sine<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Sine<V> {
     // phase -> add, floor, sub.
     const LATENCY: usize = 9;
@@ -99,6 +102,7 @@ impl<V: TranscendentalMathWithPolicy> Node<V> for Sine<V> {
 #[derive(Debug, Clone, Copy)]
 pub struct Ramp<V>(Phase<V>);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Ramp<V> {
     /// A ramp at initial `phase` (in cycles).
     #[inline(always)]
@@ -107,6 +111,7 @@ impl<V: FloatVector> Ramp<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Ramp<V> {
     const LATENCY: usize = 9;
     const FMA_OPS: usize = 1;
@@ -140,6 +145,7 @@ pub struct Chirp<V> {
     phase0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Chirp<V> {
     /// A sweep from `f0` Hz changing by `rate` Hz per second, starting at `phase`
     /// cycles.
@@ -164,6 +170,7 @@ impl<V: FloatVector> Chirp<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Chirp<V> {
     // Like Sine: phase add, floor, sub.
     const LATENCY: usize = 9;
@@ -204,6 +211,7 @@ pub struct ExpChirp<V> {
     phase0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> ExpChirp<V> {
     /// A sweep from `f0` to `f1` Hz (both positive) over `duration` seconds (continuing
     /// past it), starting at `phase` cycles.
@@ -223,6 +231,7 @@ impl<V: TranscendentalMathWithPolicy> ExpChirp<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for ExpChirp<V> {
     const LATENCY: usize = 9;
     const FMA_OPS: usize = 24;

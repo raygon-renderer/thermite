@@ -16,6 +16,7 @@ use thermite::prelude::*;
 
 /// `$\operatorname{sinc} x = \sin(\pi x) / (\pi x)$`, 1 at 0.
 #[inline(always)]
+#[thermite::no_panic]
 fn sinc<E: FloatElement + ScalarMath>(x: E) -> E {
     if x == E::ZERO { E::ONE } else { x.scalar_sin_pi() / (E::PI * x) }
 }
@@ -23,6 +24,7 @@ fn sinc<E: FloatElement + ScalarMath>(x: E) -> E {
 /// `$\operatorname{sinc}'(x) = (\cos \pi x - \operatorname{sinc} x) / x$`, and for `|x| < 1/4`
 /// the Taylor series `$\sum_{n \ge 1} (-1)^n 2n\, \pi^{2n} x^{2n-1} / (2n+1)!$` (14 terms, the
 /// next below `$10^{-18}$` relative), which avoids the cancellation.
+#[thermite::no_panic]
 fn sinc_derivative<E: FloatElement + ScalarMath>(x: E) -> E {
     let quarter = E::ONE / E::from_int(4);
     let ax = if x < E::ZERO { -x } else { x };
@@ -62,6 +64,7 @@ fn sinc_derivative<E: FloatElement + ScalarMath>(x: E) -> E {
 /// so the factor is `$\frac{\pi}{2}\operatorname{sinc}(v/2) / (2 + v)$`: no cancellation, and
 /// at the singular point it gives the limit `$\frac{\pi}{4}\operatorname{sinc}(1/(2\beta))$`.
 /// That form is used for `$2\beta|t| > 1/2$`, the plain one below.
+#[thermite::no_panic]
 pub fn raised_cosine<E: FloatElement + ScalarMath>(t: E, beta: E) -> E {
     let at = if t < E::ZERO { -t } else { t };
     let w = (beta + beta) * at;
@@ -80,6 +83,7 @@ pub fn raised_cosine<E: FloatElement + ScalarMath>(t: E, beta: E) -> E {
 /// differentiated in `v`, `$dv/dt = 2\beta$`), with the derivative of sinc from its Taylor
 /// series near 0. Odd in `t`. The gains of the decision-aided timing detectors are
 /// values of it ([`ted`](super::ted)).
+#[thermite::no_panic]
 pub fn raised_cosine_derivative<E: FloatElement + ScalarMath>(t: E, beta: E) -> E {
     let neg = t < E::ZERO;
     let at = if neg { -t } else { t };
@@ -128,6 +132,7 @@ pub fn raised_cosine_derivative<E: FloatElement + ScalarMath>(t: E, beta: E) -> 
 ///
 /// cancellation-free near `u = 1`, used for `$|u - 1| < 1/2$`. At `v = 0` it reduces to
 /// the textbook limit `$\frac{\beta}{\sqrt2}[(1 + \frac{2}{\pi})\sin a + (1 - \frac{2}{\pi})\cos a]$`.
+#[thermite::no_panic]
 pub fn root_raised_cosine<E: FloatElement + ScalarMath>(t: E, beta: E) -> E {
     let at = if t < E::ZERO { -t } else { t };
     let four = E::from_int(4);
@@ -149,6 +154,7 @@ pub fn root_raised_cosine<E: FloatElement + ScalarMath>(t: E, beta: E) -> E {
 /// `n - len / 2` over `sps`: the time of tap `n` of `len + 1` centred taps, exact for
 /// integer and half-integer offsets.
 #[inline(always)]
+#[thermite::no_panic]
 fn tap_time<E: FloatElement>(n: usize, len: usize, sps: usize) -> E {
     let num = 2 * n as thermite::LargeInt - len as thermite::LargeInt;
     E::from_int(num) / E::from_int(2 * sps as thermite::LargeInt)
@@ -198,6 +204,7 @@ pub fn root_raised_cosine_taps<E: FloatElement + ScalarMath>(beta: E, sps: usize
 /// `$\sigma = \sqrt{\ln 2} / (2\pi\, BT)$`, the standard deviation (in symbols) of the
 /// Gaussian filter with 3 dB bandwidth `BT`.
 #[inline(always)]
+#[thermite::no_panic]
 fn gaussian_sigma<E: FloatElement + ScalarMath>(bt: E) -> E {
     E::LN_2.scalar_sqrt() / ((E::PI + E::PI) * bt)
 }

@@ -37,6 +37,7 @@ use crate::node::Node;
 
 /// Selectivity `k` and nome `q` of the elliptic halfband with transition width `w`.
 #[inline(always)]
+#[thermite::no_panic]
 fn selectivity<E: FloatElement + ScalarMath>(w: E) -> (E, E) {
     let one = E::ONE;
     let k = ((one - (w + w)) * E::PI / E::from_int(4)).scalar_tan();
@@ -50,6 +51,7 @@ fn selectivity<E: FloatElement + ScalarMath>(w: E) -> (E, E) {
 
 /// `q^n` for a small integer `n`.
 #[inline(always)]
+#[thermite::no_panic]
 fn powi<E: FloatElement>(q: E, n: usize) -> E {
     let mut p = E::ONE;
     for _ in 0..n {
@@ -72,6 +74,7 @@ pub fn halfband_len<E: FloatElement + ScalarMath + ToPrimitive>(attenuation: E, 
 }
 
 /// Stopband attenuation in dB of the `n`-coefficient design with transition width `w`.
+#[thermite::no_panic]
 pub fn halfband_attenuation<E: FloatElement + ScalarMath>(n: usize, w: E) -> E {
     let (_, q) = selectivity(w);
     let order = 2 * n + 1;
@@ -79,8 +82,9 @@ pub fn halfband_attenuation<E: FloatElement + ScalarMath>(n: usize, w: E) -> E {
     -E::from_int(10) * (a / (E::ONE + a)).scalar_ln() / E::LN_10
 }
 
-/// The `N` allpass coefficients of the elliptic halfband with transition width `w`,
-/// ascending.
+/// The `N` allpass coefficients of the elliptic halfband with transition width `w`
+/// (`0 < w < 0.5`, a negative or NaN one gives NaN), ascending.
+#[thermite::no_panic]
 pub fn halfband_coefs<E: FloatElement + ScalarMath, const N: usize>(w: E) -> [E; N] {
     let (k, q) = selectivity(w);
     let order = 2 * N + 1;
@@ -94,9 +98,11 @@ pub fn halfband_coefs<E: FloatElement + ScalarMath, const N: usize>(w: E) -> [E;
         // Theta-function series of the elliptic zeros.
         let (mut num, mut m, mut sign) = (E::ZERO, 0usize, E::ONE);
         loop {
-            let t = powi(q, m * (m + 1)) * (E::from_int((2 * m + 1) as i64) * c * E::PI / ord).scalar_sin();
-            num = num + sign * t;
-            if t < tiny && -t < tiny {
+            // Stop on the power alone: the sine is 0 whenever `order` divides `(2m + 1) c`,
+            // with larger terms still to come. Negated, so a NaN `q` stops too.
+            let p = powi(q, m * (m + 1));
+            num = num + sign * p * (E::from_int((2 * m + 1) as i64) * c * E::PI / ord).scalar_sin();
+            if !(p >= tiny) {
                 break;
             }
             (m, sign) = (m + 1, -sign);
@@ -104,9 +110,9 @@ pub fn halfband_coefs<E: FloatElement + ScalarMath, const N: usize>(w: E) -> [E;
         let num = num * q.scalar_sqrt().scalar_sqrt();
         let (mut den, mut m, mut sign) = (E::ZERO, 1usize, -E::ONE);
         loop {
-            let t = powi(q, m * m) * (E::from_int((2 * m) as i64) * c * E::PI / ord).scalar_cos();
-            den = den + sign * t;
-            if t < tiny && -t < tiny {
+            let p = powi(q, m * m);
+            den = den + sign * p * (E::from_int((2 * m) as i64) * c * E::PI / ord).scalar_cos();
+            if !(p >= tiny) {
                 break;
             }
             (m, sign) = (m + 1, -sign);
@@ -128,6 +134,7 @@ struct Branches<V, const N: usize> {
     y1: [V; N],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Branches<V, N> {
     #[inline(always)]
     fn new<E: FloatElement>(coefs: [E; N]) -> Self
@@ -177,6 +184,7 @@ pub struct HalfbandUp<V, const N: usize> {
     b: Branches<V, N>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> HalfbandUp<V, N> {
     /// From coefficients (ascending, as [`halfband_coefs`] returns them).
     #[inline(always)]
@@ -208,6 +216,7 @@ pub struct HalfbandDown<V, const N: usize> {
     b: Branches<V, N>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> HalfbandDown<V, N> {
     /// From coefficients (ascending, as [`halfband_coefs`] returns them).
     #[inline(always)]
@@ -254,6 +263,7 @@ pub struct IirOversampler<V, X, const N: usize> {
     down: HalfbandDown<V, N>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, X, const N: usize> IirOversampler<V, X, N> {
     /// Around `inner`, with halfband coefficients from [`halfband_coefs`].
     #[inline(always)]

@@ -49,11 +49,13 @@ impl<V: FloatVector, F: FftBackend<V::Element>> Upols<V, F> {
 
     /// Partitions per response.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn parts(&self) -> usize {
         self.seg.parts()
     }
 
     /// Input window of `2B` samples, then the segment.
+    // Splits the caller's buffer, checked.
     #[inline(always)]
     fn split<'a>(&self, buf: &'a mut [V::Element]) -> (&'a mut [V::Element], &'a mut [V::Element]) {
         buf.split_at_mut(2 * self.seg.size())

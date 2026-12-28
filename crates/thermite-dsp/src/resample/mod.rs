@@ -52,6 +52,29 @@ mod cic_lanes;
 mod cic_variants;
 #[cfg(feature = "alloc")]
 mod time_lanes;
+
+/// Whether `len >= n * factor` over the integers (`false` when the product overflows).
+#[cfg(feature = "alloc")]
+#[inline(always)]
+#[thermite::no_panic]
+fn holds_product(len: usize, n: usize, factor: usize) -> bool {
+    match n.checked_mul(factor) {
+        Some(need) => len >= need,
+        None => false,
+    }
+}
+
+/// `a * b`, a buffer length.
+///
+/// # Panics
+///
+/// Panics if it overflows `usize`.
+#[cfg(feature = "alloc")]
+#[inline(always)]
+const fn checked_len(a: usize, b: usize) -> usize {
+    a.checked_mul(b).expect("buffer length overflows usize")
+}
+
 #[cfg(feature = "alloc")]
 pub use cic_lanes::{CicStreamDecimator, CicStreamInterpolator};
 #[cfg(feature = "alloc")]
@@ -69,7 +92,7 @@ pub use halfband::*;
 pub use kaiser::{Resampler, resample, resample_with};
 pub use oversample::*;
 #[cfg(feature = "alloc")]
-pub use arbitrary::ArbitraryResampler;
+pub use arbitrary::{ArbitraryResampler, OutputFull};
 #[cfg(feature = "alloc")]
 pub use cic::{CicDecimator, CicInterpolator, cic_compensator, cic_interpolator_bits, cic_pruning, cic_register_bits};
 #[cfg(feature = "alloc")]

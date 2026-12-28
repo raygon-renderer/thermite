@@ -31,14 +31,18 @@ pub struct Events<V> {
     pub first: V,
 }
 
-/// Samples per event at `rate` Hz, infinite (never) for a rate that is not positive.
+/// Samples per event at `rate` Hz, infinite (never) for a rate that is not positive. At least
+/// `1 / 1024`: a tick draws gaps until they pass its sample, which gaps of zero never do.
 #[inline(always)]
+#[thermite::no_panic]
 fn spacing<V: FloatVector>(sample_rate: V, rate: V) -> V {
-    rate.cmp_gt(V::ZERO).select(sample_rate / rate, V::INFINITY)
+    let least = thermite::const_splat!(ratio <V::Element>: 1 / 1024);
+    rate.cmp_gt(V::ZERO).select((sample_rate / rate).max(least), V::INFINITY)
 }
 
 /// Exponential gaps with mean `mean` samples.
 #[inline(always)]
+#[thermite::no_panic]
 fn gap<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>, P: Policy>(rng: &mut G, mean: V) -> V {
     distr::exponential_p::<V, P>(rng.next_word()) * mean
 }
@@ -49,7 +53,8 @@ fn gap<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>, P: P
 ///
 /// Each lane counts down the time to its next event, which stays precise in `f32` over
 /// any run length. A tick draws a word per lane for every round of events in its
-/// sample, so very high rates (several events per sample) cost several rounds.
+/// sample, so very high rates (several events per sample) cost several rounds. Rates are
+/// capped at 1024 events per sample.
 #[derive(Debug, Clone, Copy)]
 pub struct Poisson<V, G> {
     rng: G,
@@ -61,6 +66,7 @@ pub struct Poisson<V, G> {
 /// [`Poisson`] on the default generator.
 pub type PoissonEvents<V> = Poisson<V, Rng<V>>;
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Poisson<V, G> {
     /// Events at `rate` Hz per lane (0 or less: never), from time 0.
     #[inline(always)]
@@ -81,10 +87,16 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Poisso
     }
 
     /// Changes the rate for the gaps drawn from now on. The pending gap keeps its
-    /// length.
+    /// length, except in lanes that had none (rate 0), which draw one at the new rate.
     #[inline(always)]
     pub fn set_rate(&mut self, sample_rate: V, rate: V) {
         self.mean = spacing(sample_rate, rate);
+        // The process has no memory, so a fresh gap from now is exact.
+        let waiting = self.next.is_finite();
+        if !waiting.all() {
+            let g = gap::<V, G, DefaultPolicy>(&mut self.rng, self.mean);
+            self.next = waiting.select(self.next, g);
+        }
     }
 
     /// Samples from the start of the next tick to the next event.
@@ -112,6 +124,7 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Poisso
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V> for Poisson<V, G> {
     // The countdown recurs, with a logarithm per round of events.
     const LATENCY: usize = 4;
@@ -149,6 +162,7 @@ pub struct Thinned<V, G> {
 /// [`Thinned`] on the default generator.
 pub type ThinnedEvents<V> = Thinned<V, Rng<V>>;
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Thinned<V, G> {
     /// Candidates at `rate_max` Hz per lane, from time 0.
     #[inline(always)]
@@ -196,6 +210,7 @@ impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Thinne
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: RandomVector + TranscendentalMathWithPolicy, G: WordRng<V::Bits>> Node<V> for Thinned<V, G> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 14;

@@ -254,6 +254,19 @@ fn follow_matches_fundsp() {
     }
 }
 
+/// `set_value` before the first sample starts the response there: three equal one-pole stages
+/// from 0 take `c^3` of the first step.
+#[test]
+fn follow_set_value_starts_the_response() {
+    let c = fundsp_halfway_coeff(0.1 * FS);
+    let mut f = Follow::<V4>::splat(FS, 0.1);
+    f.set_value(V4::ZERO);
+    assert!((f.tick(V4::ONE).extract::<0>() - c * c * c).abs() < 1e-15);
+    let mut g = AFollow::<V4>::splat(FS, 0.1, 0.2);
+    g.set_value(V4::ZERO);
+    assert!((g.tick(V4::ONE).extract::<0>() - c * c * c).abs() < 1e-15);
+}
+
 /// AFollow: the tick matches fundsp's `filter_pole` stages, and rising and falling
 /// steps reach halfway in the attack and release times.
 #[test]
@@ -292,11 +305,22 @@ fn delay_is_exact() {
         let mut owned = Owned::<V4, _>::new(Delay::new(n));
         let mut storage = vec![0.0f64; 4 * (n + 1)];
         let mut borrowed = Borrowed::<V4, _>::new(Delay::new(n), &mut storage);
+        let mut unchecked = Owned::<V4, _>::new(Delay::new(n));
+        let mut storage_u = vec![0.0f64; 4 * (n + 1)];
+        let mut unchecked_b = Borrowed::<V4, _>::new(Delay::new(n), &mut storage_u);
         let x = noise_input(4 * 200, 51);
         for t in 0..200 {
             let xin = V4::from_slice(&x[4 * t..][..4]);
             let (a, b) = (owned.tick(xin), borrowed.tick(xin));
             assert_eq!(a, b, "n {n} t {t}: borrowed and owned differ");
+            // SAFETY: both buffers were sized by `new` for the node they still hold.
+            let (u, ub) = unsafe {
+                (
+                    unchecked.tick_unchecked_p::<thermite_dsp::policy::DefaultDspPolicy>(xin),
+                    unchecked_b.tick_unchecked_p::<thermite_dsp::policy::DefaultDspPolicy>(xin),
+                )
+            };
+            assert_eq!((u, ub), (a, a), "n {n} t {t}: the unchecked tick differs");
             for lane in 0..4 {
                 let want = if t >= n { x[4 * (t - n) + lane] } else { 0.0 };
                 assert_eq!(a.extractv(lane), want, "n {n} t {t} lane {lane}");
@@ -563,6 +587,36 @@ fn mls_matches_fundsp() {
             }
         }
     }
+}
+
+/// Lanes that had no pending event (rate 0) get one when the rate rises, and an infinite rate
+/// still returns from the tick.
+#[test]
+fn schedulers_leave_a_zero_rate() {
+    let mut p = PoissonEvents::<V4>::seeded(1, V4::splat(FS), V4::ZERO);
+    assert_eq!(p.tick(V4::ZERO).extract::<0>(), 0.0);
+    p.set_rate(V4::splat(FS), V4::splat(1000.0));
+    // 1000 expected events in a second, standard deviation 32.
+    let count: f64 = (0..FS as usize).map(|_| p.tick(V4::ZERO).extract::<0>()).sum();
+    assert!((count - 1000.0).abs() < 200.0, "{count}");
+    p.set_rate(V4::splat(FS), V4::INFINITY);
+    for _ in 0..200 {
+        assert!(p.tick(V4::ZERO).extract::<0>().is_finite());
+    }
+
+    let mut hold = Hold::new(V4::splat(FS), V4::ZERO, V4::ZERO, 5);
+    assert_eq!(hold.tick(V4::splat(3.0)).extract::<0>(), 3.0);
+    assert_eq!(hold.tick(V4::splat(4.0)).extract::<0>(), 3.0);
+    hold.frequency = V4::splat(100.0);
+    assert_eq!(hold.tick(V4::splat(5.0)).extract::<0>(), 5.0);
+}
+
+/// A looping start a hair below 0 wraps to the first entry, not past the last.
+#[test]
+fn table_player_wraps_a_tiny_negative_start() {
+    let table: Vec<f64> = (0..100).map(f64::from).collect();
+    let mut p = TablePlayer::new(&table, V4::splat(-1e-17), V4::ONE, true);
+    assert_eq!(p.tick(V4::ZERO).extract::<0>(), 0.0);
 }
 
 /// Hold: samples its input (a ramp, so the held value tells when it sampled) at gaps
@@ -900,6 +954,72 @@ fn table_player_matches_scalar_transcription() {
     }
 }
 
+/// Positions outside the table never reach an out-of-range gather. A one-shot voice
+/// below 0 holds the first sample until its position reaches 0 (the read clamps to entry
+/// 0 and both interpolation ends are it), then plays as usual. A NaN speed turns its lane
+/// NaN after the first read (one-shot lanes may park at 0 instead, as `min` with a NaN
+/// allows), a NaN start from the first read, and the other lanes match a run without the
+/// bad ones, bit for bit.
+#[test]
+fn table_player_bad_positions_stay_in_bounds() {
+    let table = noise_input(37, 9);
+    let max_step = (0..37)
+        .map(|i| (table[(i + 1) % 37] - table[i]).abs())
+        .fold(0.0, f64::max);
+    let eps = f64::EPSILON;
+    // Dyadic starts and speeds: every position is exact.
+    let start = [-2.5, -0.25, 0.5, -7.0];
+    let speed = [1.0, 0.5, 1.0, 0.75];
+    let mut player = TablePlayer::<V4>::new(&table, V4::from_slice(&start), V4::from_slice(&speed), false);
+    for n in 0..100 {
+        let y = player.tick(V4::ZERO);
+        for lane in 0..4 {
+            let p = start[lane] + n as f64 * speed[lane];
+            let want = if p < 0.0 { table[0] } else { table_at(&table, p, false) };
+            let tol = max_step * (2.0 * eps * n as f64 + 2.0 * eps * p.abs() + eps) + 4.0 * eps;
+            assert!(
+                (y.extractv(lane) - want).abs() <= tol,
+                "negative start lane {lane} n {n}: {} vs {want}",
+                y.extractv(lane)
+            );
+        }
+    }
+
+    let nan = f64::NAN;
+    for looping in [true, false] {
+        let bad = |y: f64| y.is_nan() || (!looping && y == 0.0);
+        let mut player = TablePlayer::<V4>::new(
+            &table,
+            V4::from_slice(&[1.5, nan, 3.25, 0.0]),
+            V4::from_slice(&[nan, 0.75, 1.25, 0.5]),
+            looping,
+        );
+        let mut clean = TablePlayer::<V4>::new(
+            &table,
+            V4::from_slice(&[1.5, 0.0, 3.25, 0.0]),
+            V4::from_slice(&[0.0, 0.75, 1.25, 0.5]),
+            looping,
+        );
+        for n in 0..100 {
+            let (y, c) = (player.tick(V4::ZERO), clean.tick(V4::ZERO));
+            if n == 0 {
+                assert_eq!(y.extractv(0).to_bits(), c.extractv(0).to_bits(), "looping {looping}: first read");
+                assert!(y.extractv(1).is_nan(), "looping {looping}: NaN start");
+            } else {
+                assert!(bad(y.extractv(0)), "looping {looping} n {n}: NaN speed gave {}", y.extractv(0));
+                assert!(bad(y.extractv(1)), "looping {looping} n {n}: NaN start gave {}", y.extractv(1));
+            }
+            for lane in 2..4 {
+                assert_eq!(
+                    y.extractv(lane).to_bits(),
+                    c.extractv(lane).to_bits(),
+                    "looping {looping} n {n} lane {lane}"
+                );
+            }
+        }
+    }
+}
+
 /// fundsp's `HALFBAND_MIN` (`oversample.rs:344-388`) from the crate's exact decimal
 /// numerators.
 fn halfband() -> [f64; 43] {
@@ -1027,6 +1147,9 @@ fn iir_halfband_design_meets_spec() {
     check::<6>(0.05);
     check::<8>(0.02);
     check::<12>(0.01);
+    // Composite orders 27 and 33, where some sines in the series are zero.
+    check::<13>(0.01);
+    check::<16>(0.01);
 
     // The f32 design agrees with the f64 one to f32 precision.
     let (a, b): ([f32; 12], [f64; 12]) = (halfband_coefs(0.02f32), halfband_coefs(0.02f64));
@@ -1226,6 +1349,30 @@ fn resample_matches_fundsp() {
     }
 }
 
+/// Looping reads never reach an out-of-range gather. A speed above the table length
+/// carries the position past one wrap, where every read is entry 0 and (at a zero
+/// fraction) the output is exactly it. A NaN start is NaN throughout, and the other lanes
+/// match a run without the bad ones, bit for bit.
+#[test]
+fn resample_bad_positions_stay_in_bounds() {
+    use thermite_dsp::resample::Resample;
+    let table = noise_input(97, 5);
+    // Lane 0: tick k (from 1) leaves the index at 1 + 203 k (one wrap of 97 per tick), so
+    // its lowest read, index - 1 >= 203, stays past the table after the one wrap the read
+    // does.
+    let speed = V4::from_slice(&[300.0, 0.5, 1.25, 0.25]);
+    let mut r = Resample::<V4>::new(&table, V4::from_slice(&[1.0, f64::NAN, 1.0, 1.0]), true);
+    let mut clean = Resample::<V4>::new(&table, V4::ONE, true);
+    for n in 0..100 {
+        let (y, c) = (r.tick(speed), clean.tick(speed));
+        assert_eq!(y.extractv(0).to_bits(), table[0].to_bits(), "n {n}: speed past the length");
+        assert!(y.extractv(1).is_nan(), "n {n}: NaN start gave {}", y.extractv(1));
+        for lane in 2..4 {
+            assert_eq!(y.extractv(lane).to_bits(), c.extractv(lane).to_bits(), "n {n} lane {lane}");
+        }
+    }
+}
+
 /// `Resynth` (fundsp `resynth.rs:339-373`): with a processor that scales each lane's
 /// spectrum by `g_lane`, the output is `g_lane x[n - N]` once the four windows overlap
 /// (`n >= 2N`): squared Hann windows at quarter offsets sum to 3/2, which fundsp's `z =
@@ -1401,6 +1548,16 @@ fn reset_keeps_taps_and_clears_history() {
     owned.reset();
     check(&mut |x| owned.tick(x), "Owned<LaneFir>");
 
+    // The unchecked tick: the same impulse responses, after the same noise and reset.
+    owned.reset();
+    // SAFETY: the buffer was sized by `new` for the node it still holds.
+    run_noise(&mut |x| unsafe { owned.tick_unchecked_p::<thermite_dsp::policy::DefaultDspPolicy>(x) });
+    owned.reset();
+    check(
+        &mut |x| unsafe { owned.tick_unchecked_p::<thermite_dsp::policy::DefaultDspPolicy>(x) },
+        "Owned<LaneFir> unchecked",
+    );
+
     let fir = LaneFir::new(len);
     let mut mem = vec![0.0; <LaneFir as SliceNode<V4>>::buffer_len(&fir)];
     for (lane, t) in taps.iter().enumerate() {
@@ -1493,7 +1650,7 @@ fn filtfilt_zero_phase() {
 /// `SvfSweep` is an `Svf` whose coefficients are redesigned every `refresh` samples
 /// from the cutoff `c0 + t step` reached at that sample (`step = (target - c0) /
 /// frames`): replaying that schedule on a plain `Svf` gives the same output bit for
-/// bit, and the cutoff lands on the target (to the rounding of `frames` additions).
+/// bit, and the cutoff lands exactly on the target.
 #[test]
 fn svf_sweep_matches_scheduled_svf() {
     use thermite_dsp::filter::{Svf, SvfCoefs, SvfMode, SvfSweep};
@@ -1512,8 +1669,10 @@ fn svf_sweep_matches_scheduled_svf() {
         if t % refresh == 0 {
             plain.coefs = SvfCoefs::lowpass_v(rate, cutoff, q);
         }
-        if t < frames {
-            cutoff += step;
+        if t + 1 < frames {
+            cutoff = step.mul_adde(V4::splat((t + 1) as f64), c0);
+        } else {
+            cutoff = target;
         }
         let (a, b) = (sweep.tick(V4::splat(v)), plain.tick(V4::splat(v)));
         for lane in 0..4 {
@@ -1521,8 +1680,7 @@ fn svf_sweep_matches_scheduled_svf() {
         }
     }
     for lane in 0..4 {
-        let (got, want) = (sweep.cutoff().extractv(lane), target.extractv(lane));
-        assert!((got - want).abs() < 1e-9 * want, "lane {lane}: {got} vs {want}");
+        assert_eq!(sweep.cutoff().extractv(lane), target.extractv(lane), "lane {lane}");
     }
 }
 

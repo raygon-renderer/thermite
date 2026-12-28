@@ -25,6 +25,7 @@ pub struct Lpc<E, const P: usize> {
 
 /// `$r_l = \sum_{n \ge l} x_n x_{n-l}$` for `l < r.len()`: the biased (unnormalized)
 /// autocorrelation, which keeps the normal equations positive semi-definite.
+#[thermite::no_panic]
 pub fn autocorrelation<E: FloatElement>(x: &[E], r: &mut [E]) {
     for (lag, out) in r.iter_mut().enumerate() {
         let mut acc = E::ZERO;
@@ -52,6 +53,7 @@ pub fn levinson<E: FloatElement, const P: usize>(r: &[E]) -> Lpc<E, P> {
 }
 
 /// [`levinson`] with `$r_0$` apart from `lags` `$= r_1 .. r_P$`.
+#[thermite::no_panic]
 fn levinson_split<E: FloatElement, const P: usize>(r0: E, lags: &[E; P]) -> Lpc<E, P> {
     let mut out = Lpc {
         a: [E::ZERO; P],
@@ -65,13 +67,14 @@ fn levinson_split<E: FloatElement, const P: usize>(r0: E, lags: &[E; P]) -> Lpc<
     for i in 0..P {
         // k = -(r_(i+1) + sum_(q < i) a_q r_(i-q)) / E_i, where r_m is lags[m - 1].
         let mut acc = lags[i];
-        for q in 0..i {
-            acc = acc + out.a[q] * lags[i - q - 1];
+        // `lags[i - q - 1]` for `q < i` is `lags[..i]` reversed.
+        for (&a, &r) in out.a[..i].iter().zip(lags[..i].iter().rev()) {
+            acc = acc + a * r;
         }
         let k = -(acc / err);
         let prev = out.a;
-        for q in 0..i {
-            out.a[q] = prev[q] + k * prev[i - 1 - q];
+        for (a, (&p, &pr)) in out.a[..i].iter_mut().zip(prev[..i].iter().zip(prev[..i].iter().rev())) {
+            *a = p + k * pr;
         }
         out.a[i] = k;
         out.reflection[i] = k;
@@ -87,6 +90,7 @@ fn levinson_split<E: FloatElement, const P: usize>(r0: E, lags: &[E; P]) -> Lpc<
 
 /// Linear prediction of `x` by the autocorrelation method: [`autocorrelation`] then
 /// [`levinson`].
+#[thermite::no_panic]
 pub fn lpc<E: FloatElement, const P: usize>(x: &[E]) -> Lpc<E, P> {
     let mut r0 = [E::ZERO; 1];
     autocorrelation(x, &mut r0);
@@ -104,6 +108,7 @@ pub fn lpc<E: FloatElement, const P: usize>(x: &[E]) -> Lpc<E, P> {
 
 /// `x > 0`, false for NaN: the recursion stops on a non-positive or NaN error.
 #[inline(always)]
+#[thermite::no_panic]
 fn positive<E: FloatElement>(x: E) -> bool {
     x.partial_cmp(&E::ZERO) == Some(core::cmp::Ordering::Greater)
 }

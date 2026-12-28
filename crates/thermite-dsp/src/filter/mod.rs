@@ -44,6 +44,7 @@ pub type Fx1<S, F> = Vector<
 macro_rules! coefs_storage {
     ($name:ident { $($f:ident),* $(,)? }) => {
         /// The coefficients in `V`, field by field: per lane where the storage is.
+        #[thermite::no_panic_all]
         impl<V, S: IntoVector<V>> IntoVector<$name<V>> for $name<S> {
             const IS_VECTOR: bool = S::IS_VECTOR;
 
@@ -53,6 +54,7 @@ macro_rules! coefs_storage {
             }
         }
 
+        #[thermite::no_panic_all]
         impl<V: GenericVector> $name<V> {
             /// Lane 0 of every coefficient.
             #[inline(always)]
@@ -80,6 +82,7 @@ macro_rules! designs {
             $name:ident / $name_v:ident => $build:ident($($arg:ident: $ty:ident),* $(,)?) -> $kind:ident;
         )*
     ) => {
+        #[thermite::no_panic_all]
         impl<F: thermite::register::well_formed::WellFormedFloatElement> $coefs<F> {
             $(
                 $(#[$meta])*
@@ -95,6 +98,7 @@ macro_rules! designs {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: $bound> $coefs<V> {
             $(
                 #[doc = concat!("As [`", stringify!($name), "`](", stringify!($coefs), "::", stringify!($name), "), from values that convert into `V`: per-lane parameters, or composite ones whose derivatives carry through the design.")]
@@ -114,6 +118,7 @@ macro_rules! filter_designs {
         $filter:ident, $coefs:ident: $bound:path;
         $( $name:ident / $name_v:ident ($($arg:ident: $ty:ident),* $(,)?); )*
     ) => {
+        #[thermite::no_panic_all]
         impl<V: FloatVector, F: thermite::register::well_formed::WellFormedFloatElement> $filter<V, F> {
             $(
                 #[doc = concat!("At rest with [`", stringify!($coefs), "::", stringify!($name), "`] (scalar coefficients, computed in ISA `S`'s 1-lane register).")]
@@ -127,6 +132,7 @@ macro_rules! filter_designs {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: $bound> $filter<V> {
             $(
                 #[doc = concat!("At rest with [`", stringify!($coefs), "::", stringify!($name_v), "`] (coefficients in `V`).")]
@@ -144,6 +150,7 @@ mod comb;
 mod fir;
 mod first_order;
 mod lane_fir;
+mod lane_fir_index;
 mod pink;
 mod ramp;
 mod response;

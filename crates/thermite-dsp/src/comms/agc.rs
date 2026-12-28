@@ -21,8 +21,8 @@ use crate::policy::DefaultDspPolicy;
 /// `$\ln g_n - \ln(R/A) = (1-\mu)^n (\ln g_0 - \ln(R/A))$`. Smaller `a` averages the
 /// power first (needed for real signals, whose `$x^2$` swings every half cycle). The power
 /// is floored at the smallest normal number and the gain clamped to `max_gain`, so
-/// silence cannot drive it to infinity. The measured power is capped at `$R^2 g_{max}^4$`
-/// (finite), so an overflowing input decays out of the average within a few samples.
+/// silence cannot drive it to infinity. The measured power is capped at
+/// `$R^2 \max(g_{max}, 32)^4$` (finite), so an overflowing input decays out of the average within a few samples.
 #[derive(Debug, Clone, Copy)]
 pub struct Agc<V> {
     log_gain: V,
@@ -36,6 +36,7 @@ pub struct Agc<V> {
     log_gain0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Agc<V> {
     /// A gain control toward output rms `target`, with loop gain `mu` (in `(0, 1]`, the
     /// fraction of the log-gain error removed per sample), power averaging `avg` (in
@@ -43,6 +44,9 @@ impl<V: TranscendentalMathWithPolicy> Agc<V> {
     #[inline(always)]
     pub fn new(target: V, mu: V, avg: V, gain: V, max_gain: V) -> Self {
         let log_gain = gain.ln();
+        // The cap must stay well above the target power however small `max_gain` is, or the
+        // loop never sees that the output is too loud.
+        let g = max_gain.max(V::splat(V::Element::from_int(32)));
         Self {
             log_gain,
             power: (target * target),
@@ -50,7 +54,7 @@ impl<V: TranscendentalMathWithPolicy> Agc<V> {
             half_mu: mu * V::HALF,
             avg,
             one_minus_avg: V::ONE - avg,
-            max_power: (target * target * max_gain * max_gain * max_gain * max_gain).min(V::MAX),
+            max_power: (target * target * g * g * g * g).min(V::MAX),
             max_log_gain: max_gain.ln(),
             log_gain0: log_gain,
         }
@@ -96,6 +100,7 @@ impl<V: TranscendentalMathWithPolicy> Agc<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Node<V> for Agc<V> {
     // exp -> mul -> power update -> ln -> fma: the whole chain is loop-carried.
     const LATENCY: usize = 60;

@@ -72,6 +72,7 @@ pub struct Segments<'a, E> {
     pub sample_rate: E,
 }
 
+#[thermite::no_panic_all]
 impl<'a, E: FloatElement + ScalarMath> Segments<'a, E> {
     /// `window`, half-overlapped, constant detrend, density, mean: scipy's `welch`
     /// defaults (given its window).
@@ -87,6 +88,8 @@ impl<'a, E: FloatElement + ScalarMath> Segments<'a, E> {
     }
 
     /// Number of whole segments in `n` samples.
+    // Divides by the public `hop`.
+    #[may_panic]
     pub fn count(&self, n: usize) -> usize {
         let len = self.window.len();
         if n < len { 0 } else { (n - len) / self.hop + 1 }
@@ -106,6 +109,7 @@ impl<'a, E: FloatElement + ScalarMath> Segments<'a, E> {
     }
 
     /// Segment `i` of `x`, detrended and windowed, zero padded to `out.len()`.
+    #[may_panic]
     fn segment(&self, x: &[E], i: usize, out: &mut [E]) {
         let len = self.window.len();
         let seg = &x[i * self.hop..][..len];
@@ -140,11 +144,13 @@ impl<'a, E: FloatElement + ScalarMath> Segments<'a, E> {
 
 /// `true` where a one-sided power bin is doubled.
 #[inline(always)]
+#[thermite::no_panic]
 fn doubled(k: usize, nfft: usize) -> bool {
     k > 0 && !(nfft.is_multiple_of(2) && k == nfft / 2)
 }
 
 /// The median bias of `n` `$\chi^2_2$` variables.
+#[thermite::no_panic]
 fn median_bias<E: FloatElement>(n: usize) -> E {
     let mut b = E::ONE;
     for i in 1..=(n.saturating_sub(1)) / 2 {
@@ -365,7 +371,10 @@ pub fn coherence_p<E: FloatElement + ScalarMath, P: thermite::math::policy::Poli
     welch_p::<E, P>(x, fft, seg, &mut pxx);
     welch_p::<E, P>(y, fft, seg, &mut pyy);
     for k in 0..bins {
-        out[k] = pr[k].mul_adde(pr[k], pi[k] * pi[k]) / (pxx[k] * pyy[k]);
+        // Normalized before squaring: products of two powers leave the range early.
+        let d = pxx[k].scalar_sqrt() * pyy[k].scalar_sqrt();
+        let (r, i) = (pr[k] / d, pi[k] / d);
+        out[k] = r.mul_adde(r, i * i);
     }
     count
 }

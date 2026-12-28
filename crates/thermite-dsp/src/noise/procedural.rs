@@ -103,6 +103,7 @@ pub struct Krull64 {
 /// implicit `2^64` term.
 const LCG_M65_1: u128 = 0x1df77a66a374e300d;
 
+#[thermite::no_panic_all]
 impl Krull64 {
     /// funutd's `Rnd::from_u64`: stream `seed`, position 0 (state `!seed`).
     #[inline(always)]
@@ -156,6 +157,7 @@ macro_rules! ease_curve {
         #[derive(Debug, Clone, Copy, Default)]
         pub struct $name;
 
+        #[thermite::no_panic_all]
         impl<V: RealMath> Ease<V> for $name {
             #[inline(always)]
             fn interpolate(&self, y1: V, y2: V, t: V) -> V {
@@ -166,48 +168,56 @@ macro_rules! ease_curve {
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn identity<V>(t: V) -> V {
     t
 }
 
 /// 3rd-degree smoothstep, `(3 - 2x) x^2`, on 0...1.
 #[inline(always)]
+#[thermite::no_panic]
 fn smooth3<V: RealMath>(x: V) -> V {
     x.smoothstep::<2>(None)
 }
 
 /// 5th-degree smoothstep on 0...1.
 #[inline(always)]
+#[thermite::no_panic]
 fn smooth5<V: RealMath>(x: V) -> V {
     x.smoothstep::<3>(None)
 }
 
 /// 7th-degree smoothstep on 0...1.
 #[inline(always)]
+#[thermite::no_panic]
 fn smooth7<V: RealMath>(x: V) -> V {
     x.smoothstep::<4>(None)
 }
 
 /// 9th-degree smoothstep on 0...1.
 #[inline(always)]
+#[thermite::no_panic]
 fn smooth9<V: RealMath>(x: V) -> V {
     x.smoothstep::<5>(None)
 }
 
 /// Quarter-circle ease sloping upwards, `1 - sqrt(1 - x^2)`, the inverse of [`downarc`].
 #[inline(always)]
+#[thermite::no_panic]
 fn uparc<V: FloatVector>(x: V) -> V {
     V::ONE - x.nmul_adde(x, V::ONE).max(V::ZERO).sqrt()
 }
 
 /// Quarter-circle ease sloping downwards, `sqrt((2 - x) x)`, the inverse of [`uparc`].
 #[inline(always)]
+#[thermite::no_panic]
 fn downarc<V: FloatVector>(x: V) -> V {
     ((V::TWO - x) * x).max(V::ZERO).sqrt()
 }
 
 /// Quarter-wave sine ease on 0...1, `sin(pi x / 2)`.
 #[inline(always)]
+#[thermite::no_panic]
 fn sine_ease<V: RealMath>(x: V) -> V {
     (x * V::HALF).sin_pi()
 }
@@ -244,18 +254,25 @@ impl<V: FloatVector, R: Ease<V>, F: Ease<V>> Ease<V> for (R, F) {
 /// rounds them to the element once. Converting the same way keeps `f32` lanes bit-exact
 /// with fundsp (a direct `E` computation would round a 54-bit integer twice).
 #[inline(always)]
+#[thermite::no_panic]
 fn point<E: FloatElementWithBits>(seed: u64, i: i64) -> E {
     E::from_f64(AttoHash::new(seed).hash(i as u64).hash11())
 }
 
-/// `x` floored, as the integer cell index fundsp takes with `to_i64`.
+/// `x` floored, as the integer cell index fundsp takes with `to_i64`. Cell 0 for a position
+/// outside `i64`: a NaN or infinite one still gives NaN through its fraction.
 #[inline(always)]
+#[thermite::no_panic]
 fn cell<E: FloatElement + ToPrimitive>(fx: E) -> i64 {
-    fx.to_i64().expect("noise position within i64")
+    match fx.to_i64() {
+        Some(i) => i,
+        None => 0,
+    }
 }
 
 /// fundsp's `spline` in fundsp's operation order (no fused multiply-adds).
 #[inline(always)]
+#[thermite::no_panic]
 fn spline_e<E: FloatElement>(y0: E, y1: E, y2: E, y3: E, x: E) -> E {
     let (two, three, four, five) = (
         const { E::ConstInt::<2>::VALUE },
@@ -357,6 +374,7 @@ pub trait Interpolation<V> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Spline;
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Interpolation<V> for Spline {
     const SPLINE: bool = true;
 
@@ -421,6 +439,7 @@ pub type FractalNoise<V, const OCTAVES: usize> = ValueNoise<V, Spline, OCTAVES>;
 /// fundsp's `fractal_ease_noise` per lane.
 pub type FractalEaseNoise<V, Z, const OCTAVES: usize> = ValueNoise<V, Eased<Z>, OCTAVES>;
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits, I: Interpolation<V>, const OCTAVES: usize> ValueNoise<V, I, OCTAVES>
 where
     <V::Bits as GenericVector>::Element: NumCast,
@@ -433,6 +452,7 @@ where
     ///
     /// If `OCTAVES` is 0 or `seeds` is not one per lane.
     #[inline(always)]
+    #[may_panic]
     pub fn new(interpolation: I, seeds: &[u64], roughness: V) -> Self {
         assert!(OCTAVES > 0, "at least one octave");
         assert_eq!(seeds.len(), V::LANES, "one seed per lane");
@@ -465,6 +485,7 @@ where
     /// One octave seeded `seeds[i]` in lane `i`, no offset: fundsp's `spline_noise(seed,
     /// x)` / `ease_noise(ease, seed, x)`.
     #[inline(always)]
+    #[may_panic]
     pub fn single(interpolation: I, seeds: &[u64]) -> Self {
         assert_eq!(OCTAVES, 1, "single-octave noise");
         assert_eq!(seeds.len(), V::LANES, "one seed per lane");
@@ -495,6 +516,7 @@ where
     }
 
     #[inline(always)]
+    #[may_panic]
     fn set_seed(oct: &mut Octave<V>, lane: usize, seed: u64) {
         oct.seed_lo = oct.seed_lo.insertv(lane, crate::math::int(seed as u32));
         oct.seed_hi = oct.seed_hi.insertv(lane, crate::math::int((seed >> 32) as u32));
@@ -505,6 +527,7 @@ where
 
     /// Recomputes the lattice of the lanes whose cell changed.
     #[inline(always)]
+    #[may_panic]
     fn refresh(oct: &mut Octave<V>, fx: V) {
         for lane in 0..V::LANES {
             let c = fx.extractv(lane);

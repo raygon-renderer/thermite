@@ -37,6 +37,7 @@ pub struct LoopGains<E> {
 /// `$\theta = \omega_n T / 2$`. `$B_n = (\omega_n / 2)(\zeta + 1/(4\zeta))$` is the analog
 /// prototype's noise bandwidth (Gardner, _Phaselock Techniques_, 3rd ed., 2005), close to
 /// the discrete loop's for `$B_n T \ll 1$`.
+#[thermite::no_panic]
 pub fn loop_gains<E: FloatElement>(bn_t: E, zeta: E, kd: E, k0: E) -> LoopGains<E> {
     let four = E::from_int(4);
     let theta = bn_t / (zeta + E::ONE / (four * zeta));
@@ -68,6 +69,7 @@ pub struct Pll<V: FloatVectorWithBits> {
     integ: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Clone for Pll<V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -77,6 +79,7 @@ impl<V: FloatVectorWithBits> Clone for Pll<V> {
 
 impl<V: FloatVectorWithBits> Copy for Pll<V> {}
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Pll<V> {
     /// A loop around an oscillator at `freq` cycles per sample and `phase` cycles, with
     /// gains `$K_1$` (`proportional`) and `$K_2$` (`integral`) per lane.
@@ -128,6 +131,7 @@ impl<V: FloatVectorWithBits> Pll<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + RealMathWithPolicy> Pll<V> {
     /// Derotates the sample `re + j im` by the oscillator, measures the phase error and
     /// updates the loop. Returns the derotated sample and the error in cycles.

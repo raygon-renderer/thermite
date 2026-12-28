@@ -13,6 +13,7 @@ use thermite::prelude::*;
 use super::farrow::{FarrowCoefs, cholesky, moments, solve};
 
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn int_e<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }
@@ -36,10 +37,12 @@ pub(super) fn pass_through_taps<E: FloatElement>(taps: usize, degree: usize, pas
 
 /// `$\sum_m C_{n,m} \mu^m$` from `pow` coefficients.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn horner<E: FloatElement>(row: &[E], mu: E) -> E {
     row.iter().rev().fold(E::ZERO, |acc, &v| acc * mu + v)
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> FarrowCoefs<E> {
     /// The least-squares Farrow design of [`least_squares`](Self::least_squares) subject
     /// to exact sample pass-through at the local delays `pass_through`: for each
@@ -69,6 +72,7 @@ impl<E: FloatElement + ScalarMath> FarrowCoefs<E> {
     /// As [`least_squares`](Self::least_squares), and if a delay is outside `[-1/2,
     /// 1/2]`, does not put `$c + \mu$` on a tap, is repeated, or there are more than
     /// `degree + 1` of them.
+    #[may_panic]
     pub fn constrained_least_squares(taps: usize, degree: usize, passband: E, sample_rate: E, pass_through: &[E]) -> Self {
         let tap_of = pass_through_taps(taps, degree, pass_through);
         let mut d = Self::least_squares(taps, degree, passband, sample_rate);
@@ -191,11 +195,13 @@ pub struct FarrowMinimaxDesign<E> {
     pub iterations: usize,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath> FarrowMinimax<E> {
     /// A design over `taps` samples with branch polynomials of `degree` for the band up
     /// to `passband` Hz at `sample_rate`: no pass-through constraints, `16 taps`
     /// frequencies by `8 (degree + 1) + 1` delays, tolerance `1e-3`, at most 1000
     /// iterations.
+    #[may_panic]
     pub fn new(taps: usize, degree: usize, passband: E, sample_rate: E) -> Self {
         Self {
             taps,
@@ -217,6 +223,7 @@ impl<E: FloatElement + ScalarMath> FarrowMinimax<E> {
     /// If `taps < 2`, the passband is not inside `(0, sample_rate / 2]`, a grid has fewer
     /// than 2 points, or the pass-through delays are invalid (as
     /// [`FarrowCoefs::constrained_least_squares`]).
+    #[may_panic]
     pub fn design(&self) -> FarrowMinimaxDesign<E> {
         let (taps, pow) = (self.taps, self.degree + 1);
         assert!(taps >= 2, "at least two taps");
@@ -376,7 +383,8 @@ impl<E: FloatElement + ScalarMath> FarrowMinimax<E> {
                     l2 = l2 + lam[i * nm + j] * e * e;
                 }
             }
-            if !(peak >= E::ZERO) {
+            // `peak` skips NaN errors, the weighted sum does not.
+            if !(l2 >= E::ZERO) {
                 break;
             }
             if peak < best_peak {

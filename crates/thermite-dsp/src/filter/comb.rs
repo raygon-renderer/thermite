@@ -9,6 +9,7 @@ use thermite::register::well_formed::WellFormedFloatElement;
 
 use super::Fx1;
 
+use crate::delay::RowCursor;
 use crate::math::flush;
 use crate::node::SliceNode;
 
@@ -27,6 +28,7 @@ pub struct CombCoefs<S> {
 
 coefs_storage!(CombCoefs { b0, bn, an });
 
+#[thermite::no_panic_all]
 impl<F: WellFormedFloatElement> CombCoefs<F> {
     /// Notches of quality `q` at every multiple of the fundamental (`pass_zero` false:
     /// DC is notched too) or halfway between them (true).
@@ -55,6 +57,7 @@ impl<F: WellFormedFloatElement> CombCoefs<F> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> CombCoefs<V> {
     /// `scipy.signal.iircomb` (MATLAB's `iircomb`), for a period of `N` samples and quality
     /// `q`, as fraction of the fundamental: each notch or peak is `1 / q` of the fundamental
@@ -99,11 +102,12 @@ impl<V: TranscendentalMath> CombCoefs<V> {
 pub struct Comb<V, S = V> {
     /// Coefficients, replaceable between samples.
     pub coefs: CombCoefs<S>,
-    period: usize,
-    i: usize,
+    /// `period` rows.
+    cursor: RowCursor,
     _v: PhantomData<fn() -> V>,
 }
 
+#[thermite::no_panic_all]
 impl<V, S> Comb<V, S> {
     /// A comb with a period of `period` samples (`sample_rate / fundamental`).
     ///
@@ -111,44 +115,62 @@ impl<V, S> Comb<V, S> {
     ///
     /// If `period` is zero.
     #[inline(always)]
+    #[may_panic]
     pub fn new(coefs: CombCoefs<S>, period: usize) -> Self {
         assert!(period > 0, "period must be nonzero");
         Self {
             coefs,
-            period,
-            i: 0,
+            cursor: RowCursor::new(period),
             _v: PhantomData,
         }
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> SliceNode<V> for Comb<V, S> {
     const LATENCY: usize = 4;
     const FMA_OPS: usize = 2;
 
     #[inline(always)]
     fn buffer_len(&self) -> usize {
-        self.period * V::LANES
+        self.cursor.buffer_len_for(V::LANES)
     }
 
+    // Indexes the caller's buffer, checked. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
         let l = V::LANES;
-        let row = &mut buf[self.i * l..][..l];
+        let row = &mut buf[self.cursor.row() * l..][..l];
         let old = V::from_slice(row);
         let c: CombCoefs<V> = self.coefs.into_vector();
         let w = flush::<V, P>(c.an.nmul_adde(old, x));
         w.copy_to_slice(row);
-        self.i += 1;
-        if self.i == self.period {
-            self.i = 0;
-        }
+        self.cursor.step();
         c.b0.mul_adde(w, c.bn * old)
     }
 
     #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        let l = V::LANES;
+        // SAFETY: `buf` holds `buffer_len` elements, which therefore did not saturate (no
+        // buffer holds `usize::MAX` of them), so `offset`'s row is inside it (proved in
+        // `delay::rings`).
+        let row = unsafe { buf.as_mut_ptr().add(self.cursor.offset(l)) };
+        // SAFETY: `row` is a whole row of `buf`, as above.
+        let old = unsafe { V::load_unaligned(row) };
+        let c: CombCoefs<V> = self.coefs.into_vector();
+        let w = flush::<V, P>(c.an.nmul_adde(old, x));
+        // SAFETY: as above.
+        unsafe { w.store_unaligned(row) };
+        self.cursor.step();
+        c.b0.mul_adde(w, c.bn * old)
+    }
+
+    #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
-        buf[..self.period * V::LANES].fill(V::Element::ZERO);
-        self.i = 0;
+        buf[..self.cursor.buffer_len_for(V::LANES)].fill(V::Element::ZERO);
+        self.cursor.rewind();
     }
 }

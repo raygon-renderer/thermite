@@ -5,6 +5,7 @@ use core::marker::PhantomData;
 
 use thermite::prelude::*;
 
+use super::mac_layout::MacLayout;
 use super::{FftBackend, round_up};
 
 /// Partitions of `size` taps held as spectra, a frequency-domain delay line of input
@@ -28,6 +29,7 @@ pub(crate) struct Segment<V, F> {
     _v: PhantomData<V>,
 }
 
+// Splits the caller's buffer, checked.
 #[inline(always)]
 fn split<E>(buf: &mut [E], lens: [usize; 4]) -> [&mut [E]; 4] {
     let (fdl, rest) = buf.split_at_mut(lens[0]);
@@ -61,29 +63,36 @@ impl<V: FloatVector, F: FftBackend<V::Element>> Segment<V, F> {
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn size(&self) -> usize {
         self.size
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn parts(&self) -> usize {
         self.parts
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     fn lens(&self) -> [usize; 4] {
-        let line = self.parts * 2 * self.bins;
+        // Saturating: an absurd layout asks for a buffer no slice holds.
+        let spectrum = self.bins.saturating_mul(2);
+        let lines = self.parts.saturating_mul(spectrum).saturating_mul(self.inputs);
         [
-            self.inputs * line,
-            self.outputs * self.inputs * line,
-            2 * self.bins,
-            2 * self.size,
+            lines,
+            lines.saturating_mul(self.outputs),
+            spectrum,
+            self.size.saturating_mul(2),
         ]
     }
 
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn buffer_len(&self) -> usize {
-        self.lens().iter().sum()
+        let [a, b, c, d] = self.lens();
+        a.saturating_add(b).saturating_add(c).saturating_add(d)
     }
 
     /// The `2 size` time region: stage a partition for [`load_staged`](Self::load_staged)
@@ -165,6 +174,7 @@ impl<V: FloatVector, F: FftBackend<V::Element>> Segment<V, F> {
 
     /// Moves the delay line on after a window's outputs are taken.
     #[inline(always)]
+    #[thermite::no_panic]
     pub fn advance(&mut self) {
         self.slot = if self.slot + 1 == self.parts { 0 } else { self.slot + 1 };
     }
@@ -182,10 +192,9 @@ impl<V: FloatVector, F: FftBackend<V::Element>> Segment<V, F> {
 
 /// `x *= s` over whole vectors.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn scale<V: FloatVector>(x: &mut [V::Element], s: V) {
-    let l = V::LANES;
-    for j in (0..x.len() / l * l).step_by(l) {
-        let chunk = &mut x[j..][..l];
+    for chunk in x.chunks_exact_mut(V::LANES) {
         (V::from_slice(chunk) * s).copy_to_slice(chunk);
     }
 }
@@ -205,20 +214,21 @@ fn mac<V: FloatVector>(
 ) {
     let l = V::LANES;
     // These bounds make every load in `mac_tile` in range, so it reads unchecked: a
-    // bounds check per load would be a scheduling barrier in the partition loop.
-    let line = parts * 2 * bins;
+    // bounds check per load would be a scheduling barrier in the partition loop. The
+    // sizes are computed without wrapping: a wrapped one would pass a short region.
+    let layout = MacLayout::new(parts, inputs, bins).expect("convolver layout overflows");
     assert!(bins.is_multiple_of(l) && slot < parts, "malformed convolver layout");
     assert!(
-        fdl.len() >= inputs * line && h.len() >= inputs * line && acc.len() >= 2 * bins,
+        fdl.len() >= layout.total() && h.len() >= layout.total() && acc.len() >= 2 * bins,
         "convolver regions too short"
     );
     let mut j = 0;
     while j + 2 * l <= bins {
-        mac_tile::<V, 2>(fdl, h, acc, slot, parts, inputs, bins, j);
+        mac_tile::<V, 2>(fdl, h, acc, slot, &layout, j);
         j += 2 * l;
     }
     while j < bins {
-        mac_tile::<V, 1>(fdl, h, acc, slot, parts, inputs, bins, j);
+        mac_tile::<V, 1>(fdl, h, acc, slot, &layout, j);
         j += l;
     }
 }
@@ -227,19 +237,17 @@ fn mac<V: FloatVector>(
 /// multiply accumulate separately, so each partition adds four independent FMA chains
 /// per bin vector. The accumulators stay in registers across every input.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 fn mac_tile<V: FloatVector, const K: usize>(
     fdl: &[V::Element],
     h: &[V::Element],
     acc: &mut [V::Element],
     slot: usize,
-    parts: usize,
-    inputs: usize,
-    bins: usize,
+    layout: &MacLayout,
     j: usize,
 ) {
     let l = V::LANES;
-    let line = parts * 2 * bins;
+    let (parts, inputs, bins) = (layout.parts(), layout.inputs(), layout.bins());
     let mut rr = [V::ZERO; K];
     let mut ii = [V::ZERO; K];
     let mut ri = [V::ZERO; K];
@@ -247,13 +255,13 @@ fn mac_tile<V: FloatVector, const K: usize>(
     for i in 0..inputs {
         let mut s = slot;
         for p in 0..parts {
-            // SAFETY: `mac` asserted `fdl` and `h` hold `inputs` lines of `parts` spectra
-            // of `2 bins` elements, `i < inputs`, `s, p < parts`, and `j + K l <= bins`, so
-            // every load below reads `l` elements inside spectrum `s` of line `i` of
-            // `fdl` or spectrum `p` of line `i` of `h`.
+            // SAFETY: `mac` asserted `fdl` and `h` hold `layout.total()` elements, and
+            // `i < inputs`, `s, p < parts`, `j + K l <= bins`: every load below is inside
+            // the `K l` elements from `offset` or the `bins` after them (proved in
+            // `mac_layout`).
             unsafe {
-                let x = fdl.as_ptr().add(i * line + s * 2 * bins + j);
-                let hp = h.as_ptr().add(i * line + p * 2 * bins + j);
+                let x = fdl.as_ptr().add(layout.offset(i, s, j, K * l));
+                let hp = h.as_ptr().add(layout.offset(i, p, j, K * l));
                 for k in 0..K {
                     let xr = V::load_unaligned(x.add(k * l));
                     let xi = V::load_unaligned(x.add(bins + k * l));
@@ -268,9 +276,13 @@ fn mac_tile<V: FloatVector, const K: usize>(
             s = if s == 0 { parts - 1 } else { s - 1 };
         }
     }
+    let (re, im) = acc.split_at_mut(bins.min(acc.len()));
+    let mut re = re.get_mut(j..).unwrap_or_default().chunks_exact_mut(l);
+    let mut im = im.get_mut(j..).unwrap_or_default().chunks_exact_mut(l);
     for k in 0..K {
-        let o = j + k * l;
-        (rr[k] - ii[k]).copy_to_slice(&mut acc[o..][..l]);
-        (ri[k] + ir[k]).copy_to_slice(&mut acc[bins + o..][..l]);
+        if let (Some(re), Some(im)) = (re.next(), im.next()) {
+            (rr[k] - ii[k]).copy_to_slice(re);
+            (ri[k] + ir[k]).copy_to_slice(im);
+        }
     }
 }

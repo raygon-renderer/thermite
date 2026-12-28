@@ -19,6 +19,7 @@ struct Branch<V> {
     y2: [V; 4],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Branch<V> {
     #[inline(always)]
     fn new(a: [V; 4]) -> Self {
@@ -70,6 +71,7 @@ pub struct Hilbert<V> {
     q_delay: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Hilbert<V> {
     /// A transformer at rest.
     #[inline(always)]
@@ -109,6 +111,7 @@ impl<V: FloatVector> Hilbert<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Default for Hilbert<V> {
     #[inline(always)]
     fn default() -> Self {
@@ -128,6 +131,7 @@ pub struct FrequencyShifter<V> {
     osc: Quadrature<V>,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> FrequencyShifter<V> {
     /// A shifter by `shift` Hz per lane.
     #[inline(always)]
@@ -145,6 +149,7 @@ impl<V: TranscendentalMath> FrequencyShifter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> FrequencyShifter<V> {
     /// One sample: the input shifted up and down, `(up, down)`.
     #[inline(always)]
@@ -156,6 +161,7 @@ impl<V: FloatVector> FrequencyShifter<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> crate::node::Node<V> for FrequencyShifter<V> {
     const LATENCY: usize = 30;
     const FMA_OPS: usize = 30;

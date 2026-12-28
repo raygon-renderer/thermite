@@ -33,6 +33,7 @@ pub struct Exponential<E> {
     pub amplitude: Complex<E>,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath + RealValue> Exponential<E> {
     /// The frequency in cycles per sample, `$\arg z / 2\pi$`, in `[-1/2, 1/2]`.
     pub fn frequency(&self) -> E {

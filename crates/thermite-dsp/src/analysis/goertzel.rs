@@ -27,6 +27,7 @@ pub struct Goertzel<V> {
     n: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Goertzel<V> {
     /// A bank at frequencies `f` (cycles per sample, per lane), with no samples yet.
     #[inline(always)]
@@ -67,9 +68,13 @@ impl<V: TranscendentalMath> Goertzel<V> {
     pub fn dft(&self) -> (V, V) {
         // y = s1 - (cos - i sin) s2.
         let (yr, yi) = (self.cos.nmul_adde(self.s2, self.s1), self.sin * self.s2);
-        // e^{-i w (N - 1)}: w (N - 1) / pi = 2 f (N - 1), reduced by sincos_pi itself.
+        // e^{-i w (N - 1)}: w (N - 1) / pi = 2 f (N - 1). The product rounds by far more than
+        // the phase needs on a long block, so keep its error, reduce the high part by the
+        // period 2 (exact) and only then add the two.
         let m = V::splat(<V::Element as FloatElement>::from_int(self.n.saturating_sub(1) as thermite::LargeInt));
-        let (s, c) = (self.angle * m).sincos_pi();
+        let (p, e) = crate::policy::two_prod(self.angle, m);
+        let r = p - (p * V::HALF).round() * V::TWO;
+        let (s, c) = (r + e).sincos_pi();
         (c.mul_adde(yr, s * yi), c.mul_sube(yi, s * yr))
     }
 
@@ -88,6 +93,7 @@ impl<V: TranscendentalMath> Goertzel<V> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn goertzel_block<V: TranscendentalMath>(g: &mut Goertzel<V>, x: &[V::Element]) {
     let (mut s1, mut s2) = (g.s1, g.s2);
     for &v in x {
@@ -130,6 +136,7 @@ pub struct SlidingDft<V: FloatVector> {
     tw: (V, V),
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> SlidingDft<V> {
     /// A sliding DFT of length `n` reporting bin `bins[lane]` in each lane (`bins` has
     /// `V::LANES` entries), on an all-zero history.
@@ -139,6 +146,7 @@ impl<V: TranscendentalMath> SlidingDft<V> {
     /// If `n` is zero or `bins` does not have one bin per lane.
     // RULE ZERO: construction only; the twiddle table is the dispatched `sdft_table`,
     // the rest is allocation and one lane gather.
+    #[may_panic]
     pub fn new(n: usize, bins: &[usize]) -> Self {
         assert!(n > 0 && bins.len() == V::LANES, "need a length and one bin per lane");
         let (cos, sin) = sdft_table::<V>(n);
@@ -163,8 +171,11 @@ impl<V: TranscendentalMath> SlidingDft<V> {
     #[inline(always)]
     pub fn tick(&mut self, x: V::Element) -> (V, V) {
         let len = self.ring.len();
-        let d = V::splat(x - self.ring[self.pos]);
-        self.ring[self.pos] = x;
+        let Some(slot) = self.ring.get_mut(self.pos) else {
+            return (V::ZERO, V::ZERO);
+        };
+        let d = V::splat(x - *slot);
+        *slot = x;
         self.pos = if self.pos + 1 == len { 0 } else { self.pos + 1 };
         // Accumulate d e^{-2 pi i k n / N}.
         let (c, s) = self.tw;
@@ -183,14 +194,18 @@ impl<V: TranscendentalMath> SlidingDft<V> {
     #[inline(always)]
     fn step_twiddles(&mut self) -> (V, V) {
         let len = self.ring.len();
-        let (cos, sin) = (&self.cos[..len], &self.sin[..len]);
         let (mut c, mut s) = (V::ZERO, V::ZERO);
-        for (lane, (j, &k)) in self.idx.iter_mut().zip(&self.k).enumerate() {
+        for lane in 0..V::LANES {
+            let (Some(j), Some(&k)) = (self.idx.get_mut(lane), self.k.get(lane)) else {
+                break;
+            };
             // j, k < N, so one conditional subtraction reduces.
             let next = *j + k;
             *j = if next >= len { next - len } else { next };
-            c = c.insertv(lane, cos[*j]);
-            s = s.insertv(lane, sin[*j]);
+            if let (Some(&cj), Some(&sj)) = (self.cos.get(*j), self.sin.get(*j)) {
+                c = c.insertv(lane, cj);
+                s = s.insertv(lane, sj);
+            }
         }
         (c, s)
     }
@@ -207,13 +222,29 @@ impl<V: TranscendentalMath> SlidingDft<V> {
     fn twiddles(&self, t: usize) -> (V, V) {
         let len = self.ring.len();
         let (mut c, mut s) = (V::ZERO, V::ZERO);
-        for (lane, &k) in self.k.iter().enumerate() {
-            let j = (k * t) % len;
-            c = c.insertv(lane, self.cos[j]);
-            s = s.insertv(lane, self.sin[j]);
+        for lane in 0..V::LANES {
+            let Some(&k) = self.k.get(lane) else {
+                break;
+            };
+            let j = twiddle_index(k, t, len);
+            if let (Some(&cj), Some(&sj)) = (self.cos.get(j), self.sin.get(j)) {
+                c = c.insertv(lane, cj);
+                s = s.insertv(lane, sj);
+            }
         }
         (c, s)
     }
+}
+
+/// `k t mod len` for `k, t < len <= 2^32` (0 for `len = 0`), in `u64`: the product can pass a
+/// 32-bit `usize`.
+#[inline(always)]
+#[thermite::no_panic]
+fn twiddle_index(k: usize, t: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    ((k as u64).wrapping_mul(t as u64) % len as u64) as usize
 }
 
 /// `cos` and `sin` of `2 pi j / n`, `j < n`.
@@ -233,6 +264,7 @@ fn sdft_table<V: TranscendentalMath>(n: usize) -> (Vec<V::Element>, Vec<V::Eleme
 
 /// The accumulator of `dft` recomputed from its window.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn sdft_resync<V: TranscendentalMath>(dft: &SlidingDft<V>) -> (V, V) {
     let len = dft.ring.len();
     let (mut re, mut im) = (V::ZERO, V::ZERO);

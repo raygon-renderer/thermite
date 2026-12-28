@@ -43,6 +43,7 @@ trait Field<E>: Copy {
     fn modulus(self) -> E;
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath + RealValue> Field<E> for E {
     fn zero() -> Self {
         E::ZERO
@@ -76,6 +77,7 @@ impl<E: FloatElement + ScalarMath + RealValue> Field<E> for E {
     }
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement + ScalarMath + RealValue> Field<E> for Complex<E> {
     fn zero() -> Self {
         Complex::new(E::ZERO, E::ZERO)
@@ -180,7 +182,8 @@ fn jacobi<E: FloatElement + ScalarMath + RealValue, T: Field<E>>(a: &[T], m: usi
                     }
                 }
                 let g = gamma.modulus();
-                if g == E::ZERO || g <= eps * (alpha * beta).scalar_sqrt() {
+                // Separate roots: the product of two squared norms can overflow.
+                if g == E::ZERO || g <= eps * (alpha.scalar_sqrt() * beta.scalar_sqrt()) {
                     continue;
                 }
                 rotated = true;

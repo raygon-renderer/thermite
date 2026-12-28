@@ -2576,9 +2576,14 @@ mod notch_peak {
             }
             let n = 10;
             let mut comb = Owned::<S, _>::new(Comb::new(c, n));
+            let mut comb_u = Owned::<S, _>::new(Comb::new(c, n));
             let (b0, bn, an) = (got[0], got[1], got[2]);
             for t in 0..8 * n {
-                let y = x(comb.tick(if t == 0 { S::ONE } else { S::ZERO }));
+                let input = if t == 0 { S::ONE } else { S::ZERO };
+                let y = x(comb.tick(input));
+                // SAFETY: the buffer was sized by `new` for the node it still holds.
+                let y_u = x(unsafe { comb_u.tick_unchecked_p::<thermite_dsp::policy::DefaultDspPolicy>(input) });
+                assert_eq!(y_u, y, "sample {t}: the unchecked tick differs");
                 let want = if t == 0 {
                     b0
                 } else if t % n == 0 {

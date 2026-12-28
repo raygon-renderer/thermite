@@ -136,6 +136,7 @@ impl<V, A: Node<V>, B: Node<V>, C: Node<V>, D: Node<V>> Node<V> for (A, B, C, D)
 #[derive(Debug, Clone, Copy)]
 pub struct Gain<V>(pub V);
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Gain<V> {
     /// Amplitude gain `gain` on every lane.
     #[inline(always)]
@@ -144,6 +145,7 @@ impl<V: FloatVector> Gain<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMathWithPolicy> Gain<V> {
     /// Gain of `db` decibels on every lane: amplitude `10^(db / 20)` ([`db_amp`]).
     #[inline(always)]
@@ -152,6 +154,7 @@ impl<V: TranscendentalMathWithPolicy> Gain<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Gain<V> {
     const LATENCY: usize = 0;
     const FMA_OPS: usize = 1;
@@ -280,6 +283,18 @@ pub trait SliceNode<V: GenericVector> {
     /// [`buffer_len`](Self::buffer_len) elements, the same buffer every call).
     fn tick_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V;
 
+    /// [`tick_p`](Self::tick_p) with no bounds checks on `buf`, for a caller that owns
+    /// the buffer and knows its size: nothing in it can panic. The default is the
+    /// checked `tick_p`; nodes that index `buf` override it.
+    ///
+    /// # Safety
+    ///
+    /// `buf` holds at least [`buffer_len`](Self::buffer_len) elements.
+    #[inline(always)]
+    unsafe fn tick_unchecked_p<P: Policy>(&mut self, buf: &mut [V::Element], x: V) -> V {
+        self.tick_p::<P>(buf, x)
+    }
+
     /// Clears the signal state in `buf` and in the node (delay lines, histories,
     /// positions), keeping coefficients, including any stored in `buf` (such as
     /// [`LaneFir`](crate::filter::LaneFir) taps).
@@ -293,6 +308,7 @@ pub struct Borrowed<'a, V: GenericVector, A> {
     buf: &'a mut [V::Element],
 }
 
+#[thermite::no_panic_all]
 impl<'a, V: GenericVector, A: SliceNode<V>> Borrowed<'a, V, A> {
     /// Runs `node` in `buf`, as the buffer was left. Call [`reset`](Self::reset) to start
     /// from silence.
@@ -301,6 +317,7 @@ impl<'a, V: GenericVector, A: SliceNode<V>> Borrowed<'a, V, A> {
     ///
     /// If `buf` is shorter than `node.buffer_len()`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(node: A, buf: &'a mut [V::Element]) -> Self {
         assert!(buf.len() >= node.buffer_len(), "buffer shorter than the node needs");
         Self { node, buf }
@@ -314,21 +331,40 @@ impl<'a, V: GenericVector, A: SliceNode<V>> Borrowed<'a, V, A> {
 
     /// Clears the signal state, keeping coefficients ([`SliceNode::reset`]).
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self) {
         self.node.reset(self.buf);
     }
+
+    /// One sample through [`SliceNode::tick_unchecked_p`]: no bounds checks, so nothing
+    /// in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// The buffer still holds at least `self.node.buffer_len()` elements. [`new`](Self::new)
+    /// checked that for the node it was given; `node` is public, so a node swapped in or
+    /// retuned to need more since then breaks it.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(&mut self, x: V) -> V {
+        // SAFETY: per this function's contract.
+        unsafe { self.node.tick_unchecked_p::<P>(self.buf, x) }
+    }
 }
 
+#[thermite::no_panic_all]
 impl<V: GenericVector, A: SliceNode<V>> Node<V> for Borrowed<'_, V, A> {
     const LATENCY: usize = A::LATENCY;
     const FMA_OPS: usize = A::FMA_OPS;
 
+    // Runs the node's checked tick. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, x: V) -> V {
         self.node.tick_p::<P>(self.buf, x)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self) {
         SliceNode::reset(&mut self.node, self.buf);
     }
@@ -343,9 +379,11 @@ pub struct Owned<V: GenericVector, A> {
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: GenericVector, A: SliceNode<V>> Owned<V, A> {
     /// Allocates a zeroed buffer of `node.buffer_len()` elements for `node`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(node: A) -> Self {
         let buf = alloc::vec![V::Element::ZERO; node.buffer_len()];
         Self { node, buf }
@@ -359,22 +397,41 @@ impl<V: GenericVector, A: SliceNode<V>> Owned<V, A> {
 
     /// Clears the signal state, keeping coefficients ([`SliceNode::reset`]).
     #[inline(always)]
+    #[may_panic]
     pub fn reset(&mut self) {
         self.node.reset(&mut self.buf);
+    }
+
+    /// One sample through [`SliceNode::tick_unchecked_p`]: no bounds checks, so nothing
+    /// in it can panic.
+    ///
+    /// # Safety
+    ///
+    /// The buffer still holds at least `self.node.buffer_len()` elements. [`new`](Self::new)
+    /// sized it for the node it was given; `node` is public, so a node swapped in or
+    /// retuned to need more since then breaks it.
+    #[inline(always)]
+    pub unsafe fn tick_unchecked_p<P: Policy>(&mut self, x: V) -> V {
+        // SAFETY: per this function's contract.
+        unsafe { self.node.tick_unchecked_p::<P>(&mut self.buf, x) }
     }
 }
 
 #[cfg(feature = "alloc")]
+#[thermite::no_panic_all]
 impl<V: GenericVector, A: SliceNode<V>> Node<V> for Owned<V, A> {
     const LATENCY: usize = A::LATENCY;
     const FMA_OPS: usize = A::FMA_OPS;
 
+    // Runs the node's checked tick. `tick_unchecked_p` is the form with no panic.
     #[inline(always)]
+    #[may_panic]
     fn tick_p<P: Policy>(&mut self, x: V) -> V {
         self.node.tick_p::<P>(&mut self.buf, x)
     }
 
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self) {
         SliceNode::reset(&mut self.node, &mut self.buf);
     }

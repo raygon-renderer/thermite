@@ -49,6 +49,7 @@ pub struct BlockLti<W: FloatVector, K: ArrayLength> {
     dc_gain: W::Element,
 }
 
+#[thermite::no_panic_all]
 impl<W: FloatVector, K: ArrayLength> BlockLti<W, K> {
     /// The system `sys` at rest.
     // RULE ZERO: construction only; scalar element math in `set_system`.
@@ -69,6 +70,7 @@ impl<W: FloatVector, K: ArrayLength> BlockLti<W, K> {
     /// Lane `lane` of a voice-parallel filter, coefficients and state, so the stream
     /// continues where that lane left off.
     // RULE ZERO: construction only; one lane extract per state entry.
+    #[may_panic]
     pub fn from_lane<V, F>(f: &F, lane: usize) -> Self
     where
         V: FloatVector<Element = W::Element>,
@@ -203,6 +205,7 @@ impl<W: FloatVector, K: ArrayLength> BlockLti<W, K> {
     ///
     /// If the lengths differ or are not multiples of `W::LANES`.
     #[inline(always)]
+    #[may_panic]
     pub fn process_into(&mut self, input: &[W::Element], output: &mut [W::Element]) {
         self.process_into_p::<DefaultDspPolicy>(input, output);
     }
@@ -210,14 +213,18 @@ impl<W: FloatVector, K: ArrayLength> BlockLti<W, K> {
     /// [`process_into`](Self::process_into) with denormals flushed from the state as `P`
     /// says.
     #[inline(always)]
+    #[may_panic]
     pub fn process_into_p<P: Policy>(&mut self, input: &[W::Element], output: &mut [W::Element]) {
         output.copy_from_slice(input);
         run_p::<W, K, P>(self, output);
     }
 }
 
+#[thermite::no_panic_all]
 impl<W: FloatVector, K: ArrayLength> StreamNode<W> for BlockLti<W, K> {
+    // `run_p` asserts whole vectors.
     #[inline(always)]
+    #[may_panic]
     fn process_p<P: Policy>(&mut self, buf: &mut [W::Element]) {
         run_p::<W, K, P>(self, buf);
     }
@@ -272,6 +279,7 @@ fn run_p<W: FloatVector, K: ArrayLength, P: Policy>(f: &mut BlockLti<W, K>, buf:
 /// response's Toeplitz columns, the observability and reachability rows, and `A^T`
 /// broadcast.
 #[thermite::dispatch(W, outline)]
+#[thermite::no_panic]
 fn pack_system<W: FloatVector, K: ArrayLength>(
     f: &mut BlockLti<W, K>,
     obs: &GenericArray<GenericArray<W::Element, W::Lanes>, K>,

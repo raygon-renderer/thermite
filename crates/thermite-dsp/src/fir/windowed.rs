@@ -27,6 +27,7 @@ pub enum DesignWindow<V> {
 /// ulps. It overflows above `x` of about 700 (`f64`) or 90 (`f32`). The term count grows
 /// like `x`, so this is for design-time arguments (Kaiser windows), not hot loops.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn bessel_i0<V: FloatVector>(x: V) -> V {
     let q = x * x * const_splat!(ratio <V::Element>: 1 / 4);
     let eps = V::splat(<V::Element as FloatConsts>::EPSILON);
@@ -46,6 +47,7 @@ pub fn bessel_i0<V: FloatVector>(x: V) -> V {
 /// The Kaiser window with shape `beta` at position `t` in 0...1 across it:
 /// `$I_0(\beta \sqrt{1 - (2t - 1)^2}) / I_0(\beta)$`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn kaiser<V: FloatVector>(beta: V, t: V) -> V {
     // 1 - (2t - 1)^2 = 4 t (1 - t), exact at the ends.
     let r = (t * (V::ONE - t)).max(V::ZERO).sqrt();
@@ -55,6 +57,7 @@ pub fn kaiser<V: FloatVector>(beta: V, t: V) -> V {
 /// The Kaiser `beta` for a stopband `attenuation` in dB (a positive number): `0.1102 (A -
 /// 8.7)` above 50 dB, `0.5842 (A - 21)^0.4 + 0.07886 (A - 21)` from 21 to 50 dB, and 0
 /// (rectangular) below.
+#[thermite::no_panic]
 pub fn kaiser_beta<E: FloatElement + ScalarMath>(attenuation: E) -> E {
     let a = attenuation;
     if a > E::from_int(50) {
@@ -70,6 +73,7 @@ pub fn kaiser_beta<E: FloatElement + ScalarMath>(attenuation: E) -> E {
 /// The stopband attenuation in dB of a Kaiser-window design with `taps` taps and
 /// transition `width` (Hz): `$2.285 (N - 1) \pi \Delta + 7.95$`, `$\Delta$` the width as a
 /// fraction of the Nyquist rate.
+#[thermite::no_panic]
 pub fn kaiser_atten<E: FloatElement + ScalarMath>(taps: usize, width: E, sample_rate: E) -> E {
     let nyq_width = (width + width) / sample_rate;
     E::from_ratio(2285, 1000) * sint::<E>(taps.saturating_sub(1)) * E::PI * nyq_width + E::from_ratio(795, 100)
@@ -265,6 +269,7 @@ fn interpolate<V: FloatVector>(freq: &[V], gain: &[V], x: V) -> V {
 
 /// The symmetric window `window` at tap `i` of `n`.
 #[inline(always)]
+#[thermite::no_panic]
 fn taper<V: TranscendentalMathWithPolicy>(window: DesignWindow<V>, i: usize, n: usize) -> V {
     let t = if n == 1 { V::HALF } else { int::<V>(i) / int::<V>(n - 1) };
     match window {
@@ -274,17 +279,20 @@ fn taper<V: TranscendentalMathWithPolicy>(window: DesignWindow<V>, i: usize, n: 
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn int<V: FloatVector>(n: usize) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt))
 }
 
 /// `n / 2`.
 #[inline(always)]
+#[thermite::no_panic]
 fn half_int<V: FloatVector>(n: usize) -> V {
     int::<V>(n) * V::HALF
 }
 
 #[inline(always)]
+#[thermite::no_panic]
 fn sint<E: FloatElement>(n: usize) -> E {
     E::from_int(n as thermite::LargeInt)
 }

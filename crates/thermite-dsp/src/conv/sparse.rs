@@ -41,6 +41,7 @@ fn split<E>(buf: &mut [E], rings: usize, out: usize) -> (&mut [E], &mut [E]) {
     (r, &mut rest[..out])
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize> SparseFir<V, T, I, C> {
     /// A sparse FIR with tap lists `taps[c][i]` (output `c`, input `i`) and `block`
     /// frames per call (a nonzero multiple of `V::LANES`).
@@ -49,6 +50,7 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize
     ///
     /// If `I` or `C` is zero or `block` is not a nonzero multiple of `V::LANES`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(taps: [[T; I]; C], block: usize) -> Self {
         assert!(I > 0 && C > 0, "need an input and an output");
         assert!(
@@ -93,6 +95,7 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize
     ///
     /// If a delay is longer than the ring holds.
     #[inline(always)]
+    #[may_panic]
     pub fn set_taps(&mut self, taps: [[T; I]; C]) {
         assert!(
             Self::rows_for(&taps, self.block) <= self.rows,
@@ -107,6 +110,7 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize> BlockSliceNode<V>
     for SparseFir<V, T, I, C>
 {
@@ -131,6 +135,7 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize
     }
 
     #[inline(always)]
+    #[may_panic]
     fn process_p<P: Policy>(&mut self, buf: &mut [V::Element], input: &[V::Element], output: &mut [V::Element]) {
         let (b, r, len) = (self.block, self.rows, self.ring_len());
         assert_eq!(input.len(), b * I, "input must be one block of frames");
@@ -159,7 +164,9 @@ impl<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const C: usize
         self.t = (self.t + b) & (r - 1);
     }
 
+    // Slices the caller's buffer, checked.
     #[inline(always)]
+    #[may_panic]
     fn reset(&mut self, buf: &mut [V::Element]) {
         let len = self.buffer_len();
         buf[..len].fill(V::Element::ZERO);
@@ -183,7 +190,12 @@ fn sparse_block<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize>(
         r.is_power_of_two() && y.len() <= r && y.len().is_multiple_of(l),
         "malformed sparse FIR layout"
     );
-    assert!(rings.len() >= I * 2 * r, "rings too short");
+    // Checked, so the kernel is sound on its own: a wrapped size would pass a short slice.
+    let rings_len = match I.checked_mul(2) {
+        Some(e) => e.checked_mul(r),
+        None => None,
+    };
+    assert!(matches!(rings_len, Some(e) if rings.len() >= e), "rings too short");
     let mut n = 0;
     while n + 8 * l <= y.len() {
         sparse_tile::<V, T, I, 8>(taps, rings, r, t, y, n);
@@ -201,6 +213,7 @@ fn sparse_block<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize>(
 
 /// [`sparse_block`] for `K` output vectors from sample `n`, sharing each tap's broadcast.
 #[inline(always)]
+#[thermite::no_panic]
 fn sparse_tile<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, const K: usize>(
     taps: &[T; I],
     rings: &[V::Element],
@@ -211,9 +224,12 @@ fn sparse_tile<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, cons
 ) {
     let l = V::LANES;
     let mut acc = [V::ZERO; K];
-    for i in 0..I {
-        let ring = rings[i * 2 * r..].as_ptr();
-        for tap in taps[i].as_ref() {
+    for (i, list) in taps.iter().enumerate() {
+        let Some(ring) = rings.get(i * 2 * r..) else {
+            break;
+        };
+        let ring = ring.as_ptr();
+        for tap in list.as_ref() {
             let p = (t + n).wrapping_sub(tap.delay as usize) & (r - 1);
             let g = V::splat(tap.gain);
             // SAFETY: `sparse_block` asserted the rings hold `I` doubled rings of `2 r`,
@@ -226,7 +242,7 @@ fn sparse_tile<V: FloatVector, T: AsRef<[Tap<V::Element>]>, const I: usize, cons
             }
         }
     }
-    for q in 0..K {
-        acc[q].copy_to_slice(&mut y[n + q * l..][..l]);
+    for (a, out) in acc.iter().zip(y.get_mut(n..).unwrap_or_default().chunks_exact_mut(l)) {
+        a.copy_to_slice(out);
     }
 }

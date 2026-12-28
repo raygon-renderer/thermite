@@ -26,6 +26,7 @@ pub struct Quadrature<V> {
     s0: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Quadrature<V> {
     /// An oscillator at `hz` Hz starting at `phase` cycles: `(cos 2 pi phase, sin 2 pi
     /// phase)`.
@@ -51,6 +52,7 @@ impl<V: TranscendentalMath> Quadrature<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Quadrature<V> {
     /// The current `(cos, sin)`, then one step.
     #[inline(always)]
@@ -64,6 +66,7 @@ impl<V: FloatVector> Quadrature<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Node<V> for Quadrature<V> {
     // c, s -> rotation FMA -> radius -> scale.
     const LATENCY: usize = 16;

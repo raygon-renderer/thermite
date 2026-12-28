@@ -51,6 +51,7 @@ pub enum Window {
 
 /// The cosine series `sum_k (-1)^k a_k cos(2 pi k t)`.
 #[inline(always)]
+#[thermite::no_panic]
 fn cosine_sum<V: TranscendentalMathWithPolicy, P: Policy, const K: usize>(a: [V; K], t: V) -> V {
     let c1 = (t + t).cos_pi_p::<P>();
     let two_c1 = c1 + c1;
@@ -69,6 +70,7 @@ fn cosine_sum<V: TranscendentalMathWithPolicy, P: Policy, const K: usize>(a: [V;
 
 /// `window` at position `t` (0...1) per lane.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn window_p<V: TranscendentalMathWithPolicy, P: Policy>(window: Window, t: V) -> V {
     match window {
         Window::Rectangular => V::ONE,
@@ -122,6 +124,7 @@ pub fn window_p<V: TranscendentalMathWithPolicy, P: Policy>(window: Window, t: V
 
 /// [`window_p`] under the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn window<V: TranscendentalMathWithPolicy>(window: Window, t: V) -> V {
     window_p::<V, DefaultPolicy>(window, t)
 }
@@ -130,6 +133,7 @@ pub fn window<V: TranscendentalMathWithPolicy>(window: Window, t: V) -> V {
 /// both ends included, for filter design. Periodic: `out[n] = w(n / N)`, the first `N`
 /// points of an `N + 1` symmetric window, for spectral analysis and overlap-add.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub fn fill<V: TranscendentalMathWithPolicy>(window: Window, out: &mut [V::Element], periodic: bool) {
     let n = out.len();
     if n == 0 {

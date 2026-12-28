@@ -19,6 +19,7 @@ use thermite::prelude::*;
 /// [`crate::policy`], "Denormals"). Composite lanes (`Dual`, `Compensated`) pass through
 /// unchanged.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn flush<V: FloatVector, P: Policy>(x: V) -> V {
     match FlushDenormals::<P>::flush_denormals([x]) {
         Some([y]) => y,
@@ -28,6 +29,7 @@ pub fn flush<V: FloatVector, P: Policy>(x: V) -> V {
 
 /// [`flush`] on several values at once.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn flush_n<V: FloatVector, P: Policy, const N: usize>(x: [V; N]) -> [V; N] {
     FlushDenormals::<P>::flush_denormals(x).unwrap_or(x)
 }
@@ -45,6 +47,7 @@ pub fn int<E: NumCast>(x: u32) -> E {
 
 /// `n` in every lane, as a float.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn count<V: FloatVector>(n: usize) -> V {
     V::splat(<V::Element as FloatElement>::from_int(n as thermite::LargeInt))
 }
@@ -81,30 +84,35 @@ pub fn seconds_to_samples_ceil<E: FloatElement + ToPrimitive>(seconds: E, sample
 
 /// Linear de-interpolation: recovers `t` from `x = t.mix(a, b)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn delerp<V: FloatVector>(a: V, b: V, x: V) -> V {
     (x - a) / (b - a)
 }
 
 /// Decibels to amplitude: `10^(db / 20)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn db_amp_p<V: TranscendentalMathWithPolicy, P: Policy>(db: V) -> V {
     (db * const_splat!(ratio <V::Element>: 1 / 20)).exp10_p::<P>()
 }
 
 /// [`db_amp_p`] under the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn db_amp<V: TranscendentalMathWithPolicy>(db: V) -> V {
     db_amp_p::<V, DefaultPolicy>(db)
 }
 
 /// Amplitude (`gain > 0`) to decibels: `20 log10(gain)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn amp_db_p<V: TranscendentalMathWithPolicy, P: Policy>(gain: V) -> V {
     gain.log10_p::<P>() * const_splat!(int <V::Element>: 20)
 }
 
 /// [`amp_db_p`] under the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn amp_db<V: TranscendentalMathWithPolicy>(gain: V) -> V {
     amp_db_p::<V, DefaultPolicy>(gain)
 }
@@ -112,6 +120,7 @@ pub fn amp_db<V: TranscendentalMathWithPolicy>(gain: V) -> V {
 /// Catmull-Rom spline through `y1` (at `x = 0`) and `y2` (at `x = 1`), with `y0` and
 /// `y3` setting the end slopes. Overshoots by at most 1/8 of the range.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn spline<V: FloatVector>(y0: V, y1: V, y2: V, y3: V, x: V) -> V {
     let (three, four, five): (V, V, V) = (
         const_splat!(int <V::Element>: 3),
@@ -129,24 +138,28 @@ pub fn spline<V: FloatVector>(y0: V, y1: V, y2: V, y3: V, x: V) -> V {
 /// Sine at `hz` Hz of time `t` seconds: `sin(2 pi hz t)`, with the argument reduced
 /// exactly as `sin_pi(2 hz t)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn sin_hz_p<V: TranscendentalMathWithPolicy, P: Policy>(hz: V, t: V) -> V {
     ((hz + hz) * t).sin_pi_p::<P>()
 }
 
 /// [`sin_hz_p`] under the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn sin_hz<V: TranscendentalMathWithPolicy>(hz: V, t: V) -> V {
     sin_hz_p::<V, DefaultPolicy>(hz, t)
 }
 
 /// Cosine at `hz` Hz of time `t` seconds: `cos(2 pi hz t)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn cos_hz_p<V: TranscendentalMathWithPolicy, P: Policy>(hz: V, t: V) -> V {
     ((hz + hz) * t).cos_pi_p::<P>()
 }
 
 /// [`cos_hz_p`] under the default policy.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn cos_hz<V: TranscendentalMathWithPolicy>(hz: V, t: V) -> V {
     cos_hz_p::<V, DefaultPolicy>(hz, t)
 }
@@ -156,6 +169,7 @@ pub fn cos_hz<V: TranscendentalMathWithPolicy>(hz: V, t: V) -> V {
 /// center). Monotonic on -1...1 for `-1 <= b <= 1/2` (the slope is `1 + b` at 0 and `1
 /// - 2b` at the ends).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn bend<V: FloatVector>(x: V, b: V) -> V {
     // (1 + b) x - b x^3 = x + b x (1 - x^2).
     let t = x * x.nmul_adde(x, V::ONE);
@@ -164,12 +178,14 @@ pub fn bend<V: FloatVector>(x: V, b: V) -> V {
 
 /// Wraps `x` into 0...1, `x - floor(x)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn wrap<V: FloatVector>(x: V) -> V {
     x - x.floor()
 }
 
 /// Folds `x` into 0...1 as a triangle wave (mirroring at the ends).
 #[inline(always)]
+#[thermite::no_panic]
 pub fn mirror<V: FloatVector>(x: V) -> V {
     let x = x.mul_adde(V::HALF, -V::HALF);
     ((x - x.floor()) - V::HALF).abs() * V::TWO

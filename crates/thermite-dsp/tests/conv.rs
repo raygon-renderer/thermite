@@ -927,4 +927,95 @@ mod fft_backend {
             assert!((y[i] - n as f32 * x[i]).abs() < 1e-3, "sample {i}");
         }
     }
+
+    /// The `try_` forms refuse every wrong length without writing, and otherwise give
+    /// exactly what the panicking forms give.
+    #[test]
+    fn thermite_fft_backend_try_forms() {
+        use thermite_dsp::conv::FftBackendError;
+
+        for n in [8usize, 64, 1024] {
+            let bins = n / 2 + 1;
+            let x: Vec<f32> = (0..n).map(|i| ((i * 5 + 1) % 13) as f32 - 6.0).collect();
+            let mut fft = ThermiteFft::<f32>::new(n);
+            let (mut re, mut im) = (vec![0.0f32; bins], vec![0.0f32; bins]);
+            let mut y = vec![0.0f32; n];
+
+            let bad = Err(FftBackendError::Length);
+            assert_eq!(fft.try_forward(&x[..n - 1], &mut re, &mut im), bad, "n = {n}");
+            assert_eq!(fft.try_forward(&x, &mut re[..bins - 1], &mut im), bad, "n = {n}");
+            assert_eq!(fft.try_forward(&x, &mut re, &mut im[..bins - 1]), bad, "n = {n}");
+            assert_eq!(fft.try_forward(&[], &mut re, &mut im), bad, "n = {n}");
+            assert_eq!(fft.try_inverse(&re[..bins - 1], &im, &mut y), bad, "n = {n}");
+            assert_eq!(fft.try_inverse(&re, &im[..bins - 1], &mut y), bad, "n = {n}");
+            assert_eq!(fft.try_inverse(&re, &im, &mut y[..n - 1]), bad, "n = {n}");
+            assert!(re.iter().chain(&im).chain(&y).all(|&v| v == 0.0), "n = {n}: a refused call wrote");
+
+            let (mut want_re, mut want_im) = (vec![0.0f32; bins], vec![0.0f32; bins]);
+            fft.forward(&x, &mut want_re, &mut want_im);
+            assert_eq!(fft.try_forward(&x, &mut re, &mut im), Ok(()));
+            assert_eq!((&re, &im), (&want_re, &want_im), "n = {n}");
+
+            let mut want_y = vec![0.0f32; n];
+            fft.inverse(&want_re, &want_im, &mut want_y);
+            assert_eq!(fft.try_inverse(&re, &im, &mut y), Ok(()));
+            assert_eq!(y, want_y, "n = {n}");
+        }
+    }
+
+    /// A longer output is fine: its first `n` samples are written.
+    #[cfg(feature = "realfft")]
+    #[test]
+    fn realfft_try_inverse_takes_a_longer_output() {
+        let mut fft = thermite_dsp::conv::RealFft::<f64>::new(8);
+        let mut re = [0.0; 5];
+        re[0] = 1.0;
+        let mut y = [7.0; 16];
+        assert_eq!(fft.try_inverse(&re, &[0.0; 5], &mut y), Ok(()));
+        assert!(y[..8].iter().all(|v| (v - 1.0).abs() < 1e-15) && y[8..].iter().all(|&v| v == 7.0), "{y:?}");
+    }
+
+    /// The fixed-length backend gives the planner's spectra and signals (to rounding), boxed
+    /// as a `dyn FftBackend` too, and its `try_` forms refuse every wrong length without
+    /// writing.
+    #[test]
+    fn thermite_fixed_fft_backend() {
+        use thermite_dsp::conv::{FftBackendError, ThermiteFixedFft};
+
+        fn check(mut fixed: Box<dyn FftBackend<f32>>) {
+            let n = fixed.len();
+            let bins = n / 2 + 1;
+            let x: Vec<f32> = (0..n).map(|i| ((i * 7 + 3) % 17) as f32 - 8.0).collect();
+            let mut planner = ThermiteFft::<f32>::new(n);
+            let (mut want_re, mut want_im) = (vec![0.0f32; bins], vec![0.0f32; bins]);
+            planner.forward(&x, &mut want_re, &mut want_im);
+            let (mut re, mut im) = (vec![0.0f32; bins], vec![0.0f32; bins]);
+
+            let bad = Err(FftBackendError::Length);
+            let mut y = vec![0.0f32; n];
+            assert_eq!(fixed.try_forward(&x[..n - 1], &mut re, &mut im), bad, "n = {n}");
+            assert_eq!(fixed.try_forward(&x, &mut re[..bins - 1], &mut im), bad, "n = {n}");
+            assert_eq!(fixed.try_inverse(&re, &im[..bins - 1], &mut y), bad, "n = {n}");
+            assert_eq!(fixed.try_inverse(&re, &im, &mut y[..n - 1]), bad, "n = {n}");
+            assert!(re.iter().chain(&im).chain(&y).all(|&v| v == 0.0), "n = {n}: a refused call wrote");
+
+            assert_eq!(fixed.try_forward(&x, &mut re, &mut im), Ok(()));
+            let scale = want_re.iter().chain(&want_im).fold(1.0f32, |m, v| m.max(v.abs()));
+            for b in 0..bins {
+                let d = (re[b] - want_re[b]).abs().max((im[b] - want_im[b]).abs());
+                assert!(d <= 1e-5 * scale, "n = {n} bin {b}: off by {d}");
+            }
+            let mut want_y = vec![0.0f32; n];
+            planner.inverse(&want_re, &want_im, &mut want_y);
+            fixed.inverse(&want_re, &want_im, &mut y);
+            let scale = want_y.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            for i in 0..n {
+                assert!((y[i] - want_y[i]).abs() <= 1e-5 * scale, "n = {n} sample {i}");
+            }
+        }
+        check(Box::new(ThermiteFixedFft::<f32, 4>::new()));
+        check(Box::new(ThermiteFixedFft::<f32, 32>::new()));
+        check(Box::new(ThermiteFixedFft::<f32, 512>::new()));
+        check(Box::new(ThermiteFixedFft::<f32, 8192>::new()));
+    }
 }

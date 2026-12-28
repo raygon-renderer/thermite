@@ -33,6 +33,7 @@ pub trait Interpolator {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CubicLagrange;
 
+#[thermite::no_panic_all]
 impl CubicLagrange {
     /// The Farrow coefficients `(c1, c2, c3)`.
     #[inline(always)]
@@ -47,6 +48,7 @@ impl CubicLagrange {
     }
 }
 
+#[thermite::no_panic_all]
 impl Interpolator for CubicLagrange {
     #[inline(always)]
     fn interpolate<V: FloatVector>(x: &[V; 4], mu: V) -> V {
@@ -78,6 +80,7 @@ impl Interpolator for CubicLagrange {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PiecewiseParabolic;
 
+#[thermite::no_panic_all]
 impl Interpolator for PiecewiseParabolic {
     #[inline(always)]
     fn interpolate<V: FloatVector>(x: &[V; 4], mu: V) -> V {
@@ -118,6 +121,7 @@ pub struct Interpolant<V: GenericVector> {
     pub error: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Interpolant<V> {
     /// An empty slot (no lane valid).
     #[inline(always)]
@@ -151,9 +155,11 @@ pub(crate) struct TimingLoop<V: GenericVector, D> {
     detector: D,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, D: TimingErrorDetector<V>> TimingLoop<V, D> {
     /// The first interpolant falls on tick `delay` at `mu = offset` (basepoint index 0).
     #[inline(always)]
+    #[may_panic]
     pub(crate) fn new(detector: D, sps: V, offset: V, delay: V, proportional: V, integral: V, max_dev: V) -> Self {
         assert!(
             (max_dev.cmp_ge(V::ZERO) & max_dev.cmp_lt(V::ONE)).all(),
@@ -197,6 +203,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>> TimingLoop<V, D> {
     /// detector uses it) at `mu` on lanes `valid`: history, detector, loop filter, and
     /// the oscillator advanced by the (possibly updated) period.
     #[inline(always)]
+    #[may_panic]
     pub(crate) fn update(&mut self, valid: V::Mask, mu: V, y: Iq<V>, slope: Iq<V>) -> Interpolant<V> {
         let is_strobe = self.strobe_next.cmp_eq(V::ONE);
         let strobe = valid & is_strobe;
@@ -250,6 +257,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>> TimingLoop<V, D> {
 
     /// One tick of the two-slot schedule, interpolating through a [`Window`].
     #[inline(always)]
+    #[may_panic]
     pub(crate) fn tick<W: Window<V>>(&mut self, w: &W) -> [Interpolant<V>; 2] {
         let v0 = self.due();
         let mu = self.mu();
@@ -268,6 +276,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>> TimingLoop<V, D> {
     }
 
     #[inline(always)]
+    #[may_panic]
     fn eval<W: Window<V>>(&self, w: &W, mu: V) -> (Iq<V>, Iq<V>) {
         if const { D::USES_SLOPE } {
             let (y, s) = w.eval::<true>(mu);
@@ -352,6 +361,7 @@ pub struct SymbolSync<V: GenericVector, D, I> {
     core: TimingLoop<V, D>,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, D: TimingErrorDetector<V>, I: Interpolator> SymbolSync<V, D, I> {
     /// A loop with detector `detector` for `sps` input samples per symbol (nominal, per
     /// lane), with the first interpolant, a strobe, `offset` samples after the first
@@ -365,6 +375,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>, I: Interpolator> SymbolSync<V, D
     /// If some lane has `max_dev` outside `[0, 1)`, `sps (1 - max_dev) < 1` (an
     /// interpolant period below half an input sample) or a negative `offset`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(detector: D, sps: V, offset: V, proportional: V, integral: V, max_dev: V) -> Self {
         Self {
             window: Four {
@@ -380,6 +391,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>, I: Interpolator> SymbolSync<V, D
     /// [`new`](Self::new) with gains from [`loop_gains`](super::loop_gains) for noise
     /// bandwidth `bn_t` (times the symbol period), damping `zeta` and detector gain `kd`.
     #[inline(always)]
+    #[may_panic]
     pub fn with_bandwidth(detector: D, sps: V, offset: V, bn_t: V::Element, zeta: V::Element, kd: V::Element, max_dev: V) -> Self {
         let one = <V::Element as thermite::element::Element>::ONE;
         let g = loop_gains(bn_t, zeta, kd, one);
@@ -398,6 +410,7 @@ impl<V: FloatVector, D: TimingErrorDetector<V>, I: Interpolator> SymbolSync<V, D
     /// with two (only possible when `$T_i < 1$`). An interpolant's `mu` counts from the
     /// input sample two ticks back.
     #[inline(always)]
+    #[may_panic]
     pub fn tick(&mut self, re: V, im: V) -> [Interpolant<V>; 2] {
         let w = &mut self.window;
         w.re = [w.re[1], w.re[2], w.re[3], re];

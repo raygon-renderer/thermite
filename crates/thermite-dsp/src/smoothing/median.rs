@@ -21,12 +21,14 @@ pub struct MovingMedian<E> {
     nans: usize,
 }
 
+#[thermite::no_panic_all]
 impl<E: FloatElement> MovingMedian<E> {
     /// A running median over `window` samples.
     ///
     /// # Panics
     ///
     /// If `window` is zero.
+    #[may_panic]
     pub fn new(window: usize) -> Self {
         assert!(window > 0, "window must be nonzero");
         Self {
@@ -39,6 +41,8 @@ impl<E: FloatElement> MovingMedian<E> {
     }
 
     /// Adds `x` and returns the median of the window ending with it.
+    // Shifts within the sorted `Vec` (`remove`, `insert`), which has panic paths.
+    #[may_panic]
     pub fn push(&mut self, x: E) -> E {
         let w = self.ring.len();
         let mut placed = false;
@@ -93,17 +97,25 @@ impl<E: FloatElement> MovingMedian<E> {
     }
 }
 
+#[thermite::no_panic]
 fn is_nan<E: FloatElement>(x: E) -> bool {
     x.partial_cmp(&x).is_none()
 }
 
 /// The median of sorted `s` (non-empty): the middle value, or the mean of the two.
+#[thermite::no_panic]
 fn middle<E: FloatElement>(s: &[E]) -> E {
     let n = s.len();
+    // NaN for an empty slice, as `median` answers for an empty window.
+    let Some(&b) = s.get(n / 2) else {
+        return E::ZERO / E::ZERO;
+    };
     if n % 2 == 1 {
-        return s[n / 2];
+        return b;
     }
-    let (a, b) = (s[n / 2 - 1], s[n / 2]);
+    let Some(&a) = s.get((n / 2).wrapping_sub(1)) else {
+        return b;
+    };
     let two = E::ONE + E::ONE;
     let sum = a + b;
     // Halve first when the sum overflows.

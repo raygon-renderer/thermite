@@ -15,6 +15,7 @@ pub struct Fir<V, const N: usize> {
     v: [V; N],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Fir<V, N> {
     /// A filter at rest with `weights` (oldest input first).
     #[inline(always)]
@@ -36,12 +37,14 @@ impl<V: FloatVector, const N: usize> Fir<V, N> {
 /// `alpha = (gain + 1) / 2`, `beta = (1 - alpha) / 2`. Unit gain at DC and `gain` at
 /// Nyquist, monotonic when `gain < 1`.
 #[inline(always)]
+#[thermite::no_panic]
 pub fn fir3<V: FloatVector>(gain: V) -> Fir<V, 3> {
     let alpha = (gain + V::ONE) * V::HALF;
     let beta = (V::ONE - alpha) * V::HALF;
     Fir::new([beta, alpha, beta])
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, const N: usize> Node<V> for Fir<V, N> {
     // No recurrence: the shift register only moves values.
     const LATENCY: usize = 1;

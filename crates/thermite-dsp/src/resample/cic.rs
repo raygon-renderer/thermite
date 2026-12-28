@@ -38,18 +38,20 @@ pub struct CicDecimator<V, const N: usize> {
     wait: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: NumericVector, const N: usize> CicDecimator<V, N> {
     /// A decimator by `factor` with differential delay `delay` (usually 1 or 2), at rest.
     ///
     /// # Panics
     ///
-    /// If `N`, `factor` or `delay` is zero.
+    /// If `N`, `factor` or `delay` is zero, or `N * delay` overflows `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(factor: usize, delay: usize) -> Self {
         assert!(N > 0 && factor > 0 && delay > 0, "need stages, a factor and a delay");
         Self {
             integ: [V::ZERO; N],
-            comb: vec![V::ZERO; N * delay],
+            comb: vec![V::ZERO; super::checked_len(N, delay)],
             delay,
             pos: 0,
             factor,
@@ -60,7 +62,8 @@ impl<V: NumericVector, const N: usize> CicDecimator<V, N> {
     /// How many outputs the next `inputs` inputs produce.
     #[inline(always)]
     pub fn outputs_for(&self, inputs: usize) -> usize {
-        if inputs > self.wait { (inputs - self.wait - 1) / self.factor + 1 } else { 0 }
+        // `new` rejects a zero factor.
+        if inputs > self.wait { (inputs - self.wait - 1) / self.factor.max(1) + 1 } else { 0 }
     }
 
     /// Feeds `x` and writes the outputs it completes to the front of `y`, returning how
@@ -70,6 +73,7 @@ impl<V: NumericVector, const N: usize> CicDecimator<V, N> {
     ///
     /// If `y` is shorter than [`outputs_for`](Self::outputs_for)`(x.len())`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, x: &[V], y: &mut [V]) -> usize {
         assert!(y.len() >= self.outputs_for(x.len()), "output too short");
         cic_decimate_block(self, x, y)
@@ -85,6 +89,7 @@ impl<V: NumericVector, const N: usize> CicDecimator<V, N> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn cic_decimate_block<V: NumericVector, const N: usize>(d: &mut CicDecimator<V, N>, x: &[V], y: &mut [V]) -> usize {
     let mut out = 0;
     for &v in x {
@@ -94,7 +99,11 @@ fn cic_decimate_block<V: NumericVector, const N: usize>(d: &mut CicDecimator<V, 
             acc = *s;
         }
         if d.wait == 0 {
-            y[out] = combs(&mut d.comb, d.delay, d.pos, acc);
+            // `process` checked `y` against `outputs_for`.
+            let c = combs(&mut d.comb, d.delay, d.pos, acc);
+            if let Some(o) = y.get_mut(out) {
+                *o = c;
+            }
             d.pos = if d.pos + 1 == d.delay { 0 } else { d.pos + 1 };
             out += 1;
             d.wait = d.factor;
@@ -107,13 +116,15 @@ fn cic_decimate_block<V: NumericVector, const N: usize>(d: &mut CicDecimator<V, 
 /// Runs `v` through the comb cascade (`N` lines of `delay` samples, slot `pos` holding
 /// the oldest of each).
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn combs<V: NumericVector>(lines: &mut [V], delay: usize, pos: usize, v: V) -> V {
     let mut acc = v;
-    let mut s = 0;
-    while s < lines.len() {
-        let old = core::mem::replace(&mut lines[s + pos], acc);
-        acc -= old;
-        s += delay;
+    // Every line is a whole `delay` (> 0) samples and `pos < delay`.
+    for line in lines.chunks_mut(delay.max(1)) {
+        if let Some(slot) = line.get_mut(pos) {
+            let old = core::mem::replace(slot, acc);
+            acc -= old;
+        }
     }
     acc
 }
@@ -131,18 +142,20 @@ pub struct CicInterpolator<V, const N: usize> {
     factor: usize,
 }
 
+#[thermite::no_panic_all]
 impl<V: NumericVector, const N: usize> CicInterpolator<V, N> {
     /// An interpolator by `factor` with differential delay `delay`, at rest.
     ///
     /// # Panics
     ///
-    /// If `N`, `factor` or `delay` is zero.
+    /// If `N`, `factor` or `delay` is zero, or `N * delay` overflows `usize`.
     #[inline(always)]
+    #[may_panic]
     pub fn new(factor: usize, delay: usize) -> Self {
         assert!(N > 0 && factor > 0 && delay > 0, "need stages, a factor and a delay");
         Self {
             integ: [V::ZERO; N],
-            comb: vec![V::ZERO; N * delay],
+            comb: vec![V::ZERO; super::checked_len(N, delay)],
             delay,
             pos: 0,
             factor,
@@ -155,8 +168,9 @@ impl<V: NumericVector, const N: usize> CicInterpolator<V, N> {
     ///
     /// If `y` is shorter than `x.len() * factor`.
     #[inline(always)]
+    #[may_panic]
     pub fn process(&mut self, x: &[V], y: &mut [V]) {
-        assert!(y.len() >= x.len() * self.factor, "output too short");
+        assert!(super::holds_product(y.len(), x.len(), self.factor), "output too short");
         cic_interpolate_block(self, x, y);
     }
 
@@ -170,40 +184,59 @@ impl<V: NumericVector, const N: usize> CicInterpolator<V, N> {
 }
 
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn cic_interpolate_block<V: NumericVector, const N: usize>(d: &mut CicInterpolator<V, N>, x: &[V], y: &mut [V]) {
-    let r = d.factor;
-    for (n, &v) in x.iter().enumerate() {
+    // `process` checked `y` holds `x.len() * factor` (factor > 0).
+    for (&v, out) in x.iter().zip(y.chunks_mut(d.factor.max(1))) {
         let c = combs(&mut d.comb, d.delay, d.pos, v);
         d.pos = if d.pos + 1 == d.delay { 0 } else { d.pos + 1 };
-        for p in 0..r {
+        for (p, o) in out.iter_mut().enumerate() {
             // The comb output enters at the first of the R high-rate samples, zeros after.
             let mut acc = if p == 0 { c } else { V::ZERO };
             for s in &mut d.integ {
                 *s += acc;
                 acc = *s;
             }
-            y[n * r + p] = acc;
+            *o = acc;
         }
     }
 }
 
 /// The bits a CIC's registers need so the wrapped arithmetic gives the exact output:
 /// `$\lceil N \log_2 RM \rceil + B_{in}$` (Hogenauer's `$B_{max} + 1$`, eq. 11), computed
-/// exactly in integers. The same width serves every stage of a decimator. An
+/// exactly in integers. For a gain `$(RM)^N$` of `$2^{128}$` or more it is the upper bound `$N
+/// \lceil \log_2 RM \rceil + B_{in}$`. The same width serves every stage of a decimator. An
 /// interpolator's last integrator needs it, earlier stages less
 /// ([`cic_interpolator_bits`]).
+#[thermite::no_panic]
 pub fn cic_register_bits(stages: u32, factor: u64, delay: u64, input_bits: u32) -> u32 {
-    let rm = (factor * delay) as u128;
-    // Smallest w with 2^w >= (RM)^N.
-    let mut gain: u128 = 1;
+    let rm = factor as u128 * delay as u128;
+    gain_bits(0, rm, stages, 1).saturating_add(input_bits)
+}
+
+/// The smallest `w` with `2^w den >= num` (`den > 0`).
+#[thermite::no_panic]
+fn ceil_log2_ratio(num: u128, den: u128) -> u32 {
     let mut w = 0;
-    for _ in 0..stages {
-        gain *= rm;
-    }
-    while (1u128 << w) < gain {
+    // Past the leading zeros `2^w den` is at least `2^128`, above any `num`.
+    while w <= den.leading_zeros() && w < 128 && (den << w) < num {
         w += 1;
     }
-    w + input_bits
+    w
+}
+
+/// The smallest `w` with `2^w den >= 2^shift rm^k` (`den > 0`), or an upper bound on it when the
+/// right side is `2^128` or more.
+#[thermite::no_panic]
+fn gain_bits(shift: u32, rm: u128, k: u32, den: u128) -> u32 {
+    if shift < 128
+        && let Some(gain) = rm.checked_pow(k)
+        && let Some(num) = gain.checked_mul(1 << shift)
+    {
+        return ceil_log2_ratio(num, den);
+    }
+    let up = k.saturating_mul(ceil_log2_ratio(rm, 1)).saturating_add(shift);
+    up.saturating_sub(127u32.saturating_sub(den.leading_zeros()))
 }
 
 /// The register width of each stage of a CIC interpolator (combs first, then
@@ -213,28 +246,11 @@ pub fn cic_register_bits(stages: u32, factor: u64, delay: u64, input_bits: u32) 
 /// drop bits.
 pub fn cic_interpolator_bits(stages: u32, factor: u64, delay: u64, input_bits: u32) -> Vec<u32> {
     let n = stages;
-    let rm = (factor * delay) as u128;
-    // ceil(log2(num / den)) as the smallest w with 2^w den >= num (every gain here is
-    // at least 1).
-    let ceil_log2 = |num: u128, den: u128| -> u32 {
-        let mut w = 0;
-        while (den << w) < num {
-            w += 1;
-        }
-        w
-    };
+    let rm = factor as u128 * delay as u128;
     (1..=2 * n)
         .map(|j| {
-            let g = if j <= n {
-                ceil_log2(1u128 << j, 1)
-            } else {
-                let mut num: u128 = 1 << (2 * n - j);
-                for _ in 0..j - n {
-                    num *= rm;
-                }
-                ceil_log2(num, factor as u128)
-            };
-            let w = input_bits + g;
+            let g = if j <= n { j } else { gain_bits(2 * n - j, rm, j - n, factor.max(1) as u128) };
+            let w = input_bits.saturating_add(g);
             if j == n && delay == 1 { input_bits + n - 1 } else { w }
         })
         .collect()

@@ -83,6 +83,7 @@ designs! {
     highshelf / highshelf_v => build_highshelf(sample_rate: A, cutoff: B, q: C, gain: D) -> coefs;
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> SvfCoefs<V> {
     #[inline(always)]
     fn build_general(g: V, k: V, m0: V, m1: V, m2: V) -> Self {
@@ -190,6 +191,7 @@ impl<V: FloatVector> SvfCoefs<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> SvfCoefs<V> {
     /// `g = tan(pi cutoff / sample_rate)`: puts the analog cutoff exactly at `cutoff`.
     #[inline(always)]
@@ -298,6 +300,7 @@ pub struct Svf<V, S = V> {
     ic2eq: V,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S> Svf<V, S> {
     /// A filter at rest.
     #[inline(always)]
@@ -350,6 +353,7 @@ pub struct Svf4<V, S = V> {
     pub stages: [Svf<V, S>; 2],
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S> Svf4<V, S> {
     /// Two stages at rest.
     #[inline(always)]
@@ -360,6 +364,7 @@ impl<V: FloatVector, S> Svf4<V, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector> Svf4<V> {
     /// The first stage's Butterworth `q`, `1 / (2 cos(pi / 8))`.
     #[inline(always)]
@@ -377,6 +382,7 @@ impl<V: FloatVector> Svf4<V> {
 }
 
 /// The two stages' coefficients of each design, in `V`.
+#[thermite::no_panic_all]
 impl<V: TranscendentalMath> Svf4<V> {
     #[inline(always)]
     fn build_lowpass(sample_rate: V, cutoff: V, q: V) -> [SvfCoefs<V>; 2] {
@@ -408,6 +414,7 @@ impl<V: TranscendentalMath> Svf4<V> {
 /// [`Svf4`] designs.
 macro_rules! svf4_designs {
     ($( $(#[$meta:meta])* $name:ident / $name_v:ident => $build:ident($($arg:ident: $ty:ident),*); )*) => {
+        #[thermite::no_panic_all]
         impl<V: FloatVector, F: thermite::register::well_formed::WellFormedFloatElement> Svf4<V, F> {
             $(
                 $(#[$meta])*
@@ -424,6 +431,7 @@ macro_rules! svf4_designs {
             )*
         }
 
+        #[thermite::no_panic_all]
         impl<V: TranscendentalMath> Svf4<V> {
             $(
                 #[doc = concat!("As [`", stringify!($name), "`](Svf4::", stringify!($name), "), from values that convert into `V`: per-lane parameters, or composite ones whose derivatives carry through the design.")]
@@ -448,6 +456,7 @@ svf4_designs! {
 }
 
 /// The second stage settles at the first stage's steady output.
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Settle<V> for Svf4<V, S> {
     #[inline(always)]
     fn settle(&mut self, x: V) -> V {
@@ -456,6 +465,7 @@ impl<V: FloatVector, S: IntoVector<V>> Settle<V> for Svf4<V, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Node<V> for Svf4<V, S> {
     const LATENCY: usize = 34;
     const FMA_OPS: usize = 14;
@@ -481,6 +491,7 @@ impl<V: FloatVector, S: IntoVector<V>> Node<V> for Svf4<V, S> {
 /// C = \begin{pmatrix} m_1 a_1 + m_2 a_2 & m_2 (1 - a_3) - m_1 a_2 \end{pmatrix}, \quad
 /// D = m_0 + m_1 a_2 + m_2 a_3.
 /// ```
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> LinearSystem<V> for Svf<V, S> {
     type Order = U2;
     type Outputs = U1;
@@ -523,6 +534,7 @@ impl<V: FloatVector, S: IntoVector<V>> LinearSystem<V> for Svf<V, S> {
 
 /// At a constant input the band output and `ic1eq` are 0 and the low output and
 /// `ic2eq` equal the input (exactly: `v3 = 0`), so the output is `(m0 + m2) x`.
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Settle<V> for Svf<V, S> {
     #[inline(always)]
     fn settle(&mut self, x: V) -> V {
@@ -533,6 +545,7 @@ impl<V: FloatVector, S: IntoVector<V>> Settle<V> for Svf<V, S> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVector, S: IntoVector<V>> Node<V> for Svf<V, S> {
     // ic2eq -> v3 -> v2 -> ic2eq is sub, FMA, FMA, add, sub (measured 17 at tile 1).
     const LATENCY: usize = 17;

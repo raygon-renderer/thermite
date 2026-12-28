@@ -16,12 +16,14 @@ const fn word_bits<V: GenericVector>() -> u32 {
 
 /// `$2^{16}$` as a float.
 #[inline(always)]
+#[thermite::no_panic]
 fn two_pow_16<V: FloatVector>() -> V {
     V::splat(<V::Element as FloatElement>::from_int(1 << 16))
 }
 
 /// `$2^W$` as a float, `W` the word width (exact in both widths).
 #[inline(always)]
+#[thermite::no_panic]
 fn two_pow_w<V: FloatVector>() -> V {
     let p16 = two_pow_16::<V>();
     let p32 = p16 * p16;
@@ -31,6 +33,7 @@ fn two_pow_w<V: FloatVector>() -> V {
 /// The phase word as cycles in `[0, 1)`: its top mantissa-width bits, which convert
 /// exactly.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn word_to_cycles<V: FloatVectorWithBits>(w: V::Bits) -> V {
     let p16 = two_pow_16::<V>();
     if const { word_bits::<V>() == 32 } {
@@ -46,6 +49,7 @@ pub(super) fn word_to_cycles<V: FloatVectorWithBits>(w: V::Bits) -> V {
 
 /// A word read as a signed number of cycles in `[-1/2, 1/2)`.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn word_to_signed_cycles<V: FloatVectorWithBits>(w: V::Bits) -> V {
     w.into_bits::<V::SignedBits>().cast::<V>() / two_pow_w::<V>()
 }
@@ -53,6 +57,7 @@ pub(super) fn word_to_signed_cycles<V: FloatVectorWithBits>(w: V::Bits) -> V {
 /// `cycles` (any value) as a phase word: rounded to the nearest `$2^{-W}$` and reduced
 /// modulo one cycle.
 #[inline(always)]
+#[thermite::no_panic]
 pub(super) fn cycles_to_word<V: FloatVectorWithBits>(cycles: V) -> V::Bits {
     let p = two_pow_w::<V>();
     // Exact: [-1/2, 1/2] after removing the nearest integer.
@@ -104,6 +109,7 @@ pub struct Nco<V: FloatVectorWithBits> {
     phase0: V::Bits,
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Clone for Nco<V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -113,6 +119,7 @@ impl<V: FloatVectorWithBits> Clone for Nco<V> {
 
 impl<V: FloatVectorWithBits> Copy for Nco<V> {}
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits> Nco<V> {
     /// An oscillator at `freq` cycles per sample (any value, reduced to one cycle) and
     /// initial `phase` in cycles, both rounded to the word.
@@ -190,6 +197,7 @@ impl<V: FloatVectorWithBits> Nco<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Nco<V> {
     /// `$(\cos 2\pi\phi, \sin 2\pi\phi)$` at the current phase.
     #[inline(always)]
@@ -249,6 +257,7 @@ impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Nco<V> {
     }
 }
 
+#[thermite::no_panic_all]
 impl<V: FloatVectorWithBits + TranscendentalMathWithPolicy> Node<V> for Nco<V> {
     // The integer add is the recurrence. The sine and cosine are off the chain.
     const LATENCY: usize = 1;

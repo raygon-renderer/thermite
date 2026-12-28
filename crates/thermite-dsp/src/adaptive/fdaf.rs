@@ -390,7 +390,12 @@ impl<V: FloatVector, F: FftBackend<V::Element>> BlockSliceNode<V> for Fdaf<V, F>
                 }
                 ef
             };
-            self.two_filter(w, fore, eb, ef);
+            if self.two_filter(w, fore, eb, ef) {
+                // The restored weights step on their own error, not the discarded ones'.
+                for t in 0..b {
+                    time[b + t] = output[2 * t];
+                }
+            }
         }
 
         if self.mu != V::Element::ZERO {
@@ -463,23 +468,27 @@ impl<V: FloatVector, F: FftBackend<V::Element>> BlockSliceNode<V> for Fdaf<V, F>
 /// The `2B` time samples a foreground inverse may use: the gradient region, idle until
 /// the update (it holds `2 bins >= 2B` elements).
 #[inline(always)]
+#[thermite::no_panic]
 fn grad_time<E>(grad: &mut [E], b: usize) -> &mut [E] {
-    &mut grad[..2 * b]
+    let n = (2 * b).min(grad.len());
+    &mut grad[..n]
 }
 
 impl<V: FloatVector, F: FftBackend<V::Element>> Fdaf<V, F> {
     /// The foreground / background decision for one block with error energies `eb`
-    /// (background) and `ef` (foreground).
+    /// (background) and `ef` (foreground). `true` if it reset the background.
     // RULE ZERO: forwards to the scalar `two_filter`; no `V` arithmetic.
-    fn two_filter(&mut self, w: &mut [V::Element], fore: &mut [V::Element], eb: V::Element, ef: V::Element) {
-        two_filter(&mut self.energy_b, &mut self.energy_f, &mut self.better, Self::HOLD, w, fore, eb, ef);
+    fn two_filter(&mut self, w: &mut [V::Element], fore: &mut [V::Element], eb: V::Element, ef: V::Element) -> bool {
+        two_filter(&mut self.energy_b, &mut self.energy_f, &mut self.better, Self::HOLD, w, fore, eb, ef)
     }
 }
 
 /// The foreground / background decision shared by the FDAFs: smoothed energies
 /// `energy_b`, `energy_f`, the count of consecutive better blocks, and this block's
-/// error energies `eb`, `ef`.
+/// error energies `eb`, `ef`. `true` if it reset the background `w` to the foreground: the
+/// caller then adapts on the foreground's error.
 #[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 pub(super) fn two_filter<E: FloatElement>(
     energy_b: &mut E,
     energy_f: &mut E,
@@ -489,14 +498,17 @@ pub(super) fn two_filter<E: FloatElement>(
     fore: &mut [E],
     eb: E,
     ef: E,
-) {
+) -> bool {
     let half = E::FRAC_1_2;
     *energy_b = half * *energy_b + eb;
     *energy_f = half * *energy_f + ef;
     if eb < ef && *energy_b < *energy_f {
         *better += 1;
         if *better >= hold {
-            fore.copy_from_slice(w);
+            // `w` and `fore` are same-sized weight regions.
+            for (f, &x) in fore.iter_mut().zip(w.iter()) {
+                *f = x;
+            }
             *energy_f = *energy_b;
             *better = 0;
         }
@@ -504,10 +516,14 @@ pub(super) fn two_filter<E: FloatElement>(
         *better = 0;
         let four = E::from_int(4);
         if *energy_b > four * *energy_f {
-            w.copy_from_slice(fore);
+            for (x, &f) in w.iter_mut().zip(fore.iter()) {
+                *x = f;
+            }
             *energy_b = *energy_f;
+            return true;
         }
     }
+    false
 }
 
 /// Projects `spec` (`[re; bins][im; bins]`, size `2b` transform) onto signals that are
@@ -528,47 +544,60 @@ pub(super) fn project<E: FloatElement, F: FftBackend<E>>(fft: &mut F, spec: &mut
 
 /// `x *= s` over whole vectors.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub(super) fn scale<V: FloatVector>(x: &mut [V::Element], s: V) {
-    let l = V::LANES;
-    for j in (0..x.len() / l * l).step_by(l) {
-        let chunk = &mut x[j..][..l];
+    for chunk in x.chunks_exact_mut(V::LANES) {
         (V::from_slice(chunk) * s).copy_to_slice(chunk);
     }
 }
 
 /// `w += g` over whole vectors.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub(super) fn add<V: FloatVector>(w: &mut [V::Element], g: &[V::Element]) {
-    let l = V::LANES;
-    for j in (0..w.len() / l * l).step_by(l) {
-        let chunk = &mut w[j..][..l];
-        (V::from_slice(chunk) + V::from_slice(&g[j..][..l])).copy_to_slice(chunk);
+    // `w` and `g` are both one partition's spectrum.
+    for (chunk, gc) in w.chunks_exact_mut(V::LANES).zip(g.chunks_exact(V::LANES)) {
+        (V::from_slice(chunk) + V::from_slice(gc)).copy_to_slice(chunk);
     }
 }
 
 /// `out = conj(x) e` per bin. Spectra are `[re; bins][im; bins]`.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 pub(super) fn conj_mul<V: FloatVector>(x: &[V::Element], e: &[V::Element], out: &mut [V::Element], bins: usize) {
     let l = V::LANES;
-    for j in (0..bins).step_by(l) {
-        let (xr, xi) = (V::from_slice(&x[j..][..l]), V::from_slice(&x[bins + j..][..l]));
-        let (er, ei) = (V::from_slice(&e[j..][..l]), V::from_slice(&e[bins + j..][..l]));
-        xr.mul_adde(er, xi * ei).copy_to_slice(&mut out[j..][..l]);
-        xr.mul_sube(ei, xi * er).copy_to_slice(&mut out[bins + j..][..l]);
+    // Every spectrum holds `2 bins` elements and `bins` is a whole number of vectors.
+    let (Some((xr, xi)), Some((er, ei)), Some((or, oi))) =
+        (x.split_at_checked(bins), e.split_at_checked(bins), out.split_at_mut_checked(bins))
+    else {
+        return;
+    };
+    let rows = xr.chunks_exact(l).zip(xi.chunks_exact(l)).zip(er.chunks_exact(l).zip(ei.chunks_exact(l)));
+    for (((xr, xi), (er, ei)), (or, oi)) in rows.zip(or.chunks_exact_mut(l).zip(oi.chunks_exact_mut(l))) {
+        let (xr, xi, er, ei) = (V::from_slice(xr), V::from_slice(xi), V::from_slice(er), V::from_slice(ei));
+        xr.mul_adde(er, xi * ei).copy_to_slice(or);
+        xr.mul_sube(ei, xi * er).copy_to_slice(oi);
     }
 }
 
 /// `w += conj(x) e` per bin.
 #[thermite::dispatch(V, outline)]
+#[thermite::no_panic]
 fn conj_mac<V: FloatVector>(x: &[V::Element], e: &[V::Element], w: &mut [V::Element], bins: usize) {
     let l = V::LANES;
-    for j in (0..bins).step_by(l) {
-        let (xr, xi) = (V::from_slice(&x[j..][..l]), V::from_slice(&x[bins + j..][..l]));
-        let (er, ei) = (V::from_slice(&e[j..][..l]), V::from_slice(&e[bins + j..][..l]));
-        let re = xr.mul_adde(er, xi.mul_adde(ei, V::from_slice(&w[j..][..l])));
-        let im = xr.mul_adde(ei, xi.nmul_adde(er, V::from_slice(&w[bins + j..][..l])));
-        re.copy_to_slice(&mut w[j..][..l]);
-        im.copy_to_slice(&mut w[bins + j..][..l]);
+    // Every spectrum holds `2 bins` elements and `bins` is a whole number of vectors.
+    let (Some((xr, xi)), Some((er, ei)), Some((wr, wi))) =
+        (x.split_at_checked(bins), e.split_at_checked(bins), w.split_at_mut_checked(bins))
+    else {
+        return;
+    };
+    let rows = xr.chunks_exact(l).zip(xi.chunks_exact(l)).zip(er.chunks_exact(l).zip(ei.chunks_exact(l)));
+    for (((xr, xi), (er, ei)), (wr, wi)) in rows.zip(wr.chunks_exact_mut(l).zip(wi.chunks_exact_mut(l))) {
+        let (xr, xi, er, ei) = (V::from_slice(xr), V::from_slice(xi), V::from_slice(er), V::from_slice(ei));
+        let re = xr.mul_adde(er, xi.mul_adde(ei, V::from_slice(wr)));
+        let im = xr.mul_adde(ei, xi.nmul_adde(er, V::from_slice(wi)));
+        re.copy_to_slice(wr);
+        im.copy_to_slice(wi);
     }
 }
 
@@ -577,6 +606,7 @@ fn conj_mac<V: FloatVector>(x: &[V::Element], e: &[V::Element], w: &mut [V::Elem
 /// have never seen power (so silent input never forms `0 * inf`).
 #[thermite::dispatch(V, outline)]
 #[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 pub(super) fn normalize<V: FloatVector>(
     x: &[V::Element],
     power: &mut [V::Element],
@@ -588,17 +618,24 @@ pub(super) fn normalize<V: FloatVector>(
     delta: V,
 ) {
     let l = V::LANES;
-    for j in (0..bins).step_by(l) {
-        let (xr, xi) = (V::from_slice(&x[j..][..l]), V::from_slice(&x[bins + j..][..l]));
+    // Spectra hold `2 bins` elements, `power` `bins`, and `bins` is a whole number of vectors.
+    let (Some((xr, xi)), Some((er, ei)), Some(power)) =
+        (x.split_at_checked(bins), err.split_at_mut_checked(bins), power.get_mut(..bins))
+    else {
+        return;
+    };
+    let rows = xr.chunks_exact(l).zip(xi.chunks_exact(l)).zip(power.chunks_exact_mut(l));
+    for (((xr, xi), pw), (er, ei)) in rows.zip(er.chunks_exact_mut(l).zip(ei.chunks_exact_mut(l))) {
+        let (xr, xi) = (V::from_slice(xr), V::from_slice(xi));
         let mag = xr.mul_adde(xr, xi * xi);
-        let p = V::from_slice(&power[j..][..l]);
+        let p = V::from_slice(pw);
         let p = (p - mag).mul_adde(beta, mag);
-        p.copy_to_slice(&mut power[j..][..l]);
+        p.copy_to_slice(pw);
         let g = p
             .cmp_gt(V::ZERO)
             .select(mu / p.mul_adde(c, delta).max(super::lms::floor::<V>()), V::ZERO);
-        (V::from_slice(&err[j..][..l]) * g).copy_to_slice(&mut err[j..][..l]);
-        (V::from_slice(&err[bins + j..][..l]) * g).copy_to_slice(&mut err[bins + j..][..l]);
+        (V::from_slice(er) * g).copy_to_slice(er);
+        (V::from_slice(ei) * g).copy_to_slice(ei);
     }
 }
 
@@ -606,6 +643,7 @@ pub(super) fn normalize<V: FloatVector>(
 /// and weights start `c * parts * 2 * bins` into `fdl` and `w`.
 #[thermite::dispatch(V, outline)]
 #[allow(clippy::too_many_arguments)]
+#[thermite::no_panic]
 pub(super) fn mac<V: FloatVector>(
     fdl: &[V::Element],
     w: &[V::Element],
@@ -616,17 +654,37 @@ pub(super) fn mac<V: FloatVector>(
     channels: usize,
 ) {
     let l = V::LANES;
-    let line = parts * 2 * bins;
+    // The region shapes the callers carve. Checked once here so the bin loop below
+    // needs no bounds checks; the early return is unreachable from the callers.
+    let spec = bins.checked_mul(2);
+    let line = spec.and_then(|n| n.checked_mul(parts));
+    let total = line.and_then(|n| n.checked_mul(channels));
+    let (Some(spec), Some(line), Some(total)) = (spec, line, total) else {
+        return;
+    };
+    let ok = bins.is_multiple_of(l) && slot < parts && fdl.len() >= total && w.len() >= total && acc.len() >= spec;
+    debug_assert!(ok, "mac: region shapes do not match");
+    if !ok {
+        return;
+    }
+    let (fp, wp, ap) = (fdl.as_ptr(), w.as_ptr(), acc.as_mut_ptr());
     for j in (0..bins).step_by(l) {
         let (mut rr, mut ii, mut ri, mut ir) = (V::ZERO, V::ZERO, V::ZERO, V::ZERO);
         for c in 0..channels {
-            let (fdl, w) = (&fdl[c * line..][..line], &w[c * line..][..line]);
             let mut s = slot;
             for p in 0..parts {
-                let x = &fdl[s * 2 * bins..][..2 * bins];
-                let h = &w[p * 2 * bins..][..2 * bins];
-                let (xr, xi) = (V::from_slice(&x[j..][..l]), V::from_slice(&x[bins + j..][..l]));
-                let (hr, hi) = (V::from_slice(&h[j..][..l]), V::from_slice(&h[bins + j..][..l]));
+                let (x, h) = (c * line + s * spec + j, c * line + p * spec + j);
+                // SAFETY: `c < channels`, `s, p < parts` and `j + l <= bins` (`bins` is a
+                // whole number of vectors), so both spectra's loads end by `c * line +
+                // (s or p) * spec + spec <= total`, checked above.
+                let (xr, xi, hr, hi) = unsafe {
+                    (
+                        V::load_unaligned(fp.add(x)),
+                        V::load_unaligned(fp.add(x + bins)),
+                        V::load_unaligned(wp.add(h)),
+                        V::load_unaligned(wp.add(h + bins)),
+                    )
+                };
                 rr = xr.mul_adde(hr, rr);
                 ii = xi.mul_adde(hi, ii);
                 ri = xr.mul_adde(hi, ri);
@@ -634,7 +692,10 @@ pub(super) fn mac<V: FloatVector>(
                 s = if s == 0 { parts - 1 } else { s - 1 };
             }
         }
-        (rr - ii).copy_to_slice(&mut acc[j..][..l]);
-        (ri + ir).copy_to_slice(&mut acc[bins + j..][..l]);
+        // SAFETY: `j + l <= bins` and `acc` holds `spec = 2 bins`, checked above.
+        unsafe {
+            (rr - ii).store_unaligned(ap.add(j));
+            (ri + ir).store_unaligned(ap.add(bins + j));
+        }
     }
 }
