@@ -133,6 +133,13 @@ outline_all_math = ["thermite-macros/outline_all_math"]
 std = ["num-traits/std"]
 partial-ord = []         # Implements PartialOrd for Vector, only if all lanes are that order
 
+# Makes `#[thermite::no_panic]` the `no-panic` crate's attribute instead of a no-op: a
+# marked function that can still reach a panic fails to LINK. Applies to every crate in
+# the build that uses the attribute. Only an optimized build without debug assertions
+# and with `panic = "unwind"` proves anything, and only for the instantiations the
+# linked binary uses. Diagnostic only.
+no-panic = ["dep:no-panic", "thermite-macros/no-panic"]
+
 # NOTE: there is deliberately no `neon` feature. NEON/AdvSIMD is mandatory in
 # AArch64, so the backend is gated on `target_arch = "aarch64"` and is always
 # compiled there -- nothing to opt into.
@@ -189,6 +196,7 @@ rustversion = "1"
 tribool = { version = "0.4", default-features = false }
 libm = { version = "0.2.13", default-features = false, features = ["arch"] }
 rand = { version = "0.10", optional = true, default-features = false }
+no-panic = { version = "0.1", optional = true }
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
 thermite-macros = { workspace = true, features = ["x86"] }

@@ -305,6 +305,18 @@ fn emit_method(f: &SurfaceFn, statics: &[Ident]) -> syn::Result<TokenStream2> {
     let generics = quote! { <P: Policy #(, #params)*> };
     let output = &sig.output;
 
+    // Each lowering below records one kind of operand besides plain ones. Any other mix
+    // would leave operands out of the node, so it is an error.
+    let has_seq = kinds.iter().any(|k| matches!(k, Arg::Seq));
+    let options = kinds.iter().filter(|k| matches!(k, Arg::Option)).count();
+    let tuple = matches!(output, ReturnType::Type(_, t) if matches!(&**t, Type::Tuple(_)));
+    if (tuple && (has_seq || options > 0)) || (has_seq && options > 0) || options > 1 {
+        return Err(syn::Error::new(
+            name.span(),
+            format!("coarse_ops: no lowering rule for this combination of arguments and return type in `{name}`"),
+        ));
+    }
+
     // Fused: tuple return, one node with several results.
     let body = if let ReturnType::Type(_, t) = output
         && let Type::Tuple(tup) = &**t

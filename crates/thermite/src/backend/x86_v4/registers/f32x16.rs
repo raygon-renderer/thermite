@@ -567,11 +567,23 @@ impl NumericRegister for F32x16V4 {
     const MAX: Storage<Self> = reg::<Self, 16>([f32::MAX; 16]);
 
     fn min_element(value: Storage<Self>) -> Self::Element {
-        unsafe { arch::_mm512_reduce_min_ps(value) }
+        cfg_select! {
+            feature = "strict_ieee754" => {
+                let (lo, hi) = <Self as crate::register::ConcatRegister<super::F32x8V4>>::split(value);
+                super::F32x8V4::min_element(super::F32x8V4::min(lo, hi))
+            }
+            _ => unsafe { arch::_mm512_reduce_min_ps(value) },
+        }
     }
 
     fn max_element(value: Storage<Self>) -> Self::Element {
-        unsafe { arch::_mm512_reduce_max_ps(value) }
+        cfg_select! {
+            feature = "strict_ieee754" => {
+                let (lo, hi) = <Self as crate::register::ConcatRegister<super::F32x8V4>>::split(value);
+                super::F32x8V4::max_element(super::F32x8V4::max(lo, hi))
+            }
+            _ => unsafe { arch::_mm512_reduce_max_ps(value) },
+        }
     }
 
     fn sum_elements(value: Storage<Self>) -> Self::Element {

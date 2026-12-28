@@ -100,6 +100,7 @@ pub trait Swizzle<N: ArrayLength>: Sized {
     fn permutev_const<I: SwizzleIndices<N>>(self) -> Self;
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Swizzle<R::Lanes> for Vector<R> {
     #[inline(always)]
     fn swizzle_const<I: SwizzleIndices<R::Lanes>>(self, other: Self) -> Self {

@@ -88,6 +88,13 @@ where
         }
     }
 
+    /// `idx`, checked against the live lanes. The carrier's own check would accept the padding.
+    #[inline(always)]
+    const fn live_idx(idx: usize) -> usize {
+        assert!(idx < <Self as CoreRegister>::Lanes::USIZE, "lane index out of bounds");
+        idx
+    }
+
     #[inline(always)]
     fn mask() -> Storage<R::Mask> {
         <R::Mask as MaskRegister>::new_mask(GenericArray::generate(|i| i < <Self as CoreRegister>::Lanes::USIZE))
@@ -227,6 +234,42 @@ impl<R: MaskRegister, N: Unsigned> MaskRegister for ReducedRegister<R, N> where 
     }
 }
 
+/// Whether `R` stores its lanes as single bits (the AVX-512 opmasks), lane `i` in bit
+/// `i`, rather than as whole bytes. An array of opmasks does not qualify: its bits have gaps.
+const fn is_bit_packed<R: CoreRegister>() -> bool {
+    !R::IS_EMULATED && size_of::<Storage<R>>() < <R::Lanes as Unsigned>::USIZE
+}
+
+#[inline(always)]
+const fn low_bits(n: usize) -> u128 {
+    (1u128 << n) - 1
+}
+
+/// # Safety
+///
+/// `R` must be bit-packed ([`is_bit_packed`]), so its storage is an integer of at most 8 bytes.
+#[inline(always)]
+unsafe fn storage_to_bits<R: CoreRegister>(value: Storage<R>) -> u128 {
+    let mut bits = [0u8; 16];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (&raw const value).cast::<u8>(),
+            bits.as_mut_ptr(),
+            size_of::<Storage<R>>(),
+        );
+    }
+    u128::from_le_bytes(bits)
+}
+
+/// # Safety
+///
+/// As [`storage_to_bits`], and `bits` must have nothing set at or above `R`'s lane count.
+#[inline(always)]
+unsafe fn bits_to_storage<R: CoreRegister>(bits: u128) -> Storage<R> {
+    let bytes = bits.to_le_bytes();
+    unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<Storage<R>>()) }
+}
+
 impl<R: InterleaveRegister, N: Unsigned> InterleaveRegister for ReducedRegister<R, N>
 where
     R: CoreReducible<N>,
@@ -245,9 +288,23 @@ where
     fn interleave(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
         const {
             assert!(
-                size_of::<Storage<R>>().is_multiple_of(<R::Lanes as Unsigned>::USIZE),
+                is_bit_packed::<R>() || size_of::<Storage<R>>().is_multiple_of(<R::Lanes as Unsigned>::USIZE),
                 "ReducedRegister interleave requires flat lane storage (do not nest ReducedRegister)"
             );
+        }
+
+        if const { is_bit_packed::<R>() } {
+            let m = <R::Lanes as Unsigned>::USIZE;
+            let (full_lo, full_hi) = R::interleave(a.0, b.0);
+
+            // The same window as below, counted in bits.
+            // SAFETY: bit-packed storage is a plain integer of at most 8 bytes.
+            let hi = unsafe {
+                let stream = storage_to_bits::<R>(full_lo) | (storage_to_bits::<R>(full_hi) << m);
+                bits_to_storage::<R>((stream >> <Self as CoreRegister>::Lanes::USIZE) & low_bits(m))
+            };
+
+            return (Self(full_lo, PhantomData), Self(hi, PhantomData));
         }
 
         // stream[0..L] is the low half of the full interleave, unchanged.
@@ -271,9 +328,27 @@ where
     fn deinterleave(lo: Storage<Self>, hi: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
         const {
             assert!(
-                size_of::<Storage<R>>().is_multiple_of(<R::Lanes as Unsigned>::USIZE),
+                is_bit_packed::<R>() || size_of::<Storage<R>>().is_multiple_of(<R::Lanes as Unsigned>::USIZE),
                 "ReducedRegister deinterleave requires flat lane storage (do not nest ReducedRegister)"
             );
+        }
+
+        if const { is_bit_packed::<R>() } {
+            let l = <Self as CoreRegister>::Lanes::USIZE;
+            let m = <R::Lanes as Unsigned>::USIZE;
+
+            // SAFETY: bit-packed storage is a plain integer of at most 8 bytes.
+            let (x, y) = unsafe {
+                let stream = (storage_to_bits::<R>(lo.0) & low_bits(l)) | (storage_to_bits::<R>(hi.0) << l);
+                (
+                    bits_to_storage::<R>(stream & low_bits(m)),
+                    bits_to_storage::<R>((stream >> m) & low_bits(m)),
+                )
+            };
+
+            let (a, b) = R::deinterleave(x, y);
+
+            return (Self(a, PhantomData), Self(b, PhantomData));
         }
 
         unsafe {
@@ -401,10 +476,10 @@ impl<R: Register, N: Unsigned> Register for ReducedRegister<R, N> where R: Reduc
     // Last LIVE lane, not the carrier's top (padding) lane.
     #[inline(always)] fn last_element(value: Storage<Self>) -> Self::Element { R::as_slice(&value.0)[Self::Lanes::USIZE - 1] }
 
-    #[inline(always)] fn broadcastv(value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv(value.0, Self::min_idx(idx)), PhantomData) }
-    #[inline(always)] fn broadcastv_c(mask: Storage<Self::Mask>, value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv_c(mask.0, value.0, Self::min_idx(idx)), PhantomData) }
-    #[inline(always)] fn broadcastv_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv_m(src.0, mask.0, value.0, Self::min_idx(idx)), PhantomData) }
-    #[inline(always)] fn broadcastv_z(mask: Storage<Self::Mask>, value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv_z(mask.0, value.0, Self::min_idx(idx)), PhantomData) }
+    #[inline(always)] fn broadcastv(value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv(value.0, Self::live_idx(idx)), PhantomData) }
+    #[inline(always)] fn broadcastv_c(mask: Storage<Self::Mask>, value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv_c(mask.0, value.0, Self::live_idx(idx)), PhantomData) }
+    #[inline(always)] fn broadcastv_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv_m(src.0, mask.0, value.0, Self::live_idx(idx)), PhantomData) }
+    #[inline(always)] fn broadcastv_z(mask: Storage<Self::Mask>, value: Storage<Self>, idx: usize) -> Storage<Self> { Self(R::broadcastv_z(mask.0, value.0, Self::live_idx(idx)), PhantomData) }
 
     #[inline(always)]
     unsafe fn load(ptr: *const Self::Element) -> Storage<Self> {

@@ -98,6 +98,8 @@ struct MathFn {
     /// (descends into the default body) rather than as a single node. No
     /// effect on emission. Forwarded through the surface exporter.
     compose: bool,
+    /// `#[may_panic]`: the forwarder is left without the `#[no_panic]` mark.
+    may_panic: bool,
     sig: syn::Signature,
 }
 
@@ -215,7 +217,8 @@ impl Parse for Input {
                 } else {
                     FnKind::Plain
                 };
-                fns.push(MathFn { attrs: f.attrs, kind, compose, sig: f.sig });
+                let may_panic = take_attr(&mut f.attrs, "may_panic").is_some();
+                fns.push(MathFn { attrs: f.attrs, kind, compose, may_panic, sig: f.sig });
             }
 
             families.push(Family {
@@ -454,13 +457,48 @@ fn forwarder(cx: &Cx, spec_path: &syn::Path, family: &Family, f: &MathFn) -> Tok
         quote! { <V as #spec_path::#spec<E>>::#target::<P #(, #names)*>(#(#args),*) }
     };
 
+    // With `no-panic`, a guard whose `Drop` references an undefined symbol (the
+    // `no-panic` crate's mechanism): a reachable unwind fails the link, naming the
+    // function. Spelled here rather than as the attribute so the `Reference` tier can
+    // opt out per policy: its kernels call libm, which is not provably unwind-free.
+    let (guard, disarm) = if cfg!(feature = "no-panic") && !f.may_panic {
+        let p = &cx.path;
+        let message = format!("\n\nERROR[no-panic]: detected panic in function `{name}`\n");
+        (
+            quote! {
+                struct __NoPanic;
+                unsafe extern "C" {
+                    #[link_name = #message]
+                    fn trigger() -> !;
+                }
+                impl ::core::ops::Drop for __NoPanic {
+                    fn drop(&mut self) {
+                        unsafe { trigger() }
+                    }
+                }
+                let __guard = if const {
+                    <P as #p::math::policy::Policy>::POLICY.precision.eq(#p::math::policy::PrecisionPolicy::Reference)
+                } {
+                    None
+                } else {
+                    Some(__NoPanic)
+                };
+            },
+            quote! { ::core::mem::forget(__guard); },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
+
     let body = quote! {{
+        #guard
         #enter
         #imm
         let __result = #call;
         #outs
         let __result = #result;
         #exit
+        #disarm
         __result
     }};
 
@@ -522,8 +560,17 @@ pub fn math_traits_inner(input: TokenStream) -> TokenStream {
         // --- the WithPolicy trait: required `_p` methods --------------------
         let p_decls = family.fns.iter().map(|f| {
             let fattrs = &f.attrs;
+            // The forwarder's own guard, disarmed for the `Reference` tier (`forwarder`).
+            let no_panic = (!f.may_panic).then(|| {
+                crate::internal::no_panic_doc(
+                    fattrs,
+                    if cx.in_thermite { "crate" } else { "thermite" },
+                    Some("Not under the `Reference` precision tier, whose kernels call libm."),
+                )
+            });
+            let no_panic = no_panic.flatten();
             let PSig { name, generics, inputs, output, where_clause, .. } = p_sig(&f.sig);
-            quote! { #(#fattrs)* fn #name #generics(#inputs) #output #where_clause; }
+            quote! { #(#fattrs)* #no_panic fn #name #generics(#inputs) #output #where_clause; }
         });
 
         let doc_wp = format!(

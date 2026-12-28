@@ -274,7 +274,7 @@ impl Register for I64x2V2 {
                 )
             }
         } else {
-            crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+            unsafe { crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices) }
         }
     }
 

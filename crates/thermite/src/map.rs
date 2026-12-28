@@ -200,7 +200,7 @@ macro_rules! __map_slices_internal {
 
 use generic_array::{ArrayLength, GenericArray, typenum::Unsigned};
 
-use crate::{element::Element, mask::GenericMask, vector::GenericVector};
+use crate::{element::Element, map_layout, mask::GenericMask, vector::GenericVector};
 
 /// A kernel for [`map_slices`] / [`map_slices_mut`]: `I` input vectors to `O`
 /// output vectors, applied block by block.
@@ -602,6 +602,7 @@ unsafe fn split_inplace<E, const N: usize, const CHECKED: bool>(
 /// which buffer it reads. Without it LLVM duplicates the kernel into a full-block
 /// path and a tail path, defeating the single inlined copy.
 #[inline(always)]
+#[crate::no_panic]
 fn opaque<T>(p: *mut T) -> *mut T {
     cfg_select! {
         any(
@@ -662,7 +663,7 @@ where
 
     // Full blocks end here. A one-lane backend with `U1` has no partial block,
     // so the staging below folds away.
-    let full_end = len - len % block;
+    let full_end = map_layout::full_end(len, block);
 
     let mut acc: GenericArray<[V; A], K::Unroll> = splat_array(kernel.identity());
 
@@ -742,12 +743,12 @@ where
         }
         step!(0 1 2 3 4 5 6 7);
 
-        idx += block;
+        idx = map_layout::next_block(idx, block, full_end);
 
         if idx < full_end {
             let mut k = 0;
             while k < I {
-                // SAFETY: `idx < full_end <= len`.
+                // SAFETY: the whole block ends within `full_end <= len` (`next_block`).
                 src[k] = unsafe { inputs[k].add(idx) };
                 k += 1;
             }
@@ -767,19 +768,18 @@ where
                 let buf = stage_out[k].as_ptr().cast::<V::Element>();
                 let mut j = 0;
                 while j < u {
-                    let lo = (j * n).min(remaining);
-                    let hi = (lo + n).min(remaining);
-                    // SAFETY: writes only elements `full_end + lo..full_end + hi`,
+                    let (lo, count) = map_layout::tail_window(j, n, remaining);
+                    // SAFETY: writes only `count` elements from `full_end + lo`,
                     // which are in bounds. Masked stores are slow on some CPUs
                     // (microcoded on AMD), so only the partial vector takes one.
                     unsafe {
                         let v = V::load(buf.add(j * n));
-                        if hi - lo == n {
+                        if count == n {
                             v.store(outputs[k].add(full_end + lo));
-                        } else if hi > lo {
+                        } else if count > 0 {
                             v.copy_to_slice_partial(core::slice::from_raw_parts_mut(
                                 outputs[k].add(full_end + lo),
-                                hi - lo,
+                                count,
                             ));
                         }
                     }
@@ -848,6 +848,7 @@ where
 /// `from < len`, and every input holds `len` elements.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[crate::no_panic]
 unsafe fn stage_tail<V: GenericVector, const I: usize, const O: usize, U: ArrayLength>(
     from: usize,
     len: usize,
@@ -868,15 +869,14 @@ unsafe fn stage_tail<V: GenericVector, const I: usize, const O: usize, U: ArrayL
         let buf = stage_in[k].as_mut_ptr().cast::<V::Element>();
         let mut j = 0;
         while j < u {
-            let lo = (j * n).min(remaining);
-            let hi = (lo + n).min(remaining);
-            // SAFETY: `from + lo..from + hi` is in bounds, and the store ends within
-            // `buf`'s `u` vectors. Only the partial vector needs a masked load.
+            let (lo, count) = map_layout::tail_window(j, n, remaining);
+            // SAFETY: `count` elements from `from + lo` are in bounds, and the store ends
+            // within `buf`'s `u` vectors. Only the partial vector needs a masked load.
             unsafe {
-                let v = if hi - lo == n {
+                let v = if count == n {
                     V::load(inputs[k].add(from + lo))
                 } else {
-                    V::from_slice_or(core::slice::from_raw_parts(inputs[k].add(from + lo), hi - lo), zero)
+                    V::from_slice_or(core::slice::from_raw_parts(inputs[k].add(from + lo), count), zero)
                 };
                 v.store(buf.add(j * n));
             }
@@ -894,13 +894,14 @@ unsafe fn stage_tail<V: GenericVector, const I: usize, const O: usize, U: ArrayL
 
     let mut j = 0;
     while j < u {
-        live[j] = V::prefix_mask(remaining.saturating_sub(j * n).min(n));
+        live[j] = V::prefix_mask(map_layout::tail_window(j, n, remaining).1);
         j += 1;
     }
 }
 
 /// A `GenericArray` of `N` copies of `x`.
 #[inline(always)]
+#[crate::no_panic]
 fn splat_array<T: Copy, N: ArrayLength>(x: T) -> GenericArray<T, N> {
     let mut a = MaybeUninit::<GenericArray<T, N>>::uninit();
     let p = a.as_mut_ptr().cast::<T>();
@@ -918,6 +919,7 @@ fn splat_array<T: Copy, N: ArrayLength>(x: T) -> GenericArray<T, N> {
 /// nothing to protect, and the barrier would stop LLVM from auto-vectorizing
 /// the loop.
 #[inline(always)]
+#[crate::no_panic]
 fn hide<V: GenericVector, T>(p: *mut T) -> *mut T {
     if const { V::LANES == 1 } { p } else { opaque(p) }
 }

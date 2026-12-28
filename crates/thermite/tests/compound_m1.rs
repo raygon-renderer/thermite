@@ -157,6 +157,26 @@ fn the_domain_edge_is_the_limit_at_every_tier() {
         );
     }
 
+    // Exponents small enough to round to a zero power of two, where the finish could take the
+    // polynomial instead of the special case.
+    macro_rules! tiny_exponents {
+        ($p:ty) => {
+            let (zero, one, inf) = (D::ZERO, D::ONE, D::INFINITY);
+            let e = D::splat(1e-5);
+            assert_eq!(zero.powf_m1_p::<$p>(-e).extract::<0>(), f64::INFINITY);
+            assert_eq!(inf.powf_m1_p::<$p>(e).extract::<0>(), f64::INFINITY);
+            assert_eq!((-one).compound_m1_p::<$p>(-e).extract::<0>(), f64::INFINITY);
+            // x^0 - 1
+            assert_eq!((-one).compound_m1_p::<$p>(zero).extract::<0>(), 0.0);
+            assert_eq!(inf.compound_m1_p::<$p>(zero).extract::<0>(), 0.0);
+            assert_eq!(inf.powf_m1_p::<$p>(zero).extract::<0>(), 0.0);
+            // Invalid below -1 even at n = 0.
+            assert!(D::splat(-2.0).compound_p::<$p>(zero).extract::<0>().is_nan());
+        };
+    }
+    tiny_exponents!(Performance);
+    tiny_exponents!(Precision);
+
     // Below the edge there is no real value.
     assert!(compound_m1(-1.5, 2.0).is_nan());
     assert!(compound_m1(f64::NAN, 2.0).is_nan());

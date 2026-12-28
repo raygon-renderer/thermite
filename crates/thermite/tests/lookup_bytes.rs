@@ -96,6 +96,14 @@ where
     }
 }
 
+/// An empty table has no first element to fall back to.
+#[test]
+#[should_panic(expected = "lookup table is empty")]
+fn empty_table_panics() {
+    type V = Vector<f32>;
+    let _ = V::lookup(&[], <<V as GenericVector>::Unsigned as GenericVector>::EMPTY);
+}
+
 for_each_backend! {
     fn u8x16<S: Simd>() {
         check_lookup::<Vector<<S as Simd>::u8x16>>(&harness::label::<S>("u8x16"), BYTE_LENS, 256);

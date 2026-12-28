@@ -590,21 +590,13 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
 
     #[inline(always)]
     fn exph<P: Policy>(self) -> Self {
-        if const { is_reference::<P>() } {
-            return map1(self, |x| libm::ldexp(libm::exp(x), -1));
-        }
-
         exponential_d::<Self, P, BaseE, false>(self, Self::ONE)
     }
 
     #[inline(always)]
     fn exp_scaled<P: Policy, const SCALE: i32>(self) -> Self {
-        if const { is_reference::<P>() } {
-            // `ldexp` rather than a multiply: the bias is exact and must stay that way even
-            // where the unscaled `exp` it is applied to has already overflowed.
-            return map1(self, |x| libm::ldexp(libm::exp(x), -SCALE));
-        }
-
+        // No reference arm, here or in `exph`: `libm` has only the unscaled `exp`, which
+        // overflows before the scaled result does.
         exponential_d::<Self, P, BaseE, false>(self, Self::splat(SCALE as f64))
     }
 
@@ -677,11 +669,8 @@ impl<V: FloatVectorWithBits<Element = f64>> SpecializedTranscendentalMath<f64> f
 
     #[inline(always)]
     fn nth_root_approx<P: Policy, const N: usize>(self, n: u32) -> Option<Self> {
-        if const { N != 0 } {
-            // SAFETY: the const-degree caller passes `N as u32`. A hint, so the Divider and
-            // step constants below fold as if `n` were the literal.
-            unsafe { core::hint::assert_unchecked(n == N as u32) };
-        }
+        // A const degree wins, so the Divider and step constants below fold as literals.
+        let n = if const { N != 0 } { N as u32 } else { n };
 
         // Max relative error at n = 5 / 8 / 16 / 32 (measured): the bit seed is 6.1% off at
         // every n. One Halley step leaves 4e-4 / 1e-3 / 4e-3 / 1.3e-2, two leave 1e-10 / 6e-9 /
@@ -1383,9 +1372,10 @@ fn pow2n_d_safe<V: FloatVectorWithBits<Element = f64>>(n: V) -> (V, V) {
 /// Payne-Hanek reduction of `xa` (absolute value, flushed) modulo pi/2 for large
 /// double-precision arguments, returning `(x_hi, x_lo, quadrant)`.
 ///
-/// Multiplies the 53-bit significand by a 128-bit window of 2/pi taken from
-/// `INVPI_TABLE` at the argument's exponent, so the reduction is accurate for every
-/// finite `xa`. [`trig_range_reduction`] calls it above the Cody-Waite limit, at
+/// Multiplies the 53-bit significand by a 192-bit window of 2/pi taken from
+/// `INVPI_TABLE` at the argument's exponent, keeping 125 fraction bits. The closest a
+/// double comes to a multiple of pi/2 cancels about 61 of them, so the reduction is accurate
+/// in relative terms for every finite `xa`. [`trig_range_reduction`] calls it above the Cody-Waite limit, at
 /// `Best` and above only.
 #[thermite_macros::dispatch(V, thermite = "crate")]
 fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &V) -> (V, V, V::Bits) {
@@ -1401,9 +1391,9 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
 
     // Padded 2/pi table: one zero word prepended to absorb the -55 offset.
     // Index with (exp + 9) instead of (exp - 55) to avoid unsigned underflow.
-    // 18 fraction words = 1152 bits, enough for the max f64 exponent (1023):
-    // window start (exp - 55) + 128 window bits <= 1096 < 1152.
-    const INVPI_TABLE: [u64; 19] = [
+    // 19 fraction words = 1216 bits, enough for the max f64 exponent (1023):
+    // window start (exp - 55) + 192 window bits <= 1160 < 1216.
+    const INVPI_TABLE: [u64; 20] = [
         0x0000000000000000, // padding
         0xA2F9836E4E441529,
         0xFC2757D1F534DDC0,
@@ -1423,6 +1413,7 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
         0x7527BAC7EBE5F17B,
         0x3D0739F78A5292EA,
         0x6BFB5FB11F8D5D08,
+        0x56033046FC7B6BAB,
     ];
 
     let biased = exp_u + V::Unsigned::splat(9); // always >= 9, never underflows
@@ -1433,15 +1424,18 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
     let c0 = unsafe { V::Unsigned::lookup_unchecked(&INVPI_TABLE, idx) };
     let c1 = unsafe { V::Unsigned::lookup_unchecked(&INVPI_TABLE, idx + V::Unsigned::ONE) };
     let c2 = unsafe { V::Unsigned::lookup_unchecked(&INVPI_TABLE, idx + V::Unsigned::TWO) };
+    let c3 = unsafe { V::Unsigned::lookup_unchecked(&INVPI_TABLE, idx + V::Unsigned::splat(3)) };
 
     // Shift chunks to align binary point.
     // Mask shifts by 63 to prevent UB on shift == 64 in some ISAs.
     let mask = shift.cmp_ne(V::Unsigned::ZERO);
     let aligned_hi = c0.shlv(shift) | c1.shrv(inv_shift).zz(mask);
     let aligned_lo = c1.shlv(shift) | c2.shrv(inv_shift).zz(mask);
+    let aligned_next = c2.shlv(shift) | c3.shrv(inv_shift).zz(mask);
 
     let aligned_hi: V::Bits = aligned_hi.cast();
     let aligned_lo: V::Bits = aligned_lo.cast();
+    let aligned_next: V::Bits = aligned_next.cast();
 
     // Multiply significand by aligned chunks.
     // 181-bit product: sig(53) * aligned(128); only the low 128 bits matter,
@@ -1449,27 +1443,37 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
     // Binary point at bit 125: bits 126:125 = quadrant, bits 124:0 = fraction.
     let prod_hi = sig.mullo(aligned_hi); // bits 127:64 (low half of sig * hi)
     let prod_lo = sig.mulhi(aligned_lo); // bits 116:64 (high half of sig * lo)
-    let mid_bits = prod_hi + prod_lo; // bits 127:64 of the product
     let prod_lo_lo = sig.mullo(aligned_lo); // bits 63:0
+
+    // The high half of sig * (the next 64 bits of 2/pi), with its carry. An argument close to
+    // a multiple of pi/2 cancels the leading fraction bits, and these are what is left.
+    let low_bits = prod_lo_lo + sig.mulhi(aligned_next);
+    let carry = low_bits.cmp_lt(prod_lo_lo);
+    let mid_bits = (prod_hi + prod_lo).add_c(carry, V::Bits::ONE); // bits 127:64
 
     // Extract quadrant from bits 62:61 of mid_bits.
     let mut q_ph: V::Bits = mid_bits.shri::<61>() & V::Bits::splat(3);
 
-    // 61-bit fraction: mid_bits bits 60:0, extended by prod_lo_lo below.
-    let fraction_hi_int = mid_bits & V::Bits::splat(0x1FFF_FFFF_FFFF_FFFF);
+    // 61-bit fraction: mid_bits bits 60:0, extended by low_bits below. Half a unit of frac_hi
+    // is added here and taken back out of frac_lo, so frac_hi is rounded to nearest and frac_lo
+    // is signed: a fraction just below 1 is then a small frac_lo, not a cancellation between
+    // the two.
+    let fraction_hi_int = (mid_bits & V::Bits::splat(0x1FFF_FFFF_FFFF_FFFF)) + V::Bits::splat(0x100);
 
-    // Reconstruct as double-double (two non-overlapping f64 values).
+    // Reconstruct as double-double.
     //
-    // frac_hi: top 52 bits of fraction_hi_int, injected as f64 mantissa (exact).
-    // Represents (fraction_hi_int >> 9) * 2^-52.
-    let frac_hi_bits = fraction_hi_int.shri::<9>() | V::Bits::splat(0x3FF0_0000_0000_0000);
+    // frac_hi: fraction_hi_int >> 9, at most 2^52, added into the bits of 1.0 (exact, and
+    // 2^52 carries into the exponent to give 2.0). Represents (fraction_hi_int >> 9) * 2^-52.
+    let frac_hi_bits = fraction_hi_int.shri::<9>() + V::Bits::splat(0x3FF0_0000_0000_0000);
     let frac_hi = V::from_bits(frac_hi_bits) - V::ONE;
 
-    // frac_lo: bottom 9 bits of fraction_hi_int | top 43 bits of prod_lo_lo = 52 bits.
-    // Represents residual * 2^-104. Exact since residual <= 2^52 - 1.
-    let residual = (fraction_hi_int & V::Bits::splat(0x1FF)).shli::<43>() | prod_lo_lo.shri::<21>();
-    let frac_lo_int: V::SignedBits = residual.cast();
-    let frac_lo = V::cast_from(frac_lo_int) * crate::const_splat!(f64: hexf::hexf64!("0x1.0p-104"));
+    // frac_lo: bottom 9 bits of fraction_hi_int | top 43 bits of low_bits, less the half unit:
+    // residual * 2^-104, exact since |residual| <= 2^51. The last 21 bits follow at 2^-125.
+    let residual = (fraction_hi_int & V::Bits::splat(0x1FF)).shli::<43>() | low_bits.shri::<21>();
+    let frac_lo_int: V::SignedBits = (residual - V::Bits::splat(0x0008_0000_0000_0000)).cast();
+    let frac_tail_int: V::SignedBits = (low_bits & V::Bits::splat(0x1F_FFFF)).cast();
+    let frac_lo = V::cast_from(frac_lo_int) * crate::const_splat!(f64: hexf::hexf64!("0x1.0p-104"))
+        + V::cast_from(frac_tail_int) * crate::const_splat!(f64: hexf::hexf64!("0x1.0p-125"));
 
     // Center from [0, 1) to [-0.5, 0.5) to match Cody-Waite's round().
     // Only frac_hi needs adjustment, and frac_lo is unchanged since
@@ -1488,6 +1492,9 @@ fn payne_hanek_reduction<P: Policy, V: FloatVectorWithBits<Element = f64>>(xa: &
     // Recover rounding error via exact FMA, then add cross terms.
     // frac_lo * pi2_lo is O(2^-158), negligible.
     let x_lo = frac_hi.mul_add(pi2_hi, -x_hi) + frac_hi * pi2_lo + frac_lo * pi2_hi;
+
+    // Close to a multiple of pi/2, frac_hi is a few units or zero and x_lo is not small beside it.
+    let (x_hi, x_lo) = x_hi.two_sum(x_lo);
 
     (x_hi, x_lo, q_ph)
 }
@@ -1746,26 +1753,11 @@ where
     P: Policy,
     K: PowerBase<f64>,
 {
-    if const { is_reference::<P>() } {
-        let r = if const { matches!(K::KIND, PowerBaseKind::Dynamic) } {
-            map2(x, y, libm::pow)
-        } else if const { matches!(K::KIND, PowerBaseKind::OnePlus) } {
-            map2(x, y, |x, y| libm::exp(y * libm::log1p(x)))
-        } else {
-            // PowerBaseKind::Fixed: the base's own reduction is the reference here,
-            // exponentiated through libm in the unit the base keeps.
-            let (k, f, f_lo) = K::reduce::<P, V>(x, y);
-            let f = f + f_lo;
-            if const { K::NATURAL } {
-                map2(k, f, |k, f| libm::exp2(k) * libm::exp(f))
-            } else {
-                map2(k, f, |k, f| libm::exp2(k + f))
-            }
-        };
-        // `(base^y - 1) * 2^-shift`: the unit is scaled too.
-        let s = map1(-shift, libm::exp2);
-        let r = r * s;
-        return if const { M1 } { r - s } else { r };
+    // `libm` has the plain `pow` and nothing else of this family. The scaled, minus-one and
+    // `1 + x` forms composed from it would overflow early or cancel, so they (and any shifted
+    // lane, below) take the kernel, which is the most accurate form there is.
+    if const { is_reference::<P>() && matches!(K::KIND, PowerBaseKind::Dynamic) && !M1 } && shift.is_all_zero() {
+        return map2(x, y, libm::pow);
     }
 
     // A dynamic base on the backend's native `powf` (or `exp2(y log2 x)` without one),
@@ -1794,7 +1786,20 @@ where
     let x0 = K::base(x);
     let (k, f, f_lo) = K::reduce::<P, V>(x, y);
 
-    power_reduced_d::<V, P, K, M1>(x0, y, k, f, f_lo, shift)
+    let r = power_reduced_d::<V, P, K, M1>(x0, y, k, f, f_lo, shift);
+
+    if const { is_reference::<P>() && matches!(K::KIND, PowerBaseKind::Dynamic) && !M1 } {
+        // An unshifted lane is libm's whatever its neighbours hold.
+        return shift.cmp_eq(V::ZERO).select(map2(x, y, libm::pow), r);
+    }
+
+    if const { P::POLICY.check_overflow && matches!(K::KIND, PowerBaseKind::OnePlus) } {
+        // `x^0 = 1` holds for a NaN `x`, but `compound` is invalid below -1 even at `y = 0`,
+        // and `x0` is NaN for both.
+        return x.cmp_lt(V::NEG_ONE).select(V::NAN, r);
+    }
+
+    r
 }
 
 /// The second half of [`power_d_internal`], from a finished reduction: `2^(k - shift)`
@@ -1809,19 +1814,6 @@ where
     P: Policy,
     K: PowerKind,
 {
-    if const { is_reference::<P>() } {
-        let f = f + f_lo;
-        let r = if const { K::NATURAL } {
-            map2(k, f, |k, f| libm::exp2(k) * libm::exp(f))
-        } else {
-            map2(k, f, |k, f| libm::exp2(k + f))
-        };
-        // `(base^y - 1) * 2^-shift`: the unit is scaled too.
-        let s = map1(-shift, libm::exp2);
-        let r = r * s;
-        return if const { M1 } { r - s } else { r };
-    }
-
     let x1 = x0.abs();
 
     // The shift rides the integer part: exact, and `x^y * 2^-shift` is then right
@@ -1829,8 +1821,10 @@ where
     let ee = k - shift;
 
     // x^0 == 1 for every x, NaN and infinity included, times the shift: `2^-shift`
-    // exactly (`exph(0)` is 1/2). Also the `M1` form's unit.
-    let one_shifted = pow2n_d::<V>(-shift);
+    // exactly (`exph(0)` is 1/2). Also the `M1` form's unit. Two factors, since the shift
+    // may leave the exponent field: a subnormal unit, 0 or inf, never a wrapped sign.
+    let (s1, s2) = pow2n_d_safe::<V>((-shift).clamp(crate::const_splat!(f64: -2046.0), crate::const_splat!(f64: 2046.0)));
+    let one_shifted = s1 * s2;
 
     let (z, zm1, h, lo) = pow2_frac_d::<V, P, K, M1>(f, f_lo);
 
@@ -1843,8 +1837,13 @@ where
     // past a few ops, and an outlined closure has no target features, so every intrinsic
     // in it becomes a `call` (seen on `exp_m1` at `Precision`).
     macro_rules! finish {
+        // `r` may hold a special case's answer, which `zm1` knows nothing about. First, or
+        // `special (..)` would match `$r:expr` as a call.
+        (special $r:expr) => {
+            power_finish_d::<V, K, M1, true>($r, k, zm1, y, one_shifted)
+        };
         ($r:expr) => {
-            power_finish_d::<V, K, M1>($r, k, zm1, y, one_shifted)
+            power_finish_d::<V, K, M1, false>($r, k, zm1, y, one_shifted)
         };
     }
 
@@ -2016,7 +2015,7 @@ where
     };
 
     if crate::likely(not_special.all()) {
-        return finish!(z); // fast return
+        return finish!(special z); // fast return
     }
 
     if const { matches!(K::KIND, PowerBaseKind::Fixed) } {
@@ -2051,7 +2050,7 @@ where
     // Propagate NaN, except `pow(NaN, 0) = 1` (C99 / IEEE 754: `x^0 = 1` for
     // every x, and `z1` already holds it). Deliberately NOT the standard's
     // `pow(1, NaN) = 1`: a NaN exponent always propagates here.
-    finish!((x0.is_nan().bitandnot(yzero) | y.is_nan()).select(x0 + y, z1))
+    finish!(special (x0.is_nan().bitandnot(yzero) | y.is_nan()).select(x0 + y, z1))
 }
 
 /// The `M1` finish of [`power_d_internal`]: `r` as computed, or `(x^y - 1) * 2^-shift`.
@@ -2061,8 +2060,12 @@ where
 /// `expm1(-0) = -0`: the fused `f + f^2 P` returns `+0 + -0 = +0`, and on the `k == 0`
 /// lanes this arm serves `f = y`, so `zm1` has `y`'s sign wherever it is nonzero and
 /// OR-ing in `y`'s sign bit changes only that zero. Fixed bases only: `x^-0 - 1` is `+0`.
+///
+/// `SPECIAL` says `r` may be a special case's answer rather than the kernel's. An infinite
+/// `r`, or `x^0`, is then right as it stands while `zm1` is built from the log of a zero or
+/// infinite base, so those lanes take the subtraction (exactly 0 for `x^0`).
 #[inline(always)]
-fn power_finish_d<V: FloatVectorWithBits<Element = f64>, K: PowerKind, const M1: bool>(
+fn power_finish_d<V: FloatVectorWithBits<Element = f64>, K: PowerKind, const M1: bool, const SPECIAL: bool>(
     r: V,
     k: V,
     zm1: V,
@@ -2079,7 +2082,11 @@ fn power_finish_d<V: FloatVectorWithBits<Element = f64>, K: PowerKind, const M1:
         zm1
     };
 
-    (k.cmp_eq(V::ZERO) & r.cmp_gt(one_shifted * V::HALF)).select(zm1 * one_shifted, r - one_shifted)
+    let mut near = k.cmp_eq(V::ZERO) & r.cmp_gt(one_shifted * V::HALF);
+    if const { SPECIAL && !matches!(K::KIND, PowerBaseKind::Fixed) } {
+        near = near & r.is_finite() & y.cmp_ne(V::ZERO);
+    }
+    near.select(zm1 * one_shifted, r - one_shifted)
 }
 
 /// `P(r)` of `e^r - 1 = r + r^2 P(r)`: Taylor, `1 / k!` for `k = 13..2`.

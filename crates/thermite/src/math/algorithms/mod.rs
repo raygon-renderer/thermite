@@ -176,18 +176,17 @@ where
         let d2 = s2 - s1; // ΔS_{n+1}
         let denom = d2 - d1; // Δ^2S_n = second forward difference
 
-        // Where |denom| is too small, the sequence has effectively converged
-        // or the extrapolation is numerically unstable, so fall back to the raw sum.
+        // Where |denom| is too small the extrapolation is unstable (the terms are nearly
+        // constant, converged or not), so fall back to the raw sum.
         let denom_ok = denom.abs().cmp_gt(tolerance);
         let a0 = (d2 * d2) / denom;
         let accelerated = s2 - a0;
 
         best = denom_ok.select(accelerated, s2);
 
-        // Check convergence: |accelerated - s1_accelerated_prev| <= tolerance
-        // We use the simpler check: |d2| <= tolerance (the raw sequence has converged)
-        // OR the extrapolated value is stable (|s2 - accelerated| <= tolerance when denom is healthy)
-        if (a0.zz(denom_ok).abs().cmp_le(tolerance) | !active).all() {
+        // Converged where the extrapolation barely moves the sum (|s2 - accelerated| <= tolerance),
+        // or, without a usable extrapolation, where the last term itself is within tolerance.
+        if (denom_ok.select(a0, d2).abs().cmp_le(tolerance) | !active).all() {
             return Ok(best);
         }
 

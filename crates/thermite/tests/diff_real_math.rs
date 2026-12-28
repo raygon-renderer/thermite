@@ -567,6 +567,31 @@ fn smoothstep_high_order_accuracy() {
     assert_eq!(V::splat(0.5).smoothstep_centered::<9>().extract::<0>(), 0.5);
 }
 
+/// The f32 forms against the f64 forms (the same f32 input widened exactly), up to
+/// order 10, the highest single precision supports: its coefficients just fit f32's
+/// exact integer range there.
+#[test]
+fn smoothstep_high_order_f32() {
+    macro_rules! check {
+        ($n:literal, $tol:expr) => {
+            for x in [0.05f32, 0.3, 0.45, 0.575, 0.9] {
+                let got = Vector::<f32>::splat(x).smoothstep::<$n>(None).extract::<0>();
+                let want = Vector::<f64>::splat(x as f64).smoothstep::<$n>(None).extract::<0>();
+                let ulp = ((got as f64 - want).abs() / (want.abs() * f32::EPSILON as f64));
+                assert!(ulp <= $tol, "smoothstep<{}>({x}) = {got}, want {want} ({ulp} ulp)", $n);
+
+                let c = x - 0.5;
+                let got = Vector::<f32>::splat(c).smoothstep_centered::<$n>().extract::<0>();
+                let want = Vector::<f64>::splat(c as f64).smoothstep_centered::<$n>().extract::<0>();
+                let ulp = ((got as f64 - want).abs() / (want.abs() * f32::EPSILON as f64));
+                assert!(ulp <= $tol, "smoothstep_centered<{}>({c}) = {got}, want {want} ({ulp} ulp)", $n);
+            }
+        };
+    }
+    check!(6, 4.0);
+    check!(10, 6.0);
+}
+
 /// `inverse_smoothstep` at high order against mpmath roots of `S(t) = y` at the binary `y`
 /// (bisection to 45 digits), in ulp of the root.
 #[test]

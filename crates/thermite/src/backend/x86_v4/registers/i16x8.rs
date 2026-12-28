@@ -221,7 +221,9 @@ impl Register for I16x8V4 {
         }
     }
 
-    fn compress(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
+    impl_compress_expand_z_v4!(table, _mm_maskz_compress_epi16, _mm_maskz_expand_epi16);
+
+    fn compress(value:Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
         if const { <F as Avx512Features>::AVX512VBMI2 } {
             compress_v4!(u8, _mm_maskz_compress_epi16, _mm_mask_expand_epi16, mask, value)
         } else {

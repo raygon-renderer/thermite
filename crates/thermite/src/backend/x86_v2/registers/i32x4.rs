@@ -257,7 +257,7 @@ impl Register for I32x4V2 {
                 )
             }
         } else {
-            crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+            unsafe { crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices) }
         }
     }
 

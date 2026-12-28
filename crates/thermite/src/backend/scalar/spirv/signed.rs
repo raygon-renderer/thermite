@@ -30,7 +30,7 @@ impl CoreRegister for [<i $width>] {
     fn blendv(mask: bool, lhs: Self, rhs: Self) -> Self {
         unsafe { arch::op_opselect::<Self, bool>(mask, rhs, lhs) }
     }
-    fn z (mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, value, 0) } }
+    fn zz(mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, value, 0) } }
     fn nz(mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, 0, value) } }
     fn zeroupper_z<Z: ZeroUpper>(value: Self) -> Self {
         if const { Z::N >= 1 } { value } else { Self::EMPTY }

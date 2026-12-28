@@ -53,22 +53,24 @@ pub fn load_table_prefix<R: Register>(values: &[R::Element], offset: usize) -> S
     }
 }
 
-/// The bounds-checked lane loop behind [`Register::lookup`]'s default, for overrides
-/// that only cover some table lengths. Panics on an out-of-range index.
+/// The lane loop behind [`Register::lookup`]'s default, for overrides that only cover
+/// some table lengths.
+///
+/// # Safety
+/// Every index must be in bounds for `values`. Checked in debug builds only.
 #[inline(always)]
-pub fn lookup_scalar<R: Register>(values: &[R::Element], indices: Storage<R::Unsigned>) -> Storage<R> {
+pub unsafe fn lookup_scalar<R: Register>(values: &[R::Element], indices: Storage<R::Unsigned>) -> Storage<R> {
     let indices = <R::Unsigned as Register>::as_slice(&indices);
 
     let mut res = R::EMPTY;
     let resa = R::as_mut_slice(&mut res);
 
     for i in 0..R::lanes() {
-        let idx: usize = indices[i].try_into().unwrap_or_else(
-            #[cold]
-            |_| panic!("Invalid index given for lookup"),
-        );
+        // SAFETY: an in-bounds index fits `usize` and addresses an element.
+        let idx: usize = unsafe { indices[i].try_into().unwrap_unchecked() };
+        debug_assert!(idx < values.len(), "lookup index out of bounds");
 
-        resa[i] = values[idx];
+        resa[i] = unsafe { *values.get_unchecked(idx) };
     }
 
     res

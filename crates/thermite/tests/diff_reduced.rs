@@ -38,8 +38,7 @@ macro_rules! bin {
         let mut rng = harness::rng();
         let vop: fn($V, $V) -> $V = $vop;
         let sop: fn($e, $e) -> $e = $sop;
-        let xs = harness::corpus::<$e>(3, &mut rng);
-        let ys = harness::corpus::<$e>(3, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(3, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             let g = vop(<$V>::from_slice(x), <$V>::from_slice(y)).into_array();
             let got = g.as_slice()[..3].to_vec();
@@ -577,8 +576,7 @@ macro_rules! bint {
         let mut rng = harness::rng();
         let vop: fn($V, $V) -> $V = $vop;
         let sop: fn($e, $e) -> $e = $sop;
-        let xs = harness::corpus::<$e>(3, &mut rng);
-        let ys = harness::corpus::<$e>(3, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(3, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             let g = vop(<$V>::from_slice(x), <$V>::from_slice(y)).into_array();
             let got = g.as_slice()[..3].to_vec();
@@ -602,8 +600,7 @@ macro_rules! cmpt {
     ($reg:ty, $e:ty, $l:expr) => {{
         type V = Vector<$reg>;
         let mut rng = harness::rng();
-        let xs = harness::corpus::<$e>(3, &mut rng);
-        let ys = harness::corpus::<$e>(3, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(3, &mut rng);
         let cases: [(fn(V, V) -> <V as GenericVector>::Mask, fn($e, $e) -> bool, &str); 6] = [
             (|a, b| a.cmp_lt(b), |x, y| x < y, "[cmp_lt]"),
             (|a, b| a.cmp_le(b), |x, y| x <= y, "[cmp_le]"),
@@ -832,8 +829,8 @@ macro_rules! linalg3 {
     }};
 }
 
-/// IntegerRegister division by a constant `Divider` (`divv_branchfree`). Correct
-/// on every backend/type.
+/// IntegerRegister division by one scalar `Divider` for all lanes. The per-lane
+/// `VectorDivider` (`divv_branchfree`) is `rdiv_vec!`.
 macro_rules! rdiv_const {
     ($reg:ty, $e:ty, $signed:literal, $l:expr) => {{
         type V = Vector<$reg>;
@@ -872,13 +869,20 @@ macro_rules! rdiv_vec {
         for _ in 0..64 {
             let a: [$e; 3] = core::array::from_fn(|_| rng.random());
             let den: [$e; 3] = core::array::from_fn(|_| {
-                let mut d: $e = rng.random();
-                // Exclude 0, unsigned-1 (branchfree-unsupported), and signed -1
-                // (the MIN/-1 quotient overflows Rust's `/`, an undefined corner).
-                while d == 0 || (!$signed && d == 1) || ($signed && d == (1 as $e).wrapping_neg()) {
-                    d = rng.random();
+                // Half powers of two (negated half the time when signed, so -1 and MIN occur),
+                // half arbitrary. Never 0, or 1 unsigned (branchfree-unsupported).
+                loop {
+                    let mut d: $e = rng.random();
+                    if rng.random::<bool>() {
+                        d = (1 as $e) << rng.random_range(0..<$e>::BITS);
+                        if $signed && rng.random::<bool>() {
+                            d = d.wrapping_neg();
+                        }
+                    }
+                    if d != 0 && ($signed || d != 1) {
+                        break d;
+                    }
                 }
-                d
             });
             let vnum = V::from_slice(&a);
             let vdiv = V::from_slice(&den).to_divider();
@@ -919,8 +923,7 @@ macro_rules! maskedi {
     ($reg:ty, $e:ty, $l:expr) => {{
         type V = Vector<$reg>;
         let mut rng = harness::rng();
-        let xs = harness::corpus::<$e>(3, &mut rng);
-        let ys = harness::corpus::<$e>(3, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(3, &mut rng);
         let r3 = |v: V| v.into_array().as_slice()[..3].to_vec();
         for (x, y) in xs.iter().zip(ys.iter()).take(300) {
             let a = V::from_slice(x);
@@ -947,8 +950,7 @@ macro_rules! maskedf {
     ($reg:ty, $e:ty, $l:expr) => {{
         type V = Vector<$reg>;
         let mut rng = harness::rng();
-        let xs = harness::corpus::<$e>(3, &mut rng);
-        let ys = harness::corpus::<$e>(3, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(3, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()).take(300) {
             let a = V::from_slice(x);
             let m = a.cmp_lt(V::from_slice(y));

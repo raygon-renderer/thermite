@@ -165,4 +165,22 @@ for_each_backend_concrete! {
         assert!(none.is_empty());
         assert!(none.next_group().is_none());
     }
+
+    fn nan_lanes() {
+        type V = thermite::simd::f32x4<S>;
+
+        let v = V::new([f32::NAN, 1.0, f32::NAN, 1.0]);
+        let mut g = v.group_by_value(<V as GenericVector>::Mask::TRUTHY);
+        // Each NaN is a group alone, in lane order around the group of ones.
+        let (val, lanes) = g.next_group().expect("the first NaN");
+        assert!(val.is_nan());
+        assert_eq!((lanes.first_set(), lanes.count_set()), (Some(0), 1));
+        let (val, lanes) = g.next_group().expect("the group of ones");
+        assert_eq!(val, 1.0);
+        assert_eq!((lanes.first_set(), lanes.count_set()), (Some(1), 2));
+        let (val, lanes) = g.next_group().expect("the second NaN");
+        assert!(val.is_nan());
+        assert_eq!((lanes.first_set(), lanes.count_set()), (Some(2), 1));
+        assert!(g.next_group().is_none());
+    }
 }

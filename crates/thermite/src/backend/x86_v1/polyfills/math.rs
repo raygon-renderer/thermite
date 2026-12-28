@@ -1,5 +1,37 @@
 use super::*;
 
+use crate::backend::x86_v1::registers::{F32x4V1, F64x2V1};
+
+/// Float `min`/`max` steps for the horizontal reductions, with the lane-wise NaN and
+/// signed-zero rules under `strict_ieee754`. The `ssx`/`sdx` forms only define lane 0.
+macro_rules! decl_reduce_min_max {
+    ($($reg:ty: $vec:ty => $fix:ident, $packed:ident as $packed_name:ident, $single:ident as $single_name:ident;)*) => {$(
+        #[inline(always)]
+        pub unsafe fn $packed_name(lhs: $vec, rhs: $vec) -> $vec {
+            unsafe { $fix::<$reg>(lhs, rhs, $packed(lhs, rhs)) }
+        }
+
+        #[inline(always)]
+        pub unsafe fn $single_name(lhs: $vec, rhs: $vec) -> $vec {
+            #[cfg(feature = "strict_ieee754")]
+            unsafe {
+                $packed_name(lhs, rhs)
+            }
+            #[cfg(not(feature = "strict_ieee754"))]
+            unsafe {
+                $single(lhs, rhs)
+            }
+        }
+    )*};
+}
+
+decl_reduce_min_max! {
+    F32x4V1: __m128 => fix_min, _mm_min_ps as _mm_fmin_psx_v1, _mm_min_ss as _mm_fmin_ssx_v1;
+    F32x4V1: __m128 => fix_max, _mm_max_ps as _mm_fmax_psx_v1, _mm_max_ss as _mm_fmax_ssx_v1;
+    F64x2V1: __m128d => fix_min, _mm_min_pd as _mm_fmin_pdx_v1, _mm_min_sd as _mm_fmin_sdx_v1;
+    F64x2V1: __m128d => fix_max, _mm_max_pd as _mm_fmax_pdx_v1, _mm_max_sd as _mm_fmax_sdx_v1;
+}
+
 // NOTE: The blendv polyfill is a full bitwise select, so every mask must be
 // lane-uniform (all-ones/all-zeros). Raw operands are sign-broadcast with the
 // `signbits` helpers; comparison results are already lane-uniform.

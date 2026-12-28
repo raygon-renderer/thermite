@@ -199,6 +199,39 @@ fn compensation_recovers_cancellation() {
     }
 }
 
+/// At `Best`, an overflowing second product gives the infinity of the right sign, not the NaN of
+/// two cancelling infinities.
+fn best_survives_an_overflowing_product() {
+    ctx!();
+    let dop = |a: f64, b: f64, c: f64, d: f64| {
+        let v = [a, b, c, d].map(|x| D::splat(core::hint::black_box(x)));
+        let diff = v[0].difference_of_products_p::<Precision>(v[1], v[2], v[3]).extract::<0>();
+        let sum = v[0].sum_of_products_p::<Precision>(v[1], -v[2], v[3]).extract::<0>();
+        assert_eq!(diff.to_bits(), sum.to_bits(), "{a:e} * {b:e} -+ {c:e} * {d:e}: {diff:e} vs {sum:e}");
+        diff
+    };
+
+    assert_eq!(dop(1.0, 1.0, 1e200, 1e200), f64::NEG_INFINITY);
+    assert_eq!(dop(1.0, 1.0, -1e200, 1e200), f64::INFINITY);
+    assert_eq!(dop(1.0, 1.0, f64::INFINITY, 1.0), f64::NEG_INFINITY);
+    assert_eq!(dop(1e200, 1e200, 1.0, 1.0), f64::INFINITY);
+
+    // Without hardware FMA the naive form has nothing to recover these from.
+    if SEED_FUSES {
+        // 1.5e154^2 = 2.25e308 is past `f64::MAX` = 1.80e308, but not past twice it.
+        let big = 1.5e154;
+        assert_eq!(dop(big, big, big, big), 0.0, "equal products cancel past the overflow");
+        let got = dop(1e154, 1e154, big, big);
+        assert!((got / -1.25e308 - 1.0).abs() < 1e-15, "1e308 - 2.25e308 is finite, got {got:e}");
+        // Both overflow, and the first is the larger.
+        assert_eq!(dop(1e155, 1e155, big, big), f64::INFINITY);
+    }
+
+    let f = [1.0f32, 1.0, 1e20, 1e20].map(|x| F::splat(core::hint::black_box(x)));
+    let got = f[0].difference_of_products_p::<Precision>(f[1], f[2], f[3]).extract::<0>();
+    assert_eq!(got, f32::NEG_INFINITY);
+}
+
 /// Below `Average` the one-sided form is deliberate, and on a fusing host it does
 /// _not_ give exact zero. Pinned as a positive statement so the tier boundary is
 /// visible in the test suite rather than only in the docs.

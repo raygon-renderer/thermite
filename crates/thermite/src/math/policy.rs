@@ -44,6 +44,15 @@ pub enum PrecisionPolicy {
     ///
     /// Without `check_overflow`, f32 `powf` saturates at `2^127`: every larger result
     /// reads `1.7e38`. Use `Average` or above for the full range.
+    ///
+    /// Some f32 kernels also skip special values here, **even with `check_overflow`**:
+    ///
+    /// - `asin` and `acos` clamp to the edge of the domain, so for NaN or `x > 1` they
+    ///   return `pi/2` and `0`;
+    /// - `atan` of an infinity is NaN, and `atan2(NaN, 0)` is `0`;
+    /// - `ln1m_expnx(x)` is NaN for `x` past about `1e8`, and `logsubexp(a, b)` for
+    ///   `a - b` past it. The true value rounds to zero from `x = 104`, so clamping `x`
+    ///   to `104` first is enough.
     Medium = 1,
     /// Precision is important, but not the focus, so avoid expensive fallbacks.
     Average = 2,
@@ -152,10 +161,38 @@ pub enum DenormalBehavior {
 }
 
 /// Customizable Policy Parameters
+///
+/// # Without `check_overflow`
+///
+/// [`HighPerformance`] and [`UltraPerformance`] turn [`check_overflow`](Self::check_overflow) off. NaN, infinite and out-of-domain inputs then give unspecified values. So do some ordinary
+/// ones, because the code that handles them is part of the checks. If your data can contain these,
+/// guard them at the call site or use a policy with the checks on:
+///
+/// | Function | Input | Result |
+/// |---|---|---|
+/// | `sinc`, `sinc_pi`, `versinc`, `sinhc`, `atanhc` | `0` | NaN |
+/// | `nth_root`, `nth_root_n`, degree 5 and up | `0` | NaN |
+/// | `logmean` | equal arguments | NaN |
+/// | `logmean` | one argument is `0` | a small positive number, not `0` |
+/// | `powf` | base `0` | can be a tiny positive number, not `0` |
+/// | `ldexp` | `0` | not `0`, and an infinity for some negative exponents |
+/// | `frexp` | `0` | a nonzero fraction and exponent |
+/// | `exp`, `exph`, `exp10`, `exp_m1` | below about `-1e13` (f32), `-1e40` (f64) | NaN, not `0` or `-1` |
+/// | `tanh` | magnitude past about `1e7` (f32), `1e16` (f64) | NaN, not `1` or `-1` |
+/// | `logaddexp`, `logsumexp` | values further apart than about `1e13` (f32), `1e40` (f64) | too low by about 88 (f32), 710 (f64) |
+/// | `ln1m_expnx`, `logsubexp` | `x` or a gap past about `1e8` (f32), `1e40` (f64) | NaN (f32), about 710 (f64), not `0` |
+///
+/// The large-magnitude rows matter for masked data: a softmax mask of `f32::MIN` reaches them,
+/// while one of `-1e4` does not. For `exp` and `tanh`, clamping the input to the range where the
+/// result still changes is enough.
+///
+/// Functions built from these share the limits.
 pub struct PolicyParameters {
-    /// If true, methods will check for infinity/NaN/invalid domain issues and give a well-formed standard result.
+    /// If true, methods will check for infinity/NaN/invalid domain issues and give a well-formed standard result,
+    /// apart from the f32 exceptions listed at [`PrecisionPolicy::Medium`].
     ///
-    /// If false, all of that work is avoided, and the result is undefined in those cases. Garbage in, garbage out.
+    /// If false, all of that work is avoided, and the result is unspecified in those cases. Garbage in, garbage out.
+    /// That includes a few ordinary inputs, such as `sinc(0)`: see [the list](Self#without-check_overflow).
     ///
     /// However, those checks can be expensive.
     pub check_overflow: bool,
@@ -429,14 +466,16 @@ pub mod policies {
     /// Optimize for performance at the cost of precision and safety (doesn't handle special cases such as NaNs or overflow).
     ///
     /// On instruction sets with FMA, this usually doesn't hurt precision too much, but will still avoid overflow/underflow checking,
-    /// which can result in undefined behavior.
+    /// which gives unspecified values for some inputs, `0` included for functions such as `sinc`. See
+    /// [the list](super::PolicyParameters#without-check_overflow) of what to guard against.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct UltraPerformance;
 
     /// Optimize for performance at the cost of safety, but try to keep some precision.
     ///
     /// This avoids checking for special cases such as NaNs or overflow, but will still try to
-    /// provide a reasonable result for most inputs.
+    /// provide a reasonable result for most inputs. The exceptions include `0` for functions such as
+    /// `sinc`: see [the list](super::PolicyParameters#without-check_overflow) of what to guard against.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct HighPerformance;
 

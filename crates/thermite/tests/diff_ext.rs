@@ -46,8 +46,7 @@ macro_rules! mbin {
             let mut rng = harness::rng();
             type E = <$ut as Register>::Element;
             let n = n_of!($ut);
-            let xs = harness::corpus::<E>(n, &mut rng);
-            let ys = harness::corpus::<E>(n, &mut rng);
+            let (xs, ys) = harness::corpus_pair::<E>(n, &mut rng);
             let pats = harness::mask_patterns(n, 64, &mut rng);
             for (k, (x, y)) in xs.iter().zip(ys.iter()).take(600).enumerate() {
                 let mp = &pats[k % pats.len()];
@@ -76,8 +75,7 @@ macro_rules! munary {
             let mut rng = harness::rng();
             type E = <$ut as Register>::Element;
             let n = n_of!($ut);
-            let xs = harness::corpus::<E>(n, &mut rng);
-            let ys = harness::corpus::<E>(n, &mut rng);
+            let (xs, ys) = harness::corpus_pair::<E>(n, &mut rng);
             let pats = harness::mask_patterns(n, 64, &mut rng);
             for (k, x) in xs.iter().take(600).enumerate() {
                 let mp = &pats[k % pats.len()];
@@ -303,8 +301,7 @@ macro_rules! pairwise_exact {
     ($label:expr, $ut:ty, $e:ty) => {{
         let mut rng = harness::rng();
         let n = n_of!($ut);
-        let xs = harness::corpus::<$e>(n, &mut rng);
-        let ys = harness::corpus::<$e>(n, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(n, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()).take(400) {
             let c: Vec<$e> = x.iter().chain(y.iter()).copied().collect();
             let mut want: Vec<$e> = (0..n).map(|i| c[2 * i].wrapping_add(c[2 * i + 1])).collect();
@@ -338,8 +335,7 @@ macro_rules! pairwise_exact_float {
     ($label:expr, $ut:ty, $e:ty) => {{
         let mut rng = harness::rng();
         let n = n_of!($ut);
-        let xs = harness::corpus::<$e>(n, &mut rng);
-        let ys = harness::corpus::<$e>(n, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(n, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()).take(400) {
             let c: Vec<$e> = x.iter().chain(y.iter()).copied().collect();
             let want: Vec<$e> = (0..n).map(|i| c[2 * i] + c[2 * i + 1]).collect();
@@ -588,6 +584,11 @@ mod ext {
                     pairwise_exact_float!(harness::label::<S>("f32x2"), <S as Simd>::f32x2, f32);
                     pairwise_exact_float!(harness::label::<S>("f32x3A"), <S as Simd3A>::f32x3A, f32);
                     pairwise_exact_float!(harness::label::<S>("f64x3A"), <S as Simd3A>::f64x3A, f64);
+                }
+                fn reverse_x2() {
+                    rev!(harness::label::<S>("i64x2"), <S as Simd>::i64x2, <Scalar as Simd>::i64x2, Tol::Exact);
+                    rev!(harness::label::<S>("u64x2"), <S as Simd>::u64x2, <Scalar as Simd>::u64x2, Tol::Exact);
+                    rev!(harness::label::<S>("f64x2"), <S as Simd>::f64x2, <Scalar as Simd>::f64x2, Tol::Exact);
                 }
                 fn one_lane() {
                     float_ext!(<S as Simd>::f32x1, <Scalar as Simd>::f32x1, harness::label::<S>("f32x1"));

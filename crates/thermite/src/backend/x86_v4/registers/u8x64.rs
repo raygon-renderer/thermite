@@ -229,7 +229,9 @@ impl Register for U8x64V4 {
         value
     }
 
-    fn compress(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
+    impl_compress_expand_z_v4!(grouped, _mm512_maskz_compress_epi8, _mm512_maskz_expand_epi8);
+
+    fn compress(value:Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
         if const { <F as Avx512Features>::AVX512VBMI2 } {
             compress_v4!(u64, _mm512_maskz_compress_epi8, _mm512_mask_expand_epi8, mask, value)
         } else {

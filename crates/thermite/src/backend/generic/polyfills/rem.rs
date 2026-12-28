@@ -264,8 +264,8 @@ pub fn rem_reduce<
     let e_y = R::sub(float_exp::<R>(yn, two_m, base), R::blendv(y_sub, R::ZERO, p));
     let k_offset = R::add(e_y, R::splat(Element::from_u16((m - 1) as u16)));
 
-    // Past `2^QRANGE` a lane's `k` is clamped rather than trusted, which keeps its result
-    // finite. When the whole range fits under `bias`, `2^k` is one power of two.
+    // Past `2^QRANGE` a lane's `k` is clamped rather than trusted, and its result is
+    // unspecified. When the whole range fits under `bias`, `2^k` is one power of two.
     let one_factor = const {
         let m = <R::Element as FloatElementWithBits>::MANTISSA_BITS;
         let e = <R::Element as FloatElementWithBits>::EXP_BITS;
@@ -409,8 +409,8 @@ pub fn rem_finish<R: FloatRegister, M: RemMode, const QBITS: u32>(
 /// of `n`.
 ///
 /// Correct for every input whose quotient is below `2^QRANGE` (`u32::MAX` for all of
-/// them), using [`rem_passes`] passes. Larger quotients give an unspecified finite
-/// value. `Trunc` and `Nearest` are exact, `Floor` and `Euclid` correctly rounded (see
+/// them), using [`rem_passes`] passes. Larger quotients give an unspecified
+/// value, infinity and NaN included. `Trunc` and `Nearest` are exact, `Floor` and `Euclid` correctly rounded (see
 /// [`crate::rem`]).
 ///
 /// The quotient comes back as C's `remquo` has it: the sign of `x / y` and magnitude

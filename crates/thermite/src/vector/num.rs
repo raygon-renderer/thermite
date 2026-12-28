@@ -24,6 +24,7 @@ use crate::math::{CoreMath, RealMath, SpatialMath, TranscendentalMath};
 pub struct NumVector<V: GenericVector>(pub V);
 
 impl<V: GenericVector> Copy for NumVector<V> {}
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> Clone for NumVector<V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -31,6 +32,7 @@ impl<V: GenericVector> Clone for NumVector<V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> Deref for NumVector<V> {
     type Target = V;
 
@@ -40,6 +42,7 @@ impl<V: GenericVector> Deref for NumVector<V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> GenericSelectable for NumVector<V>
 where
     V: GenericSelectable,
@@ -57,11 +60,13 @@ where
 
 macro_rules! fwd_ops {
     (BINARY: $bound:ident => $($trait:ident::$op:ident),* $(,)?) => {paste::paste! {$(
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::$trait for NumVector<V> {
             type Output = Self; #[inline(always)] fn $op(self, rhs: Self) -> Self::Output {
                 Self(core::ops::$trait::$op(self.0, rhs.0))
             }
         }
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::[<$trait Assign>] for NumVector<V> {
             #[inline(always)] fn [<$op _assign>](&mut self, rhs: Self) {
                 core::ops::[<$trait Assign>]::[<$op _assign>](&mut self.0, rhs.0);
@@ -69,6 +74,7 @@ macro_rules! fwd_ops {
         }
     )*}};
     (UNARY: $bound:ident => $($trait:ident::$op:ident),* $(,)?) => {paste::paste! {$(
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::$trait for NumVector<V> {
             type Output = Self; #[inline(always)] fn $op(self) -> Self::Output {
                 Self(core::ops::$trait::$op(self.0))
@@ -76,21 +82,25 @@ macro_rules! fwd_ops {
         }
     )*}};
     (SHIFTS: $bound:ident => $($trait:ident::$op:ident),* $(,)?) => {paste::paste! {$(
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::$trait<u32> for NumVector<V> {
             type Output = Self; #[inline(always)] fn $op(self, rhs: u32) -> Self::Output {
                 Self(core::ops::$trait::$op(self.0, rhs))
             }
         }
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::[<$trait Assign>]<u32> for NumVector<V> {
             #[inline(always)] fn [<$op _assign>](&mut self, rhs: u32) {
                 core::ops::[<$trait Assign>]::[<$op _assign>](&mut self.0, rhs);
             }
         }
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::$trait<NumVector<V::Unsigned>> for NumVector<V> {
             type Output = Self; #[inline(always)] fn $op(self, rhs: NumVector<V::Unsigned>) -> Self::Output {
                 Self(core::ops::$trait::$op(self.0, rhs.0))
             }
         }
+        #[thermite_macros::no_panic_all(crate)]
         impl<V: $bound> core::ops::[<$trait Assign>]<NumVector<V::Unsigned>> for NumVector<V> {
             #[inline(always)] fn [<$op _assign>](&mut self, rhs: NumVector<V::Unsigned>) {
                 core::ops::[<$trait Assign>]::[<$op _assign>](&mut self.0, rhs.0);
@@ -104,6 +114,7 @@ fwd_ops!(BINARY: NumericVector => Add::add, Sub::sub, Mul::mul, Div::div, Rem::r
 fwd_ops!(SHIFTS: BitshiftVector => Shl::shl, Shr::shr);
 fwd_ops!(UNARY: SignedVector => Neg::neg);
 
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 impl<V: NumericVector> num_traits::Zero for NumVector<V> {
     #[inline(always)] fn zero() -> Self { Self(V::ZERO) }
@@ -116,6 +127,7 @@ impl<V: NumericVector> num_traits::ConstZero for NumVector<V> {
     const ZERO: Self = Self(V::ZERO);
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 impl<V: NumericVector> num_traits::One for NumVector<V> {
     #[inline(always)] fn one() -> Self { Self(V::ONE) }
@@ -128,12 +140,14 @@ impl<V: NumericVector> num_traits::ConstOne for NumVector<V> {
     const ONE: Self = Self(V::ONE);
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 impl<V: NumericVector> num_traits::Bounded for NumVector<V> {
     #[inline(always)] fn min_value() -> Self { Self(V::MIN) }
     #[inline(always)] fn max_value() -> Self { Self(V::MAX) }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[allow(clippy::partialeq_ne_impl)]
 impl<V: PartialOrdVector> PartialEq for NumVector<V> {
     /// Returns true if **all** lanes are equal, false otherwise.
@@ -149,17 +163,23 @@ impl<V: PartialOrdVector> PartialEq for NumVector<V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: NumericVector> num_traits::Num for NumVector<V>
 where
     V::Element: num_traits::Num,
 {
     type FromStrRadixErr = <V::Element as num_traits::Num>::FromStrRadixErr;
 
+    /// # Panics
+    ///
+    /// If the element's own `from_str_radix` does: the primitives reject a radix outside 2 to 36.
+    #[may_panic]
     fn from_str_radix(str: &str, radix: u32) -> Result<Self, Self::FromStrRadixErr> {
         Ok(Self(V::splat(num_traits::Num::from_str_radix(str, radix)?)))
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: NumericVector> num_traits::NumCast for NumVector<V>
 where
     V::Element: num_traits::NumCast,
@@ -171,6 +191,7 @@ where
 
 /// Implements conversion from `NumVector<V>` to primitive types by extracting
 /// the first lane and converting that. Other lanes are ignored.
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 impl<V: GenericVector> num_traits::ToPrimitive for NumVector<V>
 where
@@ -192,6 +213,7 @@ where
     #[inline(always)] fn to_u64(&self) -> Option<u64> { self.extract::<0>().to_u64() }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: PartialOrdVector> PartialOrd for NumVector<V> {
     /// Partial comparison between two vectors, returning `None` if
     /// the vectors are not fully ordered. Only returns `Some(Ordering)` if
@@ -211,6 +233,7 @@ impl<V: PartialOrdVector> PartialOrd for NumVector<V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 impl<V: FloatVector> num_traits::float::FloatCore for NumVector<V>
     where V::Element: num_traits::float::FloatCore,
@@ -276,6 +299,7 @@ impl<V: FloatVector> num_traits::float::FloatCore for NumVector<V>
     #[inline(always)] fn recip(self) -> Self { <Self as num_traits::ConstOne>::ONE / self }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[cfg(feature = "std")]
 #[rustfmt::skip]
 impl<V: FloatVector> num_traits::float::Float for NumVector<V>
@@ -365,6 +389,7 @@ where
     #[inline(always)] fn integer_decode(self) -> (u64, i16, i8) { num_traits::float::FloatCore::integer_decode(self) }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 impl<V: FloatVector> num_traits::MulAdd<Self, Self> for NumVector<V> {
     type Output = Self;
@@ -373,6 +398,7 @@ impl<V: FloatVector> num_traits::MulAdd<Self, Self> for NumVector<V> {
     fn mul_add(self, a: Self, b: Self) -> Self::Output { Self(self.0.mul_adde(a.0, b.0)) }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: FloatVector> num_traits::MulAddAssign<Self, Self> for NumVector<V> {
     #[inline(always)]
     fn mul_add_assign(&mut self, a: Self, b: Self) {

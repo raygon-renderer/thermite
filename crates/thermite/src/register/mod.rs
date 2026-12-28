@@ -1319,12 +1319,10 @@ pub trait Register:
     ///
     /// Every lane of `indices` must be a valid index into `values` (i.e. `< values.len()`),
     /// and `values.len()` must not exceed `i32::MAX`: lookup is for small tables, and the
-    /// hardware overrides read indices as signed 32-bit offsets. The default implementation
-    /// bounds-checks and panics on an out-of-range index, but hardware-gather overrides
-    /// (e.g. `_mm256_permutevar8x32_ps`, `vpgatherdd`) do not. Violating either is undefined
-    /// behavior.
+    /// hardware overrides read indices as signed 32-bit offsets. No implementation checks
+    /// either outside debug builds. Violating either is undefined behavior.
     unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
-        crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+        unsafe { crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices) }
     }
 
     /// Borrow the register's storage as a slice of elements.

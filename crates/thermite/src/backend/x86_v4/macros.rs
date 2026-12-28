@@ -213,6 +213,46 @@ macro_rules! compress_v4 {
     }};
 }
 
+/// `compress_z`/`expand_z` for an 8/16-bit register: the zero-masked instruction with
+/// VBMI2, else the same kernel family as the register's `compress` (`grouped` from 16
+/// lanes, `table` for 8). Invoke inside the `impl Register` block, with `F` and `arch`
+/// in scope.
+macro_rules! impl_compress_expand_z_v4 {
+    ($kind:ident, $maskz_compress:ident, $maskz_expand:ident) => {
+        #[inline(always)]
+        fn compress_z(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
+            if const { <F as Avx512Features>::AVX512VBMI2 } {
+                unsafe { arch::$maskz_compress(mask, value) }
+            } else {
+                impl_compress_expand_z_v4!(@compress $kind, value, mask)
+            }
+        }
+
+        #[inline(always)]
+        fn expand_z(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
+            if const { <F as Avx512Features>::AVX512VBMI2 } {
+                unsafe { arch::$maskz_expand(mask, value) }
+            } else {
+                impl_compress_expand_z_v4!(@expand $kind, value, mask)
+            }
+        }
+    };
+    (@compress grouped, $value:ident, $mask:ident) => {
+        $crate::backend::generic::polyfills::compress_z_grouped::<Self>($value, $mask)
+    };
+    (@expand grouped, $value:ident, $mask:ident) => {
+        $crate::backend::generic::polyfills::expand_z_grouped::<Self>($value, $mask)
+    };
+    // The unselected lanes land past the selected ones, so zero them before the pack...
+    (@compress table, $value:ident, $mask:ident) => {
+        $crate::backend::generic::polyfills::compress_permute::<Self>(Self::zz($mask, $value), $mask)
+    };
+    // ...and after the unpack.
+    (@expand table, $value:ident, $mask:ident) => {
+        Self::zz($mask, $crate::backend::generic::polyfills::expand_permute::<Self>($value, $mask))
+    };
+}
+
 /// The inverse permutation of [`compress_v4!`]: selected lanes read the packed
 /// front in order (`vpexpand`), unselected lanes read the tail in order (pack
 /// the tail low with `vpcompress`, scatter it into the unselected positions

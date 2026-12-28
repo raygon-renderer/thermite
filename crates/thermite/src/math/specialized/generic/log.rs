@@ -242,7 +242,12 @@ where
     let far = if const { !P::POLICY.avoid_branching } && crate::likely(near.all()) {
         V::ZERO
     } else {
-        let d = V::ln_1p::<P>(x) - x;
+        let mut d = V::ln_1p::<P>(x) - x;
+
+        if const { P::POLICY.check_overflow } {
+            // `inf - inf`, where `x` outgrows its logarithm.
+            d = x.cmp_eq(V::INFINITY).select(V::NEG_INFINITY, d);
+        }
 
         if const { !P::POLICY.avoid_branching } && crate::unlikely(near.none()) {
             return d;

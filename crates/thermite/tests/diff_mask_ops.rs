@@ -17,7 +17,7 @@ mod harness;
 use thermite::Vector;
 use thermite::mask::{GenericMask, Mask};
 use thermite::prelude::*;
-use thermite::register::{CoreRegister, MaskRegister, Register};
+use thermite::register::{CoreRegister, InterleaveRegister, MaskRegister, Register};
 use thermite::simd::{Simd, Simd3A};
 use thermite::vector::Interleave;
 use thermite::vector::ops::{BitAndNot, BitAndNotAssign};
@@ -74,6 +74,20 @@ where
         );
         assert!((m ^ m).none(), "{label} ^ self");
         assert_eq!(harness::read_mask::<R>((!!m).0, n), pat, "{label} double-not");
+
+        // interleave: the 2n-lane stream alternates the two masks, and deinterleave inverts it
+        if n > 1 {
+            let rev: Vec<bool> = pat.iter().rev().copied().collect();
+            let m2 = harness::build_mask::<R>(&rev);
+            let (lo, hi) = <R::Mask as InterleaveRegister>::interleave(m.0, m2);
+            let mut stream = harness::read_mask::<R>(lo, n);
+            stream.extend(harness::read_mask::<R>(hi, n));
+            let want: Vec<bool> = pat.iter().zip(&rev).flat_map(|(&a, &b)| [a, b]).collect();
+            assert_eq!(stream, want, "{label} interleave");
+            let (a, b) = <R::Mask as InterleaveRegister>::deinterleave(lo, hi);
+            assert_eq!(harness::read_mask::<R>(a, n), pat, "{label} deinterleave a");
+            assert_eq!(harness::read_mask::<R>(b, n), rev, "{label} deinterleave b");
+        }
     }
 
     check_blendv_msb::<R>(label);

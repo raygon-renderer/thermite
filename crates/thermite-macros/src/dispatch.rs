@@ -4,13 +4,11 @@ use quote::{ToTokens, quote};
 use syn::{
     Attribute, Expr, ExprCall, ExprPath, FnArg, GenericParam, Ident, ImplItem, Item, ItemFn, ItemImpl, ItemMod,
     ItemTrait, Pat, Path, PathArguments, PathSegment, QSelf, ReceiverKind, ReturnType, Signature, Token, TraitItem,
-    Type, TypeParamBound, WhereClause, WherePredicate,
+    Type, TypeParamBound, WherePredicate,
     parse::{Parse, ParseStream, Parser as _},
     punctuated::Punctuated,
     visit_mut::VisitMut,
 };
-
-use super::late_bound;
 
 const SKIP_DISPATCH: &str = "skip_dispatch";
 
@@ -64,6 +62,9 @@ const X86V4_TARGET_FEATURE: &str = cfg_select! {
     _ => "avx2,fma,popcnt,f16c,bmi1,bmi2,lzcnt,movbe,pclmulqdq,avx512f,avx512cd,avx512vl,avx512bw,avx512dq",
 };
 
+/// The wasm rung, for both wasm32 and wasm64.
+const WASM_ISA: &str = "WASM32";
+
 const SCALAR: Backend = Backend {
     isa: "Scalar",
     target_feature: "",
@@ -108,7 +109,7 @@ static BACKENDS: &[Backend] = cfg_select! {
         Backend { isa: "NEON", target_feature: "neon", simd_type: Some("backend::neon::Neon")     },
     ], feature = "wasm" => &[
         SCALAR,
-        Backend { isa: "WASM32", target_feature: "simd128", simd_type: Some("backend::wasm::Wasm")     },
+        Backend { isa: WASM_ISA, target_feature: "simd128", simd_type: Some("backend::wasm::Wasm")     },
     ], feature = "spirv" => &[
         Backend { isa: "SPIRV", target_feature: "", simd_type: None },
     ],
@@ -169,6 +170,24 @@ fn dyn_rungs(thermite: &TokenStream) -> Vec<DynRung> {
         .collect()
 }
 
+/// The runtime `match` arm of a featured rung. The two wasm targets share one backend, but
+/// each has its own `InstructionSet` variant, which exists only on that target.
+fn dyn_arm(thermite: &TokenStream, rung: &DynRung, call: &TokenStream) -> TokenStream {
+    let arm_cfg = &rung.arm_cfg;
+
+    if rung.backend.isa == WASM_ISA {
+        return quote! {
+            #[cfg(all(target_arch = "wasm32", #arm_cfg))]
+            #thermite::isa::InstructionSet::WASM32 => #call,
+            #[cfg(all(target_arch = "wasm64", #arm_cfg))]
+            #thermite::isa::InstructionSet::WASM64 => #call,
+        };
+    }
+
+    let isa = quote::format_ident!("{}", rung.backend.isa);
+    quote! { #[cfg(#arm_cfg)] #thermite::isa::InstructionSet::#isa => #call, }
+}
+
 /// `target_features!(Rung)`: the rung's `target_feature` string from [`BACKENDS`].
 pub fn target_features_inner(input: TokenStream) -> TokenStream {
     let isa: Ident = match syn::parse2(input) {
@@ -206,7 +225,8 @@ pub fn dispatch_inner(attr: proc_macro::TokenStream, item: proc_macro::TokenStre
     let attr_parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("thermite") {
             let s: syn::LitStr = meta.value()?.parse()?;
-            let path = quote::format_ident!("{}", s.value());
+            // `LitStr::parse` reports errors at the literal.
+            let path: Path = s.parse()?;
             thermite = quote! { #path };
             Ok(())
         } else if meta.path.is_ident("outline") {
@@ -427,14 +447,16 @@ impl VisitMut for DemutSelfVisitor {
 /// Signature properties that cannot survive being rebuilt as a dispatch trampoline.
 ///
 /// `#[dispatch]` re-emits each function as one `#[target_feature]` copy per backend
-/// plus a const-folded ISA match. Two properties are incompatible with that:
+/// plus a const-folded ISA match. Three properties are incompatible with that:
 ///
+/// - **`async`**: calling the copy only builds the future. Its body runs wherever it is
+///   polled, without the copy's target features.
 /// - **`const`**: a `#[target_feature]` fn cannot be `const`, so the per-backend
 ///   copies could never be const even if the trampolines did forward it.
 /// - **variadic `...`**: only legal in an `extern` fn, so the generated trampolines
 ///   would not be well-formed.
 ///
-/// Neither can be forwarded, and dropping them _silently_ would turn a
+/// None can be forwarded, and dropping them _silently_ would turn a
 /// `#[dispatch] const fn` non-const with no diagnostic, failing only later at
 /// some unrelated const-context call site. They are rejected here instead,
 /// in the spirit of syn 3's `Modifiers::require_empty()`.
@@ -447,6 +469,16 @@ fn reject_unsupported_signature(sig: &Signature) -> Option<TokenStream> {
             syn::Error::new_spanned(
                 constness,
                 "#[dispatch] cannot be applied to a `const fn`: the generated per-backend copies carry #[target_feature], which a `const fn` cannot. Remove `const`, or mark this function #[skip_dispatch].",
+            )
+            .into_compile_error(),
+        );
+    }
+
+    if let Some(asyncness) = &sig.asyncness {
+        return Some(
+            syn::Error::new_spanned(
+                asyncness,
+                "#[dispatch] cannot be applied to an `async fn`: its body runs when the future is polled, outside the per-backend copies. Dispatch the synchronous kernel it calls instead, or mark this function #[skip_dispatch].",
             )
             .into_compile_error(),
         );
@@ -476,6 +508,7 @@ fn gen_mod_def(attr: &DispatchAttributes, mod_item: &mut ItemMod) {
                 Item::Fn(fn_item) => gen_function(attr, fn_item),
                 Item::Impl(impl_block) => gen_impl_block(attr, impl_block),
                 Item::Mod(module) => gen_mod_def(attr, module),
+                Item::Trait(trait_item) => gen_trait_def(attr, trait_item),
                 _ => {}
             }
         }
@@ -532,7 +565,13 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
 
             let helper_trait_name = quote::format_ident!("__DispatchHelper_{}", ident);
 
-            let mut decl_sig = sig.clone();
+            // The helper trait is in scope inside the body, so its method cannot share the name:
+            // `other.method()` there would find both.
+            let mut body_sig = sig.clone();
+            body_sig.ident = quote::format_ident!("__dispatch_body_{}", ident);
+            let body_ident = &body_sig.ident;
+
+            let mut decl_sig = body_sig.clone();
             DemutSelfVisitor.visit_signature_mut(&mut decl_sig);
 
             tyv.visit_return_type_mut(&mut decl_sig.output);
@@ -570,11 +609,7 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
             };
 
             let forward_args = forward_args(inputs.iter(), false);
-            let forward_tys = forward_tys(
-                fn_generics.params.iter(),
-                inputs.iter(),
-                fn_generics.where_clause.as_ref(),
-            );
+            let forward_tys = forward_tys(fn_generics.params.iter());
 
             let tf = quote! { ::<#(#forward_tys),*> };
 
@@ -592,7 +627,7 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
                     #trampoline_inline #[allow(clippy::missing_safety_doc)]
                     #target_feature_attr
                     #asyncness unsafe #abi fn #dispatch_ident #fn_impl_generics(#inputs) #output #fn_where_clause {
-                        <Self as #helper_trait_name #type_generics>::#ident #tf(#(#forward_args,)*)
+                        <Self as #helper_trait_name #type_generics>::#body_ident #tf(#(#forward_args,)*)
                     }
                 }
             });
@@ -602,7 +637,7 @@ fn gen_impl_block(attr: &DispatchAttributes, item_impl: &mut ItemImpl) {
             let dispatch_impl = quote! {
                 unsafe impl #impl_generics #helper_trait_name #type_generics for #self_ty #where_clause {
                     #[inline(always)]
-                    #defaultness #sig #original_block
+                    #defaultness #body_sig #original_block
                     #(#branch_impls)*
                 }
             };
@@ -653,7 +688,7 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
     let forward_args = forward_args(inputs.iter(), false);
-    let forward_tys = forward_tys(generics.params.iter(), inputs.iter(), generics.where_clause.as_ref());
+    let forward_tys = forward_tys(generics.params.iter());
     let tf = quote! { ::<#(#forward_tys),*> };
 
     // A method with a receiver reuses the helper-trait pattern from `gen_impl_block`,
@@ -694,7 +729,12 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
 
         let helper_trait_name = quote::format_ident!("__DispatchHelper_{}", ident);
 
-        let mut decl_sig = sig.clone();
+        // A name of its own, as in `gen_impl_block`.
+        let mut body_sig = sig.clone();
+        body_sig.ident = quote::format_ident!("__dispatch_body_{}", ident);
+        let body_ident = &body_sig.ident;
+
+        let mut decl_sig = body_sig.clone();
         DemutSelfVisitor.visit_signature_mut(&mut decl_sig);
 
         let branch_defs = BACKENDS.iter().map(|b| {
@@ -727,7 +767,7 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
                 #trampoline_inline #[allow(clippy::missing_safety_doc)]
                 #target_feature_attr
                 #asyncness unsafe #abi fn #dispatch_ident #impl_generics(#inputs) #output #where_clause {
-                    <Self as #helper_trait_name>::#ident #tf(#(#forward_args,)*)
+                    <Self as #helper_trait_name>::#body_ident #tf(#(#forward_args,)*)
                 }
             }
         });
@@ -737,7 +777,7 @@ fn gen_function(attr: &DispatchAttributes, f: &mut ItemFn) {
         let dispatch_impl = quote! {
             unsafe impl #helper_trait_name for #simd {
                 #[inline(always)]
-                #sig #original_block
+                #body_sig #original_block
                 #(#branch_impls)*
             }
         };
@@ -843,17 +883,16 @@ fn isa_pattern(thermite: &TokenStream, backend: &str) -> TokenStream {
 
     if backend == "Scalar" {
         quote! { #thermite::InstructionSet::Scalar | #thermite::InstructionSet::Unknown { .. } }
+    } else if backend == WASM_ISA {
+        // `WASM32` or `WASM64`, whichever exists on this target. Scalar comes first in the
+        // chain, and there is no other rung.
+        quote! { _ }
     } else {
         quote! { #thermite::InstructionSet::#ident }
     }
 }
 
-fn forward_tys<'a>(
-    fn_generics: impl IntoIterator<Item = &'a GenericParam>,
-    inputs: impl IntoIterator<Item = &'a FnArg> + Clone,
-    where_clause: Option<&'a WhereClause>,
-) -> Vec<TokenStream> {
-    let inputs: Vec<&'a FnArg> = inputs.into_iter().collect();
+fn forward_tys<'a>(fn_generics: impl IntoIterator<Item = &'a GenericParam>) -> Vec<TokenStream> {
     let mut forward_tys = Vec::new();
 
     for generic in fn_generics.into_iter() {
@@ -862,14 +901,9 @@ fn forward_tys<'a>(
                 let ident = &ty.ident;
                 quote! { #ident }
             }
-            GenericParam::Lifetime(lf) => {
-                if late_bound::is_late_bound(lf, where_clause, inputs.iter().copied()) {
-                    continue;
-                }
-
-                let lifetime = &lf.lifetime;
-                quote! { #lifetime }
-            }
+            // Inferred. Naming them needs every early-bound one and no late-bound one, and
+            // which is which depends on bounds anywhere in the signature.
+            GenericParam::Lifetime(_) => continue,
             GenericParam::Const(c) => {
                 let ident = &c.ident;
                 quote! { #ident }
@@ -1355,9 +1389,7 @@ fn dispatch_dyn_call(input: DispatchDynCall) -> proc_macro::TokenStream {
         let call = call_form_arm(binder.as_ref(), &expr, &r.simd_ty);
         let fallback_cfg = &r.fallback_cfg;
         if !r.backend.target_feature.is_empty() {
-            let isa_ident = quote::format_ident!("{}", r.backend.isa);
-            let arm_cfg = &r.arm_cfg;
-            arms.push(quote! { #[cfg(#arm_cfg)] #thermite::isa::InstructionSet::#isa_ident => #call, });
+            arms.push(dyn_arm(&thermite, r, &call));
         }
         fallbacks.push(quote! { #[cfg(#fallback_cfg)] _ => #call, });
     }
@@ -1409,12 +1441,8 @@ fn dispatch_dyn_closure(input: DispatchDynClosure) -> proc_macro::TokenStream {
     let extra_params = &extra_generics.params;
     let where_clause = &extra_generics.where_clause;
 
-    // Forwarding turbofish arguments (type, lifetime, const) for the extra generic params.
-    let extra_fwd_tys = forward_tys(
-        extra_generics.params.iter(),
-        inputs.iter(),
-        extra_generics.where_clause.as_ref(),
-    );
+    // Forwarding turbofish arguments (type and const) for the extra generic params.
+    let extra_fwd_tys = forward_tys(extra_generics.params.iter());
 
     // Turbofish for calling `__dispatch_dyn_inner::<BackendType [, T, N, ...]>(args)`
     let inner_tf = |simd_ty: &TokenStream| -> TokenStream {
@@ -1444,20 +1472,16 @@ fn dispatch_dyn_closure(input: DispatchDynClosure) -> proc_macro::TokenStream {
             continue;
         }
         let dispatch_ident = format_backend(r.backend.isa);
-        let isa_ident = quote::format_ident!("{}", r.backend.isa);
         let feat = r.backend.target_feature;
-        let arm_cfg = &r.arm_cfg;
-        branches.push(quote! {
-            #[cfg(#arm_cfg)]
-            #thermite::isa::InstructionSet::#isa_ident => {
-                #[inline(never)]
-                #[target_feature(enable = #feat)]
-                unsafe fn #dispatch_ident <#extra_params> (#inputs) #output #where_clause {
-                    __dispatch_dyn_inner #itf (#(#fwd_args,)*)
-                }
-                unsafe { #dispatch_ident ::<#(#extra_fwd_tys),*> (#(#fwd_args_outer,)*) }
+        let call = quote! {{
+            #[inline(never)]
+            #[target_feature(enable = #feat)]
+            unsafe fn #dispatch_ident <#extra_params> (#inputs) #output #where_clause {
+                __dispatch_dyn_inner #itf (#(#fwd_args,)*)
             }
-        });
+            unsafe { #dispatch_ident ::<#(#extra_fwd_tys),*> (#(#fwd_args_outer,)*) }
+        }};
+        branches.push(dyn_arm(&thermite, r, &call));
     }
 
     quote! {{
@@ -1473,7 +1497,7 @@ fn dispatch_dyn_closure(input: DispatchDynClosure) -> proc_macro::TokenStream {
         #(#fallbacks)*
 
         match #thermite::isa::InstructionSet::get() {
-            #(#branches,)*
+            #(#branches)*
             _ => __dispatch_dyn_fallback ::<#(#extra_fwd_tys),*> (#(#fwd_args_outer,)*)
         }
     }}

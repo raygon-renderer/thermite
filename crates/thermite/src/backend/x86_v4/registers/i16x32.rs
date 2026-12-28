@@ -270,7 +270,14 @@ impl Register for I16x32V4 {
         }
     }
 
-    fn compress(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
+    // The grouped kernels assemble their index registers through this.
+    fn widen_index_bytes(bytes: &GenericArray<u8, Self::Lanes>) -> Storage<Self::Unsigned> {
+        unsafe { arch::_mm512_cvtepu8_epi16(arch::_mm256_loadu_si256(bytes.as_slice().as_ptr() as *const _)) }
+    }
+
+    impl_compress_expand_z_v4!(grouped, _mm512_maskz_compress_epi16, _mm512_maskz_expand_epi16);
+
+    fn compress(value:Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
         if const { <F as Avx512Features>::AVX512VBMI2 } {
             compress_v4!(u32, _mm512_maskz_compress_epi16, _mm512_mask_expand_epi16, mask, value)
         } else {

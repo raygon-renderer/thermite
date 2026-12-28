@@ -46,10 +46,11 @@ pub unsafe fn _mm256_blendv_epi64x_v3(ymm0: __m256i, ymm1: __m256i, mask: __m256
     ))
 }
 
-/// POLYFILL: Shift right and sign extend 64-bit integers
+/// POLYFILL: Shift right and sign extend 64-bit integers. A count outside `0..64` gives an
+/// unspecified value, never a panic.
 #[inline(always)]
 pub unsafe fn _mm256_srai_epi64x_v3(v: __m256i, cnt: i32) -> __m256i {
-    let m = _mm256_set1_epi64x(1i64 << (63 - cnt));
+    let m = _mm256_set1_epi64x(1i64.wrapping_shl(63u32.wrapping_sub(cnt as u32)));
     _mm256_sub_epi64(_mm256_xor_si256(_mm256_srl_epi64(v, _mm_cvtsi32_si128(cnt)), m), m)
 }
 

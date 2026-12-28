@@ -120,6 +120,18 @@ pub extern crate tribool;
 
 pub use thermite_macros::{ComponentVector, ErrorNorm, HasIsa, Promote, Unwrap, dispatch, dispatch_dyn};
 
+/// Adds a `# No Panics` doc section to the marked function, and with the `no-panic`
+/// feature turns a reachable panic in it into a link error (the `no-panic` crate's
+/// attribute). No `cfg_attr` is needed in any crate.
+pub use thermite_macros::no_panic;
+#[cfg(feature = "no-panic")]
+#[doc(hidden)]
+pub use no_panic::no_panic as __no_panic_impl;
+
+/// [`no_panic`] for every method of an `impl` block or trait at once. A method tagged
+/// `#[may_panic]` is left out.
+pub use thermite_macros::no_panic_all;
+
 // Re-exported for the sibling crates that declare math-trait families of
 // their own (thermite-special).
 #[doc(hidden)]
@@ -251,6 +263,7 @@ pub mod divider;
 pub mod element;
 pub mod into_vector;
 pub mod map;
+mod map_layout;
 pub mod mask;
 pub mod math;
 pub mod register;

@@ -806,10 +806,11 @@ pub fn expand_default<R: Register>(value: Storage<R>, mask: Storage<R::Mask>) ->
         }
     }
 
-    // Unselected lanes read the tail, in order.
+    // Unselected lanes read the tail, in order. `pos < n` always; the clamp lets the
+    // bound fold.
     for i in 0..n {
         if !<R::Mask as MaskRegister>::test(mask, i) {
-            dst[i] = src[pos];
+            dst[i] = src[pos.min(n - 1)];
             pos += 1;
         }
     }

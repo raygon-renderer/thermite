@@ -195,6 +195,21 @@ fn nan_wins_over_the_zero_guard() {
     // A NaN x propagates unconditionally. It is not zero, so no guard applies.
     assert!(xlogy(f64::NAN, 1.0).is_nan());
     assert!(entr(f64::NAN).is_nan());
+
+    for (x, y) in [(f64::NAN, 0.5), (0.5, f64::NAN), (0.0, f64::NAN), (f64::NAN, 0.0)] {
+        assert!(rel_entr(x, y).is_nan(), "rel_entr({x}, {y})");
+        assert!(kl_div(x, y).is_nan(), "kl_div({x}, {y})");
+    }
+}
+
+fn a_subnormal_probability_stays_finite() {
+    ctx!();
+    // Each true value is below 1e-305 (or y itself), whether or not the policy flushes x.
+    let x = 1e-310;
+    assert!(entr(x).abs() < 1e-305, "entr = {:e}", entr(x));
+    assert!(xlogy(x, x).abs() < 1e-305, "xlogy = {:e}", xlogy(x, x));
+    assert!(rel_entr(x, 1.0).abs() < 1e-305, "rel_entr = {:e}", rel_entr(x, 1.0));
+    close("kl_div", kl_div(x, 1.0), 1.0, 1e-15);
 }
 
 fn the_extended_value_conventions_hold() {

@@ -8,7 +8,6 @@ mod coarse_ops;
 mod component;
 mod dispatch;
 mod internal;
-mod late_bound;
 mod math_traits;
 mod promote;
 mod region;
@@ -536,6 +535,24 @@ pub fn reduced_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn inline_always(attr: TokenStream, item: TokenStream) -> TokenStream {
     internal::inline_always_inner(attr, item)
+}
+
+/// `thermite::no_panic`: appends a `# No Panics` section to the function's docs (and
+/// rejects a `# Panics` section): one line linking thermite's README section, then
+/// the optional reason string, `#[thermite::no_panic("..")]`. With the `no-panic` feature it also
+/// applies the `no-panic` crate's attribute, so a reachable panic fails the link.
+#[proc_macro_attribute]
+pub fn no_panic(attr: TokenStream, item: TokenStream) -> TokenStream {
+    internal::no_panic_inner(attr, item)
+}
+
+/// On an `impl` block or a trait: [`no_panic`] on every method that has a body,
+/// except `const fn` and methods tagged `#[may_panic]` (the tags are removed). Takes
+/// the path to the thermite crate, `::thermite` if omitted: `#[no_panic_all(crate)]`
+/// inside thermite.
+#[proc_macro_attribute]
+pub fn no_panic_all(attr: TokenStream, item: TokenStream) -> TokenStream {
+    internal::no_panic_all_inner(attr, item)
 }
 
 #[proc_macro_attribute]

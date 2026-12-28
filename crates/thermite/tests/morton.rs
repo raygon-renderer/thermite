@@ -94,6 +94,8 @@ for_each_backend! {
         slot!(S, u16x8, u16);
         slot!(S, u16x16, u16);
         slot!(S, u16x4, u16); // reduced: wide-delegates
+        // one usable bit per coordinate, with a second stride bit inside the lane
+        morton_check!(harness::label::<S>("u16x8"), <S as Simd>::u16x8, u16, 9);
     }
     fn u32<S: Simd>() {
         slot!(S, u32x4, u32);

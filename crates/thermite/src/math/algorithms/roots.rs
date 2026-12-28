@@ -39,10 +39,10 @@ use super::super::*;
 /// supplies `max_iterations` and `check_overflow`.
 pub trait RootFinder<V: FloatVector>: Sized {
     /// Called once before the loop with the initial guess, which it may adjust (a bracket
-    /// clamps it). The default returns it unchanged.
+    /// clamps it). Only the lanes in `active` matter. The default returns it unchanged.
     #[inline(always)]
-    fn init<F: FnMut(V) -> (V, V)>(&mut self, x: V, f: &mut F) -> V {
-        let _ = f;
+    fn init<F: FnMut(V) -> (V, V)>(&mut self, x: V, active: V::Mask, f: &mut F) -> V {
+        let _ = (active, f);
         x
     }
 
@@ -119,7 +119,7 @@ pub trait RootFinder<V: FloatVector>: Sized {
                 let (y, d1, _) = f(x);
                 (y, d1)
             };
-            self.init(x0, &mut value_slope)
+            self.init(x0, active, &mut value_slope)
         };
 
         if active.none() {
@@ -191,6 +191,7 @@ impl<V> StandardNewton<V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: FloatVector> RootFinder<V> for StandardNewton<V> {
     #[inline(always)]
     fn residual_converged(&self, _x: V, fx: V) -> V::Mask {
@@ -227,6 +228,7 @@ impl<V> RelativeNewton<V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: FloatVector> RootFinder<V> for RelativeNewton<V> {
     #[inline(always)]
     fn residual_converged(&self, _x: V, _fx: V) -> V::Mask {
@@ -265,18 +267,18 @@ pub struct Bounded<T, V: FloatVector> {
 
 impl<T: RootFinder<V>, V: FloatVector> RootFinder<V> for Bounded<T, V> {
     #[inline(always)]
-    fn init<F: FnMut(V) -> (V, V)>(&mut self, x: V, f: &mut F) -> V {
+    fn init<F: FnMut(V) -> (V, V)>(&mut self, x: V, active: V::Mask, f: &mut F) -> V {
         // Which side has f < 0, evaluated once and used throughout to shrink-wrap the bracket
         // without assuming monotonicity. f(max)'s sign is implied by the bracket invariant, so
         // it is only evaluated to check that invariant in debug builds.
         self.min_is_negative = f(self.min).0.is_negative();
 
         debug_assert!(
-            (self.min_is_negative ^ f(self.max).0.is_negative()).all(),
+            ((self.min_is_negative ^ f(self.max).0.is_negative()) | !active).all(),
             "Bounded: bounds do not bracket a root (f(min) and f(max) must have opposite signs)"
         );
 
-        self.inner.init(x.clamp(self.min, self.max), f)
+        self.inner.init(x.clamp(self.min, self.max), active, f)
     }
 
     #[inline(always)]

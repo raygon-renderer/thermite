@@ -286,7 +286,7 @@ impl NumericRegister for F64x2Wasm {
     fn min_element(value: Storage<Self>) -> Self::Element {
         cfg_select! {
             feature = "strict_ieee754" => {
-                reduce_64x2!(f value; f64x2_min f64x2_min)
+                reduce_64x2!(f value; wasm_minnum_f64x2 wasm_minnum_f64x2)
             }
             _ => reduce_64x2!(f value; f64x2_relaxed_min f64x2_relaxed_min),
         }
@@ -295,7 +295,7 @@ impl NumericRegister for F64x2Wasm {
     fn max_element(value: Storage<Self>) -> Self::Element {
         cfg_select! {
             feature = "strict_ieee754" => {
-                reduce_64x2!(f value; f64x2_max f64x2_max)
+                reduce_64x2!(f value; wasm_maxnum_f64x2 wasm_maxnum_f64x2)
             }
             _ => reduce_64x2!(f value; f64x2_relaxed_max f64x2_relaxed_max),
         }
@@ -347,7 +347,7 @@ impl NumericRegister for F64x2Wasm {
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         cfg_select! {
             feature = "strict_ieee754" => {
-                arch::f64x2_min(lhs, rhs)
+                arch::wasm_minnum_f64x2(lhs, rhs)
             }
             _ => arch::f64x2_relaxed_min(lhs, rhs),
         }
@@ -356,7 +356,7 @@ impl NumericRegister for F64x2Wasm {
     fn max(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         cfg_select! {
             feature = "strict_ieee754" => {
-                arch::f64x2_max(lhs, rhs)
+                arch::wasm_maxnum_f64x2(lhs, rhs)
             }
             _ => arch::f64x2_relaxed_max(lhs, rhs),
         }

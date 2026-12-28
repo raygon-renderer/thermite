@@ -30,7 +30,7 @@ impl CoreRegister for [<u $width>] {
     fn blendv(mask: bool, lhs: Self, rhs: Self) -> Self {
         unsafe { arch::op_opselect::<Self, bool>(mask, rhs, lhs) }
     }
-    fn z (mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, value, 0) } }
+    fn zz(mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, value, 0) } }
     fn nz(mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, 0, value) } }
     fn zeroupper_z<Z: ZeroUpper>(value: Self) -> Self {
         if const { Z::N >= 1 } { value } else { Self::EMPTY }
@@ -172,13 +172,13 @@ impl IntegerRegister for [<u $width>] {
     fn saturating_add(lhs: Self, rhs: Self) -> Self {
         let (sum, carry) = unsafe { arch::spirv_iadd_carry(lhs, rhs) };
         let overflow = carry != 0;
-        unsafe { arch::op_opselect::<Self, bool>(overflow, sum, <$u>::MAX) }
+        unsafe { arch::op_opselect::<Self, bool>(overflow, <$u>::MAX, sum) }
     }
     // OpISubBorrow provides the borrow bit at no extra cost.
     fn saturating_sub(lhs: Self, rhs: Self) -> Self {
         let (diff, borrow) = unsafe { arch::spirv_isub_borrow(lhs, rhs) };
         let underflow = borrow != 0;
-        unsafe { arch::op_opselect::<Self, bool>(underflow, diff, 0) }
+        unsafe { arch::op_opselect::<Self, bool>(underflow, 0, diff) }
     }
 
     fn wrapping_sum (value: Self) -> Self::Element { value }
@@ -232,11 +232,9 @@ impl UnsignedIntegerRegister for [<u $width>] {
         <Self as IntegerRegister>::count_ones(value) & 1
     }
 
-    // GLSLstd450 FindUMsb(x) = floor(log2(x)) for x > 0, typically 0xFFFFFFFF for x = 0.
-    // ilog2p1(x) = FindUMsb(x) + 1; for x = 0, 0xFFFFFFFF + 1 wraps to 0 correctly.
+    // FindUMsb is 32-bit only, and `leading_zeros` already splits 64-bit lanes.
     fn ilog2p1(value: Self) -> Self {
-        let msb = unsafe { arch::glsl_op1::<Self, Self, { glsl::FIND_U_MSB }, false>(value) };
-        msb.wrapping_add(1)
+        (<$u>::BITS as Self).wrapping_sub(<Self as IntegerRegister>::leading_zeros(value))
     }
 }
 

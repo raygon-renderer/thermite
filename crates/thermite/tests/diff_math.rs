@@ -74,8 +74,7 @@ macro_rules! math_binary {
         let da: fn($elem) -> $elem = $da;
         let db: fn($elem) -> $elem = $db;
         let oracle: fn($elem, $elem) -> $elem = $oracle;
-        let xs = harness::corpus::<$elem>(lanes, &mut rng);
-        let ys = harness::corpus::<$elem>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$elem>(lanes, &mut rng);
         for (rx, ry) in xs.iter().zip(ys.iter()) {
             let a: Vec<$elem> = rx.iter().map(|&x| da(x)).collect();
             let b: Vec<$elem> = ry.iter().map(|&y| db(y)).collect();
@@ -239,8 +238,7 @@ macro_rules! math_binary_p {
         let da: fn($elem) -> $elem = $da;
         let db: fn($elem) -> $elem = $db;
         let oracle: fn($elem, $elem) -> $elem = $oracle;
-        let xs = harness::corpus::<$elem>(lanes, &mut rng);
-        let ys = harness::corpus::<$elem>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$elem>(lanes, &mut rng);
         for (rx, ry) in xs.iter().zip(ys.iter()) {
             let a: Vec<$elem> = rx.iter().map(|&x| da(x)).collect();
             let b: Vec<$elem> = ry.iter().map(|&y| db(y)).collect();

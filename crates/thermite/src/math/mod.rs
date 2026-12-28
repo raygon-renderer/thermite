@@ -96,13 +96,16 @@ thermite_macros::math_traits! {
         /// A caller whose exponent is known to stay in range (anything fed by
         /// `frexp`, for instance) can drop all of it with
         /// `ldexp_p::<CheckOverflow<P, false>>(exp)`, leaving an add, a shift
-        /// and an or. Out-of-domain inputs are then garbage in, garbage out.
+        /// and an or. Out-of-domain inputs are then garbage in, garbage out, and **zero counts
+        /// as one**: the exponent lands in an empty field, giving a nonzero value or an infinity.
         fn ldexp(self, exp: Self::SignedBits) -> Self;
 
         /// Decomposes `self` into its normalized fraction and an integral power of two.
         ///
         /// `self == frac * 2^exp` with `0.5 <= |frac| < 1`; `+-0` gives
-        /// `(+-0, 0)`, and infinities and NaNs pass through unchanged.
+        /// `(+-0, 0)`, and infinities and NaNs pass through unchanged. Without
+        /// [`check_overflow`](policy::PolicyParameters#without-check_overflow) those give an
+        /// unspecified pair, zero included.
         ///
         /// Unless the [`DenormalBehavior`](policy::DenormalBehavior) is set to `Ignore`,
         /// denormal/subnormal values are handled correctly, not flushed. Mixed workloads of
@@ -137,7 +140,7 @@ thermite_macros::math_traits! {
         ///   up to 13 passes for f32 and 42 for f64 in the worst case.
         /// - Below `Best` it holds while `|self / y| < 2^64`: 3 passes for f32, 2 for f64,
         ///   the later ones skipped when no lane needs them. Larger quotients give an
-        ///   unspecified finite value.
+        ///   unspecified value.
         ///
         /// Inputs go through [`flush_denormals`](FloatMath::flush_denormals) first, so under
         /// a flushing policy a subnormal `y` reads as zero and gives NaN.
@@ -275,14 +278,15 @@ thermite_macros::math_traits! {
         /// portability bug as much as an accuracy one: the same source gives a
         /// self-cross-product of zero on baseline x86 and a denormal on AArch64.
         ///
-        /// Three lowerings, chosen at compile time from the FMA capability and the
+        /// Four lowerings, chosen at compile time from the FMA capability and the
         /// precision policy:
         ///
         /// | condition | evaluated as | cost |
         /// |---|---|---|
         /// | no true FMA | `a * b - c * d` | 3 ops |
         /// | true FMA, precision below `Average` | `fma(a, b, -cd)` | 2 ops |
-        /// | true FMA, precision `Average` or above | Kahan's compensated form | 4 ops |
+        /// | true FMA, precision `Average` | Kahan's compensated form | 4 ops |
+        /// | true FMA, precision `Best` or above | the same, with `cd` clamped to the finite range | 6 ops |
         ///
         /// Kahan's form recovers the discarded rounding of `$cd$` with a second FMA
         /// and adds it back, for ~1.5 ulp, correctly signed, and exact whenever the
@@ -290,12 +294,18 @@ thermite_macros::math_traits! {
         /// what an unsuffixed call gets. Without FMA the naive form is both the
         /// cheapest available _and_ the only one with the exactness property, so it
         /// runs at every precision rather than emulating a fused multiply.
+        ///
+        /// **Kahan's form is NaN when `$cd$` overflows or is infinite**, even if `$ab$` is small,
+        /// because the recovered rounding is then infinite too. That is what `Average` gives on FMA
+        /// hardware. The clamp at `Best` returns the infinity of the correct sign instead, or the
+        /// finite difference where neither product reaches twice the largest finite value. It is
+        /// still NaN when both products pass that point with the same sign.
         #[skip_dispatch] #[compose] fn difference_of_products(self, b: Self, c: Self, d: Self) -> Self;
 
         /// `$ab + cd$`, spelled `a.sum_of_products(b, c, d)`.
         ///
         /// The companion to [`difference_of_products`](CoreMath::difference_of_products),
-        /// with the same three lowerings and the same reasoning. A sum of products
+        /// with the same lowerings, overflow behavior and reasoning. A sum of products
         /// cancels exactly as badly as a difference when the two terms have opposite
         /// signs, which is the ordinary case for the imaginary half of a complex
         /// multiply.
@@ -410,6 +420,9 @@ thermite_macros::math_traits! {
         fn tan_pi(self) -> Self;
 
         /// Computes `sin(x) / x` with improved precision when the policy allows.
+        ///
+        /// `sinc(0)` is `1`, except without [`check_overflow`](policy::PolicyParameters#without-check_overflow),
+        /// where it is NaN and has to be guarded by the caller.
         fn sinc(self) -> Self;
 
         /// Returns `$\frac{1 - \cos(x)}{x^2}$`, finite at `x = 0` where it takes the value `1/2`.
@@ -420,7 +433,8 @@ thermite_macros::math_traits! {
         ///
         /// Written directly, `$1 - \cos x$` has already lost half the mantissa by `x` of order `1e-4`.
         /// Evaluated here as `$\tfrac{1}{2}\,\mathrm{sinc}^2(x/2)$`, an exact identity that needs no series
-        /// and no cutoff, and inherits [`sinc`](TranscendentalMath::sinc)'s behaviour at the origin.
+        /// and no cutoff, and inherits [`sinc`](TranscendentalMath::sinc)'s behaviour at the origin,
+        /// NaN without [`check_overflow`](policy::PolicyParameters#without-check_overflow) included.
         ///
         /// This is the second Rodrigues coefficient of the `SO(3)` exponential map, alongside
         /// [`sinc`](TranscendentalMath::sinc) as the first. Rigid-body and Lie-group integrators, IMU
@@ -429,6 +443,8 @@ thermite_macros::math_traits! {
         fn versinc(self) -> Self;
 
         /// Computes `$\frac{\sin(\pi x)}{\pi x}$` with improved precision when the policy allows.
+        ///
+        /// Behaves as [`sinc`](TranscendentalMath::sinc) at `x = 0`.
         fn sinc_pi(self) -> Self;
 
         /// Hyperbolic sine and cosine, together. This will be more efficient than calling `sinh` and `cosh` separately.
@@ -438,12 +454,18 @@ thermite_macros::math_traits! {
         /// Hyperbolic cosine
         fn cosh(self) -> Self;
         /// Hyperbolic tangent
+        ///
+        /// Without [`check_overflow`](policy::PolicyParameters#without-check_overflow), magnitudes past
+        /// about `1e7` (f32) or `1e16` (f64) give NaN.
         fn tanh(self) -> Self;
-        /// Returns the arcsine of `self`.
+        /// Returns the arcsine of `self`. For f32 below `Average` precision, see
+        /// [`Medium`](policy::PrecisionPolicy::Medium) on NaN and out-of-domain inputs.
         fn asin(self) -> Self;
-        /// Returns the arccosine of `self`.
+        /// Returns the arccosine of `self`. For f32 below `Average` precision, see
+        /// [`Medium`](policy::PrecisionPolicy::Medium) on NaN and out-of-domain inputs.
         fn acos(self) -> Self;
-        /// Returns the arctangent of `self`.
+        /// Returns the arctangent of `self`. For f32 below `Average` precision, see
+        /// [`Medium`](policy::PrecisionPolicy::Medium) on infinite inputs.
         fn atan(self) -> Self;
 
         /// Inverse hyperbolic sine
@@ -453,6 +475,10 @@ thermite_macros::math_traits! {
         /// Inverse hyperbolic tangent
         fn atanh(self) -> Self;
         /// The exponential function, returns `e^(self)`.
+        ///
+        /// Without [`check_overflow`](policy::PolicyParameters#without-check_overflow), inputs below
+        /// about `-1e13` (f32) or `-1e40` (f64), such as a softmax mask of `f32::MIN`, give NaN
+        /// rather than `0`. The same goes for `exph`, `exp10` and `exp_m1`.
         fn exp(self) -> Self;
         /// The Half exponential function, returns `0.5 * e^(self)`.
         fn exph(self) -> Self;
@@ -513,6 +539,9 @@ thermite_macros::math_traits! {
         /// multiplied by the exponent. `f32` at `Average` reaches ~12 ulp for results near
         /// `2^125`. Use a `Best` policy (`powf_p::<Precision>`) where large results must stay
         /// within about one ulp.
+        ///
+        /// Without [`check_overflow`](policy::PolicyParameters#without-check_overflow), a base of `0`
+        /// can give a tiny positive number.
         fn powf(self, e: Self) -> Self;
         /// Returns `$x^e - 1$` where `x = self`, computed accurately as `$e^{e \ln(x)}$`-style `expm1`.
         ///
@@ -522,7 +551,8 @@ thermite_macros::math_traits! {
         /// Returns `$(1 + x)^n$` where `x = self`, computed accurately near `x = 0` as `$e^{n \ln(1 + x)}$`.
         ///
         /// This is the IEEE 754 `compound` operation, and is more precise than `powf(1 + x, n)` for small `x`
-        /// (e.g. compound-growth/interest over `n` periods at rate `x`).
+        /// (e.g. compound-growth/interest over `n` periods at rate `x`). NaN for `x < -1`, `n = 0`
+        /// included.
         fn compound(self, n: Self) -> Self;
         /// Returns `$(1 + x)^n - 1$` where `x = self`, the `$-1$` sibling of
         /// [`compound`](TranscendentalMath::compound).
@@ -543,6 +573,9 @@ thermite_macros::math_traits! {
         ///
         /// This is often faster _and_ more accurate than using `powf(1.0 / N as float)`. Supports
         /// negative numbers for odd N.
+        ///
+        /// Without [`check_overflow`](policy::PolicyParameters#without-check_overflow), a root of `0`
+        /// is NaN for `N` of 5 and up.
         fn nth_root_n<const N: usize>(self) -> Self;
         /// Returns the `n`-th root of `self` for a degree known only at runtime.
         ///
@@ -599,7 +632,9 @@ thermite_macros::math_traits! {
         fn xlog1py(self, y: Self) -> Self;
 
         /// Returns `$\sinh(x)/x$` of `self`, the hyperbolic counterpart of [`sinc`](TranscendentalMath::sinc),
-        /// with its removable singularity `$\mathrm{sinhc}(0) = 1$` filled in.
+        /// with its removable singularity `$\mathrm{sinhc}(0) = 1$` filled in. Without
+        /// [`check_overflow`](policy::PolicyParameters#without-check_overflow) it is not, and
+        /// `sinhc(0)` is NaN.
         ///
         /// Written directly, `$\sinh(x)/x$` is `$0/0$` at the origin. Small arguments take the
         /// even series `$1 + x^2/6 + x^4/120$` instead, which also skips the `sinh`.
@@ -613,7 +648,9 @@ thermite_macros::math_traits! {
         fn sinhc(self) -> Self;
 
         /// Returns `$\operatorname{atanh}(x)/x$` of `self`, with its removable singularity
-        /// `$\mathrm{atanhc}(0) = 1$` filled in.
+        /// `$\mathrm{atanhc}(0) = 1$` filled in. Without
+        /// [`check_overflow`](policy::PolicyParameters#without-check_overflow) it is not, and
+        /// `atanhc(0)` is NaN.
         ///
         /// The cardinal form of `atanh`, in the same relation to it as
         /// [`sinc`](TranscendentalMath::sinc) is to `sin`. Small arguments take the even series
@@ -709,6 +746,10 @@ thermite_macros::math_traits! {
         /// an approximation more performant than the exact calculation. If you're using a policy with below
         /// average precision, and happen to have `ln(x)` available, you can use [`ln1m_expnx_ext`](TranscendentalMath::ln1m_expnx_ext) instead
         /// to provide that.
+        ///
+        /// Those policies also give a wrong value for large `x`, where the answer rounds to zero:
+        /// see [`Medium`](policy::PrecisionPolicy::Medium) for f32 and
+        /// [`check_overflow`](policy::PolicyParameters#without-check_overflow) for f64.
         fn ln1m_expnx(self) -> Self;
 
         /// Returns `ln(1 - exp(lnx))`, which depending on the policy may be
@@ -850,6 +891,10 @@ thermite_macros::math_traits! {
         /// Evaluated as `$\max(a, b) + \ln(1 + e^{-|a - b|})$`, so the result is accurate even when `a`
         /// and `b` are large. This is the workhorse of stable log-domain probability arithmetic
         /// (e.g. the two-argument log-sum-exp).
+        ///
+        /// Without [`check_overflow`](policy::PolicyParameters#without-check_overflow), arguments more
+        /// than about `1e13` (f32) or `1e40` (f64) apart, such as a mask of `f32::MIN`, give a
+        /// result too low by about 88 (f32) or 710 (f64).
         fn logaddexp(self, other: Self) -> Self;
 
         /// The logarithmic mean `$L(x, y) = \frac{x - y}{\ln x - \ln y}$`, for positive `x` and `y`.
@@ -862,7 +907,12 @@ thermite_macros::math_traits! {
         /// which is the common case rather than a corner. Evaluated here as
         /// `$\frac{x - y}{2\,\mathrm{atanh}\!\left(\frac{x-y}{x+y}\right)}$`, which is stable
         /// throughout. For nearby arguments the subtraction is exact by Sterbenz's lemma and `atanh`
-        /// is accurate near zero. Equal arguments return `x`, the limiting value.
+        /// is accurate near zero. Equal arguments return `x`, the limiting value. Arguments more
+        /// than a factor of 3 apart use the defining form, which no longer cancels there while
+        /// `atanh` does lose accuracy.
+        ///
+        /// Without [`check_overflow`](policy::PolicyParameters#without-check_overflow), equal
+        /// arguments give NaN.
         fn logmean(self, other: Self) -> Self;
 
         /// Returns `$\ln\left(\sum_{i} e^{x_i}\right)$` over `N` values, computed in a
@@ -877,6 +927,9 @@ thermite_macros::math_traits! {
         /// this over any partition of the inputs agrees with running it over all of them at
         /// once. Above the `Worst` precision policy the non-dominant terms go through
         /// `ln_1p`, which keeps the answer accurate when one weight dominates.
+        ///
+        /// The fast policies share [`logaddexp`](RealMath::logaddexp)'s limit on how far apart the
+        /// values may be.
         ///
         /// # Examples
         ///
@@ -917,7 +970,8 @@ thermite_macros::math_traits! {
         /// `ln_1p` above it, which is accurate at both ends of the gap. A single
         /// `$(1 - e^{-x})$` followed by a log loses the small gaps to cancellation and the
         /// large ones to `$1 - e^{-x}$` rounding to exactly 1. Below `Average`,
-        /// `ln1m_expnx`'s cheaper forms apply, with the accuracy losses those tiers accept.
+        /// `ln1m_expnx`'s cheaper forms apply, with the accuracy losses those tiers accept and
+        /// its limit on large gaps `a - b`.
         ///
         /// The result exists only for `a >= b`, and is `-inf` at `a == b`. An `a < b` input
         /// is out of domain and gives NaN at `Average` precision and above.
@@ -984,6 +1038,8 @@ thermite_macros::math_traits! {
         /// For N=3, this is equivalent to the 5th-order "smootherstep" function.
         ///
         /// For single precision, N can go up to 10, whereas for double precision, N can go up to 20.
+        /// An order whose integer coefficients the element type cannot hold exactly fails
+        /// to compile.
         ///
         /// See [`smooth_interpolator`](RealMath::smooth_interpolator) for a more advanced interpolator with
         /// infinite differentiability.
@@ -999,6 +1055,14 @@ thermite_macros::math_traits! {
         /// // 3t^2 - 2t^3
         /// let y = V::splat(0.25).smoothstep::<2>(None);
         /// assert!((y.extract::<0>() - 0.15625).abs() < 1e-15);
+        /// ```
+        ///
+        /// Order 20 is past single precision:
+        ///
+        /// ```compile_fail
+        /// use thermite::prelude::*;
+        ///
+        /// let y = Vector::<f32>::splat(0.25).smoothstep::<20>(None);
         /// ```
         fn smoothstep<const N: usize>(self, edges: Option<(Self, Self)>) -> Self;
 

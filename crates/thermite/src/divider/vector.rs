@@ -13,6 +13,7 @@ pub struct VectorDivider<R: Register> {
     pub shifts: Vector<R>,
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Clone for VectorDivider<R> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -22,10 +23,12 @@ impl<R: Register> Clone for VectorDivider<R> {
 
 impl<R: Register> Copy for VectorDivider<R> {}
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: IntegerRegister> VectorDivider<R>
 where
     R::Element: Denominator,
 {
+    #[may_panic]
     #[inline]
     pub fn new(divisor: Vector<R>) -> Self {
         Self::try_new(divisor).unwrap()

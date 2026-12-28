@@ -2,10 +2,11 @@ use crate::register::ZeroUpper;
 
 use super::*;
 
-/// POLYFILL: Shift right and sign extend 64-bit integers
+/// POLYFILL: Shift right and sign extend 64-bit integers. A count outside `0..64` gives an
+/// unspecified value, never a panic.
 #[inline(always)]
 pub unsafe fn _mm_srai_epi64x_v1(v: __m128i, cnt: i32) -> __m128i {
-    let m = _mm_set1_epi64x(1i64 << (63 - cnt));
+    let m = _mm_set1_epi64x(1i64.wrapping_shl(63u32.wrapping_sub(cnt as u32)));
     _mm_sub_epi64(_mm_xor_si128(_mm_srl_epi64(v, _mm_cvtsi32_si128(cnt)), m), m)
 }
 
@@ -295,23 +296,23 @@ pub unsafe fn _mm_zeroupper_mask_bytes<Z: ZeroUpper, const SIZE: usize>() -> __m
 // ===========================================================================
 // 8-bit (byte) lane polyfills. x86 has no native 8-bit shift or multiply, so
 // these emulate them with 16-bit ops + masking. They use only SSE2 intrinsics,
-// so v2/v3 inherit them through the polyfill re-export chain. All shift counts
-// are assumed to be in `0..8` (the byte element width); the *variable*-count
-// forms below handle out-of-range counts explicitly.
+// so v2/v3 inherit them through the polyfill re-export chain. A count of 8 or
+// more gives an unspecified value, but the mask must still clear every bit that
+// came from the neighbouring byte, so it is built with unbounded shifts.
 // ===========================================================================
 
 /// POLYFILL: logical left shift of each byte lane by a compile-time count.
 /// Shift as 16-bit, then mask off the bits that crossed byte boundaries.
 #[inline(always)]
 pub unsafe fn _mm_slli_epi8x_v1<const IMM8: i32>(v: __m128i) -> __m128i {
-    let keep = 0xFFu8.wrapping_shl(IMM8 as u32) as i8; // bits surviving inside a byte
+    let keep = 0xFFu8.unbounded_shl(IMM8 as u32) as i8; // bits surviving inside a byte
     _mm_and_si128(_mm_slli_epi16(v, IMM8), _mm_set1_epi8(keep))
 }
 
 /// POLYFILL: logical right shift of each byte lane by a compile-time count.
 #[inline(always)]
 pub unsafe fn _mm_srli_epi8x_v1<const IMM8: i32>(v: __m128i) -> __m128i {
-    let keep = (0xFFu8 >> IMM8) as i8;
+    let keep = 0xFFu8.unbounded_shr(IMM8 as u32) as i8;
     _mm_and_si128(_mm_srli_epi16(v, IMM8), _mm_set1_epi8(keep))
 }
 
@@ -320,7 +321,7 @@ pub unsafe fn _mm_srli_epi8x_v1<const IMM8: i32>(v: __m128i) -> __m128i {
 #[inline(always)]
 pub unsafe fn _mm_srai_epi8x_v1<const IMM8: i32>(v: __m128i) -> __m128i {
     let logical = _mm_srli_epi8x_v1::<IMM8>(v);
-    let m = _mm_set1_epi8((0x80u8 >> IMM8) as i8);
+    let m = _mm_set1_epi8(0x80u8.unbounded_shr(IMM8 as u32) as i8);
     _mm_sub_epi8(_mm_xor_si128(logical, m), m)
 }
 

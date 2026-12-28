@@ -141,6 +141,9 @@ fn the_scaled_sum_survives_inputs_the_direct_form_cannot() {
     // The full representable spread, smallest denormal against a large normal.
     close("hm extreme spread", hm([5e-324, 1e300]), 1e-323, 0.5);
     close("isi extreme spread", isi([5e-324, 1e300]), 5e-324, 0.5);
+
+    // And above MAX / N, where the count times the smallest input overflows.
+    close("hm near MAX", hm([1e308; 4]), 1e308, 4.0 * f64::EPSILON);
 }
 
 fn zeros_and_infinities_take_their_limits() {

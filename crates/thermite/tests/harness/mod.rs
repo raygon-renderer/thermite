@@ -24,7 +24,7 @@
 #![allow(dead_code)]
 
 use generic_array::{GenericArray, sequence::GenericSequence, typenum::Unsigned};
-use rand::{RngExt, rngs::SmallRng};
+use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
 use thermite::isa::InstructionSet;
 use thermite::register::{CoreRegister, MaskRegister, Register, Storage};
@@ -123,8 +123,9 @@ macro_rules! impl_diff_float {
                 }
             }
             fn close(got: Self, want: Self, tol: Tol) -> bool {
+                // Under `strict_ieee754` a NaN operand has one right answer (the other operand).
                 if let Tol::ExactOrNan = tol {
-                    if got.is_nan() || want.is_nan() {
+                    if cfg!(not(feature = "strict_ieee754")) && (got.is_nan() || want.is_nan()) {
                         return true;
                     }
                 }
@@ -244,9 +245,9 @@ impl_diff_int!(u64);
 /// exhaustive edge-case sweep).
 pub const TRIALS: usize = 4096;
 
-/// Build a deterministic RNG. Mirrors the helper the swizzle test relies on.
+/// The random generator every suite draws from. Fixed seed, so a failure reproduces.
 pub fn rng() -> SmallRng {
-    rand::make_rng()
+    SmallRng::seed_from_u64(0x7E81_317E_5EED_0001)
 }
 
 /// One input array of exactly `LANES` elements.
@@ -328,6 +329,23 @@ pub fn corpus<E: Diff>(lanes: usize, rng: &mut SmallRng) -> Vec<Vec<E>> {
         out.push(a);
     }
     out
+}
+
+/// Two input sets for a two-operand op, to be zipped: every ordered pair of edge values in some
+/// lane, then a [`corpus`] each. Two plain corpora list the edges in the same order, so each
+/// edge would meet only itself.
+pub fn corpus_pair<E: Diff>(lanes: usize, rng: &mut SmallRng) -> (Vec<Vec<E>>, Vec<Vec<E>>) {
+    let edges = E::edges();
+    let n = edges.len();
+    let (mut xs, mut ys): (Vec<Vec<E>>, Vec<Vec<E>>) = (Vec::new(), Vec::new());
+    for start in (0..n * n).step_by(lanes) {
+        let pairs = (start..start + lanes).map(|p| p % (n * n));
+        xs.push(pairs.clone().map(|p| edges[p / n]).collect());
+        ys.push(pairs.map(|p| edges[p % n]).collect());
+    }
+    xs.extend(corpus::<E>(lanes, rng));
+    ys.extend(corpus::<E>(lanes, rng));
+    (xs, ys)
 }
 
 /// Compare two lane slices, panicking with a precise diagnostic on the first
@@ -535,8 +553,7 @@ macro_rules! diff_binary {
     ($label:expr, $ut:ty, $rf:ty, $method:ident, $tol:expr) => {{
         let mut rng = $crate::harness::rng();
         let lanes = <<$ut as ::thermite::register::CoreRegister>::Lanes as ::generic_array::typenum::Unsigned>::USIZE;
-        let xs = $crate::harness::corpus::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
-        let ys = $crate::harness::corpus::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
+        let (xs, ys) = $crate::harness::corpus_pair::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             let got = $crate::harness::read::<$ut>(&<$ut>::$method(
                 $crate::harness::make_array::<$ut>(x),
@@ -724,8 +741,7 @@ macro_rules! diff_binary_finite {
         use $crate::harness::Diff as _;
         let mut rng = $crate::harness::rng();
         let lanes = <<$ut as ::thermite::register::CoreRegister>::Lanes as ::generic_array::typenum::Unsigned>::USIZE;
-        let xs = $crate::harness::corpus::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
-        let ys = $crate::harness::corpus::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
+        let (xs, ys) = $crate::harness::corpus_pair::<<$ut as ::thermite::register::Register>::Element>(lanes, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             if x.iter().chain(y.iter()).any(|v| !v.finite()) {
                 continue;
@@ -809,8 +825,7 @@ macro_rules! oracle_binary {
         let mut rng = $crate::harness::rng();
         let lanes = <<$ut as ::thermite::register::CoreRegister>::Lanes as ::generic_array::typenum::Unsigned>::USIZE;
         let oracle: fn($elem, $elem) -> $elem = $oracle;
-        let xs = $crate::harness::corpus::<$elem>(lanes, &mut rng);
-        let ys = $crate::harness::corpus::<$elem>(lanes, &mut rng);
+        let (xs, ys) = $crate::harness::corpus_pair::<$elem>(lanes, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             let got = $crate::harness::read::<$ut>(&<$ut>::$method(
                 $crate::harness::make_array::<$ut>(x),

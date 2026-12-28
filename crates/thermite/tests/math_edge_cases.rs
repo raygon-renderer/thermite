@@ -757,6 +757,77 @@ fn nth_root_extremes<S: Simd>() {
     );
 }
 
+/// Large arguments that land very close to a pole of `tan`, where the reduction cancels its
+/// leading bits and an absolute error in the reduced angle shows. Values from mpmath.
+#[allow(clippy::excessive_precision)]
+fn tan_near_a_pole_at_large_arguments<S: Simd>() {
+    let name = harness::label::<S>("");
+
+    let x = 16367173.0f32 * 2f32.powi(72);
+    let got = Vector::<S::f32x8>::splat(x).tan_p::<Precision>().extract::<0>() as f64;
+    let want = -619283318.95061386812;
+    assert!((got / want - 1.0).abs() <= 1e-6, "[{name}] tanf({x:e}) = {got:e}, want {want:e}");
+
+    let x = 6381956970095103.0f64 * 2f64.powi(797);
+    let got = Vector::<S::f64x4>::splat(x).tan_p::<Precision>().extract::<0>();
+    let want = -2133485385753703843.7;
+    assert!((got / want - 1.0).abs() <= 1e-14, "[{name}] tan({x:e}) = {got:e}, want {want:e}");
+}
+
+/// The top of the range, where the correctly rounded root raised back to the `n` overflows for
+/// most degrees. Root and power are inverse, so `n ln(root)` must give `ln(MAX)` back.
+fn nth_root_of_max<S: Simd>() {
+    let name = harness::label::<S>("");
+    for n in 5..200u32 {
+        let r = Vector::<S::f64x4>::splat(f64::MAX).nth_root_p::<Precision>(n).extract::<0>();
+        let back = r.ln() * n as f64;
+        assert!((back - f64::MAX.ln()).abs() <= 1e-12 * back, "[{name}] f64 MAX^(1/{n}) = {r:e}");
+
+        let r = Vector::<S::f32x8>::splat(f32::MAX).nth_root_p::<Precision>(n).extract::<0>();
+        let back = (r as f64).ln() * n as f64;
+        let tol = 4.0 * f32::EPSILON as f64 * n as f64;
+        assert!((back - (f32::MAX as f64).ln()).abs() <= tol, "[{name}] f32 MAX^(1/{n}) = {r:e}");
+    }
+
+    // Past `i32::MAX`: 2^(1/n) = 1 + ln(2)/n to first order.
+    for n in [3_000_000_000u32, u32::MAX] {
+        let r = Vector::<S::f64x4>::splat(2.0).nth_root(n).extract::<0>();
+        let want = 1.0 + core::f64::consts::LN_2 / n as f64;
+        assert!((r - want).abs() <= 1e-15, "[{name}] 2^(1/{n}) = {r}");
+    }
+}
+
+/// Limits and NaN at the default policy for functions whose correction or clamp can lose them.
+fn default_policy_limits<S: Simd>() {
+    let name = harness::label::<S>("");
+    let (inf, nan) = (f64::INFINITY, f64::NAN);
+    let d = |x: f64| Vector::<S::f64x4>::splat(x);
+    let f = |x: f32| Vector::<S::f32x8>::splat(x);
+
+    // The table rows with a zero or negative low word.
+    for n in [3u32, 4, 10, 14, 16, 32] {
+        assert_eq!(d(0.0).log_n_p::<Performance>(n).extract::<0>(), -inf, "[{name}] f64 log_{n}(0)");
+        assert_eq!(d(inf).log_n_p::<Performance>(n).extract::<0>(), inf, "[{name}] f64 log_{n}(inf)");
+        assert_eq!(f(0.0).log_n_p::<Performance>(n).extract::<0>(), f32::NEG_INFINITY, "[{name}] f32 log_{n}(0)");
+    }
+
+    assert_eq!(f(0.0).powi_p::<Performance>(-1).extract::<0>(), f32::INFINITY, "[{name}] 0^-1");
+    assert_eq!(f(f32::INFINITY).powi_p::<Performance>(-2).extract::<0>(), 0.0, "[{name}] inf^-2");
+
+    assert!(d(nan).logaddexp(d(1.0)).extract::<0>().is_nan(), "[{name}] logaddexp(NaN, 1)");
+    assert!(d(1.0).logaddexp(d(nan)).extract::<0>().is_nan(), "[{name}] logaddexp(1, NaN)");
+    assert_eq!(d(inf).logaddexp(d(inf)).extract::<0>(), inf, "[{name}] logaddexp(inf, inf)");
+
+    assert!(d(nan).smoothstep_p::<Performance, 3>(None).extract::<0>().is_nan(), "[{name}] smoothstep(NaN)");
+    assert!(d(nan).smoothstep_derivative_p::<Performance, 3>(None).extract::<0>().is_nan(), "[{name}] smoothstep'(NaN)");
+    assert!(d(nan).inverse_smoothstep_p::<Performance, 2>(None).extract::<0>().is_nan(), "[{name}] inverse_smoothstep::<2>(NaN)");
+    assert!(d(nan).inverse_smoothstep_p::<Performance, 3>(None).extract::<0>().is_nan(), "[{name}] inverse_smoothstep::<3>(NaN)");
+
+    // (1 + x^2)/(2 + x^2) is even.
+    let r = d(-1e160).poly_rational_n_p::<Precision, 3, 3>(&[1.0, 0.0, 1.0], &[2.0, 0.0, 1.0]);
+    assert_eq!(r.extract::<0>(), 1.0, "[{name}] rational at -1e160");
+}
+
 // -------------------------------------------------------
 // wrap_angle at large |x|. A fused `x - n * TAU` drifts by `n * (2pi - TAU)`,
 // ~0.04 rad by x = 1e15, and gives outright WRONG angles (e.g. -3.164 for
@@ -905,6 +976,16 @@ fn nth_root_low_tiers() {
         "Medium",
         [(5, 3e-10), (8, 1.5e-8), (16, 4e-6), (32, 5e-4)]
     );
+}
+
+/// Constant terms have a zero second difference and no limit, so the sum must not converge.
+#[test]
+fn aitken_sum_rejects_constant_terms() {
+    use thermite::math::algorithms::aitken_sum;
+    type D = Vector<f64>;
+
+    let r = aitken_sum::<D, Precision, _>(D::splat(1e-6), GenericMask::TRUTHY, 0, 100, |_| D::ONE);
+    assert!(r.is_err(), "a divergent sum was reported as converged");
 }
 
 /// `smooth_interpolator_inverse` solves `l t^2 - (l + 2) t + 1 = 0` for

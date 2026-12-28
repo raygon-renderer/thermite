@@ -218,3 +218,21 @@ fn halley_converges_cubically() {
         assert!((r - a.cbrt()).abs() <= 1e-13, "bracketed cbrt({a}) = {r}");
     }
 }
+
+/// A masked-off lane without a root in the bracket is ignored, the debug bracket check included.
+#[test]
+fn bounded_ignores_inactive_lanes() {
+    use thermite::math::algorithms::{RootFinder, StandardNewton};
+    type V = Vector<<Scalar as Simd>::f64x4>;
+    // x^2 - a on [1, 2]: lanes 1 and 3 have no root there.
+    let a = V::new([2.0, 9.0, 3.0, -1.0]);
+    let active = a.cmp_gt(V::ONE) & a.cmp_lt(V::splat(4.0));
+    let (root, conv) = StandardNewton::new(V::splat(1e-14))
+        .bounded(V::ONE, V::TWO)
+        .solve::<Precision, _>(V::splat(1.5), active, |x: V| (x * x - a, x + x));
+    assert!(conv.all());
+    let root = root.into_array();
+    for (lane, a) in [(0, 2.0f64), (2, 3.0)] {
+        assert!((root[lane] - a.sqrt()).abs() <= 1e-13, "sqrt({a}) = {}", root[lane]);
+    }
+}

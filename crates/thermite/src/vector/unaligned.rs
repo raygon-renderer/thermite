@@ -12,6 +12,7 @@ use super::GenericVector;
 #[repr(transparent)]
 pub struct Unaligned<'a, V: GenericVector>(pub(crate) &'a [V::Element]);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> Clone for Unaligned<'a, V> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -21,18 +22,18 @@ impl<'a, V: GenericVector> Clone for Unaligned<'a, V> {
 
 impl<'a, V: GenericVector> Copy for Unaligned<'a, V> {}
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> Unaligned<'a, V> {
     /// Read a vector at the given index. Returns `None` if the index is out of bounds.
     #[inline(always)]
     pub fn read(&self, idx: usize) -> Option<V> {
-        let idx = idx * <V::Lanes as Unsigned>::USIZE;
-
-        if crate::unlikely(idx >= self.0.len()) {
+        if crate::unlikely(idx >= self.len()) {
             return None;
         }
 
-        // SAFETY: Length was assured to be a multiple of vector lanes at construction.
-        unsafe { Some(V::load_unaligned(self.0.as_ptr().add(idx))) }
+        // SAFETY: `idx` is below the number of whole vectors, so this neither overflows nor
+        // leaves the slice.
+        unsafe { Some(V::load_unaligned(self.0.as_ptr().add(idx * <V::Lanes as Unsigned>::USIZE))) }
     }
 
     /// Get the underlying slice.
@@ -44,13 +45,14 @@ impl<'a, V: GenericVector> Unaligned<'a, V> {
     /// Attempt to get an aligned slice of vectors.
     ///
     /// Returns `None` if the underlying slice is not properly aligned, or if `V`
-    /// is padded (its size is not `LANES` elements, e.g. a 3-lane vector).
+    /// is padded (its size is not `LANES` elements, e.g. a 3-lane vector) or a composite
+    /// (its layout in memory differs from that of its elements).
     ///
     /// This is provided for cases where `Unaligned` was constructed from
     /// a slice that is actually aligned, allowing for more efficient processing.
     #[inline(always)]
     pub fn try_aligned(&self) -> Option<&'a [V]> {
-        if const { size_of::<V>() != size_of::<V::Element>() * <V::Lanes as Unsigned>::USIZE } {
+        if const { !super::has_slice_layout::<V>() } {
             return None;
         }
 
@@ -70,18 +72,18 @@ impl<'a, V: GenericVector> Unaligned<'a, V> {
 #[repr(transparent)]
 pub struct UnalignedMut<'a, V: GenericVector>(pub(crate) &'a mut [V::Element]);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> UnalignedMut<'a, V> {
     /// Write a vector at the given index. Returns `false` if the index is out of bounds.
     #[inline(always)]
     pub fn write(&mut self, idx: usize, value: V) -> bool {
-        let idx = idx * <V::Lanes as Unsigned>::USIZE;
-
-        if crate::unlikely(idx >= self.0.len()) {
+        if crate::unlikely(idx >= self.len()) {
             return false;
         }
 
-        // SAFETY: Length was assured to be a multiple of vector lanes at construction.
-        unsafe { value.store_unaligned(self.0.as_mut_ptr().add(idx)) };
+        // SAFETY: `idx` is below the number of whole vectors, so this neither overflows nor
+        // leaves the slice.
+        unsafe { value.store_unaligned(self.0.as_mut_ptr().add(idx * <V::Lanes as Unsigned>::USIZE)) };
 
         true
     }
@@ -98,13 +100,14 @@ impl<'a, V: GenericVector> UnalignedMut<'a, V> {
     /// Attempt to get an aligned mutable slice of vectors.
     ///
     /// Returns `Err(self)` if the underlying slice is not properly aligned, or if
-    /// `V` is padded (its size is not `LANES` elements, e.g. a 3-lane vector).
+    /// `V` is padded (its size is not `LANES` elements, e.g. a 3-lane vector) or a
+    /// composite (its layout in memory differs from that of its elements).
     ///
     /// This is provided for cases where `UnalignedMut` was constructed from
     /// a slice that is actually aligned, allowing for more efficient processing.
     #[inline(always)]
     pub fn try_aligned_mut(self) -> Result<&'a mut [V], Self> {
-        if const { size_of::<V>() != size_of::<V::Element>() * <V::Lanes as Unsigned>::USIZE } {
+        if const { !super::has_slice_layout::<V>() } {
             return Err(self);
         }
 
@@ -121,6 +124,7 @@ impl<'a, V: GenericVector> UnalignedMut<'a, V> {
 // No `Deref` to `Unaligned`: that is `Copy` with the full `'a`, so it would let
 // a shared view of the data outlive a later `write` (aliasing UB). The shared
 // accessors below borrow `self` instead.
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> UnalignedMut<'a, V> {
     /// Number of whole vectors in the view.
     #[inline(always)]
@@ -147,6 +151,7 @@ impl<'a, V: GenericVector> UnalignedMut<'a, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> IntoIterator for UnalignedMut<'a, V> {
     type Item = UnalignedVectorMut<'a, V>;
     type IntoIter = UnalignedIterMut<'a, V>;
@@ -163,6 +168,7 @@ impl<'a, V: GenericVector> IntoIterator for UnalignedMut<'a, V> {
 #[repr(transparent)]
 pub struct UnalignedVectorMut<'a, V: GenericVector>(&'a mut [V::Element]);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> UnalignedVectorMut<'_, V> {
     /// Load the vector with an unaligned load.
     #[inline(always)]
@@ -182,6 +188,7 @@ impl<V: GenericVector> UnalignedVectorMut<'_, V> {
 /// Iterator over the disjoint vector-sized pieces of an [`UnalignedMut`].
 pub struct UnalignedIterMut<'a, V: GenericVector>(&'a mut [V::Element]);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> Iterator for UnalignedIterMut<'a, V> {
     type Item = UnalignedVectorMut<'a, V>;
 
@@ -206,6 +213,7 @@ impl<'a, V: GenericVector> Iterator for UnalignedIterMut<'a, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> DoubleEndedIterator for UnalignedIterMut<'a, V> {
     #[inline(always)]
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -223,6 +231,7 @@ impl<'a, V: GenericVector> DoubleEndedIterator for UnalignedIterMut<'a, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> ExactSizeIterator for UnalignedIterMut<'a, V> {
     #[inline(always)]
     fn len(&self) -> usize {
@@ -230,6 +239,7 @@ impl<'a, V: GenericVector> ExactSizeIterator for UnalignedIterMut<'a, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> Iterator for Unaligned<'a, V> {
     type Item = V;
 
@@ -250,6 +260,7 @@ impl<'a, V: GenericVector> Iterator for Unaligned<'a, V> {
     }
 
     #[inline]
+    #[may_panic]
     fn fold<B, F>(self, mut init: B, mut f: F) -> B
     where
         Self: Sized,
@@ -291,6 +302,7 @@ impl<'a, V: GenericVector> Iterator for Unaligned<'a, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> DoubleEndedIterator for Unaligned<'a, V> {
     #[inline(always)]
     fn next_back(&mut self) -> Option<Self::Item> {
@@ -310,6 +322,7 @@ impl<'a, V: GenericVector> DoubleEndedIterator for Unaligned<'a, V> {
         }
     }
 
+    #[may_panic]
     fn rfold<B, F>(self, mut init: B, mut f: F) -> B
     where
         Self: Sized,
@@ -329,6 +342,7 @@ impl<'a, V: GenericVector> DoubleEndedIterator for Unaligned<'a, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<'a, V: GenericVector> ExactSizeIterator for Unaligned<'a, V> {
     #[inline(always)]
     fn len(&self) -> usize {

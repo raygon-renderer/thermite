@@ -51,6 +51,10 @@ use generic_array::{ArrayLength, GenericArray, typenum::Unsigned};
 
 mod generic;
 
+/// Public for `thermite-dual`, whose slice norms scale their values the way `hypot_s` does.
+#[doc(hidden)]
+pub use generic::pow2_scales;
+
 /// Scalarized `libm` machinery for the [`Reference`](PrecisionPolicy::Reference) tier.
 ///
 /// Public because the sibling crates wire their own reference arms with it
@@ -535,7 +539,8 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
             return n.approx_div_p::<P>(d);
         }
 
-        let invert = x.cmp_gt(Self::ONE);
+        // On `|x|`: a large negative `x` overflows the direct polynomials just as a positive one.
+        let invert = x.abs().cmp_gt(Self::ONE);
 
         let mut n0 = Self::EMPTY;
         let mut n1 = Self::EMPTY;
@@ -907,7 +912,7 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         let mut res = Self::ONE;
 
         let mut e = if e < 0 {
-            x = Self::approx_reciprocal::<P>(x);
+            x = powi_reciprocal::<Self, E, P>(x);
 
             e.wrapping_neg() as u32
         } else {
@@ -936,7 +941,7 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
         let mut x = self;
         let mut res = Self::ONE;
 
-        x = e.is_negative().select(Self::approx_reciprocal::<P>(x), x);
+        x = e.is_negative().select(powi_reciprocal::<Self, E, P>(x), x);
         e = e.abs();
 
         loop {
@@ -953,6 +958,40 @@ pub trait SpecializedCoreMath<E>: FloatVector<Element = E> + PrimalProjection {
             x = x.square();
         }
     }
+}
+
+/// `1 / x` for a negative integer power: [`approx_reciprocal`](SpecializedCoreMath::approx_reciprocal)
+/// with its ends repaired under `check_overflow`. The Newton step there gives NaN at `x = 0` and
+/// `x = inf`, where the raw estimate is already the exact answer.
+#[inline(always)]
+fn powi_reciprocal<V: SpecializedCoreMath<E>, E, P: Policy>(x: V) -> V {
+    let y = V::approx_reciprocal::<P>(x);
+
+    // The policies that refine an estimate: see `approx_reciprocal`.
+    if const {
+        V::HAS_APPROX_RCP
+            && P::POLICY.check_overflow
+            && P::POLICY.precision.gt(PrecisionPolicy::Worst)
+            && P::POLICY.precision.lt(PrecisionPolicy::Best)
+            && !matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve)
+    } {
+        let y0 = x.rcp();
+        return y0.is_finite().bitandnot(y0.is_zero()).select(y, y0);
+    }
+
+    y
+}
+
+/// `x` with subnormals zeroed wherever `ln` reads them as zero, which is every policy but
+/// `Preserve`. The entropy family's zero guards test this, so that a guard and the logarithm
+/// beside it agree on what zero is: otherwise a subnormal `x` gives `x * -inf`.
+#[inline(always)]
+fn flush_like_ln<V: FloatVector, P: Policy>(x: V) -> V {
+    if const { matches!(P::POLICY.denormal_behavior, DenormalBehavior::Preserve) } {
+        return x;
+    }
+
+    x.nz(x.abs().cmp_lt(V::MIN_POSITIVE))
 }
 
 /// **Experimental.** Specialized counterpart to
@@ -1102,7 +1141,16 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
 
     #[inline(always)]
     fn xlogy<P: Policy>(self, y: Self) -> Self {
-        Self::xlog_guarded(self, y, Self::ln::<P>(y))
+        #[allow(unused_mut)]
+        let mut x = self;
+
+        // `ln` flushes `y`, so `x` is flushed with it, or two subnormals give `x * -inf`.
+        #[cfg(not(target_arch = "spirv"))]
+        if let Some([flushed]) = FlushDenormals::<P>::flush_denormals([x]) {
+            x = flushed;
+        }
+
+        Self::xlog_guarded(x, y, Self::ln::<P>(y))
     }
 
     #[inline(always)]
@@ -1158,13 +1206,14 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
     /// extra cost.
     #[inline(always)]
     fn exp_scaled<P: Policy, const SCALE: i32>(self) -> Self {
+        // Repeated squaring of 2 or 1/2 is exact, and has no integer range to leave.
         let factor = if const { SCALE >= 0 } {
-            E::from_ratio(1, (1 as crate::LargeInt) << SCALE.unsigned_abs())
+            Self::HALF.powi_p::<P>(SCALE)
         } else {
-            E::from_int((1 as crate::LargeInt) << SCALE.unsigned_abs())
+            Self::TWO.powi_p::<P>(SCALE.wrapping_neg())
         };
 
-        Self::exp::<P>(self) * Self::splat(factor)
+        Self::exp::<P>(self) * factor
     }
 
     fn exp2<P: Policy>(self) -> Self;
@@ -1324,7 +1373,7 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
     /// policy), for `n >= 5`, on
     /// `self` with an odd root's sign already stripped, so a negative `self` here means an
     /// even root of a negative number. `N` is the degree when the caller knows it at compile
-    /// time and `0` otherwise, and a nonzero `N` always equals `n`. Both callers share the
+    /// time and `0` otherwise. A nonzero `N` takes precedence over `n`. Both callers share the
     /// arithmetic, which keeps them bit-identical. A good estimate needs the element's bit
     /// pattern, which a generic body cannot reach at a concrete width, so the default
     /// declines and `ps`/`pd` override it.
@@ -1370,20 +1419,21 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
                 let y = x.powf_p::<LessPrecision<P>>(Self::splat(E::from_ratio(1, N as crate::LargeInt)));
 
                 // One iteration of Halley's method for nth root
-                let y_n = y.powi_p::<P>(N as i32);
+                let y_nm1 = y.powi_p::<P>(N as i32 - 1);
 
                 let np1 = Self::splat(E::from_int((N + 1) as crate::LargeInt));
                 let nm1 = Self::splat(E::from_int((N - 1) as crate::LargeInt));
 
                 // Dimensionless form of the correction: q = y^N / x is ~1 whatever the
                 // magnitude of x, so t ~ guess_error / 2N and nothing here can overflow
-                // or underflow. The textbook `y * (x - y^N) / ((N+1) y^N + (N-1) x)` has
+                // or underflow. It is formed as (y^(N-1) / x) * y, about (1/y) * y, because y^N
+                // itself can round past MAX when x is near it. The textbook `y * (x - y^N) / ((N+1) y^N + (N-1) x)` has
                 // an O(x^{(N+1)/N}) numerator: for N = 5 it overflows past x ~ 1e269
                 // (returning infinities with arbitrary sign) and underflows to zero below
                 // x ~ 1e-250, silently dropping the refinement there. The extra
                 // division's rounding only perturbs t by ~ulp, an O(ulp/2N) relative
                 // effect on y, far below the final rounding.
-                let q = y_n / x;
+                let q = (y_nm1 / x) * y;
                 let t = (Self::ONE - q) / q.mul_adde(np1, nm1);
 
                 // y += 2*y*t
@@ -1437,13 +1487,20 @@ pub trait SpecializedTranscendentalMath<E>: SpecializedCoreMath<E> {
                 }
 
                 let y = x.powf_p::<LessPrecision<P>>(Self::splat(E::from_ratio(1, n as crate::LargeInt)));
-                let y_n = y.powi_p::<P>(n as i32);
 
-                let np1 = Self::splat(E::from_int((n + 1) as crate::LargeInt));
+                // Degrees whose `n - 1` leaves `powi`'s range. There the guess is `1 + O(1e-7)`,
+                // and `y^n` would only feed `powf`'s own rounding back into it.
+                let Ok(nm1_i32) = i32::try_from(n - 1) else {
+                    return if odd { y.neg_c(is_neg) } else { y };
+                };
+
+                let y_nm1 = y.powi_p::<P>(nm1_i32);
+
+                let np1 =Self::splat(E::from_int((n + 1) as crate::LargeInt));
                 let nm1 = Self::splat(E::from_int((n - 1) as crate::LargeInt));
 
                 // The dimensionless Halley step. See the const form for why.
-                let q = y_n / x;
+                let q = (y_nm1 / x) * y;
                 let t = (Self::ONE - q) / q.mul_adde(np1, nm1);
                 let mut y2 = t.mul_adde(y + y, y);
 
@@ -1595,8 +1652,9 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     /// is specific to this one.
     #[inline(always)]
     fn entr<P: Policy>(self) -> Self {
-        let v = Self::xlog_guarded(self, self, Self::ln::<P>(self));
-        self.cmp_lt(Self::ZERO).select(Self::NEG_INFINITY, -v)
+        let x = flush_like_ln::<Self, P>(self);
+        let v = Self::xlog_guarded(x, x, Self::ln::<P>(x));
+        x.cmp_lt(Self::ZERO).select(Self::NEG_INFINITY, -v)
     }
 
     /// `ln(x/y)` for positive `x` and `y`, accurate near `x = y` where the plain ratio is
@@ -1648,17 +1706,23 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     }
 
     /// `x ln(x/y)`, the Kullback-Leibler summand, extended by `0` at `x = 0, y >= 0` and
-    /// `+inf` everywhere else in the plane.
+    /// `+inf` everywhere else in the plane. NaN in either argument propagates.
     #[inline(always)]
     fn rel_entr<P: Policy>(self, y: Self) -> Self {
+        let x = flush_like_ln::<Self, P>(self);
+
         // Explicit comparisons rather than the sign-bit predicates: -0.0 has to count as
         // zero here, and `is_negative` would call it negative.
-        let inside = self.cmp_gt(Self::ZERO) & y.cmp_gt(Self::ZERO);
-        let at_zero = self.cmp_eq(Self::ZERO) & y.cmp_ge(Self::ZERO);
+        let inside = x.cmp_gt(Self::ZERO) & y.cmp_gt(Self::ZERO);
+        let at_zero = x.cmp_eq(Self::ZERO) & y.cmp_ge(Self::ZERO);
+        let nan = x.is_nan() | y.is_nan();
 
-        let v = self * Self::ln_ratio::<P>(self, y);
+        let v = x * Self::ln_ratio::<P>(x, y);
 
-        at_zero.select(Self::ZERO, inside.select(v, Self::INFINITY))
+        at_zero.select(
+            Self::ZERO,
+            inside.select(v, nan.select(Self::NAN, Self::INFINITY)),
+        )
     }
 
     /// [`rel_entr`](Self::rel_entr) plus the Bregman tail `-x + y`, which is what makes this
@@ -1686,24 +1750,27 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
     /// the direct form's `1.0e+00`.
     #[inline(always)]
     fn kl_div<P: Policy>(self, y: Self) -> Self {
-        let inside = self.cmp_gt(Self::ZERO) & y.cmp_gt(Self::ZERO);
-        let at_zero = self.cmp_eq(Self::ZERO) & y.cmp_ge(Self::ZERO);
+        let x = flush_like_ln::<Self, P>(self);
 
-        let u = (y - self) / self;
+        let inside = x.cmp_gt(Self::ZERO) & y.cmp_gt(Self::ZERO);
+        let at_zero = x.cmp_eq(Self::ZERO) & y.cmp_ge(Self::ZERO);
+        let nan = x.is_nan() | y.is_nan();
+
+        let u = (y - x) / x;
         let near = u.abs().cmp_lt(Self::HALF);
 
         let v = if const { !P::POLICY.avoid_branching } && near.all() {
-            -(self * Self::log1pmx::<P>(u))
+            -(x * Self::log1pmx::<P>(u))
         } else if const { !P::POLICY.avoid_branching } && near.none() {
-            self.mul_adde(Self::ln_ratio::<P>(self, y), y - self)
+            x.mul_adde(Self::ln_ratio::<P>(x, y), y - x)
         } else {
             near.select(
-                -(self * Self::log1pmx::<P>(u)),
-                self.mul_adde(Self::ln_ratio::<P>(self, y), y - self),
+                -(x * Self::log1pmx::<P>(u)),
+                x.mul_adde(Self::ln_ratio::<P>(x, y), y - x),
             )
         };
 
-        at_zero.select(y, inside.select(v, Self::INFINITY))
+        at_zero.select(y, inside.select(v, nan.select(Self::NAN, Self::INFINITY)))
     }
 
     #[inline(always)]
@@ -1751,8 +1818,9 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         let mut r = m + Self::ln_1p::<P>(Self::exp::<P>(-d));
 
         if const { P::POLICY.check_overflow } {
-            // a == b == +-inf makes a - b NaN, but the answer is that infinity (= m).
-            r = d.is_nan().select(m, r);
+            // a == b == +-inf makes a - b NaN, but the answer is that infinity (= m). A NaN
+            // operand makes it NaN too, and compares unequal, so it propagates through `r`.
+            r = (d.is_nan() & self.cmp_eq(other)).select(m, r);
         }
 
         r
@@ -1774,10 +1842,19 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         // function that already fills it in (`atanhc(0) = 1`, giving the arithmetic mean,
         // which is the correct limit), so the guard below is only for exact equality, where
         // f is 0/0 rather than 0.
+        //
+        // The arithmetic mean `h` is formed from halves, so that `x + y` cannot overflow.
         let d = self - other;
-        let s = self + other;
-        let f = Self::approx_div::<P>(d, s);
-        let mut r = Self::approx_div::<P>(s, Self::atanhc::<P>(f) * Self::TWO);
+        let h = self.mul_adde(Self::HALF, other * Self::HALF);
+        let f = Self::approx_div::<P>(d * Self::HALF, h);
+        let mut r = Self::approx_div::<P>(h, Self::atanhc::<P>(f));
+
+        // Far apart (a ratio past 3), `f` rounds toward +-1, where `atanh` is ill-conditioned
+        // and then infinite, while neither half of the defining form cancels.
+        let far = f.abs().cmp_gt(Self::HALF);
+        if const { P::POLICY.avoid_branching } || far.any() {
+            r = far.select(Self::approx_div::<P>(d, Self::ln_ratio::<P>(self, other)), r);
+        }
 
         if const { P::POLICY.check_overflow } {
             // x == y makes f itself 0/0, so the limit has to be supplied here.
@@ -2011,12 +2088,14 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
 
             let odd = const { SmoothstepCentered::<N>::ODD };
             let exp = const { SmoothstepCentered::<N>::EXP };
+            const { assert!(all_exact::<E, N>(&SmoothstepCentered::<N>::ODD), "smoothstep order too high for this element type") };
 
-            let mut y = Self::splat(E::from_int(odd[N - 1])) * Self::TWO.powi_p::<P>(exp[N - 1]);
+            // Exact by the assertion above, so the fallback is never taken.
+            let mut y = Self::splat(E::try_from_int(odd[N - 1]).unwrap_or(E::ZERO)) * Self::TWO.powi_p::<P>(exp[N - 1]);
             let mut k = N - 1;
             while k > 0 {
                 k -= 1;
-                let c = Self::splat(E::from_int(odd[k])) * Self::TWO.powi_p::<P>(exp[k]);
+                let c = Self::splat(E::try_from_int(odd[k]).unwrap_or(E::ZERO)) * Self::TWO.powi_p::<P>(exp[k]);
                 y = y.mul_adde(z, c);
             }
 
@@ -2049,13 +2128,18 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             dt_dx
         } else {
             if const { P::POLICY.check_overflow } {
-                t = t.clamp(Self::ZERO, Self::ONE);
+                t = clamp_unit_keep_nan(t);
             }
 
             // S'(t) = c (t (1 - t))^(N - 1), c = (2N - 1) C(2N - 2, N - 1): one product
             // and a power, accurate everywhere (1 - t is exact where it matters).
-            let c = const { (2 * N as crate::LargeInt - 1) * binomial(2 * N as i32 - 2, N as i32 - 1) };
-            Self::splat(E::from_int(c)) * (t * (Self::ONE - t)).powi_p::<P>(N as i32 - 1) * dt_dx
+            let c = const {
+                let c = (2 * N as crate::LargeInt - 1) * binomial(2 * N as i32 - 2, N as i32 - 1);
+                assert!(c.unsigned_abs() < E::MAX_LARGE_UINT, "smoothstep order too high for this element type");
+                c
+            };
+            // Exact by the assertion above, so the fallback is never taken.
+            Self::splat(E::try_from_int(c).unwrap_or(E::ZERO)) * (t * (Self::ONE - t)).powi_p::<P>(N as i32 - 1) * dt_dx
         }
     }
 
@@ -2083,8 +2167,13 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
 
         // The bracket needs f(0) = -y strictly negative and f(1) = 1 - y not, so the solve
         // runs on y clamped into (0, 1]; lanes at or past either end get the exact endpoint
-        // afterwards (S(0) = 0, S(1) = 1), which also covers out-of-range y.
-        let ys = y.clamp(Self::MIN_POSITIVE, Self::ONE);
+        // afterwards (S(0) = 0, S(1) = 1), which also covers out-of-range y. A NaN fails the
+        // compare and solves as MIN_POSITIVE, since `max` would keep it on some backends and
+        // leave the bracket without a sign change. It is restored afterwards.
+        let ys = y
+            .cmp_gt(Self::MIN_POSITIVE)
+            .select(y, Self::MIN_POSITIVE)
+            .min(Self::ONE);
 
         crate::const_match! { N;
             0 => return y.step_p::<P>(Self::HALF),
@@ -2098,7 +2187,7 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
             // back an ulp off through asin/sin, so both get the same treatment as the
             // Newton path below: clamp, then exact endpoints.
             let yc = if const { P::POLICY.check_overflow } {
-                y.clamp(Self::ZERO, Self::ONE)
+                clamp_unit_keep_nan(y)
             } else {
                 y
             };
@@ -2162,7 +2251,14 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         // const-evaluated) for N = 0/1, where `N - 2` would underflow at compile time.
         #[inline(always)]
         fn eval<V: FloatVector + CoreMathWithPolicy, P: Policy, const N: usize>(t: V) -> (V, V) {
-            let c = const { (2 * N as crate::LargeInt - 1) * binomial(2 * N as i32 - 2, N as i32 - 1) };
+            let c = const {
+                let c = (2 * N as crate::LargeInt - 1) * binomial(2 * N as i32 - 2, N as i32 - 1);
+                assert!(
+                    c.unsigned_abs() < <V::Element as FloatElement>::MAX_LARGE_UINT,
+                    "smoothstep order too high for this element type"
+                );
+                c
+            };
 
             let n = V::ONE - t;
             let a = t.powi_p::<P>(N as i32 - 2);
@@ -2170,7 +2266,8 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
 
             // The derivative needs no clamp: every solve below is bracketed.
             let s_over_t = (a * t) * smoothstep_shifted::<V, P, N>(t);
-            let ds = V::splat(<V::Element as FloatElement>::from_int(c)) * ab * (t * n);
+            // Exact by the assertion above, so the fallback is never taken.
+            let ds = V::splat(<V::Element as FloatElement>::try_from_int(c).unwrap_or(<V::Element as crate::element::Element>::ZERO)) * ab * (t * n);
             (s_over_t, ds)
         }
 
@@ -2191,7 +2288,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
                 );
 
             let t = y.cmp_le(Self::ZERO).select(Self::ZERO, v);
-            let t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
+            let mut t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
+
+            if const { P::POLICY.check_overflow } {
+                t = y.is_nan().select(y, t);
+            }
 
             return match edges {
                 Some((a, _)) => t.mul_adde(ba, a),
@@ -2237,7 +2338,11 @@ pub trait SpecializedRealMath<E>: SpecializedTranscendentalMath<E> + Specialized
         let v = flip.select(Self::ONE - u, u);
 
         let t = y.cmp_le(Self::ZERO).select(Self::ZERO, v);
-        let t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
+        let mut t = y.cmp_ge(Self::ONE).select(Self::ONE, t);
+
+        if const { P::POLICY.check_overflow } {
+            t = y.is_nan().select(y, t);
+        }
 
         match edges {
             Some((a, _)) => t.mul_adde(ba, a),
@@ -2374,6 +2479,14 @@ impl<const N: usize> Smoothstep<N> {
     };
 }
 
+/// `t` clamped to `[0, 1]` with NaN kept. `clamp` would turn a NaN into a bound on the backends
+/// whose `min`/`max` return their second operand.
+#[inline(always)]
+fn clamp_unit_keep_nan<V: FloatVector>(t: V) -> V {
+    let t = t.cmp_lt(V::ZERO).select(V::ZERO, t);
+    t.cmp_gt(V::ONE).select(V::ONE, t)
+}
+
 /// `S_N(t) / t^N` expanded about `t = 1/2`: `sum_j R_j 2^(j + 1 - N) (t - 1/2)^j`, the
 /// powers of two exact and folded into the constants. Well conditioned on `[0, 1/2]`, where
 /// [`smoothstep`](SpecializedRealMath::smoothstep) folds its input and
@@ -2383,14 +2496,30 @@ impl<const N: usize> Smoothstep<N> {
 fn smoothstep_shifted<V: FloatVector + CoreMathWithPolicy, P: Policy, const N: usize>(t: V) -> V {
     let w = t - V::HALF;
     let r = const { SmoothstepFolded::<N>::R };
-    let mut y = V::splat(<V::Element as FloatElement>::from_int(r[N - 1]));
+    const { assert!(all_exact::<V::Element, N>(&SmoothstepFolded::<N>::R), "smoothstep order too high for this element type") };
+
+    // Exact by the assertion above, so the fallback is never taken.
+    let mut y = V::splat(<V::Element as FloatElement>::try_from_int(r[N - 1]).unwrap_or(<V::Element as crate::element::Element>::ZERO));
     let mut j = N - 1;
     while j > 0 {
         j -= 1;
-        let c = V::splat(<V::Element as FloatElement>::from_int(r[j])) * V::TWO.powi_p::<P>(j as i32 + 1 - N as i32);
+        let c = V::splat(<V::Element as FloatElement>::try_from_int(r[j]).unwrap_or(<V::Element as crate::element::Element>::ZERO))
+            * V::TWO.powi_p::<P>(j as i32 + 1 - N as i32);
         y = y.mul_adde(w, c);
     }
     y
+}
+
+/// Whether every entry is below `E`'s exact integer range, so `try_from_int` accepts it.
+const fn all_exact<E: FloatElement, const N: usize>(table: &[crate::LargeInt; N]) -> bool {
+    let mut i = 0;
+    while i < N {
+        if table[i].unsigned_abs() >= E::MAX_LARGE_UINT {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// `C(n, k)` in `i128`, for the coefficient builders below.

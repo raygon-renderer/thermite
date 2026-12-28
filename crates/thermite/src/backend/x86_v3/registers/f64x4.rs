@@ -473,15 +473,15 @@ impl NumericRegister for F64x4V3 {
     const MAX: Storage<Self> = reg::<Self, 4>([f64::MAX; 4]);
 
     fn min_element(value: Storage<Self>) -> Self::Element {
-        _mm256_reduce_pd_v3!(value; _mm_min_pd _mm_min_sd)
+        _mm256_reduce_pd_v3!(value; _mm_fmin_pdx_v1 _mm_fmin_sdx_v1)
     }
 
     fn max_element(value: Storage<Self>) -> Self::Element {
-        _mm256_reduce_pd_v3!(value; _mm_max_pd _mm_max_sd)
+        _mm256_reduce_pd_v3!(value; _mm_fmax_pdx_v1 _mm_fmax_sdx_v1)
     }
 
     fn min_max_element(value: Storage<Self>) -> (Self::Element, Self::Element) {
-        _mm256_reduce2_pd_v3!(value; _mm_min_pd _mm_min_sd, _mm_max_pd _mm_max_sd)
+        _mm256_reduce2_pd_v3!(value; _mm_fmin_pdx_v1 _mm_fmin_sdx_v1, _mm_fmax_pdx_v1 _mm_fmax_sdx_v1)
     }
 
     fn sum_elements(value: Storage<Self>) -> Self::Element {
@@ -755,11 +755,11 @@ impl LinAlg3Register for F64x4V3 {
     }
 
     fn min_element3(value: Storage<Self>) -> Self::Element {
-        _mm256_reduce_pd3_v3!(value; _mm_min_sd)
+        _mm256_reduce_pd3_v3!(value; _mm_fmin_sdx_v1)
     }
 
     fn max_element3(value: Storage<Self>) -> Self::Element {
-        _mm256_reduce_pd3_v3!(value; _mm_max_sd)
+        _mm256_reduce_pd3_v3!(value; _mm_fmax_sdx_v1)
     }
 
     fn sum_elements3(value: Storage<Self>) -> Self::Element {

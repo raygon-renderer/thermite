@@ -187,8 +187,17 @@ macro_rules! impl_spirv_cast {
             }
         }
     )*};
+    // sign change at the same width
+    (sign: $($from:ty => $to:ty),* $(,)?) => {$(
+        #[thermite_macros::inline_always]
+        impl crate::register::CastRegister<$from> for $to {
+            fn cast_from(value: Storage<$from>) -> Storage<Self> {
+                unsafe { arch::op_opbitcast::<$to, $from>(value) }
+            }
+        }
+    )*};
     // same type (identity)
-    (id: $($ty:ty),* $(,)?) => {$(
+    (id:$($ty:ty),* $(,)?) => {$(
         #[thermite_macros::inline_always]
         impl crate::register::CastRegister<$ty> for $ty {
             fn cast_from(value: Storage<$ty>) -> Storage<Self> { value }
@@ -204,6 +213,5 @@ impl_spirv_cast!(u->f: u32 => f32, u64 => f64, u32 => f64, u64 => f32);
 impl_spirv_cast!(f->f: f32 => f64, f64 => f32);
 impl_spirv_cast!(i->i: i32 => i64, i64 => i32);
 impl_spirv_cast!(u->u: u32 => u64, u64 => u32);
-// Cross-sign same-width: OpSConvert/OpUConvert work for sign changes too
-impl_spirv_cast!(i->i: i32 => u32, i64 => u64);
-impl_spirv_cast!(u->u: u32 => i32, u64 => i64);
+// OpSConvert/OpUConvert require the widths to differ, so a sign change is a bitcast.
+impl_spirv_cast!(sign: i32 => u32, i64 => u64, u32 => i32, u64 => i64);

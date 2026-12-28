@@ -205,6 +205,17 @@ fn logmean_values_and_limit() {
     close("logmean symmetric", logmean(2.0, 7.0), logmean(7.0, 2.0), 1e-15);
 }
 
+fn logmean_far_apart_and_at_the_top_of_the_range() {
+    ctx!();
+    // (x - y)/ln(x/y) with y negligible beside x = 1.
+    let ln10 = core::f64::consts::LN_10;
+    close("logmean(1, 1e-16)", logmean(1.0, 1e-16), 1.0 / (16.0 * ln10), 1e-14);
+    close("logmean(1, 1e-20)", logmean(1.0, 1e-20), 1.0 / (20.0 * ln10), 1e-14);
+    assert_eq!(logmean(1.0, 0.0), 0.0);
+    // x + y overflows. The mean is homogeneous, so scale a small pair up.
+    close("logmean near MAX", logmean(1.2e308, 1e308), logmean(1.2, 1.0) * 1e308, 1e-14);
+}
+
 fn logmean_is_between_geometric_and_arithmetic() {
     ctx!();
     // The defining inequality, and a decent smoke test that nothing is inverted.
@@ -285,6 +296,7 @@ fn log1pmx_is_exact_at_zero_and_holds_its_domain() {
     assert_eq!(log1pmx(-1.0), f64::NEG_INFINITY, "ln 0 = -inf, +1 leaves -inf");
     assert!(log1pmx(-1.5).is_nan(), "x < -1 is out of domain");
     assert!(log1pmx(f64::NAN).is_nan());
+    assert_eq!(log1pmx(f64::INFINITY), f64::NEG_INFINITY, "x outgrows ln x");
     assert_eq!(log1pmx_f32(0.0), 0.0);
     assert_eq!(log1pmx_f32(-1.0), f32::NEG_INFINITY);
 }

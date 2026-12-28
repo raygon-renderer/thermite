@@ -309,15 +309,15 @@ impl NumericRegister for F64x2V1 {
     const MAX: Storage<Self> = reg::<Self, 2>([f64::MAX; 2]);
 
     fn min_element(value: Storage<Self>) -> Self::Element {
-        _mm_reduce_pd_v1!(value; _mm_min_pd _mm_min_sd)
+        _mm_reduce_pd_v1!(value; _mm_fmin_pdx_v1 _mm_fmin_sdx_v1)
     }
 
     fn max_element(value: Storage<Self>) -> Self::Element {
-        _mm_reduce_pd_v1!(value; _mm_max_pd _mm_max_sd)
+        _mm_reduce_pd_v1!(value; _mm_fmax_pdx_v1 _mm_fmax_sdx_v1)
     }
 
     fn min_max_element(value: Storage<Self>) -> (Self::Element, Self::Element) {
-        _mm_reduce2_pd_v1!(value; _mm_min_pd _mm_min_sd, _mm_max_pd _mm_max_sd)
+        _mm_reduce2_pd_v1!(value; _mm_fmin_pdx_v1 _mm_fmin_sdx_v1, _mm_fmax_pdx_v1 _mm_fmax_sdx_v1)
     }
 
     fn sum_elements(value: Storage<Self>) -> Self::Element {

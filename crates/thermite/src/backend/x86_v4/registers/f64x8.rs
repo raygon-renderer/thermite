@@ -570,11 +570,23 @@ impl NumericRegister for F64x8V4 {
     const MAX: Storage<Self> = reg::<Self, 8>([f64::MAX; 8]);
 
     fn min_element(value: Storage<Self>) -> Self::Element {
-        unsafe { arch::_mm512_reduce_min_pd(value) }
+        cfg_select! {
+            feature = "strict_ieee754" => {
+                let (lo, hi) = <Self as crate::register::ConcatRegister<super::F64x4V4>>::split(value);
+                super::F64x4V4::min_element(super::F64x4V4::min(lo, hi))
+            }
+            _ => unsafe { arch::_mm512_reduce_min_pd(value) },
+        }
     }
 
     fn max_element(value: Storage<Self>) -> Self::Element {
-        unsafe { arch::_mm512_reduce_max_pd(value) }
+        cfg_select! {
+            feature = "strict_ieee754" => {
+                let (lo, hi) = <Self as crate::register::ConcatRegister<super::F64x4V4>>::split(value);
+                super::F64x4V4::max_element(super::F64x4V4::max(lo, hi))
+            }
+            _ => unsafe { arch::_mm512_reduce_max_pd(value) },
+        }
     }
 
     fn sum_elements(value: Storage<Self>) -> Self::Element {

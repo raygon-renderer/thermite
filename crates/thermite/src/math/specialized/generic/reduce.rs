@@ -108,7 +108,7 @@ where
         acc += m / v;
     }
 
-    let r = (numer * m) / acc;
+    let r = m * (numer / acc);
 
     if const { !P::POLICY.check_overflow } {
         return r;

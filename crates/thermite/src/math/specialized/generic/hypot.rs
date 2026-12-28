@@ -41,7 +41,7 @@ use crate::math::specialized::*;
 /// exact. See [`hypot_n_pow2_scaled`]'s doc for why the clamp is in the float domain and
 /// how it makes the edge cases disappear.
 #[inline(always)]
-fn pow2_scales<V, E>(m: V) -> (V, V)
+pub fn pow2_scales<V, E>(m: V) -> (V, V)
 where
     E: FloatElementWithBits,
     V: FloatVectorWithBits<Element = E>,
@@ -373,6 +373,11 @@ where
         max_abs = max_abs.max(prep::<V, P>(v));
     }
 
+    let lift = tiny_lift::<V, E, P>(max_abs);
+    if let Some((up, _)) = lift {
+        max_abs *= up;
+    }
+
     // A zero max would make every term 0/0. Scaling by 1 instead gives a zero sum, hence a
     // zero norm and an infinite inverse, the limit and what `hypot_n_recip_scaled` gives.
     let is_zero = max_abs.cmp_eq(V::ZERO);
@@ -380,17 +385,25 @@ where
 
     let mut acc = V::ZERO;
     for &v in values {
-        let u = prep::<V, P>(v) * scale;
+        let mut u = prep::<V, P>(v);
+        if let Some((up, _)) = lift {
+            u *= up;
+        }
+        u *= scale;
         acc = u.mul_adde(u, acc);
     }
 
     let mut res = if const { INV } {
         // Scaled, so the norm itself is never formed: this stays representable at
         // magnitudes where `max_abs * sqrt(acc)` would overflow.
-        scale * acc.inverse_sqrt_p::<P>()
+        scale.approx_div_sqrt_p::<P>(acc)
     } else {
         max_abs * acc.sqrt()
     };
+
+    if let Some((up, down)) = lift {
+        res *= if const { INV } { up } else { down };
+    }
 
     if const { P::POLICY.check_overflow } {
         // `hypot(+-inf, y) = +inf` for ANY y, NaN included (C99 F.10.4.3).
@@ -398,6 +411,40 @@ where
     }
 
     res
+}
+
+/// `(up, down)` for the reciprocal-scaled kernels: exact powers of two, inverse to each other,
+/// that lift lanes whose largest magnitude is so small that its reciprocal overflows. Both are
+/// 1 on the other lanes, and the whole thing is `None` when no lane needs it. A policy that
+/// flushes subnormals has no such lanes.
+///
+/// The margin is wide (`MIN_POSITIVE / EPSILON^2`) because a double-double reciprocal loses its
+/// error term well before the reciprocal itself leaves the format.
+#[inline(always)]
+fn tiny_lift<V, E, P>(max_abs: V) -> Option<(V, V)>
+where
+    E: FloatElement,
+    V: SpecializedSpatialMath<E>,
+    P: Policy,
+{
+    if const {
+        matches!(
+            P::POLICY.denormal_behavior,
+            DenormalBehavior::FlushToZero | DenormalBehavior::Crush
+        )
+    } {
+        return None;
+    }
+
+    let down = V::splat(E::EPSILON).square();
+    let up = V::ONE / down;
+    let tiny = max_abs.cmp_lt(V::MIN_POSITIVE * up);
+
+    if const { !P::POLICY.avoid_branching } && crate::likely(tiny.none()) {
+        return None;
+    }
+
+    Some((tiny.select(up, V::ONE), tiny.select(down, V::ONE)))
 }
 
 /// Divide-rescaled `sqrt(sum x_i^2)`, the composite fallback behind the
@@ -495,7 +542,20 @@ where
         }
     }
 
-    let max_abs = crate::math::algorithms::reduce_array(values, |a, b| a.max(b));
+    let mut max_abs = crate::math::algorithms::reduce_array(
+        values,
+        #[inline(always)]
+        |a, b| a.max(b),
+    );
+
+    let lift = tiny_lift::<V, E, P>(max_abs);
+    if let Some((up, _)) = lift {
+        max_abs *= up;
+        for x in &mut values {
+            *x *= up;
+        }
+    }
+
     let is_zero = max_abs.cmp_eq(V::ZERO);
 
     let scale = is_zero.select(V::ONE, max_abs.approx_reciprocal_p::<P>());
@@ -506,7 +566,11 @@ where
     }
 
     // sum squares in place
-    crate::math::algorithms::reduce_in_place(&mut values, |a, b| a + b);
+    crate::math::algorithms::reduce_in_place(
+        &mut values,
+        #[inline(always)]
+        |a, b| a + b,
+    );
 
     let mut res;
 
@@ -516,6 +580,10 @@ where
         res = scale.approx_div_sqrt_p::<P>(values[0]);
     } else {
         res = max_abs * values[0].sqrt();
+    }
+
+    if let Some((up, down)) = lift {
+        res *= if const { INV } { up } else { down };
     }
 
     if const { P::POLICY.check_overflow } {

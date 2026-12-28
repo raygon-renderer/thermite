@@ -532,11 +532,11 @@ impl NumericRegister for F32x8V4 {
 
     // No 256-bit reduce sequences in core::arch, so the v3 ymm -> xmm fold.
     fn min_element(value: Storage<Self>) -> Self::Element {
-        _mm256_reduce_ps_v3!(value; _mm_min_ps _mm_min_ss)
+        _mm256_reduce_ps_v3!(value; _mm_fmin_psx_v1 _mm_fmin_ssx_v1)
     }
 
     fn max_element(value: Storage<Self>) -> Self::Element {
-        _mm256_reduce_ps_v3!(value; _mm_max_ps _mm_max_ss)
+        _mm256_reduce_ps_v3!(value; _mm_fmax_psx_v1 _mm_fmax_ssx_v1)
     }
 
     fn sum_elements(value: Storage<Self>) -> Self::Element {

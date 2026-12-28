@@ -130,6 +130,123 @@ fn take_attribute(attrs: &mut Vec<Attribute>, name: &str) -> bool {
     attrs.len() < len
 }
 
+/// The README section the `# No Panics` doc section links to.
+const NO_PANIC_ANCHOR: &str = "panic-free-functions";
+
+/// The thermite crate as an intra-doc link root: `crate` inside thermite.
+fn doc_root(thermite: &syn::Path) -> &'static str {
+    if thermite.is_ident("crate") { "crate" } else { "thermite" }
+}
+
+/// The `# No Panics` doc section for a marked function, appended after its own docs:
+/// one line linking the README's section, then `reason` inline. `None` when the item
+/// has no docs: a trait impl method without docs shows the trait's, and any doc
+/// attribute would replace them. A `# Panics` section contradicts the mark, so it
+/// becomes a compile error at that line. `root` is [`doc_root`]'s.
+pub(crate) fn no_panic_doc(attrs: &[Attribute], root: &str, reason: Option<&str>) -> Option<Attribute> {
+    let mut has_doc = false;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("doc")) {
+        let syn::Meta::NameValue(nv) = &attr.meta else { continue };
+        has_doc = true;
+        if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value
+            && s.value().lines().any(|line| line.trim() == "# Panics")
+        {
+            let msg = "a function marked `no_panic` cannot document `# Panics`: remove the \
+                       section, or tag the function `#[may_panic]`";
+            return Some(syn::parse_quote_spanned!(attr.span() => #[doc = ::core::compile_error!(#msg)]));
+        }
+    }
+    if !has_doc {
+        return None;
+    }
+    let mut text =
+        format!("\n# No Panics\n\nChecked at link time with the [`no-panic` feature]({root}#{NO_PANIC_ANCHOR}).");
+    if let Some(reason) = reason {
+        text.push(' ');
+        text.push_str(reason);
+    }
+    Some(parse_quote!(#[doc = #text]))
+}
+
+/// Removes `#[may_panic]`. For a method that takes the mark (it has a body, is not a
+/// `const fn` and was not tagged), appends the `# No Panics` doc section and returns
+/// the `no-panic` crate's attribute under the `no-panic` feature.
+fn no_panic_mark(attrs: &mut Vec<Attribute>, sig: &syn::Signature, has_body: bool) -> Option<Attribute> {
+    no_panic_mark_in(attrs, sig, has_body, &parse_quote!(crate))
+}
+
+/// [`no_panic_mark`] with the path to the thermite crate spelled by the caller.
+fn no_panic_mark_in(
+    attrs: &mut Vec<Attribute>,
+    sig: &syn::Signature,
+    has_body: bool,
+    thermite: &syn::Path,
+) -> Option<Attribute> {
+    let may_panic = take_attribute(attrs, "may_panic");
+    if may_panic || !has_body || sig.constness.is_some() {
+        return None;
+    }
+    attrs.extend(no_panic_doc(attrs, doc_root(thermite), None));
+    cfg!(feature = "no-panic").then(|| parse_quote!(#[#thermite::__no_panic_impl]))
+}
+
+/// `#[no_panic]` on one function: the `# No Panics` doc section (with the optional
+/// reason string), and under the `no-panic` feature the `no-panic` crate's attribute.
+pub fn no_panic_inner(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let reason = if attr.is_empty() {
+        None
+    } else {
+        Some(parse_macro_input!(attr as syn::LitStr).value())
+    };
+    let mut f = parse_macro_input!(item as syn::ItemFn);
+    // Inside thermite its re-exports are reached through `crate`.
+    let thermite: syn::Path = if std::env::var("CARGO_CRATE_NAME").is_ok_and(|n| n == "thermite") {
+        parse_quote!(crate)
+    } else {
+        parse_quote!(::thermite)
+    };
+    let doc = no_panic_doc(&f.attrs, doc_root(&thermite), reason.as_deref());
+    f.attrs.extend(doc);
+    if cfg!(feature = "no-panic") {
+        f.attrs.push(parse_quote!(#[#thermite::__no_panic_impl]));
+    }
+    f.into_token_stream().into()
+}
+
+/// `#[no_panic_all]` on an `impl` block or a trait: every method with a body is marked
+/// `#[no_panic]` under the `no-panic` feature, except `const fn` and those tagged
+/// `#[may_panic]`. The argument is the path to the thermite crate (default `::thermite`).
+pub fn no_panic_all_inner(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let thermite: syn::Path = if attr.is_empty() {
+        parse_quote!(::thermite)
+    } else {
+        parse_macro_input!(attr as syn::Path)
+    };
+
+    match parse_macro_input!(item as syn::Item) {
+        syn::Item::Impl(mut block) => {
+            for item in &mut block.items {
+                let ImplItem::Fn(method) = item else { continue };
+                let mark = no_panic_mark_in(&mut method.attrs, &method.sig, true, &thermite);
+                method.attrs.extend(mark);
+            }
+            block.into_token_stream().into()
+        }
+        syn::Item::Trait(mut def) => {
+            for item in &mut def.items {
+                let TraitItem::Fn(method) = item else { continue };
+                let has_body = method.default.is_some();
+                let mark = no_panic_mark_in(&mut method.attrs, &method.sig, has_body, &thermite);
+                method.attrs.extend(mark);
+            }
+            def.into_token_stream().into()
+        }
+        other => syn::Error::new_spanned(other, "#[no_panic_all] goes on an `impl` block or a trait")
+            .to_compile_error()
+            .into(),
+    }
+}
+
 /// The `#[doc]` attributes, to copy onto each generated variant.
 fn get_doc_attrs(attrs: &[Attribute]) -> Vec<&Attribute> {
     attrs.iter().filter(|attr| attr.path().is_ident("doc")).collect()
@@ -161,6 +278,14 @@ fn skip_or_conditional_trait(method: &mut syn::TraitItemFn) -> (bool, bool) {
     (skip, conditional)
 }
 
+/// The value of a `#[name = value]` or `#[name(value)]` attribute.
+fn attr_value<T: syn::parse::Parse>(attr: &Attribute) -> syn::Result<T> {
+    match &attr.meta {
+        syn::Meta::NameValue(nv) => syn::parse2(nv.value.to_token_stream()),
+        _ => attr.parse_args(),
+    }
+}
+
 pub fn derive_has_isa_inner(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);
 
@@ -171,11 +296,15 @@ pub fn derive_has_isa_inner(input: TokenStream) -> TokenStream {
         let path = attr.path();
 
         if path.is_ident("thermite") {
-            if let Ok(lit) = attr.parse_args::<syn::LitStr>() {
-                krate = lit.parse().ok();
+            match attr_value::<syn::LitStr>(attr).and_then(|lit| lit.parse()) {
+                Ok(path) => krate = Some(path),
+                Err(e) => return e.to_compile_error().into(),
             }
         } else if path.is_ident("isa") {
-            explicit_param = attr.parse_args::<Ident>().ok();
+            match attr_value::<Ident>(attr) {
+                Ok(ident) => explicit_param = Some(ident),
+                Err(e) => return e.to_compile_error().into(),
+            }
         }
     }
 
@@ -654,8 +783,11 @@ pub fn vector_trait_inner(_attr: TokenStream, item: TokenStream) -> TokenStream 
         // we only care about functions
         let TraitItem::Fn(method) = item else { continue };
 
-        if method.default.is_some() {
+        let has_body = method.default.is_some();
+        let no_panic = no_panic_mark(&mut method.attrs, &method.sig, has_body);
+        if has_body {
             method.attrs.push(parse_quote!(#[inline(always)]));
+            method.attrs.extend(no_panic);
         }
 
         let (skip, conditional) = skip_or_conditional_trait(method);
@@ -741,6 +873,8 @@ pub fn vector_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
         // always mark as #[inline(always)], even if there is a custom body
         method.attrs.push(parse_quote!(#[inline(always)]));
+        let no_panic = no_panic_mark(&mut method.attrs, &method.sig, true);
+        method.attrs.extend(no_panic.clone());
 
         if method.block.stmts.is_empty() {
             let args = args_for_vector_call(&method.sig.inputs);
@@ -775,7 +909,7 @@ pub fn vector_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStream {
             let c_name = &sig_c.ident;
 
             new_items.push(ImplItem::Fn(parse_quote_spanned! { sig_c.span() =>
-                #(#doc)* #[inline(always)] #[allow(unused)] #sig_c {
+                #(#doc)* #[inline(always)] #no_panic #[allow(unused)] #sig_c {
                     Vector(#safety { #reg_ty::#c_name #turbo(mask.0, #args) })
                 }
             }));
@@ -793,7 +927,7 @@ pub fn vector_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStream {
         let m_name = &sig_m.ident;
 
         new_items.push(ImplItem::Fn(parse_quote_spanned! { sig_m.span() =>
-            #(#doc)* #[inline(always)] #[allow(unused)] #sig_m {
+            #(#doc)* #[inline(always)] #no_panic #[allow(unused)] #sig_m {
                 Vector(#safety { #reg_ty::#m_name #turbo(src.0, mask.0, #args) })
             }
         }));
@@ -809,7 +943,7 @@ pub fn vector_impl_inner(_attr: TokenStream, item: TokenStream) -> TokenStream {
         let z_name = &sig_z.ident;
 
         new_items.push(ImplItem::Fn(parse_quote_spanned! { sig_z.span() =>
-            #(#doc)* #[inline(always)] #[allow(unused)] #sig_z {
+            #(#doc)* #[inline(always)] #no_panic #[allow(unused)] #sig_z {
                 Vector(#safety { #reg_ty::#z_name #turbo(mask.0, #args) })
             }
         }));

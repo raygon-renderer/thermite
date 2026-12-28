@@ -325,8 +325,8 @@ pub unsafe fn _mm_morton2_compress_epu32x_v2(v: __m128i) -> __m128i {
 // PSHUFB byte-table lookup (`Register::lookup` on the 128-bit byte registers).
 // ---------------------------------------------------------------------------
 
-/// Scalar fallback for [`_mm_lookup_epi8x_v2`]: bounds-checked, same as the
-/// `Register::lookup` trait default.
+/// Scalar fallback for [`_mm_lookup_epi8x_v2`]: unchecked outside debug builds, same
+/// as the `Register::lookup` trait default.
 #[inline(always)]
 unsafe fn _mm_lookup_scalar_epi8x_v2(values: *const u8, len: usize, idxs: __m128i) -> __m128i {
     let table = core::slice::from_raw_parts(values, len);
@@ -337,7 +337,8 @@ unsafe fn _mm_lookup_scalar_epi8x_v2(values: *const u8, len: usize, idxs: __m128
     let mut out = [0u8; 16];
     let mut i = 0;
     while i < 16 {
-        out[i] = table[sel[i] as usize];
+        debug_assert!((sel[i] as usize) < len, "lookup index out of bounds");
+        out[i] = *table.get_unchecked(sel[i] as usize);
         i += 1;
     }
 
@@ -439,8 +440,8 @@ pub unsafe fn _mm_qword_byte_indices_epi64x_v2(qidx: __m128i) -> __m128i {
 }
 
 /// Word-table lookup for tables of 1 to 32 entries, as the byte lookup
-/// [`_mm_lookup_epi8x_v2`] over the table's bytes. Longer tables take the scalar
-/// bounds-checked loop.
+/// [`_mm_lookup_epi8x_v2`] over the table's bytes. Longer tables take a scalar loop,
+/// unchecked outside debug builds, same as the `Register::lookup` trait default.
 #[inline(always)]
 pub unsafe fn _mm_lookup_epi16x_v2(values: *const i16, len: usize, widx: __m128i) -> __m128i {
     if len <= 32 {
@@ -454,7 +455,8 @@ pub unsafe fn _mm_lookup_epi16x_v2(values: *const i16, len: usize, widx: __m128i
         let mut out = [0i16; 8];
         let mut i = 0;
         while i < 8 {
-            out[i] = table[sel[i] as usize];
+            debug_assert!((sel[i] as usize) < len, "lookup index out of bounds");
+            out[i] = *table.get_unchecked(sel[i] as usize);
             i += 1;
         }
 

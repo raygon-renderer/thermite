@@ -37,11 +37,11 @@ neon_register!(
 
         // Whole-table TBL for byte tables of exactly 1/2/3/4 q-registers
         // (16/32/48/64 entries): one TBL(+table load) vs 16 scalar
-        // bounds-checked loads. ~3c flat on Cortex-A53 for all table sizes,
+        // loads. ~3c flat on Cortex-A53 for all table sizes,
         // slower (but still far ahead of scalar) on big cores, where A64
         // multi-register TBL is microcoded. Divergence note: for these exact
         // sizes an out-of-range index yields 0 (TBL semantics) where the
-        // scalar path would panic. `lookup` is an `unsafe fn` whose contract
+        // scalar path reads out of bounds. `lookup` is an `unsafe fn` whose contract
         // already requires in-range indices.
         unsafe fn lookup(values: &[Self::Element], indices: Storage<Self::Unsigned>) -> Storage<Self> {
             unsafe {
@@ -50,18 +50,7 @@ neon_register!(
                     32 => arch::vreinterpretq_s8_u8(arch::vqtbl2q_u8(arch::vld1q_u8_x2(values.as_ptr() as *const u8), indices)),
                     48 => arch::vreinterpretq_s8_u8(arch::vqtbl3q_u8(arch::vld1q_u8_x3(values.as_ptr() as *const u8), indices)),
                     64 => arch::vreinterpretq_s8_u8(arch::vqtbl4q_u8(arch::vld1q_u8_x4(values.as_ptr() as *const u8), indices)),
-                    _ => {
-                        // scalar fallback, same as the trait default
-                        let idxs = <Self::Unsigned as Register>::as_slice(&indices);
-                        let mut res = Self::EMPTY;
-                        let resa = Self::as_mut_slice(&mut res);
-                        let mut i = 0;
-                        while i < 16 {
-                            resa[i] = values[idxs[i] as usize];
-                            i += 1;
-                        }
-                        res
-                    }
+                    _ => arch::lookup_scalar::<Self>(values, indices),
                 }
             }
         }

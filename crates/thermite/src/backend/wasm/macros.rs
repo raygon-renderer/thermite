@@ -133,7 +133,7 @@ macro_rules! impl_lookup_wasm {
             let bytes = core::mem::size_of_val(values);
 
             if values.is_empty() || bytes > arch::WASM_LOOKUP_MAX_BYTES {
-                $crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices)
+                unsafe { $crate::backend::generic::polyfills::lookup_scalar::<Self>(values, indices) }
             } else {
                 unsafe { arch::wasm_lookup_bytes(values.as_ptr().cast(), bytes, arch::$ctrl(indices)) }
             }

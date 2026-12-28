@@ -241,6 +241,34 @@ fn scaled_m1_scales_the_unit_at_every_tier() {
     tier!(Performance);
 }
 
+/// A shift past the exponent field: the unit `2^-130` is subnormal in f32, and the result is
+/// `2^(100 - 130)` with the unit far below its last bit.
+#[test]
+fn a_shift_outside_the_exponent_field() {
+    for got in [
+        W::splat(100.0).exponential_p::<Performance, Base2, 130, true>(),
+        W::splat(100.0).exponential_p::<Precision, Base2, 130, true>(),
+        W::splat(100.0).exponential_p::<Reference, Base2, 130, true>(),
+    ] {
+        assert_eq!(got.extract::<0>(), 2f32.powi(-30));
+    }
+}
+
+/// The scaled and minus-one forms at `Reference` match `Precision` where composing them from
+/// libm's `exp` would overflow or cancel.
+#[test]
+fn reference_scaled_and_minus_one_forms() {
+    let half_max = V::splat(709.9).exph_p::<Reference>().extract::<0>();
+    let want = (709.9f64 / 2.0).exp();
+    assert!((half_max / want / want - 0.5).abs() < 1e-13, "exph(709.9) = {half_max:e}");
+    assert!(V::splat(720.0).exp_scaled_p::<Reference, 32>().extract::<0>().is_finite());
+
+    let x = 1e-10f64;
+    let got = V::splat(x).exp2_m1_p::<Reference>().extract::<0>();
+    let want = (x * core::f64::consts::LN_2).exp_m1();
+    assert!((got / want - 1.0).abs() < 1e-15, "exp2_m1({x}) = {got:e}, want {want:e}");
+}
+
 /// The combinations the shipped family cannot express. `2^x` overflows at 1024 while
 /// `2^x * 2^-32` does not until 1056.
 #[test]

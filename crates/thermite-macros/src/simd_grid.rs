@@ -879,7 +879,7 @@ pub fn is_vector_type_name(name: &str) -> bool {
 
     match suffix {
         "N" => wide || narrow || elem == "usize",
-        "3" | "3A" => wide || elem == "usize",
+        "3" | "3A" => wide || ptr,
         _ => match suffix.parse::<u32>() {
             Ok(k) if LANES.contains(&k) => wide || narrow || (ptr && k >= 2),
             _ => false,
@@ -1270,7 +1270,7 @@ mod tests {
 
     #[test]
     fn vector_type_names() {
-        for name in ["f32x1", "u8x1", "u8x16", "u8x32", "usizex4", "f64xN", "usizexN", "i32x3A", "usizex3", "u16xN", "i8x2"] {
+        for name in ["f32x1", "u8x1", "u8x16", "u8x32", "usizex4", "f64xN", "usizexN", "i32x3A", "usizex3", "isizex3", "isizex3A", "u16xN", "i8x2"] {
             assert!(is_vector_type_name(name), "{name}");
         }
         for name in ["usizex1", "isizexN", "u8x3", "u8x64", "f32x5", "f32", "x4", "Vector"] {

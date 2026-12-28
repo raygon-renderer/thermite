@@ -55,6 +55,11 @@ avx512-tier3 = ["avx512-tier2"]
 # Diagnostic only. It costs a call per math op and blocks cross-function optimization.
 outline_all_math = []
 
+# Mark the methods `vector_trait` and `vector_impl` emit, and the `math_traits!`
+# forwarders, `#[no_panic]`, except those tagged `#[may_panic]`. Forwarded from
+# thermite's `no-panic`.
+no-panic = []
+
 # Temporary, for thermite-trace: `coarse_ops!` skips fns whose argument types it cannot
 # lower (bessel's `BesselOrder`) instead of failing. Remove once that lowering exists.
 temp-skip-unlowerable = []

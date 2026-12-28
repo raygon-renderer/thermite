@@ -159,6 +159,44 @@ forwarders call the region markers on `GenericVector`, which only a symbolic
 vector type (`thermite-trace`) does anything with, so it changes nothing for a
 hardware register.
 
+## Panic-free functions
+
+Functions whose docs have a **No Panics** section are checked at link time. Turn
+on the `no-panic` feature and build in release mode with LTO, and any of them that
+could still panic in that build fails the link:
+
+```text
+ERROR[no-panic]: detected panic in function `name`
+```
+
+The mechanism is the [`no-panic`](https://crates.io/crates/no-panic) crate's: a
+guard whose destructor names a symbol that does not exist, so the link only
+succeeds if the optimizer removed every path that unwinds out of the function.
+What follows from that:
+
+* The check is per instantiation. Thermite's own test binaries link clean with
+  the feature on, and your instantiations are checked when you build with it:
+  `cargo build --release --tests --features thermite/no-panic` (linking is the
+  test, nothing has to run).
+* It needs optimization and LTO (`lto = true` in the release profile). Without
+  them, panic paths the optimizer would have removed are still there, and the
+  link fails for functions that cannot actually panic.
+* It proves the function cannot unwind. Under `panic = "abort"` nothing unwinds,
+  so the check passes without proving anything.
+* A call through a Rust function pointer or `dyn` counts as a possible panic, so
+  functions that run caller-supplied code (closures, your trait impls) are not
+  marked.
+* Math functions are checked under every policy except the `Reference` precision
+  tier, whose kernels call libm.
+* The feature is build-wide: one crate enabling `thermite/no-panic` arms every
+  mark in every Thermite crate of the build.
+
+Your own code can use the same attributes: `#[thermite::no_panic]` on a function,
+optionally with a reason that is shown after the link
+(`#[thermite::no_panic("..")]`), and `#[thermite::no_panic_all]` on an `impl`
+block or trait. A marked function with a `# Panics` doc section is a compile
+error.
+
 ## Reaching the other backends
 
 The x86 backends need no feature at all. `x86_v1`, `x86_v2` and `x86_v3` are

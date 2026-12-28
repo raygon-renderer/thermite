@@ -49,6 +49,7 @@ pub trait IntoVector<T>: Copy {
 /// via from_primal. This includes all Vector<R>s and Composite types
 macro_rules! impl_from_element {
     ($($e:ty),*) => {$(
+        #[thermite_macros::no_panic_all(crate)]
         impl<T> IntoVector<T> for $e
         where
             T: PrimalProjection<Primal: GenericVector<Element = $e>>,
@@ -67,6 +68,7 @@ impl_from_element!(f32, f64, u8, u16, u32, u64, i8, i16, i32, i64);
 
 /// Varying: a vector supplies its own lanes, and those of anything built on it
 /// (its constant `TaylorJet`, `Dual`, ...).
+#[thermite_macros::no_panic_all(crate)]
 impl<R: crate::register::Register, T> IntoVector<T> for crate::Vector<R>
 where
     crate::Vector<R>: GenericVector,
@@ -100,12 +102,14 @@ pub trait Promote<P> {
 
 /// One stored value promoted into `T`: `promote_value::<T>(s)`.
 #[inline(always)]
+#[crate::no_panic]
 pub fn promote_value<T: PrimalProjection>(s: impl IntoVector<T::Primal>) -> T {
     T::from_primal(s.into_vector())
 }
 
 /// Each element of `a` promoted into `T`.
 #[inline(always)]
+#[crate::no_panic]
 pub fn promote_array<T: PrimalProjection + Copy, S: IntoVector<T::Primal>, const K: usize>(a: &[S; K]) -> [T; K] {
     const { assert!(K >= 1, "promote_array needs at least one element") };
     let mut out = [promote_value::<T>(a[0]); K];

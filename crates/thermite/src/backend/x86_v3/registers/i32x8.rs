@@ -435,7 +435,8 @@ impl ShuffleRegister for I32x8V3 {
 #[thermite_macros::inline_always]
 impl PermuteRegister for I32x8V3 {
     fn permute<const IMM8: i32>(value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm256_shuffle_epi32(value, IMM8) }
+        // `vpshufd` stays inside each 128-bit half. This takes 3 bits per lane.
+        unsafe { arch::_mm256_permutevar8x32_epi32(value, const { super::shuffle_to_m256i(IMM8) }) }
     }
 }
 

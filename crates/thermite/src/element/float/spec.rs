@@ -220,6 +220,10 @@ pub trait FloatSpec: Copy + 'static {
     /// rounding the mantissa to nearest, ties to even. Overflow becomes `±inf` (or saturates,
     /// for the non-IEEE schemes); tiny values become subnormals or signed zero.
     ///
+    /// Subnormal *inputs* always flush to signed zero, as AVX-512's `vcvtneps2pbh` does. Only
+    /// [`Bf16`] has the exponent range to represent them, so only there is anything lost: a
+    /// subnormal `Bf16` unpacks exactly but does not survive the round trip.
+    ///
     /// This is the canonical (RNE, full special-case handling) reference; policy-driven
     /// variants (truncation, flush-to-zero, ignore-special) live with the `PackingPolicy` layer.
     #[inline]
@@ -240,7 +244,7 @@ pub trait FloatSpec: Copy + 'static {
             return psign | Self::OVERFLOW_BITS;
         }
 
-        // f32 subnormals are far below the range of any sub-f32 format -> signed zero.
+        // f32 subnormals flush to signed zero (see above).
         if f32_exp == 0 {
             return psign;
         }

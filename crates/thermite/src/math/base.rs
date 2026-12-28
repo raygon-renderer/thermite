@@ -660,7 +660,14 @@ pub(crate) fn from_log_words<P: Policy, V: FloatVector, const UNIT_D: bool>(k: V
     if const { P::POLICY.precision.eq(PrecisionPolicy::Average) } {
         // `f d + (k c_hi + k c_lo)`: `k`'s two products first (`k c_hi` is exact for the
         // Cody-Waite high words), then one add or FMA from `f`, the late operand.
-        let kc = k.mul_adde(c_lo, k * c_hi);
+        let mut kc = k.mul_adde(c_lo, k * c_hi);
+
+        if const { P::POLICY.check_overflow } {
+            // An infinite `k` (the log of 0 or inf) is the answer as it stands: against a
+            // zero or negative `c_lo` it would come out NaN.
+            kc = k.is_finite().select(kc, k);
+        }
+
         return if const { UNIT_D } { f + kc } else { f.mul_adde(d, kc) };
     }
 

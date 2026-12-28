@@ -1,5 +1,25 @@
 use super::*;
 
+/// IEEE `minNum`/`maxNum`: the wasm instruction (which orders the signed zeros but
+/// propagates NaN), then the other operand wherever one is NaN.
+macro_rules! decl_num_min_max {
+    ($($name:ident => $op:ident, $ne:ident;)*) => {$(
+        #[inline(always)]
+        pub fn $name(a: v128, b: v128) -> v128 {
+            let r = $op(a, b);
+            let r = v128_bitselect(b, r, $ne(a, a));
+            v128_bitselect(a, r, $ne(b, b))
+        }
+    )*};
+}
+
+decl_num_min_max! {
+    wasm_minnum_f32x4 => f32x4_min, f32x4_ne;
+    wasm_maxnum_f32x4 => f32x4_max, f32x4_ne;
+    wasm_minnum_f64x2 => f64x2_min, f64x2_ne;
+    wasm_maxnum_f64x2 => f64x2_max, f64x2_ne;
+}
+
 // ---------------------------------------------------------------------------
 // 32-bit integer division through f64, two lanes per `f64x2.div`
 // ---------------------------------------------------------------------------
@@ -195,26 +215,36 @@ static INIT_RELAXED_FMA: extern "C" fn() = {
 pub(crate) fn detect_relaxed_fma() -> u8 {
     use core::hint::black_box;
 
+    // `2^e` for a normal result, exact at every opt level: `powi` needs `std`, and its unfolded
+    // form takes the reciprocal of `2^-e`, which overflows for the subnormal powers.
+    const fn exp2_64(e: i32) -> f64 {
+        f64::from_bits(((f64::MAX_EXP - 1 + e) as u64) << (f64::MANTISSA_DIGITS - 1))
+    }
+    const fn exp2_32(e: i32) -> f32 {
+        f32::from_bits(((f32::MAX_EXP - 1 + e) as u32) << (f32::MANTISSA_DIGITS - 1))
+    }
+
     let mut flags = RELAXED_CHECKED;
 
     // f64: a * b = 1 - 2^-54 exactly, the midpoint between 1 - 2^-53 and 1.
     // Fused: (a*b) - 1 = -2^-54 exactly. Unfused: RN(a*b) = 1 (ties-even),
     // then 1 - 1 = 0.
-    let a = black_box(f64x2_splat(1.0 + 2.0_f64.powi(-27)));
-    let b = black_box(f64x2_splat(1.0 - 2.0_f64.powi(-27)));
-    let fused_64 = f64x2_extract_lane::<0>(f64x2_relaxed_madd(a, b, f64x2_splat(-1.0))) == -(2.0_f64.powi(-54));
-    let nfused_64 = f64x2_extract_lane::<0>(f64x2_relaxed_nmadd(a, b, f64x2_splat(1.0))) == 2.0_f64.powi(-54);
+    let a = black_box(f64x2_splat(1.0 + exp2_64(-27)));
+    let b = black_box(f64x2_splat(1.0 - exp2_64(-27)));
+    let fused_64 = f64x2_extract_lane::<0>(f64x2_relaxed_madd(a, b, f64x2_splat(-1.0))) == -exp2_64(-54);
+    let nfused_64 = f64x2_extract_lane::<0>(f64x2_relaxed_nmadd(a, b, f64x2_splat(1.0))) == exp2_64(-54);
 
     // Subnormal guards: inputs must not be DAZed, subnormal results must not
     // be FTZed, or the "fused" answer is not a true FMA.
     let min_sub = black_box(f64x2_splat(f64::from_bits(1)));
-    let tiny = black_box(f64x2_splat(2.0_f64.powi(-537)));
+    let tiny = black_box(f64x2_splat(exp2_64(-537)));
     let sub_in = f64x2_extract_lane::<0>(f64x2_relaxed_madd(
         min_sub,
         black_box(f64x2_splat(1.0)),
         f64x2_splat(0.0),
     )) == f64::from_bits(1);
-    let sub_out = f64x2_extract_lane::<0>(f64x2_relaxed_madd(tiny, tiny, f64x2_splat(0.0))) == 2.0_f64.powi(-1074);
+    // 2^-537 * 2^-537 = 2^-1074, the smallest subnormal.
+    let sub_out = f64x2_extract_lane::<0>(f64x2_relaxed_madd(tiny, tiny, f64x2_splat(0.0))) == f64::from_bits(1);
     let nsub_in = f64x2_extract_lane::<0>(f64x2_relaxed_nmadd(
         min_sub,
         black_box(f64x2_splat(-1.0)),
@@ -232,21 +262,21 @@ pub(crate) fn detect_relaxed_fma() -> u8 {
     // 1 + 2^-11 and the next f32 up (ulp 2^-23). Fused: (a*b) - 1 = 2^-11 + 2^-24.
     // Unfused: RN(a*b) = 1 + 2^-11 (ties-even), then 2^-11. (The f64 pair's analogue,
     // 1 - 2^-24, is exactly representable in f32, so it cannot tell the two apart.)
-    let a = black_box(f32x4_splat(1.0 + 2.0_f32.powi(-12)));
-    let fused_32 =
-        f32x4_extract_lane::<0>(f32x4_relaxed_madd(a, a, f32x4_splat(-1.0))) == 2.0_f32.powi(-11) + 2.0_f32.powi(-24);
-    let nfused_32 = f32x4_extract_lane::<0>(f32x4_relaxed_nmadd(a, a, f32x4_splat(1.0)))
-        == -(2.0_f32.powi(-11) + 2.0_f32.powi(-24));
+    let a = black_box(f32x4_splat(1.0 + exp2_32(-12)));
+    let residue = exp2_32(-11) + exp2_32(-24);
+    let fused_32 = f32x4_extract_lane::<0>(f32x4_relaxed_madd(a, a, f32x4_splat(-1.0))) == residue;
+    let nfused_32 = f32x4_extract_lane::<0>(f32x4_relaxed_nmadd(a, a, f32x4_splat(1.0))) == -residue;
 
     let min_sub = black_box(f32x4_splat(f32::from_bits(1)));
-    let tiny_a = black_box(f32x4_splat(2.0_f32.powi(-75)));
-    let tiny_b = black_box(f32x4_splat(2.0_f32.powi(-74)));
+    let tiny_a = black_box(f32x4_splat(exp2_32(-75)));
+    let tiny_b = black_box(f32x4_splat(exp2_32(-74)));
     let sub_in = f32x4_extract_lane::<0>(f32x4_relaxed_madd(
         min_sub,
         black_box(f32x4_splat(1.0)),
         f32x4_splat(0.0),
     )) == f32::from_bits(1);
-    let sub_out = f32x4_extract_lane::<0>(f32x4_relaxed_madd(tiny_a, tiny_b, f32x4_splat(0.0))) == 2.0_f32.powi(-149);
+    // 2^-75 * 2^-74 = 2^-149, the smallest subnormal.
+    let sub_out = f32x4_extract_lane::<0>(f32x4_relaxed_madd(tiny_a, tiny_b, f32x4_splat(0.0))) == f32::from_bits(1);
     let nsub_in = f32x4_extract_lane::<0>(f32x4_relaxed_nmadd(
         min_sub,
         black_box(f32x4_splat(-1.0)),

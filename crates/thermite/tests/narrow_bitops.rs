@@ -49,6 +49,25 @@ macro_rules! check_const {
     )*};
 }
 
+/// Immediate shifts at or past the width. The value is unspecified, but it comes from that lane
+/// alone: clearing every other lane must not change it.
+macro_rules! check_lane_local {
+    ($l:expr, $ut:ty, $e:ty, $input:expr, $regv:expr, $bits:expr, $op:ident; $($imm:literal),* $(,)?) => {$(
+        if ($imm as u32) >= $bits {
+            let got = harness::read::<$ut>(&<$ut>::$op::<$imm>($regv));
+            for keep in 0..2 {
+                let alone: Vec<$e> = $input.iter().enumerate()
+                    .map(|(i, &x)| if i % 2 == keep { x } else { <$e>::default() }).collect();
+                let alone = harness::read::<$ut>(&<$ut>::$op::<$imm>(harness::make_array::<$ut>(&alone)));
+                let want: Vec<$e> = (0..got.len()).map(|i| if i % 2 == keep { alone[i] } else { got[i] }).collect();
+                harness::assert_lanes_eq(
+                    &format!("{} [{}<{}> lane-local]", $l, stringify!($op), $imm),
+                    &[$input.as_slice()], &got, &want, Tol::Exact);
+            }
+        }
+    )*};
+}
+
 /// Per-lane rotates with counts at and past the width (including exact
 /// multiples), which reduce modulo the width like `rotate_left`.
 macro_rules! rotv_wide {
@@ -108,6 +127,8 @@ macro_rules! bitperm {
             }
 
             check_const!(l, $ut, $e, $ue, input, reg, bits; 0, 1, 3, 5, 7, 9, 12, 15);
+            check_lane_local!(l, $ut, $e, input, reg, bits, shli; 8, 11);
+            check_lane_local!(l, $ut, $e, input, reg, bits, shri; 8, 11);
         }
         rotv_wide!(l, $ut, $e, $ue);
     }};
@@ -124,6 +145,7 @@ macro_rules! bitperm_signed {
         for input in harness::corpus::<$e>(lanes, &mut rng) {
             let reg = harness::make_array::<$ut>(&input);
             check_srai!(l, $ut, $e, input, reg, bits; 0, 1, 3, 5, 7, 9, 15);
+            check_lane_local!(l, $ut, $e, input, reg, bits, srai; 8, 11);
         }
     }};
 }

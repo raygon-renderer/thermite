@@ -379,23 +379,23 @@ pub unsafe fn _mm256_zeroupper_mask_epi32<Z: ZeroUpper>() -> __m256i {
 
 // ===========================================================================
 // 256-bit 8-bit (byte) lane polyfills (AVX2). x86 has no native 8-bit shift or
-// multiply at any width, so these emulate them with 16-bit ops + masking. Shift
-// counts are assumed in `0..8`. The even/odd byte-multiply and the
-// unpack/pack-based high-multiply are purely per-128-bit-lane, so no cross-lane
+// multiply at any width, so these emulate them with 16-bit ops + masking. A
+// shift count of 8 or more gives an unspecified value, with nothing from the
+// neighbouring byte in it. The even/odd byte-multiply and the unpack/pack-based high-multiply are purely per-128-bit-lane, so no cross-lane
 // fixup is needed.
 // ===========================================================================
 
 /// POLYFILL: logical left shift of each byte lane by a compile-time count.
 #[inline(always)]
 pub unsafe fn _mm256_slli_epi8x_v3<const IMM8: i32>(v: __m256i) -> __m256i {
-    let keep = 0xFFu8.wrapping_shl(IMM8 as u32) as i8;
+    let keep = 0xFFu8.unbounded_shl(IMM8 as u32) as i8;
     _mm256_and_si256(_mm256_slli_epi16(v, IMM8), _mm256_set1_epi8(keep))
 }
 
 /// POLYFILL: logical right shift of each byte lane by a compile-time count.
 #[inline(always)]
 pub unsafe fn _mm256_srli_epi8x_v3<const IMM8: i32>(v: __m256i) -> __m256i {
-    let keep = (0xFFu8 >> IMM8) as i8;
+    let keep = 0xFFu8.unbounded_shr(IMM8 as u32) as i8;
     _mm256_and_si256(_mm256_srli_epi16(v, IMM8), _mm256_set1_epi8(keep))
 }
 
@@ -403,7 +403,7 @@ pub unsafe fn _mm256_srli_epi8x_v3<const IMM8: i32>(v: __m256i) -> __m256i {
 #[inline(always)]
 pub unsafe fn _mm256_srai_epi8x_v3<const IMM8: i32>(v: __m256i) -> __m256i {
     let logical = _mm256_srli_epi8x_v3::<IMM8>(v);
-    let m = _mm256_set1_epi8((0x80u8 >> IMM8) as i8);
+    let m = _mm256_set1_epi8(0x80u8.unbounded_shr(IMM8 as u32) as i8);
     _mm256_sub_epi8(_mm256_xor_si256(logical, m), m)
 }
 
@@ -988,8 +988,8 @@ pub unsafe fn _mm256_count_mask_ps_v3<const N: usize>(values: [__m256; N]) -> us
 // VPSHUFB byte-table lookup (`Register::lookup` on the 256-bit byte registers).
 // ---------------------------------------------------------------------------
 
-/// Scalar fallback for [`_mm256_lookup_epi8x_v3`]: bounds-checked, same as the
-/// `Register::lookup` trait default.
+/// Scalar fallback for [`_mm256_lookup_epi8x_v3`]: unchecked outside debug builds,
+/// same as the `Register::lookup` trait default.
 #[inline(always)]
 unsafe fn _mm256_lookup_scalar_epi8x_v3(values: *const u8, len: usize, idxs: __m256i) -> __m256i {
     let table = core::slice::from_raw_parts(values, len);
@@ -1000,7 +1000,8 @@ unsafe fn _mm256_lookup_scalar_epi8x_v3(values: *const u8, len: usize, idxs: __m
     let mut out = [0u8; 32];
     let mut i = 0;
     while i < 32 {
-        out[i] = table[sel[i] as usize];
+        debug_assert!((sel[i] as usize) < len, "lookup index out of bounds");
+        out[i] = *table.get_unchecked(sel[i] as usize);
         i += 1;
     }
 

@@ -820,9 +820,12 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// If the vector's size in bytes does not match the size of its elements times the lane count, this will
     /// return the entire slice as unaligned and empty aligned/remaining parts. This is rare, but may occur
     /// if using a generic vector type that doesn't correspond to an actual hardware vector (for example, a 3-lane vector).
+    ///
+    /// The same goes for a composite vector with more than one lane (`Dual`, `Complex`, ...), whose components
+    /// are not interleaved in memory the way a slice of its elements is.
     #[inline(always)]
     fn align_slice(slice: &[Self::Element]) -> (&[Self::Element], &[Self], &[Self::Element]) {
-        if const { size_of::<Self>() != (size_of::<Self::Element>() * Self::LANES) } {
+        if const { !has_slice_layout::<Self>() } {
             return (slice, &[], &[]);
         };
 
@@ -834,9 +837,12 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// If the vector's size in bytes does not match the size of its elements times the lane count, this will
     /// return the entire slice as unaligned and empty aligned/remaining parts. This is rare, but may occur
     /// if using a generic vector type that doesn't correspond to an actual hardware vector (for example, a 3-lane vector).
+    ///
+    /// The same goes for a composite vector with more than one lane (`Dual`, `Complex`, ...), whose components
+    /// are not interleaved in memory the way a slice of its elements is.
     #[inline(always)]
     fn align_slice_mut(slice: &mut [Self::Element]) -> (&mut [Self::Element], &mut [Self], &mut [Self::Element]) {
-        if const { size_of::<Self>() != (size_of::<Self::Element>() * Self::LANES) } {
+        if const { !has_slice_layout::<Self>() } {
             return (slice, &mut [], &mut []);
         };
 
@@ -848,6 +854,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// This will emit an unaligned load.
     ///
     /// To read a slice shorter than the vector, use [`from_slice_or`](Self::from_slice_or).
+    #[may_panic]
     fn from_slice(slice: &[Self::Element]) -> Self {
         assert!(slice.len() >= Self::lanes(), "Slice must have at least {} elements to create a vector", Self::lanes());
 
@@ -857,6 +864,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// Copy the elements of the vector into a slice. The slice must have at least as many elements as the vector's lanes.
     ///
     /// This will emit an unaligned store.
+    #[may_panic]
     fn copy_to_slice(self, slice: &mut [Self::Element]) {
         assert!(slice.len() >= Self::lanes(), "Slice must have at least {} elements to copy from a vector", Self::lanes());
 
@@ -911,8 +919,9 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// # Panics
     ///
     /// If the slice is not aligned to the register type of the vector, or has remaining elements.
+    #[may_panic]
     fn stream_aligned_slice<'a>(values: &'a [Self::Element]) -> impl DoubleEndedIterator<Item = streaming::StreamingVector<'a, Self>> {
-        let (&[], values, &[]) = Self::align_slice(values) else {
+        let Some(values) = whole_vectors::<Self>(values) else {
             panic!("Slice is not aligned to the vector type, or has remaining elements");
         };
 
@@ -924,8 +933,9 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// # Panics
     ///
     /// If the slice is not aligned to the register type of the vector, or has remaining elements.
+    #[may_panic]
     fn stream_aligned_slice_mut<'a>(values: &'a mut [Self::Element]) -> impl DoubleEndedIterator<Item = streaming::StreamingVectorMut<'a, Self>> {
-        let (&mut [], values, &mut []) = Self::align_slice_mut(values) else {
+        let Some(values) = whole_vectors_mut::<Self>(values) else {
             panic!("Slice is not aligned to the vector type, or has remaining elements");
         };
 
@@ -940,6 +950,7 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// If any index is out of bounds for the slice length. Unsigned indices are
     /// in bounds when `idx < len`, signed offsets when `0 <= idx < len`. A slice
     /// longer than the index type's range is fine.
+    #[may_panic]
     fn gather<I: VectorIndices<Self>>(slice: &[Self::Element], indices: I) -> Self {
         if Self::indices_in_bounds(indices, slice.len()).all() {
             unsafe { I::gather_ptr(slice.as_ptr(), indices) }
@@ -955,9 +966,6 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// Gather elements from memory at the specified indices, or return `or` if the index is out of bounds.
     ///
     /// The provided indices are in number of elements, not bytes.
-    ///
-    /// # Panics
-    /// If the slice length exceeds the maximum supported index for this vector type.
     fn gather_or<I: VectorIndices<Self>>(slice: &[Self::Element], indices: I, or: Self) -> Self
         where Self::Mask: CastMask<I::Mask>,
     {
@@ -970,9 +978,6 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// if the index is out of bounds.
     ///
     /// The provided indices are in number of elements, not bytes.
-    ///
-    /// # Panics
-    /// If the slice length exceeds the maximum supported index for this vector type.
     fn gather_or_zero<I: VectorIndices<Self>>(slice: &[Self::Element], indices: I) -> Self
         where Self::Mask: CastMask<I::Mask>,
     {
@@ -985,9 +990,6 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// `false` OR if any index is out of bounds.
     ///
     /// The provided indices are in number of elements, not bytes.
-    ///
-    /// # Panics
-    /// If the slice length exceeds the maximum supported index for this vector type.
     fn gather_if<I: VectorIndices<Self>>(slice: &[Self::Element], enable: Self::Mask, indices: I, or: Self) -> Self
     where
         Self::Mask: CastMask<I::Mask>,
@@ -1398,8 +1400,10 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     /// the same size as the vector itself. If the lookup table is too large, it will fall back to `gather`.
     ///
     /// # Panics
-    /// If `values` holds more than `i32::MAX` elements. Use [`gather`](Self::gather) for large tables.
+    /// If `values` is empty, or holds more than `i32::MAX` elements. Use [`gather`](Self::gather) for large tables.
+    #[may_panic]
     fn lookup(values: &[Self::Element], indices: Self::Unsigned) -> Self {
+        assert!(!values.is_empty(), "lookup table is empty");
         assert!(values.len() <= i32::MAX as usize, "lookup table exceeds i32::MAX elements; use gather");
         let in_bounds = Self::indices_in_bounds(indices, values.len());
 
@@ -1411,8 +1415,8 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     ///
     /// # Safety
     /// The caller must ensure that the indices are within bounds for the given values slice
-    /// and that `values` holds at most `i32::MAX` elements, otherwise this may panic or
-    /// result in undefined behavior.
+    /// and that `values` holds at most `i32::MAX` elements, otherwise the behavior is
+    /// undefined. Nothing is checked outside debug builds.
     unsafe fn lookup_unchecked(values: &[Self::Element], indices: Self::Unsigned) -> Self;
 
     /// Permute lanes by a live index vector: lane `i` of the result is
@@ -1779,7 +1783,9 @@ pub trait GenericVector: 'static + Sized + Default + Copy + core::fmt::Debug
     ///
     /// Equivalent to [`cast`](Self::cast) when the backend has no faster path,
     /// but may relax IEEE corner cases (NaN propagation, out-of-range
-    /// float-to-int handling) in exchange for fewer instructions.
+    /// float-to-int handling) in exchange for fewer instructions. A float with a
+    /// fraction may round to either neighbouring integer: some backends truncate
+    /// and some round to nearest (`f64` to a 64-bit integer on x86 and wasm).
     ///
     /// Use [`cast`](Self::cast) when you need the documented `as` semantics
     /// exactly; use this when you have already ruled out problematic inputs.
@@ -2273,7 +2279,8 @@ pub trait MulLowHalvesVector: GenericVector {
 ///
 /// Each call to [`next_group`](Self::next_group) yields one distinct value and
 /// the mask of lanes holding it; groups come out in order of first occurrence,
-/// and every selected lane is yielded exactly once. That turns a divergent
+/// and every selected lane is yielded exactly once. A lane that does not equal
+/// itself, such as a NaN, is a group of its own. That turns a divergent
 /// packet, whose lanes want different work, into a short sequence of uniform
 /// sub-packets.
 ///
@@ -2309,7 +2316,15 @@ impl<V: PartialOrdVector> ValueGroups<V> {
         // `broadcastv` rather than `splat(extractv(..))`: one register op that
         // backends already specialize, instead of a lane -> scalar -> lane
         // round trip through memory.
-        let group = self.remaining & self.value.cmp_eq(self.value.broadcastv(lane));
+        let mut group = self.remaining & self.value.cmp_eq(self.value.broadcastv(lane));
+
+        // The lane is not equal to itself: a NaN, or a composite whose comparisons hold only
+        // when certain. It is a group alone, so this always makes progress. `lane` is the first
+        // remaining one, so the prefix up to it holds no other.
+        if crate::unlikely(group.none()) {
+            group = self.remaining & V::prefix_mask(lane + 1);
+        }
+
         let value = self.value.extractv(lane);
 
         self.remaining = crate::vector::ops::BitAndNot::bitandnot(self.remaining, group);
@@ -2414,6 +2429,13 @@ pub trait PartialOrdVector: GenericVector + PartialEq {
 ///
 /// For float element types, overflow simply produces an infinity per IEEE 754;
 /// there is nothing to wrap.
+///
+/// # Signed zero in masked-off lanes
+///
+/// `add_c` may return `+0.0` in a masked-off lane that held `-0.0`: some backends
+/// add a zeroed operand there, which is cheaper than a blend. Every other value
+/// passes through unchanged. Where the sign of zero matters, use `add_m` with the
+/// original as `src`.
 #[rustfmt::skip] #[thermite_macros::vector_trait]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not support arithmetic vector operations",
@@ -2481,14 +2503,16 @@ pub trait NumericVector:
     fn from_unsigned_integer(v: Self::Unsigned) -> Self;
 
     /// Like [`to_signed_integer`](Self::to_signed_integer), but may relax IEEE corner
-    /// cases (out-of-range and NaN inputs) for speed. Defaults to the exact form.
+    /// cases (out-of-range and NaN inputs) for speed, and may round a fraction to either
+    /// neighbouring integer instead of truncating. Defaults to the exact form.
     #[inline(always)]
     fn fast_to_signed_integer(self) -> Self::Signed {
         self.to_signed_integer()
     }
 
     /// Like [`to_unsigned_integer`](Self::to_unsigned_integer), but may relax IEEE
-    /// corner cases. Defaults to the exact form.
+    /// corner cases, and may round a fraction to either neighbouring integer instead of
+    /// truncating. Defaults to the exact form.
     #[inline(always)]
     fn fast_to_unsigned_integer(self) -> Self::Unsigned {
         self.to_unsigned_integer()
@@ -2818,6 +2842,10 @@ pub trait IntegerVector:
     /// scalar divisor `d`. Prefer this over [`create_divider`](Self::create_divider)
     /// inside tight SIMD loops where conditional branches would hurt
     /// throughput.
+    ///
+    /// # Panics
+    ///
+    /// The unsigned form does not support a divisor of 1, and panics for it.
     fn create_branchfree_divider(d: Self::Element) -> Self::BranchfreeDivider;
 
     /// Use this vector as the denominators for a vectorized division operation.
@@ -3811,6 +3839,44 @@ pub trait FloatVectorWithBits:
     /// Similar to [`total_order`](FloatVectorWithBits::total_order), but positive zero and negative zero are
     /// the same value. This can be used for calculating ULP differences by simply subtracting one from another.
     fn linear_order(self) -> Self::SignedBits;
+}
+
+/// Whether a slice of `V`'s elements and a slice of `V` have the same memory layout.
+///
+/// False for a padded vector (3 lanes in a 4-lane register), and for a composite with more
+/// than one lane, which stores each component as a whole vector while a slice of its elements
+/// interleaves them.
+pub(crate) const fn has_slice_layout<V: GenericVector>() -> bool {
+    size_of::<V>() == size_of::<V::Element>() * V::LANES && !(V::IS_COMPOSITE && V::LANES > 1)
+}
+
+/// The slice as whole vectors, or `None` if it is misaligned, has a remainder, or `V` is padded.
+///
+/// For a composite `V` the references only mark each vector's memory. Load and store through
+/// the element pointer.
+#[inline(always)]
+fn whole_vectors<V: GenericVector>(values: &[V::Element]) -> Option<&[V]> {
+    if const { size_of::<V>() != size_of::<V::Element>() * V::LANES } {
+        return None;
+    }
+
+    match unsafe { values.align_to::<V>() } {
+        (&[], values, &[]) => Some(values),
+        _ => None,
+    }
+}
+
+/// The mutable form of [`whole_vectors`].
+#[inline(always)]
+fn whole_vectors_mut<V: GenericVector>(values: &mut [V::Element]) -> Option<&mut [V]> {
+    if const { size_of::<V>() != size_of::<V::Element>() * V::LANES } {
+        return None;
+    }
+
+    match unsafe { values.align_to_mut::<V>() } {
+        (&mut [], values, &mut []) => Some(values),
+        _ => None,
+    }
 }
 
 /// Convenience accessors `x()` / `y()` automatically available on any

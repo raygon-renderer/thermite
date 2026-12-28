@@ -62,6 +62,7 @@ pub trait GenericSelectable: Copy {
 /// (`&`, `|`, `^`, `!`, andnot), reduced with [`all`](Self::all) /
 /// [`any`](Self::any) / [`none`](Self::none), and consumed by
 /// [`select`](Self::select) and the `_c`/`_m`/`_z` masked operation variants.
+#[thermite_macros::no_panic_all(crate)]
 #[rustfmt::skip]
 pub trait GenericMask: 'static + Sized + Copy + Default + core::fmt::Debug
     + CastMask<Self>
@@ -292,6 +293,7 @@ pub trait GenericMask: 'static + Sized + Copy + Default + core::fmt::Debug
 #[repr(transparent)]
 pub struct Mask<R: Register>(#[doc(hidden)] pub Storage<R::Mask>);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Clone for Mask<R> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -301,6 +303,7 @@ impl<R: Register> Clone for Mask<R> {
 
 impl<R: Register> Copy for Mask<R> {}
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Mask<R> {
     /// Strip the wrappers off a batch of masks for the register layer.
     #[inline(always)]
@@ -352,6 +355,7 @@ impl<R: Register> const_default::ConstDefault for Mask<R> {
     const DEFAULT: Self = Self::FALSY;
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Default for Mask<R> {
     #[inline(always)]
     fn default() -> Self {
@@ -359,6 +363,7 @@ impl<R: Register> Default for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<FROM, INTO> CastMask<Mask<FROM>> for Mask<INTO>
 where
     FROM: Register,
@@ -370,6 +375,7 @@ where
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Interleave for Mask<R> {
     #[inline(always)]
     fn interleave(self, other: Self) -> (Self, Self) {
@@ -384,6 +390,7 @@ impl<R: Register> Interleave for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> GenericMask for Mask<R> {
     const LANES: usize = <R::Lanes as Unsigned>::USIZE;
     type Lanes = R::Lanes;
@@ -443,8 +450,10 @@ impl<R: Register> GenericMask for Mask<R> {
         <R::Mask as MaskRegister>::native_bitmask(self.0)
     }
 
+    // bitvec's range indexing and copies check lengths the optimizer cannot prove.
     #[cfg(feature = "bitvec")]
     #[inline(always)]
+    #[may_panic]
     fn bitmask(&self) -> bitvec::array::BitArray<impl bitvec::view::BitViewSized<Store = u32>> {
         <R::Mask as MaskRegister>::bitmask(self.0)
     }
@@ -456,6 +465,7 @@ impl<R: Register> GenericMask for Mask<R> {
 
     #[cfg(feature = "bitvec")]
     #[inline(always)]
+    #[may_panic]
     fn from_bitmask(bits: &bitvec::slice::BitSlice<u32>) -> Self {
         Mask(<R::Mask as MaskRegister>::from_bitmask(bits))
     }
@@ -478,6 +488,7 @@ pub trait Selectable<R: Register> {
         R::Mask: CastMaskRegister<M::Mask, Lanes = M::Lanes>;
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Selectable<R> for Vector<R> {
     #[inline(always)]
     fn select<M: Register>(mask: Mask<M>, truthy: Self, falsy: Self) -> Self
@@ -492,6 +503,7 @@ impl<R: Register> Selectable<R> for Vector<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> From<bool> for Mask<R> {
     /// Sets all bits in the mask to `true` if `value` is `true`, and all bits to `false` if `value` is `false`.
     #[inline(always)]
@@ -500,6 +512,7 @@ impl<R: Register> From<bool> for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> From<Vector<R>> for Mask<R>
 where
     R: NumericRegister,
@@ -515,6 +528,7 @@ where
 use crate::vector::ops::{BitAndNot, BitAndNotAssign};
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitAnd for Mask<R> {
     type Output = Self;
 
@@ -524,6 +538,7 @@ impl<R: Register> BitAnd for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitAndAssign for Mask<R> {
     #[inline(always)]
     fn bitand_assign(&mut self, rhs: Self) {
@@ -531,6 +546,7 @@ impl<R: Register> BitAndAssign for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitAndNot for Mask<R> {
     type Output = Self;
 
@@ -540,6 +556,7 @@ impl<R: Register> BitAndNot for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitAndNotAssign for Mask<R> {
     #[inline(always)]
     fn bitandnot_assign(&mut self, rhs: Self) {
@@ -547,6 +564,7 @@ impl<R: Register> BitAndNotAssign for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitOr for Mask<R> {
     type Output = Self;
 
@@ -556,6 +574,7 @@ impl<R: Register> BitOr for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitOrAssign for Mask<R> {
     #[inline(always)]
     fn bitor_assign(&mut self, rhs: Self) {
@@ -563,6 +582,7 @@ impl<R: Register> BitOrAssign for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitXor for Mask<R> {
     type Output = Self;
 
@@ -572,6 +592,7 @@ impl<R: Register> BitXor for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> BitXorAssign for Mask<R> {
     #[inline(always)]
     fn bitxor_assign(&mut self, rhs: Self) {
@@ -579,6 +600,7 @@ impl<R: Register> BitXorAssign for Mask<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: Register> Not for Mask<R> {
     type Output = Self;
 

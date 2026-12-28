@@ -30,6 +30,10 @@ pub trait Denominator: Sized {
     fn to_divider(self) -> Divider<Self>;
 
     /// Create a branchfree divider for this denominator.
+    ///
+    /// # Panics
+    ///
+    /// The unsigned integers panic for a divisor of 1 (see [`BranchfreeDivider`]).
     fn to_branchfree_divider(self) -> BranchfreeDivider<Self>;
 
     /// Try to create a branchfree divider for this denominator: an error for 0, and for
@@ -88,12 +92,14 @@ impl core::fmt::Display for UnsupportedDivisor {
 
 impl core::error::Error for UnsupportedDivisor {}
 
+#[thermite_macros::no_panic_all(crate)]
 impl<T: Copy> Clone for BranchfreeDivider<T> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<T> Deref for BranchfreeDivider<T> {
     type Target = Divider<T>;
 
@@ -103,6 +109,7 @@ impl<T> Deref for BranchfreeDivider<T> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<T: Copy> Clone for Divider<T> {
     fn clone(&self) -> Self {
         *self
@@ -111,6 +118,7 @@ impl<T: Copy> Clone for Divider<T> {
 
 impl<T: Copy> Copy for Divider<T> {}
 
+#[thermite_macros::no_panic_all(crate)]
 impl<T: PartialEq> PartialEq for Divider<T> {
     #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
@@ -175,6 +183,7 @@ impl_shift_mask! {
 macro_rules! impl_unsigned_divider {
     ($($t:ty => $dt:ty),*) => {
         paste::paste! {$(
+            #[thermite_macros::no_panic_all(crate)]
             impl BranchfreeDivider<$t> {
                 /// Create a new branchfree divider for the given divisor.
                 ///
@@ -204,6 +213,7 @@ macro_rules! impl_unsigned_divider {
                 }
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl From<$t> for Divider<$t> {
                 #[inline(always)]
                 fn from(d: $t) -> Self {
@@ -211,6 +221,7 @@ macro_rules! impl_unsigned_divider {
                 }
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl TryFrom<$t> for BranchfreeDivider<$t> {
                 type Error = UnsupportedDivisor;
 
@@ -220,12 +231,17 @@ macro_rules! impl_unsigned_divider {
                 }
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl Denominator for $t {
                 #[inline(always)]
                 fn to_divider(self) -> Divider<Self> {
                     Divider::[<$t>](self)
                 }
 
+                /// # Panics
+                ///
+                /// If `self` is 1, which the unsigned branchfree algorithm does not support.
+                #[may_panic]
                 #[inline(always)]
                 fn to_branchfree_divider(self) -> BranchfreeDivider<Self> {
                     BranchfreeDivider::[<$t>](self)
@@ -244,6 +260,7 @@ macro_rules! impl_unsigned_divider {
                 const SHIFT_MASK: u8 = Divider::<$t>::SHIFT_MASK;
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl Divider<$t> {
                 /// Create a new divider for the given divisor. A divisor of 0 gives
                 /// unspecified results. The `try_` constructor rejects it.
@@ -337,6 +354,7 @@ macro_rules! impl_unsigned_divider {
 macro_rules! impl_signed_divider {
     ($($t:ty => $ut:ty => $udt:ty),*) => {
         paste::paste!{$(
+            #[thermite_macros::no_panic_all(crate)]
             impl BranchfreeDivider<$t> {
                 /// Create a new branchfree divider for the given divisor.
                 ///
@@ -368,10 +386,12 @@ macro_rules! impl_signed_divider {
 
                     let sign = ((shift as i8) >> 7) as $t; // take last bit as sign, to convert this to 0 or -1
 
-                    ((q >> masked_shift) ^ sign) - sign
+                    // wraps for `MIN / -1`
+                    ((q >> masked_shift) ^ sign).wrapping_sub(sign)
                 }
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl From<$t> for BranchfreeDivider<$t> {
                 #[inline(always)]
                 fn from(d: $t) -> Self {
@@ -379,6 +399,7 @@ macro_rules! impl_signed_divider {
                 }
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl From<$t> for Divider<$t> {
                 #[inline(always)]
                 fn from(d: $t) -> Self {
@@ -386,6 +407,7 @@ macro_rules! impl_signed_divider {
                 }
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl Denominator for $t {
                 #[inline(always)]
                 fn to_divider(self) -> Divider<Self> {
@@ -410,6 +432,7 @@ macro_rules! impl_signed_divider {
                 const SHIFT_MASK: u8 = Divider::<$t>::SHIFT_MASK;
             }
 
+            #[thermite_macros::no_panic_all(crate)]
             impl Divider<$t> {
                 /// Create a new divider for the given divisor. A divisor of 0 gives
                 /// unspecified results. The `try_` constructor rejects it.
@@ -437,7 +460,8 @@ macro_rules! impl_signed_divider {
                         let mask = ((1 as $ut) << masked_shift).wrapping_sub(1) as $t;
                         let uq = x.wrapping_add((x >> (Self::BITS - 1)) & mask);
 
-                        return ((uq as $t >> masked_shift) ^ sign) - sign;
+                        // wraps for `MIN / -1`
+                        return ((uq as $t >> masked_shift) ^ sign).wrapping_sub(sign);
                     }
 
                     let mut uq = Self::mullhi(x, multiplier) as $ut;

@@ -33,6 +33,7 @@ use crate::vector::{FloatVector, NumVector};
 /// The methods carry `coeff` in their names because the trait is implemented for bare
 /// arrays and slices: a plain `len` or `get_unchecked` would shadow the slice methods of
 /// the same name on every `&[T; N]` wherever this trait is in scope.
+#[thermite_macros::no_panic_all(crate)]
 pub trait PolyCoeffs<V: FloatVector>: Copy {
     /// The length when the source carries it in its type, `0` for a runtime length.
     ///
@@ -109,6 +110,7 @@ pub struct PerLane<T>(pub T);
 #[derive(Clone, Copy)]
 pub struct Primal<T>(pub T);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<E: Copy, V: FloatVector<Element = E>, const N: usize> PolyCoeffs<V> for &[E; N] {
     const LEN: usize = N;
 
@@ -132,6 +134,7 @@ impl<E: Copy, V: FloatVector<Element = E>, const N: usize> PolyCoeffs<V> for &[E
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<E: Copy, V: FloatVector<Element = E>> PolyCoeffs<V> for &[E] {
     const LEN: usize = 0;
 
@@ -146,6 +149,7 @@ impl<E: Copy, V: FloatVector<Element = E>> PolyCoeffs<V> for &[E] {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: FloatVector, const N: usize> PolyCoeffs<V> for PerLane<&[V; N]> {
     const LEN: usize = N;
 
@@ -169,6 +173,7 @@ impl<V: FloatVector, const N: usize> PolyCoeffs<V> for PerLane<&[V; N]> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: FloatVector> PolyCoeffs<V> for PerLane<&[V]> {
     const LEN: usize = 0;
 
@@ -183,6 +188,7 @@ impl<V: FloatVector> PolyCoeffs<V> for PerLane<&[V]> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<E, V, const N: usize> PolyCoeffs<V> for Primal<&[V::Primal; N]>
 where
     V: FloatVector<Element = E> + SpecializedCoreMath<E>,
@@ -217,6 +223,7 @@ where
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<E, V> PolyCoeffs<V> for Primal<&[V::Primal]>
 where
     V: FloatVector<Element = E> + SpecializedCoreMath<E>,
@@ -242,6 +249,7 @@ where
 /// A typenum length cannot reach `poly_f_n`, so this takes the default `poly_f`, which
 /// folds through constant propagation of `N::USIZE` (checked byte-identical at N=13 on
 /// AVX2 by `probes/poly_primal_probe`).
+#[thermite_macros::no_panic_all(crate)]
 impl<E, V, N: ArrayLength> PolyCoeffs<V> for Primal<&GenericArray<V::Primal, N>>
 where
     V: FloatVector<Element = E> + SpecializedCoreMath<E>,

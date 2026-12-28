@@ -258,7 +258,7 @@ impl NumericRegister for F32x4Wasm {
     fn min_element(value: Storage<Self>) -> Self::Element {
         cfg_select! {
             feature = "strict_ieee754" => {
-                reduce_32x4!(f value; f32x4_min f32x4_min)
+                reduce_32x4!(f value; wasm_minnum_f32x4 wasm_minnum_f32x4)
             }
             _ => reduce_32x4!(f value; f32x4_relaxed_min f32x4_relaxed_min),
         }
@@ -267,7 +267,7 @@ impl NumericRegister for F32x4Wasm {
     fn max_element(value: Storage<Self>) -> Self::Element {
         cfg_select! {
             feature = "strict_ieee754" => {
-                reduce_32x4!(f value; f32x4_max f32x4_max)
+                reduce_32x4!(f value; wasm_maxnum_f32x4 wasm_maxnum_f32x4)
             }
             _ => reduce_32x4!(f value; f32x4_relaxed_max f32x4_relaxed_max),
         }
@@ -319,7 +319,7 @@ impl NumericRegister for F32x4Wasm {
     fn min(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         cfg_select! {
             feature = "strict_ieee754" => {
-                arch::f32x4_min(lhs, rhs)
+                arch::wasm_minnum_f32x4(lhs, rhs)
             }
             _ => arch::f32x4_relaxed_min(lhs, rhs),
         }
@@ -328,7 +328,7 @@ impl NumericRegister for F32x4Wasm {
     fn max(lhs: Storage<Self>, rhs: Storage<Self>) -> Storage<Self> {
         cfg_select! {
             feature = "strict_ieee754" => {
-                arch::f32x4_max(lhs, rhs)
+                arch::wasm_maxnum_f32x4(lhs, rhs)
             }
             _ => arch::f32x4_relaxed_max(lhs, rhs),
         }
@@ -491,7 +491,7 @@ impl LinAlg3Register for F32x4Wasm {
         let v = arch::f32x4_replace_lane::<3>(value, f32::INFINITY);
         cfg_select! {
             feature = "strict_ieee754" => {
-                reduce_32x4!(f v; f32x4_min f32x4_min)
+                reduce_32x4!(f v; wasm_minnum_f32x4 wasm_minnum_f32x4)
             }
             _ => reduce_32x4!(f v; f32x4_relaxed_min f32x4_relaxed_min),
         }
@@ -502,7 +502,7 @@ impl LinAlg3Register for F32x4Wasm {
         let v = arch::f32x4_replace_lane::<3>(value, f32::NEG_INFINITY);
         cfg_select! {
             feature = "strict_ieee754" => {
-                reduce_32x4!(f v; f32x4_max f32x4_max)
+                reduce_32x4!(f v; wasm_maxnum_f32x4 wasm_maxnum_f32x4)
             }
             _ => reduce_32x4!(f v; f32x4_relaxed_max f32x4_relaxed_max)
         }

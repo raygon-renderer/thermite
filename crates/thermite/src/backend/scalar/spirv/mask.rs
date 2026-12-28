@@ -19,6 +19,10 @@ impl CoreRegister for bool {
     const EMPTY: Storage<Self> = false;
     const HAS_EQUAL_SIZE_MASK: bool = true;
 
+    fn from_mask(mask: bool) -> bool {
+        mask
+    }
+
     fn blendv(mask: bool, on_false: bool, on_true: bool) -> bool {
         unsafe { arch::op_opselect::<bool, bool>(mask, on_true, on_false) }
     }

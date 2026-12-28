@@ -37,6 +37,18 @@ use thermite::simd::Simd;
 
 use thermite::backend::scalar::Scalar;
 
+/// Runs `$mac!(@body ..)` in a dispatched function of its own. Every check of a register type
+/// in one function is superlinear in LLVM. `S` is the backend parameter of the enclosing test.
+macro_rules! outlined {
+    ($mac:ident, $label:expr, $($rest:tt)*) => {{
+        #[thermite::dispatch(S, outline)]
+        fn run<S: Simd>(label: &str) {
+            $mac!(@body label, $($rest)*)
+        }
+        run::<S>($label)
+    }};
+}
+
 // ---------------------------------------------------------------------------
 // Comparisons: backend mask vs Rust's comparison operators.
 //
@@ -45,12 +57,12 @@ use thermite::backend::scalar::Scalar;
 // so Rust's operators are a faithful oracle even on NaN/Inf inputs.
 // ---------------------------------------------------------------------------
 macro_rules! cmp {
-    ($label:expr, $ut:ty, $e:ty, $method:ident, $op:expr) => {{
+    ($label:expr, $($rest:tt)*) => { outlined!(cmp, $label, $($rest)*) };
+    (@body $label:expr, $ut:ty, $e:ty, $method:ident, $op:expr) => {{
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as Unsigned>::USIZE;
         let oracle: fn($e, $e) -> bool = $op;
-        let xs = harness::corpus::<$e>(lanes, &mut rng);
-        let ys = harness::corpus::<$e>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(lanes, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             let m = <$ut>::$method(harness::make_array::<$ut>(x), harness::make_array::<$ut>(y));
             let got = harness::read_mask::<$ut>(m, lanes);
@@ -76,7 +88,8 @@ macro_rules! cmp {
 // Select: blendv / zz / nz vs a per-lane Rust select.
 // ---------------------------------------------------------------------------
 macro_rules! select {
-    ($label:expr, $ut:ty, $e:ty) => {{
+    ($label:expr, $($rest:tt)*) => { outlined!(select, $label, $($rest)*) };
+    (@body $label:expr, $ut:ty, $e:ty) => {{
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as Unsigned>::USIZE;
         let fs = harness::corpus::<$e>(lanes, &mut rng);
@@ -112,11 +125,11 @@ macro_rules! select {
 //   op_z(mask, a, b) == mask ? op(a, b) : 0
 // ---------------------------------------------------------------------------
 macro_rules! masked_bin {
-    ($label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident, $tol:expr) => {{
+    ($label:expr, $($rest:tt)*) => { outlined!(masked_bin, $label, $($rest)*) };
+    (@body $label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident, $tol:expr) => {{
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as Unsigned>::USIZE;
-        let xs = harness::corpus::<$e>(lanes, &mut rng);
-        let ys = harness::corpus::<$e>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(lanes, &mut rng);
         let ss = harness::corpus::<$e>(lanes, &mut rng);
         let pats = harness::mask_patterns(lanes, xs.len(), &mut rng);
         let zero = <$e as Default>::default();
@@ -141,7 +154,8 @@ macro_rules! masked_bin {
 
 // Masked unary op: same idea, single operand. else for `_c` is the operand.
 macro_rules! masked_un {
-    ($label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident, $tol:expr) => {{
+    ($label:expr, $($rest:tt)*) => { outlined!(masked_un, $label, $($rest)*) };
+    (@body $label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident, $tol:expr) => {{
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as Unsigned>::USIZE;
         let vs = harness::corpus::<$e>(lanes, &mut rng);
@@ -170,11 +184,11 @@ macro_rules! masked_un {
 // Masked ternary op (FMA family): op_c/op_m/op_z vs the backend's own unmasked
 // `op(a, b, c)` blended per the mask. else for `_c` is the first operand `a`.
 macro_rules! masked_tern {
-    ($label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident, $tol:expr) => {{
+    ($label:expr, $($rest:tt)*) => { outlined!(masked_tern, $label, $($rest)*) };
+    (@body $label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident, $tol:expr) => {{
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as Unsigned>::USIZE;
-        let xs = harness::corpus::<$e>(lanes, &mut rng);
-        let ys = harness::corpus::<$e>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<$e>(lanes, &mut rng);
         let zs = harness::corpus::<$e>(lanes, &mut rng);
         let ss = harness::corpus::<$e>(lanes, &mut rng);
         let pats = harness::mask_patterns(lanes, xs.len(), &mut rng);
@@ -203,7 +217,8 @@ macro_rules! masked_tern {
 // backend's own unmasked `op(value, count)` blended per the mask. A couple of
 // representative counts (valid for every width) are enough to cover the variants.
 macro_rules! masked_shift {
-    ($label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident) => {{
+    ($label:expr, $($rest:tt)*) => { outlined!(masked_shift, $label, $($rest)*) };
+    (@body $label:expr, $ut:ty, $e:ty, $base:ident, $c:ident, $m:ident, $z:ident) => {{
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as Unsigned>::USIZE;
         let vs = harness::corpus::<$e>(lanes, &mut rng);

@@ -8,6 +8,7 @@ use super::GenericVector;
 #[repr(transparent)]
 pub struct StreamingVector<'a, V: GenericVector>(pub(crate) &'a V);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> Clone for StreamingVector<'_, V> {
     fn clone(&self) -> Self {
         *self
@@ -23,6 +24,7 @@ pub struct StreamingVectorMut<'a, V: GenericVector>(pub(crate) &'a mut V);
 // No `Deref` to `StreamingVector`: that is `Copy` with the full `'a`, so it
 // would let a shared reference outlive a later `store` (aliasing UB). The
 // loads below borrow `self` instead.
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> StreamingVectorMut<'_, V> {
     /// A shared view, borrowed from this one.
     #[inline(always)]
@@ -43,6 +45,7 @@ impl<V: GenericVector> StreamingVectorMut<'_, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> StreamingVector<'_, V> {
     /// Load a vector using a non-temporal (streaming) load.
     ///
@@ -65,6 +68,7 @@ impl<V: GenericVector> StreamingVector<'_, V> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<V: GenericVector> StreamingVectorMut<'_, V> {
     /// Store a vector using a non-temporal (streaming) store.
     ///

@@ -63,7 +63,8 @@ macro_rules! decl_unary_ops {
 macro_rules! impl_binary_op {
     ($trait_name:ident::$method_name:ident for $reg:ident, $rhs:ty) => {
         paste::paste! {
-            impl<R: $reg + Register> $trait_name<$rhs> for Vector<R> {
+            #[thermite_macros::no_panic_all(crate)]
+            impl<R: $reg + Register>$trait_name<$rhs> for Vector<R> {
                 type Output = Self;
 
                 #[inline(always)]
@@ -72,7 +73,8 @@ macro_rules! impl_binary_op {
                 }
             }
 
-            impl<R: $reg + Register> [<$trait_name Masked>]<Mask<R>, $rhs> for Vector<R> {
+            #[thermite_macros::no_panic_all(crate)]
+            impl<R: $reg + Register>[<$trait_name Masked>]<Mask<R>, $rhs> for Vector<R> {
                 #[inline(always)]
                 fn [<$method_name _c>](self, mask: Mask<R>, rhs: $rhs) -> Self::Output {
                     Vector(R::[<$method_name _c>](mask.0, self.0, rhs.0))
@@ -89,14 +91,16 @@ macro_rules! impl_binary_op {
                 }
             }
 
-            impl<R: $reg + Register> [<$trait_name Assign>]<$rhs> for Vector<R> {
+            #[thermite_macros::no_panic_all(crate)]
+            impl<R: $reg + Register>[<$trait_name Assign>]<$rhs> for Vector<R> {
                 #[inline(always)]
                 fn [<$method_name _assign>](&mut self, rhs: $rhs) {
                     self.0 = R::$method_name(self.0, rhs.0);
                 }
             }
 
-            impl<R: $reg + Register> [<$trait_name AssignMasked>]<Mask<R>, $rhs> for Vector<R> {
+            #[thermite_macros::no_panic_all(crate)]
+            impl<R: $reg + Register>[<$trait_name AssignMasked>]<Mask<R>, $rhs> for Vector<R> {
                 #[inline(always)]
                 fn [<$method_name _assign_c>](&mut self, mask: Mask<R>, rhs: $rhs) {
                     self.0 = R::[<$method_name _c>](mask.0, self.0, rhs.0);
@@ -188,6 +192,7 @@ decl_binary_ops!(Bitshift;
 
 decl_unary_ops!(Not::not, Neg::neg, Square::square);
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: BitwiseRegister + Register> Not for Vector<R> {
     type Output = Self;
 
@@ -197,7 +202,8 @@ impl<R: BitwiseRegister + Register> Not for Vector<R> {
     }
 }
 
-impl<R: BitwiseRegister + Register> NotMasked<Mask<R>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitwiseRegister + Register>NotMasked<Mask<R>> for Vector<R> {
     #[inline(always)]
     fn not_c(self, mask: Mask<R>) -> Self::Output {
         Vector(R::not_c(mask.0, self.0))
@@ -214,6 +220,7 @@ impl<R: BitwiseRegister + Register> NotMasked<Mask<R>> for Vector<R> {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: SignedRegister> Neg for Vector<R> {
     type Output = Self;
 
@@ -223,7 +230,8 @@ impl<R: SignedRegister> Neg for Vector<R> {
     }
 }
 
-impl<R: SignedRegister> NegMasked<Mask<R>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: SignedRegister>NegMasked<Mask<R>> for Vector<R> {
     #[inline(always)]
     fn neg_c(self, mask: Mask<R>) -> Self::Output {
         Vector(R::neg_c(mask.0, self.0))
@@ -240,7 +248,8 @@ impl<R: SignedRegister> NegMasked<Mask<R>> for Vector<R> {
     }
 }
 
-impl<R: BitwiseRegister + Register> BitAndNot<Self> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitwiseRegister + Register>BitAndNot<Self> for Vector<R> {
     type Output = Self;
 
     #[inline(always)]
@@ -249,7 +258,8 @@ impl<R: BitwiseRegister + Register> BitAndNot<Self> for Vector<R> {
     }
 }
 
-impl<R: BitwiseRegister + Register> BitAndNotMasked<Mask<R>, Self> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitwiseRegister + Register>BitAndNotMasked<Mask<R>, Self> for Vector<R> {
     #[inline(always)]
     fn bitandnot_c(self, mask: Mask<R>, rhs: Self) -> Self::Output {
         Vector(R::bitandnot_c(mask.0, self.0, rhs.0))
@@ -266,14 +276,16 @@ impl<R: BitwiseRegister + Register> BitAndNotMasked<Mask<R>, Self> for Vector<R>
     }
 }
 
-impl<R: BitwiseRegister + Register> BitAndNotAssign<Self> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitwiseRegister + Register>BitAndNotAssign<Self> for Vector<R> {
     #[inline(always)]
     fn bitandnot_assign(&mut self, rhs: Self) {
         self.0 = R::bitandnot(self.0, rhs.0);
     }
 }
 
-impl<R: BitwiseRegister + Register> BitAndNotAssignMasked<Mask<R>, Self> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitwiseRegister + Register>BitAndNotAssignMasked<Mask<R>, Self> for Vector<R> {
     #[inline(always)]
     fn bitandnot_assign_c(&mut self, mask: Mask<R>, rhs: Self) {
         self.0 = R::bitandnot_c(mask.0, self.0, rhs.0);
@@ -321,7 +333,8 @@ macro_rules! mul_add_ext {
             )*
         }
 
-        impl<R: FloatRegister> MulAddExt<Self, Self> for Vector<R> {
+        #[thermite_macros::no_panic_all(crate)]
+        impl<R: FloatRegister>MulAddExt<Self, Self> for Vector<R> {
             type Output = Self;
 
             const HAS_NATIVE_FMA: tribool::Tribool = R::HAS_NATIVE_FMA;
@@ -340,7 +353,8 @@ macro_rules! mul_add_ext {
             )*
         }
 
-        impl<R: FloatRegister> MulAddAssignExt<Self, Self> for Vector<R> {
+        #[thermite_macros::no_panic_all(crate)]
+        impl<R: FloatRegister>MulAddAssignExt<Self, Self> for Vector<R> {
             $(#[inline(always)] fn [<$name _assign>](&mut self, a: Self, b: Self) { self.0 = R::$name(self.0, a.0, b.0); } )*
         }
 
@@ -361,7 +375,8 @@ macro_rules! mul_add_ext {
             )*
         }
 
-        impl<R: FloatRegister> MulAddExtMasked<Mask<R>, Self, Self> for Vector<R> {
+        #[thermite_macros::no_panic_all(crate)]
+        impl<R: FloatRegister>MulAddExtMasked<Mask<R>, Self, Self> for Vector<R> {
             $(
                 #[inline(always)] fn [<$name _c>](self, mask: Mask<R>, a: Self, b: Self) -> Self::Output { Vector(R::[<$name _c>](mask.0, self.0, a.0, b.0)) }
                 #[inline(always)] fn [<$name _m>](self, src: Self, mask: Mask<R>, a: Self, b: Self) -> Self::Output { Vector(R::[<$name _m>](src.0, mask.0, self.0, a.0, b.0)) }
@@ -386,7 +401,8 @@ macro_rules! mul_add_ext {
             )*
         }
 
-        impl<R: FloatRegister> MulAddAssignExtMasked<Mask<R>, Self, Self> for Vector<R> {
+        #[thermite_macros::no_panic_all(crate)]
+        impl<R: FloatRegister>MulAddAssignExtMasked<Mask<R>, Self, Self> for Vector<R> {
             $(
                 #[inline(always)] fn [<$name _assign_c>](&mut self, mask: Mask<R>, a: Self, b: Self) { self.0 = R::[<$name _c>](mask.0, self.0, a.0, b.0); }
                 #[inline(always)] fn [<$name _assign_m>](&mut self, src: Self, mask: Mask<R>, a: Self, b: Self) { self.0 = R::[<$name _m>](src.0, mask.0, self.0, a.0, b.0); }
@@ -459,6 +475,7 @@ pub trait AddSubExt: Sized {
     fn fmsubadd(self, b: Self, c: Self) -> Self::Output;
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl<R: FloatRegister> AddSubExt for Vector<R> {
     type Output = Self;
 
@@ -503,7 +520,8 @@ pub trait AddSubExtMasked<Mask>: AddSubExt {
     fn fmsubadd_z(self, mask: Mask, b: Self, c: Self) -> Self::Output;
 }
 
-impl<R: FloatRegister> AddSubExtMasked<Mask<R>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: FloatRegister>AddSubExtMasked<Mask<R>> for Vector<R> {
     #[inline(always)]
     fn addsub_c(self, mask: Mask<R>, b: Self) -> Self {
         Vector(R::addsub_c(mask.0, self.0, b.0))
@@ -546,7 +564,8 @@ impl<R: FloatRegister> AddSubExtMasked<Mask<R>> for Vector<R> {
 
 // Vector shifts
 
-impl<R: BitshiftRegister> Shl<Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>Shl<Vector<R::Unsigned>> for Vector<R> {
     type Output = Self;
 
     #[inline(always)]
@@ -555,7 +574,8 @@ impl<R: BitshiftRegister> Shl<Vector<R::Unsigned>> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> ShlMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShlMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
     #[inline(always)]
     fn shl_c(self, mask: Mask<R>, rhs: Vector<R::Unsigned>) -> Self::Output {
         Vector(R::shlv_c(mask.0, self.0, rhs.0))
@@ -572,7 +592,8 @@ impl<R: BitshiftRegister> ShlMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> 
     }
 }
 
-impl<R: BitshiftRegister> Shr<Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>Shr<Vector<R::Unsigned>> for Vector<R> {
     type Output = Self;
 
     #[inline(always)]
@@ -581,7 +602,8 @@ impl<R: BitshiftRegister> Shr<Vector<R::Unsigned>> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> ShrMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShrMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
     #[inline(always)]
     fn shr_c(self, mask: Mask<R>, rhs: Vector<R::Unsigned>) -> Self::Output {
         Vector(R::shrv_c(mask.0, self.0, rhs.0))
@@ -598,14 +620,16 @@ impl<R: BitshiftRegister> ShrMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> 
     }
 }
 
-impl<R: BitshiftRegister> ShlAssign<Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShlAssign<Vector<R::Unsigned>> for Vector<R> {
     #[inline(always)]
     fn shl_assign(&mut self, rhs: Vector<R::Unsigned>) {
         self.0 = R::shlv(self.0, rhs.0);
     }
 }
 
-impl<R: BitshiftRegister> ShlAssignMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShlAssignMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
     #[inline(always)]
     fn shl_assign_c(&mut self, mask: Mask<R>, rhs: Vector<R::Unsigned>) {
         self.0 = R::shlv_c(mask.0, self.0, rhs.0);
@@ -622,14 +646,16 @@ impl<R: BitshiftRegister> ShlAssignMasked<Mask<R>, Vector<R::Unsigned>> for Vect
     }
 }
 
-impl<R: BitshiftRegister> ShrAssign<Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShrAssign<Vector<R::Unsigned>> for Vector<R> {
     #[inline(always)]
     fn shr_assign(&mut self, rhs: Vector<R::Unsigned>) {
         self.0 = R::shrv(self.0, rhs.0);
     }
 }
 
-impl<R: BitshiftRegister> ShrAssignMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShrAssignMasked<Mask<R>, Vector<R::Unsigned>> for Vector<R> {
     #[inline(always)]
     fn shr_assign_c(&mut self, mask: Mask<R>, rhs: Vector<R::Unsigned>) {
         self.0 = R::shrv_c(mask.0, self.0, rhs.0);
@@ -648,7 +674,8 @@ impl<R: BitshiftRegister> ShrAssignMasked<Mask<R>, Vector<R::Unsigned>> for Vect
 
 // Scalar shifts
 
-impl<R: BitshiftRegister> Shl<u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>Shl<u32> for Vector<R> {
     type Output = Self;
 
     #[inline(always)]
@@ -657,7 +684,8 @@ impl<R: BitshiftRegister> Shl<u32> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> ShlMasked<Mask<R>, u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShlMasked<Mask<R>, u32> for Vector<R> {
     #[inline(always)]
     fn shl_c(self, mask: Mask<R>, rhs: u32) -> Self::Output {
         Vector(R::shl_c(mask.0, self.0, rhs))
@@ -674,7 +702,8 @@ impl<R: BitshiftRegister> ShlMasked<Mask<R>, u32> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> Shr<u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>Shr<u32> for Vector<R> {
     type Output = Self;
 
     #[inline(always)]
@@ -683,7 +712,8 @@ impl<R: BitshiftRegister> Shr<u32> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> ShrMasked<Mask<R>, u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShrMasked<Mask<R>, u32> for Vector<R> {
     #[inline(always)]
     fn shr_c(self, mask: Mask<R>, rhs: u32) -> Self::Output {
         Vector(R::shr_c(mask.0, self.0, rhs))
@@ -700,14 +730,16 @@ impl<R: BitshiftRegister> ShrMasked<Mask<R>, u32> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> ShlAssign<u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShlAssign<u32> for Vector<R> {
     #[inline(always)]
     fn shl_assign(&mut self, rhs: u32) {
         self.0 = R::shl(self.0, rhs);
     }
 }
 
-impl<R: BitshiftRegister> ShlAssignMasked<Mask<R>, u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShlAssignMasked<Mask<R>, u32> for Vector<R> {
     #[inline(always)]
     fn shl_assign_c(&mut self, mask: Mask<R>, rhs: u32) {
         self.0 = R::shl_c(mask.0, self.0, rhs);
@@ -724,14 +756,16 @@ impl<R: BitshiftRegister> ShlAssignMasked<Mask<R>, u32> for Vector<R> {
     }
 }
 
-impl<R: BitshiftRegister> ShrAssign<u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShrAssign<u32> for Vector<R> {
     #[inline(always)]
     fn shr_assign(&mut self, rhs: u32) {
         self.0 = R::shr(self.0, rhs);
     }
 }
 
-impl<R: BitshiftRegister> ShrAssignMasked<Mask<R>, u32> for Vector<R> {
+#[thermite_macros::no_panic_all(crate)]
+impl<R: BitshiftRegister>ShrAssignMasked<Mask<R>, u32> for Vector<R> {
     #[inline(always)]
     fn shr_assign_c(&mut self, mask: Mask<R>, rhs: u32) {
         self.0 = R::shr_c(mask.0, self.0, rhs);
@@ -750,6 +784,7 @@ impl<R: BitshiftRegister> ShrAssignMasked<Mask<R>, u32> for Vector<R> {
 
 macro_rules! impl_square {
     ($($ty:ty),*) => {$(
+        #[thermite_macros::no_panic_all(crate)]
         impl Square for $ty {
             type Output = Self;
 

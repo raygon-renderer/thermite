@@ -37,7 +37,8 @@ pub fn morton_cascade<R: UnsignedIntegerRegister, const N: usize>(values: [Stora
     let mut code = R::EMPTY;
 
     let mut d = 0;
-    while d < N {
+    // Coordinates past the element width have no output bit.
+    while d < N && (d as u32) < width {
         // spread: send bit i of this coordinate to position i*N
         let mut x = R::bitand(values[d], low);
 
@@ -90,13 +91,15 @@ pub fn reverse_morton_cascade<R: UnsignedIntegerRegister, const N: usize>(code: 
     let passes = morton_passes(bits);
     // mask of the low `bits` ones (the final, fully-compacted layout)
     let low = R::shr(R::not(R::EMPTY), width - bits);
-    // every N-th bit set: the spread (stride-N) layout to start compaction from
-    let stride = morton_block_mask::<R>(0, N);
+    // Every N-th bit set: the spread (stride-N) layout to start compaction from. With one
+    // usable bit there is no pass to drop a second stride bit, so start from `low`.
+    let stride = if passes == 0 { low } else { morton_block_mask::<R>(0, N) };
 
     let mut out = [R::EMPTY; N];
 
     let mut d = 0;
-    while d < N {
+    // Coordinates past the element width have no input bit.
+    while d < N && (d as u32) < width {
         // compact: gather bits at positions d, d+N, d+2N, ... down to contiguous
         let mut x = R::bitand(R::shr(code, d as u32), stride);
 

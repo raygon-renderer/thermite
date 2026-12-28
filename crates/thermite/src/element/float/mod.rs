@@ -84,24 +84,34 @@ pub trait FloatElement:
                 Self::try_from_ratio(n, d).unwrap_or(Self::ZERO)
             }
         } else {
+            /// `value` as this float type. Exact below
+            /// [`MAX_LARGE_UINT`](Self::MAX_LARGE_UINT) in magnitude. A larger value is
+            /// rounded (and trips a debug assertion): correctly for the primitive
+            /// floats, to within an ulp for composite elements. Use
+            /// [`try_from_int`](Self::try_from_int) to reject it instead.
             #[inline(always)]
             fn from_int(value: LargeInt) -> Self {
-                #[cold]
-                fn _panic_int_overflow() -> ! {
-                    panic!("LargeInt value exceeds maximum exact representable value for this float type")
+                match Self::try_from_int(value) {
+                    Some(exact) => exact,
+                    None => {
+                        debug_assert!(false, "LargeInt value exceeds maximum exact representable value for this float type");
+                        int_rounded::<Self>(value)
+                    }
                 }
-
-                Self::try_from_int(value).unwrap_or_else(|| _panic_int_overflow())
             }
 
+            /// `n / d` as this float type. Where [`try_from_ratio`](Self::try_from_ratio)
+            /// declines (a zero `d`, or a quotient past the exact range) this is the
+            /// float quotient of the two rounded integers, and trips a debug assertion.
             #[inline(always)]
             fn from_ratio(n: LargeInt, d: LargeInt) -> Self {
-                #[cold]
-                fn _panic_ratio_overflow() -> ! {
-                    panic!("LargeInt ratio exceeds maximum exact representable value for this float type")
+                match Self::try_from_ratio(n, d) {
+                    Some(exact) => exact,
+                    None => {
+                        debug_assert!(false, "LargeInt ratio exceeds maximum exact representable value for this float type");
+                        int_rounded::<Self>(n) / int_rounded::<Self>(d)
+                    }
                 }
-
-                Self::try_from_ratio(n, d).unwrap_or_else(|| _panic_ratio_overflow())
             }
         }
     }
@@ -140,6 +150,35 @@ pub trait FloatElement:
     /// Does the format support subnormal numbers?
     /// If FALSE, any value smaller than MinNormal is flushed to zero (FTZ).
     const HAS_SUBNORMALS: bool;
+
+    /// Every integer of magnitude below this is represented exactly, and is what
+    /// [`try_from_int`](Self::try_from_int) accepts. Composite elements forward their
+    /// scalar's.
+    const MAX_LARGE_UINT: crate::LargeUInt;
+}
+
+/// `value` rounded into `E` using only exact conversions: chunks narrower than the
+/// exact range, joined most significant first by exact power-of-two scaling. Each join
+/// rounds once, so the result is within an ulp.
+#[cold]
+fn int_rounded<E: FloatElement>(value: LargeInt) -> E {
+    let mag = value.unsigned_abs();
+    let width = E::MAX_LARGE_UINT.trailing_zeros() - 1;
+    let mask = ((1 as crate::LargeUInt) << width) - 1;
+    let scale = E::try_from_int((1 as LargeInt) << width).unwrap_or(E::ONE);
+
+    let mut shift = (crate::LargeUInt::BITS / width) * width;
+    let mut acc = E::ZERO;
+    loop {
+        let chunk = mag.checked_shr(shift).unwrap_or(0) & mask;
+        acc = acc * scale + E::try_from_int(chunk as LargeInt).unwrap_or(E::ZERO);
+        if shift == 0 {
+            break;
+        }
+        shift -= width;
+    }
+
+    if value < 0 { -acc } else { acc }
 }
 
 pub trait FloatElementWithBits: FloatElement {
@@ -204,9 +243,6 @@ pub trait FloatElementWithBits: FloatElement {
     // /// Exception: x87 80-bit float (FALSE).
     // const IMPLICIT_LEAD_BIT: bool = true;
 
-    // maximum unsigned integer that can be exactly represented in this float type without loss of precision
-    const MAX_LARGE_UINT: crate::LargeUInt;
-
     const MAX_BIASED_EXP: Self::SignedBits;
     const EXP_LSB_MASK: Self::Bits;
     const SIGN_MANTISSA_MASK: Self::Bits;
@@ -231,12 +267,22 @@ macro_rules! impl_float_element {
 
         const FREXP_BIAS_OFFSET: Self::SignedBits = Self::EXP_BIAS - 1;
         const HALF_EXP_BITS: Self::Bits = (Self::FREXP_BIAS_OFFSET << Self::MANTISSA_BITS) as _;
-        const MAX_LARGE_UINT: crate::LargeUInt = ((1 as crate::LargeUInt) << (Self::MANTISSA_BITS + 1)) as _;
     }};
 
     (COMMON) => {
         #[inline(always)] fn try_from_int(value: crate::LargeInt) -> Option<Self> { FloatElementInternal::try_from_int(value) }
         #[inline(always)] fn try_from_ratio(n: crate::LargeInt, d: crate::LargeInt) -> Option<Self> { FloatElementInternal::try_from_ratio(n, d) }
+
+        // The cast rounds correctly, which the generic chunked form does not promise.
+        #[cfg(not(all(feature = "spirv", target_arch = "spirv")))]
+        #[inline(always)]
+        fn from_int(value: crate::LargeInt) -> Self {
+            debug_assert!(
+                value.unsigned_abs() < Self::MAX_LARGE_UINT,
+                "LargeInt value exceeds maximum exact representable value for this float type"
+            );
+            value as Self
+        }
 
         type ConstInt<const N: crate::LargeInt> = IntConst<N>;
         type ConstRatio<const N: crate::LargeInt, const D: crate::LargeInt> = RatioConst<N, D>;
@@ -244,6 +290,8 @@ macro_rules! impl_float_element {
         const HAS_INFINITY: bool = true;
         const HAS_SIGNED_ZERO: bool = true;
         const HAS_SUBNORMALS: bool = cfg!(not(feature = "ignore_denormals"));
+        const MAX_LARGE_UINT: crate::LargeUInt =
+            ((1 as crate::LargeUInt) << (<Self as FloatElementWithBits>::MANTISSA_BITS + 1)) as _;
     };
 
     ($t:ty $(: $f:ident)? => $bits:ty, $signed:ty { $($const:ident: $const_ty:ty = $value:expr;)* }) => {paste::paste! {
@@ -273,7 +321,9 @@ macro_rules! impl_float_element {
                     return Some(n / d);
                 }
 
-                let (q, r) = (n / d, n % d);
+                // Checked: `LargeInt::MIN / -1` overflows. Its quotient is past the exact
+                // range anyway, so it is `None` like any other quotient that large.
+                let (q, r) = (n.checked_div(d)?, n.checked_rem(d)?);
 
                 let mut result = FloatElementInternal::try_from_int(q)?;
 
@@ -461,4 +511,53 @@ pub enum RoundingMode {
 
     #[cfg(feature = "rand")]
     Stochastic(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chunked rounding against the language's correctly rounded cast. f64 joins
+    /// two chunks (one rounding, so it must match exactly); f32 joins three (two
+    /// roundings, so within an ulp).
+    #[test]
+    fn int_rounded_tracks_the_cast() {
+        let values: [LargeInt; 14] = [
+            0,
+            1,
+            -1,
+            (1 << 24) - 1,
+            1 << 24,
+            (1 << 24) + 1,
+            -((1 << 24) + 3),
+            (1 << 53) + 1,
+            (1 << 62) + (1 << 30) + 1,
+            0x1234_5678_9abc_def0,
+            -0x0fed_cba9_8765_4321,
+            LargeInt::MAX,
+            LargeInt::MIN,
+            LargeInt::MIN + 1,
+        ];
+
+        for v in values {
+            assert_eq!(int_rounded::<f64>(v), v as f64, "f64 from {v}");
+
+            let (got, want) = (int_rounded::<f32>(v), v as f32);
+            assert!((got - want).abs() <= want.abs() * f32::EPSILON, "f32 from {v}: {got} vs {want}");
+        }
+    }
+
+    /// `MIN / -1` is the one integer quotient that overflows. Its value, `2^63`, is
+    /// past both types' exact range, so the ratio is declined like any other that large.
+    #[test]
+    fn try_from_ratio_declines_the_overflowing_quotient() {
+        assert_eq!(<f32 as FloatElement>::try_from_ratio(LargeInt::MIN, -1), None);
+        assert_eq!(<f64 as FloatElement>::try_from_ratio(LargeInt::MIN, -1), None);
+
+        // Its neighbors divide normally: `MIN / 1` is as large and also declined,
+        // and an exact quotient over `-1` is just negated.
+        assert_eq!(<f64 as FloatElement>::try_from_ratio(LargeInt::MIN, 1), None);
+        assert_eq!(<f64 as FloatElement>::try_from_ratio(12, -1), Some(-12.0));
+        assert_eq!(<f32 as FloatElement>::try_from_ratio(-7, -1), Some(7.0));
+    }
 }

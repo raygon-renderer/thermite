@@ -94,8 +94,7 @@ macro_rules! diff_addsub_masked {
         type E = <$ut as Register>::Element;
         let mut rng = harness::rng();
         let lanes = <<$ut as CoreRegister>::Lanes as generic_array::typenum::Unsigned>::USIZE;
-        let xs = harness::corpus::<E>(lanes, &mut rng);
-        let ys = harness::corpus::<E>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<E>(lanes, &mut rng);
         let masks = harness::mask_patterns(lanes, xs.len(), &mut rng);
         for ((x, y), bools) in xs.iter().zip(ys.iter()).zip(masks.iter()) {
             let (ax, ay) = (harness::make_array::<$ut>(x), harness::make_array::<$ut>(y));

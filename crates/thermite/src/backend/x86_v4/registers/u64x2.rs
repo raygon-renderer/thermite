@@ -337,15 +337,15 @@ impl Register for U64x2V4 {
     }
 
     fn reverse_c(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm_mask_shuffle_epi32::<0x4E>(value, mask, value) }
+        unsafe { arch::_mm_mask_mov_epi64(value, mask, Self::reverse(value)) }
     }
 
     fn reverse_m(src: Storage<Self>, mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm_mask_shuffle_epi32::<0x4E>(src, mask, value) }
+        unsafe { arch::_mm_mask_mov_epi64(src, mask, Self::reverse(value)) }
     }
 
     fn reverse_z(mask: Storage<Self::Mask>, value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm_maskz_shuffle_epi32::<0x4E>(mask, value) }
+        unsafe { arch::_mm_maskz_mov_epi64(mask, Self::reverse(value)) }
     }
 
     masked_via_mov_v4! {

@@ -287,14 +287,27 @@ impl Register for I8x64V4 {
     }
 
     fn reverse(value: Storage<Self>) -> Storage<Self> {
-        unsafe { arch::_mm512_permutexvar_epi8x_v4(REVERSE_IDX, value) }
+        if const { <F as Avx512Features>::AVX512VBMI } {
+            unsafe { arch::_mm512_permutexvar_epi8x_v4(REVERSE_IDX, value) }
+        } else {
+            // reverse the bytes of each 128-bit lane, then the lanes
+            unsafe {
+                let idx = arch::_mm512_broadcast_i32x4(arch::_mm_setr_epi8(
+                    15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+                ));
+                let v = arch::_mm512_shuffle_epi8(value, idx);
+                arch::_mm512_shuffle_i64x2::<0b00_01_10_11>(v, v)
+            }
+        }
     }
 
     fn swap_bytes(value: Storage<Self>) -> Storage<Self> {
         value
     }
 
-    fn compress(value: Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
+    impl_compress_expand_z_v4!(grouped, _mm512_maskz_compress_epi8, _mm512_maskz_expand_epi8);
+
+    fn compress(value:Storage<Self>, mask: Storage<Self::Mask>) -> Storage<Self> {
         if const { <F as Avx512Features>::AVX512VBMI2 } {
             compress_v4!(u64, _mm512_maskz_compress_epi8, _mm512_mask_expand_epi8, mask, value)
         } else {
@@ -404,11 +417,24 @@ impl Register for I8x64V4 {
 #[thermite_macros::inline_always]
 impl InterleaveRegister for I8x64V4 {
     fn interleave(a: Storage<Self>, b: Storage<Self>) -> (Storage<Self>, Storage<Self>) {
-        unsafe {
-            (
-                arch::_mm512_permutex2var_epi8x_v4(a, INTERLEAVE_LO, b),
-                arch::_mm512_permutex2var_epi8x_v4(a, INTERLEAVE_HI, b),
-            )
+        if const { <F as Avx512Features>::AVX512VBMI } {
+            unsafe {
+                (
+                    arch::_mm512_permutex2var_epi8x_v4(a, INTERLEAVE_LO, b),
+                    arch::_mm512_permutex2var_epi8x_v4(a, INTERLEAVE_HI, b),
+                )
+            }
+        } else {
+            // The unpacks interleave within each 128-bit lane, giving halves L0..L3 and
+            // H0..H3 of the stream [L0, H0, L1, H1, L2, H2, L3, H3].
+            unsafe {
+                let lo = arch::_mm512_unpacklo_epi8(a, b);
+                let hi = arch::_mm512_unpackhi_epi8(a, b);
+                (
+                    arch::_mm512_permutex2var_epi64(lo, arch::_mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11), hi),
+                    arch::_mm512_permutex2var_epi64(lo, arch::_mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15), hi),
+                )
+            }
         }
     }
 

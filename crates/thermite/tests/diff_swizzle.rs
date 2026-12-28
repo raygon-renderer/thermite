@@ -195,7 +195,7 @@ where
         }
     }
 
-    let mut prng: rand::rngs::SmallRng = rand::make_rng();
+    let mut prng = harness::rng();
     for _ in 0..2000 {
         for i in 0..lanes {
             idxs[i] = prng.random_range(0..lanes as u32);

@@ -400,7 +400,8 @@ pub unsafe fn _mm512_lzcnt_epi8x_v4(v: __m512i) -> __m512i {
 // No 8-bit shift or multiply exists at any AVX-512 level either. Same word-op
 // + mask emulation as the v3 ymm forms. Immediate counts go through the
 // count-in-xmm shift forms (`::<{ IMM8 as u32 }>` is not stable Rust).
-// Counts are reduced mod 8 (only bits 0..3 examined), matching the scalar oracle.
+// The per-lane forms reduce counts mod 8. A uniform count of 8 or more gives an
+// unspecified value, with nothing from the neighbouring byte in it.
 
 /// POLYFILL: logical left shift of each byte lane by a compile-time count.
 #[inline(always)]
@@ -408,7 +409,7 @@ pub unsafe fn _mm512_slli_epi8x_v4<const IMM8: i32>(v: __m512i) -> __m512i {
     if const { <F as Avx512Features>::GFNI } {
         unsafe { _mm512_affine_v4(v, gf_shl(IMM8 as u32)) }
     } else {
-        let keep = 0xFFu8.wrapping_shl(IMM8 as u32) as i8;
+        let keep = 0xFFu8.unbounded_shl(IMM8 as u32) as i8;
         unsafe { _mm512_and_si512(_mm512_sll_epi16(v, _mm_cvtsi32_si128(IMM8)), _mm512_set1_epi8(keep)) }
     }
 }
@@ -419,7 +420,7 @@ pub unsafe fn _mm512_srli_epi8x_v4<const IMM8: i32>(v: __m512i) -> __m512i {
     if const { <F as Avx512Features>::GFNI } {
         unsafe { _mm512_affine_v4(v, gf_shr(IMM8 as u32)) }
     } else {
-        let keep = (0xFFu8 >> IMM8) as i8;
+        let keep = 0xFFu8.unbounded_shr(IMM8 as u32) as i8;
         unsafe { _mm512_and_si512(_mm512_srl_epi16(v, _mm_cvtsi32_si128(IMM8)), _mm512_set1_epi8(keep)) }
     }
 }
@@ -432,7 +433,7 @@ pub unsafe fn _mm512_srai_epi8x_v4<const IMM8: i32>(v: __m512i) -> __m512i {
     } else {
         unsafe {
             let logical = _mm512_srli_epi8x_v4::<IMM8>(v);
-            let m = _mm512_set1_epi8((0x80u8 >> IMM8) as i8);
+            let m = _mm512_set1_epi8(0x80u8.unbounded_shr(IMM8 as u32) as i8);
             _mm512_sub_epi8(_mm512_xor_si512(logical, m), m)
         }
     }
@@ -636,7 +637,7 @@ macro_rules! byte_lanes_vl {
             if const { <F as Avx512Features>::GFNI } {
                 unsafe { [<$p _affine_v4>](v, gf_shl(IMM8 as u32)) }
             } else {
-                let keep = 0xFFu8.wrapping_shl(IMM8 as u32) as i8;
+                let keep = 0xFFu8.unbounded_shl(IMM8 as u32) as i8;
                 unsafe { [<$p _and_si $bits>]([<$p _sll_epi16>](v, _mm_cvtsi32_si128(IMM8)), [<$p _set1_epi8>](keep)) }
             }
         }
@@ -647,7 +648,7 @@ macro_rules! byte_lanes_vl {
             if const { <F as Avx512Features>::GFNI } {
                 unsafe { [<$p _affine_v4>](v, gf_shr(IMM8 as u32)) }
             } else {
-                let keep = (0xFFu8 >> IMM8) as i8;
+                let keep = 0xFFu8.unbounded_shr(IMM8 as u32) as i8;
                 unsafe { [<$p _and_si $bits>]([<$p _srl_epi16>](v, _mm_cvtsi32_si128(IMM8)), [<$p _set1_epi8>](keep)) }
             }
         }
@@ -660,7 +661,7 @@ macro_rules! byte_lanes_vl {
             } else {
                 unsafe {
                     let logical = [<$p _srli_epi8x_v4>]::<IMM8>(v);
-                    let m = [<$p _set1_epi8>]((0x80u8 >> IMM8) as i8);
+                    let m = [<$p _set1_epi8>](0x80u8.unbounded_shr(IMM8 as u32) as i8);
                     [<$p _sub_epi8>]([<$p _xor_si $bits>](logical, m), m)
                 }
             }

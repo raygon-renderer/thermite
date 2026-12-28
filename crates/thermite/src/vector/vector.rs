@@ -363,14 +363,17 @@ impl<R: Register> GenericVector for Vector<R> {
     fn single(value: Self::Element) -> Self { Vector(R::single(value)) }
 
     #[conditional] fn broadcast<const I: usize>(self) -> Self {}
+    #[may_panic]
     #[conditional] fn broadcastv(self, idx: usize) -> Self {}
 
     fn extract<const I: usize>(self) -> Self::Element { R::extract::<I>(self.0) }
+    #[may_panic]
     fn extractv(self, idx: usize) -> Self::Element { R::as_slice(&self.0)[idx] }
     fn last_element(self) -> Self::Element { R::last_element(self.0) }
 
     fn insert<const I: usize>(self, value: Self::Element) -> Self { Vector(R::insert::<I>(self.0, value)) }
 
+    #[may_panic]
     fn insertv(mut self, idx: usize, value: Self::Element) -> Self {
         R::as_mut_slice(&mut self.0)[idx] = value;
         self
@@ -409,8 +412,12 @@ impl<R: Register> GenericVector for Vector<R> {
     fn zz(self, mask: Self::Mask) -> Self { Vector(R::zz(mask.0, self.0)) }
     fn nz(self, mask: Self::Mask) -> Self { Vector(R::nz(mask.0, self.0)) }
 
+    // These three run the caller's closure, whose panics are not thermite's to assert.
+    #[may_panic]
     fn map<F>(self, f: F) -> Self where F: Fn(Self::Element) -> Self::Element { Vector(R::map(self.0, f)) }
+    #[may_panic]
     fn fold<F>(self, init: Self::Element, f: F) -> Self::Element where F: Fn(Self::Element, Self::Element) -> Self::Element { R::fold(init, self.0, f) }
+    #[may_panic]
     fn reduce<F>(self, f: F) -> Self::Element where F: Fn(Self::Element, Self::Element) -> Self::Element { R::reduce(self.0, f) }
 
     #[masked] unsafe fn load(ptr: *const Self::Element) -> Self {}
@@ -737,8 +744,10 @@ where
     #[conditional] fn wrapping_prod(self) -> Self::Element { R::wrapping_product(self.0) }
 
     fn create_divider(d: Self::Element) -> Self::Divider { Denominator::to_divider(d) }
+    #[may_panic]
     fn create_branchfree_divider(d: Self::Element) -> Self::BranchfreeDivider { Denominator::to_branchfree_divider(d) }
 
+    #[may_panic]
     fn to_divider(self) -> Self::VectorizedDivider { VectorDivider::new(self) }
 
     #[conditional] fn count_ones(self) -> Self {}

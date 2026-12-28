@@ -58,8 +58,7 @@ macro_rules! diff_trait_binary {
         use thermite::register::$tr;
         let mut rng = harness::rng();
         let lanes = <<$ut as thermite::register::CoreRegister>::Lanes as generic_array::typenum::Unsigned>::USIZE;
-        let xs = harness::corpus::<<$ut as thermite::register::Register>::Element>(lanes, &mut rng);
-        let ys = harness::corpus::<<$ut as thermite::register::Register>::Element>(lanes, &mut rng);
+        let (xs, ys) = harness::corpus_pair::<<$ut as thermite::register::Register>::Element>(lanes, &mut rng);
         for (x, y) in xs.iter().zip(ys.iter()) {
             let got = harness::read::<$ut>(&<$ut as $tr>::$method(
                 harness::make_array::<$ut>(x),

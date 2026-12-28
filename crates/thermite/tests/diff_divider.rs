@@ -180,6 +180,24 @@ macro_rules! vdiv_check {
             assert_eq!(rdv(V::from_slice(&a) / bf0), vec![0 as $e; n], "vec/BF {:?} / 0", a);
         }
 
+        // Every power of two the type holds, one per lane, with the negations when signed
+        // (so -1 and MIN too). The unsigned branchfree form has no divisor of 1.
+        let mut pow2: Vec<$e> = (0..<$e>::BITS).map(|s| (1 as $e) << s).collect();
+        if $signed {
+            pow2.extend((0..<$e>::BITS - 1).map(|s| ((1 as $e) << s).wrapping_neg()));
+        } else {
+            pow2.remove(0);
+        }
+        let edges: [$e; 6] = [<$e>::MIN, <$e>::MIN + 1, (1 as $e).wrapping_neg(), 0, 1, <$e>::MAX];
+        for start in 0..pow2.len() {
+            let den: Vec<$e> = (0..n).map(|j| pow2[(start + j) % pow2.len()]).collect();
+            let vdiv = V::from_slice(&den).to_divider();
+            for &x in &edges {
+                let want: Vec<$e> = den.iter().map(|&d| x.wrapping_div(d)).collect();
+                assert_eq!(rdv(V::splat(x) / vdiv), want, "vec/VectorDivider {} / {:?}", x, den);
+            }
+        }
+
         for iter in 0..64 {
             let a: Vec<$e> = (0..n).map(|_| rng.random()).collect();
             let den: Vec<$e> = (0..n)
@@ -187,6 +205,12 @@ macro_rules! vdiv_check {
                     // Some zero lanes: the per-lane divider gives 0 there.
                     if (iter + j) % 5 == 0 {
                         return 0;
+                    }
+                    // Powers of two take their own rounding fixup: 1, 2, 4 and -8, with 1 only
+                    // where the branchfree form supports it.
+                    if (iter + j) % 5 < 3 {
+                        let pow2: [$e; 4] = if $signed { [1, 2, 4, (8 as $e).wrapping_neg()] } else { [2, 4, 8, 16] };
+                        return pow2[(iter / 5 + j) % 4];
                     }
                     let mut d: $e = rng.random();
                     while d == 0 || (!$signed && d == 1) {
@@ -212,7 +236,50 @@ macro_rules! vdiv_check {
     }};
 }
 
+/// Every 8-bit divisor against every 8-bit numerator through the per-lane `VectorDivider`,
+/// with a different divisor in each lane. 0 divides to 0, and the unsigned form skips 1.
+macro_rules! vdiv_exhaustive_8 {
+    ($reg:ty, $e:ty, $signed:literal) => {{
+        type V = Vector<$reg>;
+        let n = <V as GenericVector>::LANES;
+
+        for base in (0..256usize).step_by(n) {
+            let den: Vec<$e> = (0..n)
+                .map(|j| {
+                    let d = (base + j) as u8 as $e;
+                    if !$signed && d == 1 { 0 } else { d }
+                })
+                .collect();
+            let vdiv = V::from_slice(&den).to_divider();
+            for x in 0..=255u8 {
+                let x = x as $e;
+                let got = (V::splat(x) / vdiv).into_array();
+                for (&q, &d) in got.as_slice().iter().zip(&den) {
+                    let want = if d == 0 { 0 } else { x.wrapping_div(d) };
+                    assert_eq!(q, want, "vec/VectorDivider {} / {}", x, d);
+                }
+            }
+        }
+    }};
+}
+
 for_each_backend_concrete! {
+    fn vector_div_8_exhaustive() {
+        vdiv_exhaustive_8!(<S as Simd>::i8x16, i8, true);
+        vdiv_exhaustive_8!(<S as Simd>::i8x32, i8, true);
+        vdiv_exhaustive_8!(<S as Simd>::u8x16, u8, false);
+        vdiv_exhaustive_8!(<S as Simd>::u8x32, u8, false);
+    }
+    fn vector_div_8() {
+        vdiv_check!(<S as Simd>::i8x16, i8, true);
+        vdiv_check!(<S as Simd>::u8x16, u8, false);
+    }
+    fn vector_div_16() {
+        vdiv_check!(<S as Simd>::i16x8, i16, true);
+        vdiv_check!(<S as Simd>::u16x8, u16, false);
+        vdiv_check!(<S as Simd>::i16x16, i16, true);
+        vdiv_check!(<S as Simd>::u16x16, u16, false);
+    }
     fn vector_div_32() {
         vdiv_check!(<S as Simd>::u32x4, u32, false);
         vdiv_check!(<S as Simd>::i32x4, i32, true);
@@ -296,6 +363,14 @@ fn signed_branchfree_one_ok() {
     for x in [-7, -1, 0, 1, 123, i32::MAX, i32::MIN] {
         assert_eq!(bf.divide(x), x);
     }
+}
+
+#[test]
+fn signed_min_by_minus_one_wraps() {
+    assert_eq!(Divider::i32(-1).divide(i32::MIN), i32::MIN);
+    assert_eq!(BranchfreeDivider::i32(-1).divide(i32::MIN), i32::MIN);
+    assert_eq!(Divider::i64(-1).divide(i64::MIN), i64::MIN);
+    assert_eq!(BranchfreeDivider::i64(-1).divide(i64::MIN), i64::MIN);
 }
 
 #[test]

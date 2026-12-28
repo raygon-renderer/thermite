@@ -164,10 +164,12 @@ pub trait SimdSlice {
         V: GenericVector<Element = Self::Element>;
 }
 
+#[thermite_macros::no_panic_all(crate)]
 #[thermite_macros::inline_always]
 impl<T> SimdSlice for [T] {
     type Element = T;
 
+    #[may_panic]
     fn aligned_simd_iter<V>(&self) -> impl Iterator<Item = &'_ V>
     where
         V: GenericVector<Element = Self::Element>,
@@ -187,6 +189,7 @@ impl<T> SimdSlice for [T] {
         (head, simd.into_iter(), tail)
     }
 
+    #[may_panic]
     fn streaming_simd_iter<V>(&self) -> impl Iterator<Item = StreamingVector<'_, V>>
     where
         V: GenericVector<Element = Self::Element>,
@@ -201,6 +204,7 @@ impl<T> SimdSlice for [T] {
         V::iter_unaligned(self)
     }
 
+    #[may_panic]
     fn aligned_simd_iter_mut<V>(&mut self) -> impl Iterator<Item = &'_ mut V>
     where
         V: GenericVector<Element = Self::Element>,
@@ -220,6 +224,7 @@ impl<T> SimdSlice for [T] {
         (head, simd.into_iter(), tail)
     }
 
+    #[may_panic]
     fn streaming_simd_iter_mut<V>(&mut self) -> impl Iterator<Item = StreamingVectorMut<'_, V>>
     where
         V: GenericVector<Element = Self::Element>,

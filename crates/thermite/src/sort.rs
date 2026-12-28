@@ -53,6 +53,7 @@ use crate::vector::NumericVector;
 /// plus the padding sentinels for filling a partial register. Members a
 /// partition-based sort would want (`compare`, `prev_value`) get added when
 /// something calls them.
+#[thermite_macros::no_panic_all(crate)]
 pub trait SortOrder {
     /// Whether this order is smallest-first.
     ///
@@ -133,6 +134,7 @@ pub struct Ascending;
 /// Costs the same as [`Ascending`] (see the module docs).
 pub struct Descending;
 
+#[thermite_macros::no_panic_all(crate)]
 impl SortOrder for Ascending {
     const IS_ASCENDING: bool = true;
 
@@ -157,6 +159,7 @@ impl SortOrder for Ascending {
     }
 }
 
+#[thermite_macros::no_panic_all(crate)]
 impl SortOrder for Descending {
     const IS_ASCENDING: bool = false;
 
@@ -358,6 +361,7 @@ pub trait SortKey<V: GenericVector> {
 /// keep-last) make every tied pair keep itself on both sides, so the layer is
 /// a permutation for every input.
 #[inline(always)]
+#[crate::no_panic]
 fn key_stage<V, O, S, K>(v: V) -> V
 where
     V: GenericVector + crate::swizzle::Swizzle<V::Lanes>,
@@ -387,6 +391,7 @@ where
 /// Ties by key keep the input's lane order within each compare-exchange (see
 /// `key_stage`) but the sort as a whole is not stable.
 #[inline(always)]
+#[crate::no_panic]
 pub fn sort_lanes_by_key<V, O, K>(v: V) -> V
 where
     V: GenericVector + crate::swizzle::Swizzle<V::Lanes>,
@@ -435,6 +440,7 @@ where
 /// compare-exchange strides `LANES/2 .. 1`. Non-bitonic input is not
 /// sorted correctly, as with the register-layer `bitonic_clean_lanes`.
 #[inline(always)]
+#[crate::no_panic]
 pub fn bitonic_clean_lanes_by_key<V, O, K>(v: V) -> V
 where
     V: GenericVector + crate::swizzle::Swizzle<V::Lanes>,

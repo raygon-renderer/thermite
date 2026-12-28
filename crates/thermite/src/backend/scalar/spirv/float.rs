@@ -6,8 +6,8 @@ use crate::{
     isa::InstructionSet,
     math::policy::{Policy, PrecisionPolicy},
     register::{
-        BitwiseRegister, CoreRegister, Element, FloatElement, FloatRegister, IndexableRegister, InterleaveRegister,
-        MaskElement, NativeCapability, NumericRegister, PartialOrdRegister, PermuteRegister, Register, ShuffleRegister,
+        BitwiseRegister, CoreRegister, Element, FloatElement, FloatRegister, IndexableRegister, IntegerRegister,
+        InterleaveRegister, MaskElement, NativeCapability, NumericRegister, PartialOrdRegister, PermuteRegister, Register, ShuffleRegister,
         SignedRegister, Storage, UnsignedIntegerRegister, ZeroUpper,
     },
     vector::ops::MulAddExt,
@@ -30,7 +30,7 @@ impl CoreRegister for [<f $width>] {
         // OpSelect: true -> rhs, false -> lhs  (matches blendv semantics)
         unsafe { arch::op_opselect::<Self, bool>(mask, rhs, lhs) }
     }
-    fn z (mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, value, 0.0) } }
+    fn zz(mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, value, 0.0) } }
     fn nz(mask: bool, value: Self) -> Self { unsafe { arch::op_opselect::<Self, bool>(mask, 0.0, value) } }
     fn zeroupper_z<Z: ZeroUpper>(value: Self) -> Self {
         if const { Z::N >= 1 } { value } else { Self::EMPTY }
@@ -130,9 +130,9 @@ impl NumericRegister for [<f $width>] {
     fn div(lhs: Self, rhs: Self) -> Self { lhs / rhs }
     fn rem(lhs: Self, rhs: Self) -> Self { lhs % rhs }
     fn sort(value: Self) -> Self { value }
-    // Use GLSLstd450 FMin/FMax for correct NaN semantics on GPU
-    fn min(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::F_MIN}, false>(lhs, rhs) } }
-    fn max(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::F_MAX}, false>(lhs, rhs) } }
+    // NMin/NMax return the other operand for a NaN, where FMin/FMax leave it undefined
+    fn min(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::N_MIN}, false>(lhs, rhs) } }
+    fn max(lhs: Self, rhs: Self) -> Self { unsafe { arch::glsl_op2::<Self, Self, Self, {glsl::N_MAX}, false>(lhs, rhs) } }
 }
 
 #[thermite_macros::inline_always]
@@ -242,10 +242,7 @@ impl FloatRegister for [<f $width>] {
     fn trunc(value: Self) -> Self {
         unsafe { arch::glsl_op1::<Self, Self, { glsl::TRUNC }, false>(value) }
     }
-    // GLSLstd450 Fract: native; avoids the sub(v, trunc(v)) default chain.
-    fn fract(value: Self) -> Self {
-        unsafe { arch::glsl_op1::<Self, Self, { glsl::FRACT }, false>(value) }
-    }
+    // No `fract` override: GLSLstd450 Fract is `x - floor(x)`, not `x - trunc(x)`.
 
     fn next_up (value: Self) -> Self { FloatElement::next_up (value) }
     fn next_down(value: Self) -> Self { FloatElement::next_down(value) }

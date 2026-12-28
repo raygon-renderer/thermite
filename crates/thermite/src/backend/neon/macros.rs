@@ -17,7 +17,10 @@ macro_rules! neon_lane_accessors {
             unsafe {
                 crate::const_match! { I;
                     0 => arch::$get::<0>(value),
-                    _ => arch::$get::<1>(value),
+                    _ => {
+                        const { assert!(I < 2, "Index out of bounds for register lane extraction") };
+                        arch::$get::<1>(value)
+                    },
                 }
             }
         }
@@ -27,7 +30,10 @@ macro_rules! neon_lane_accessors {
             unsafe {
                 crate::const_match! { I;
                     0 => arch::$set::<0>(element, value),
-                    _ => arch::$set::<1>(element, value),
+                    _ => {
+                        const { assert!(I < 2, "Index out of bounds for register lane insertion") };
+                        arch::$set::<1>(element, value)
+                    },
                 }
             }
         }
@@ -40,7 +46,10 @@ macro_rules! neon_lane_accessors {
                     0 => arch::$get::<0>(value),
                     1 => arch::$get::<1>(value),
                     2 => arch::$get::<2>(value),
-                    _ => arch::$get::<3>(value),
+                    _ => {
+                        const { assert!(I < 4, "Index out of bounds for register lane extraction") };
+                        arch::$get::<3>(value)
+                    },
                 }
             }
         }
@@ -52,7 +61,10 @@ macro_rules! neon_lane_accessors {
                     0 => arch::$set::<0>(element, value),
                     1 => arch::$set::<1>(element, value),
                     2 => arch::$set::<2>(element, value),
-                    _ => arch::$set::<3>(element, value),
+                    _ => {
+                        const { assert!(I < 4, "Index out of bounds for register lane insertion") };
+                        arch::$set::<3>(element, value)
+                    },
                 }
             }
         }
@@ -69,7 +81,10 @@ macro_rules! neon_lane_accessors {
                     4 => arch::$get::<4>(value),
                     5 => arch::$get::<5>(value),
                     6 => arch::$get::<6>(value),
-                    _ => arch::$get::<7>(value),
+                    _ => {
+                        const { assert!(I < 8, "Index out of bounds for register lane extraction") };
+                        arch::$get::<7>(value)
+                    },
                 }
             }
         }
@@ -85,7 +100,10 @@ macro_rules! neon_lane_accessors {
                     4 => arch::$set::<4>(element, value),
                     5 => arch::$set::<5>(element, value),
                     6 => arch::$set::<6>(element, value),
-                    _ => arch::$set::<7>(element, value),
+                    _ => {
+                        const { assert!(I < 8, "Index out of bounds for register lane insertion") };
+                        arch::$set::<7>(element, value)
+                    },
                 }
             }
         }
@@ -110,7 +128,10 @@ macro_rules! neon_lane_accessors {
                     12 => arch::$get::<12>(value),
                     13 => arch::$get::<13>(value),
                     14 => arch::$get::<14>(value),
-                    _ => arch::$get::<15>(value),
+                    _ => {
+                        const { assert!(I < 16, "Index out of bounds for register lane extraction") };
+                        arch::$get::<15>(value)
+                    },
                 }
             }
         }
@@ -134,7 +155,10 @@ macro_rules! neon_lane_accessors {
                     12 => arch::$set::<12>(element, value),
                     13 => arch::$set::<13>(element, value),
                     14 => arch::$set::<14>(element, value),
-                    _ => arch::$set::<15>(element, value),
+                    _ => {
+                        const { assert!(I < 16, "Index out of bounds for register lane insertion") };
+                        arch::$set::<15>(element, value)
+                    },
                 }
             }
         }
@@ -1053,7 +1077,7 @@ macro_rules! neon_bitshift {
                     unsafe {
                         arch::$from_u(arch::[<vshlq_ $us>](
                             arch::$to_u(value),
-                            arch::[<vdupq_n_ $cs>](-(shift as $ce)),
+                            arch::[<vdupq_n_ $cs>]((shift as $ce).wrapping_neg()),
                         ))
                     }
                 }
@@ -1436,7 +1460,7 @@ macro_rules! neon_signed_int {
             #[thermite_macros::inline_always]
             impl SignedIntegerRegister for $reg {
                 fn sra(value: Storage<Self>, shift: u32) -> Storage<Self> {
-                    unsafe { arch::[<vshlq_ $s>](value, arch::[<vdupq_n_ $s>](-(shift as $ce))) }
+                    unsafe { arch::[<vshlq_ $s>](value, arch::[<vdupq_n_ $s>]((shift as $ce).wrapping_neg())) }
                 }
 
                 fn srav(value: Storage<Self>, shifts: Storage<Self::Unsigned>) -> Storage<Self> {
@@ -1766,7 +1790,10 @@ macro_rules! neon_broadcast_align {
             unsafe {
                 crate::const_match! { I;
                     0 => arch::$dup::<0>(value),
-                    _ => arch::$dup::<1>(value),
+                    _ => {
+                        const { assert!(I < 2, "Broadcast index out of bounds") };
+                        arch::$dup::<1>(value)
+                    },
                 }
             }
         }
@@ -1793,7 +1820,10 @@ macro_rules! neon_broadcast_align {
                     0 => arch::$dup::<0>(value),
                     1 => arch::$dup::<1>(value),
                     2 => arch::$dup::<2>(value),
-                    _ => arch::$dup::<3>(value),
+                    _ => {
+                        const { assert!(I < 4, "Broadcast index out of bounds") };
+                        arch::$dup::<3>(value)
+                    },
                 }
             }
         }
@@ -1826,7 +1856,10 @@ macro_rules! neon_broadcast_align {
                     4 => arch::$dup::<4>(value),
                     5 => arch::$dup::<5>(value),
                     6 => arch::$dup::<6>(value),
-                    _ => arch::$dup::<7>(value),
+                    _ => {
+                        const { assert!(I < 8, "Broadcast index out of bounds") };
+                        arch::$dup::<7>(value)
+                    },
                 }
             }
         }
@@ -1871,7 +1904,10 @@ macro_rules! neon_broadcast_align {
                     12 => arch::$dup::<12>(value),
                     13 => arch::$dup::<13>(value),
                     14 => arch::$dup::<14>(value),
-                    _ => arch::$dup::<15>(value),
+                    _ => {
+                        const { assert!(I < 16, "Broadcast index out of bounds") };
+                        arch::$dup::<15>(value)
+                    },
                 }
             }
         }
