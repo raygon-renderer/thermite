@@ -65,7 +65,7 @@ use thermite::sort::SortOrder;
 use thermite::swizzle::SwizzleIndices;
 use thermite::vector::{NumericVector, SwizzleVector};
 
-use crate::columns::{sort_columns_2_by, sort_columns_4_by, sort_columns_8_by, sort_columns_16_by};
+use crate::columns::{compare_exchange, sort_columns_2_by, sort_columns_4_by, sort_columns_8_by, sort_columns_16_by};
 
 /// Widest column group the merges here cover, in lanes.
 pub const MAX_LANES: usize = 16;
@@ -266,8 +266,7 @@ macro_rules! merge_fn {
                 $(
                     {
                         let (a, b) = (c[$lo], c[$hi]);
-                        c[$lo] = O::vector_first(a, b);
-                        c[$hi] = O::vector_last(a, b);
+                        (c[$lo], c[$hi]) = compare_exchange::<V, O>(a, b);
                     }
                 )+
             )+
@@ -327,7 +326,7 @@ merge_group! {
 /// reach folds away at monomorphization.
 macro_rules! sort_block_fn {
     (
-        $(#[$attr:meta])* $name:ident, $rows:literal, $cols:ident,
+        $(#[$attr:meta])* $name:ident, $unchecked:ident, $rows:literal, $cols:ident,
         $f2:ident, $f4:ident, $f8:ident, $f16:ident
     ) => {
         $(#[$attr])*
@@ -335,8 +334,16 @@ macro_rules! sort_block_fn {
         /// Requires `V::LANES <= 16`; see the module docs.
         #[inline(always)]
         pub fn $name<V: MergeVector, O: SortOrder>(c: [V; $rows]) -> [V; $rows] {
-            debug_assert!(V::LANES <= MAX_LANES, "no merge stage wider than {MAX_LANES} lanes");
+            const { assert!(V::LANES <= MAX_LANES, "no merge stage wider than 16 lanes") };
 
+            $unchecked::<V, O>(c)
+        }
+
+        #[doc = concat!("[`", stringify!($name), "`] without the lane check, which would also be")]
+        /// evaluated in the dead arm of a caller that branches on the width. Wider than 16
+        /// lanes, the result is not fully merged.
+        #[inline(always)]
+        pub(crate) fn $unchecked<V: MergeVector, O: SortOrder>(c: [V; $rows]) -> [V; $rows] {
             let mut c = $cols::<V, O>(c);
 
             if const { V::LANES >= 2 } {
@@ -362,15 +369,15 @@ macro_rules! sort_block_fn {
 
 sort_block_fn!(
     /// Sort `2 * LANES` keys held in 2 vectors into one row-major run.
-    sort_block_2, 2, sort_columns_2_by, merge_2_c2, merge_2_c4, merge_2_c8, merge_2_c16
+    sort_block_2, sort_block_2_unchecked, 2, sort_columns_2_by, merge_2_c2, merge_2_c4, merge_2_c8, merge_2_c16
 );
 sort_block_fn!(
     /// Sort `4 * LANES` keys held in 4 vectors into one row-major run.
-    sort_block_4, 4, sort_columns_4_by, merge_4_c2, merge_4_c4, merge_4_c8, merge_4_c16
+    sort_block_4, sort_block_4_unchecked, 4, sort_columns_4_by, merge_4_c2, merge_4_c4, merge_4_c8, merge_4_c16
 );
 sort_block_fn!(
     /// Sort `8 * LANES` keys held in 8 vectors into one row-major run.
-    sort_block_8, 8, sort_columns_8_by, merge_8_c2, merge_8_c4, merge_8_c8, merge_8_c16
+    sort_block_8, sort_block_8_unchecked, 8, sort_columns_8_by, merge_8_c2, merge_8_c4, merge_8_c8, merge_8_c16
 );
 sort_block_fn!(
     /// Sort `16 * LANES` keys held in 16 vectors into one row-major run.
@@ -378,5 +385,5 @@ sort_block_fn!(
     /// 16 live vectors is the whole ymm register file on AVX2, so this spills.
     /// The spills are close to free: they ride load/store units that have
     /// slack, while the comparators saturate the FP pipes.
-    sort_block_16, 16, sort_columns_16_by, merge_16_c2, merge_16_c4, merge_16_c8, merge_16_c16
+    sort_block_16, sort_block_16_unchecked, 16, sort_columns_16_by, merge_16_c2, merge_16_c4, merge_16_c8, merge_16_c16
 );

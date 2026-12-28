@@ -39,8 +39,24 @@
 //! dead arms' bounds checks and leans on LLVM to fold a large body, which is a
 //! reliable way to lose const-folding. Fixed sizes have neither problem.
 
+use thermite::mask::GenericMask;
 use thermite::sort::{Ascending, SortOrder};
 use thermite::vector::NumericVector;
+
+/// Compare-exchange two whole vectors: per lane, `(first, last)` in `O` order.
+///
+/// A composite key (`Dual`) compares by its primal alone, so two tied lanes can still hold
+/// different records, and its `min` and `max` both return the same one. One mask routes
+/// both sides there, which keeps the pair a permutation.
+#[inline(always)]
+pub(crate) fn compare_exchange<V: NumericVector, O: SortOrder>(x: V, y: V) -> (V, V) {
+    if const { V::IS_COMPOSITE } {
+        let x_first = if const { O::IS_ASCENDING } { x.cmp_le(y) } else { x.cmp_ge(y) };
+        (x_first.select(x, y), x_first.select(y, x))
+    } else {
+        (O::vector_first(x, y), O::vector_last(x, y))
+    }
+}
 
 /// Define a columnar sort from a sorting network in the standard comparator-list
 /// notation, one bracketed layer per line, exactly as the published tables give
@@ -95,8 +111,7 @@ macro_rules! columnar_network {
                     const _: () = assert!($b < $n, "comparator index out of range");
 
                     let (x, y) = (v[$a], v[$b]);
-                    v[$a] = O::vector_first(x, y);
-                    v[$b] = O::vector_last(x, y);
+                    (v[$a], v[$b]) = compare_exchange::<V, O>(x, y);
                 }
             )*)*
 

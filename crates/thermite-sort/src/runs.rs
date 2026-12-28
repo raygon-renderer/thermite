@@ -12,6 +12,31 @@
 use thermite::prelude::*;
 use thermite::sort::SortOrder;
 
+/// Whether one key is ordered, i.e. not NaN, by the same rule as `V::cmp_eq`.
+///
+/// A composite element's `PartialOrd` also looks at its derivatives, which the vector
+/// compares ignore, so those go through the vector.
+#[inline(always)]
+pub(crate) fn is_ordered_key<V: NumericVector>(key: V::Element) -> bool {
+    if const { V::IS_COMPOSITE } {
+        let v = V::splat(key);
+        v.cmp_eq(v).all()
+    } else {
+        // `partial_cmp` with itself is `None` exactly for unordered values.
+        key.partial_cmp(&key).is_some()
+    }
+}
+
+/// `a < b` on single keys, by the same rule as `V::cmp_lt` (see [`is_ordered_key`]).
+#[inline(always)]
+pub(crate) fn key_lt<V: NumericVector>(a: V::Element, b: V::Element) -> bool {
+    if const { V::IS_COMPOSITE } {
+        V::splat(a).cmp_lt(V::splat(b)).all()
+    } else {
+        a < b
+    }
+}
+
 /// Is `keys` already in `O` order?
 ///
 /// Returns at the first out-of-order pair, so failure costs O(1) in practice.
@@ -108,7 +133,7 @@ pub fn has_unordered<V: NumericVector>(keys: &[V::Element]) -> bool {
         i += n;
     }
     while i < len {
-        if keys[i].partial_cmp(&keys[i]).is_none() {
+        if !is_ordered_key::<V>(keys[i]) {
             return true;
         }
         i += 1;

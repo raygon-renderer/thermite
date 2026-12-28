@@ -88,8 +88,9 @@ pub fn kv_max_len<V: NumericVector>() -> usize {
     KV_MAX_CHUNKS * V::LANES
 }
 
-/// Widest register a ragged tail is staged for, in lanes.
-const MAX_LANES: usize = 64;
+/// Widest register the block sorts cover, in lanes. There is no bitonic fallback
+/// here, unlike the key-only sort.
+const MAX_LANES: usize = crate::merge::MAX_LANES;
 
 /// One row of the block: a key vector and its payload, at key width.
 #[derive(Clone, Copy)]
@@ -319,7 +320,6 @@ macro_rules! sort_block_kv_fn {
     ($name:ident, $rows:literal, $cols:ident, $f2:ident, $f4:ident, $f8:ident, $f16:ident) => {
         #[inline(always)]
         fn $name<VK: MergeVector, O: SortOrder>(c: [Row<VK>; $rows]) -> [Row<VK>; $rows] {
-            debug_assert!(VK::LANES <= crate::merge::MAX_LANES);
 
             let mut c = $cols::<VK, O>(c);
 
@@ -493,9 +493,12 @@ where
 {
     let n = VK::LANES;
     let len = keys.len();
-    debug_assert_eq!(len, vals.len());
+    // The unchecked loads and stores below index `vals` by `keys`' length.
+    // Not `assert_eq!`: its formatting keeps this body from inlining into the
+    // dispatch trampoline, and the whole network then compiles at the baseline ISA.
+    assert!(len == vals.len(), "keys and values differ in length");
     debug_assert!(len <= kv_max_len::<VK>(), "kv base case overflow");
-    debug_assert!(n <= MAX_LANES, "tail scratch too small for {n}-lane registers");
+    const { assert!(VK::LANES <= MAX_LANES, "key-value sorts take registers of at most 16 lanes") };
 
     if len < 2 {
         return;

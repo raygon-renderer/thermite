@@ -75,9 +75,8 @@ use thermite::prelude::*;
 use thermite::sort::SortOrder;
 use thermite::vector::CastVector;
 
-/// Vectors consumed per loop iteration. Two is enough to saturate memory
-/// bandwidth, but four sorts measurably faster; vqsort uses four as well.
-pub const UNROLL: usize = 4;
+pub use crate::partition_drive::UNROLL;
+use crate::partition_drive::{Kernel, drive};
 
 // Software prefetch, as vqsort does it (3 blocks ahead on whichever side was
 // just read), was tried here and did not pay: no gain on a Zen 3, which
@@ -89,11 +88,16 @@ pub const UNROLL: usize = 4;
 // safe for out-of-bounds addresses, which is what makes naming one three
 // blocks past the end legal.
 
-/// Stack scratch, in elements. Must hold the ragged tail (`< UNROLL * LANES`)
-/// plus the final two vectors' keys, i.e. `(UNROLL + 2) * LANES`. Sized for
-/// 32-lane registers with room to spare, and checked in debug rather than
-/// trusted.
-const BUF: usize = 256;
+/// Stack scratch for one side of one stream, in whole vectors: the ragged tail
+/// (`< UNROLL * LANES` keys) plus the final two vectors' keys.
+type Scratch<V> = [MaybeUninit<V>; UNROLL + 2];
+
+/// Uninitialized [`Scratch`].
+#[inline(always)]
+const fn scratch<V: GenericVector>() -> Scratch<V> {
+    const { assert!(size_of::<V>() >= V::LANES * size_of::<V::Element>()) };
+    [const { MaybeUninit::uninit() }; UNROLL + 2]
+}
 
 /// Partition `keys` around `pivot`, returning the index where the right side
 /// begins: everything below it sorts before the pivot under `O`, everything
@@ -149,7 +153,8 @@ where
     PM: GenericVector<Lanes = VK::Lanes>,
     PM::Element: IntegerElement,
 {
-    assert_eq!(keys.len(), vals.len());
+    // Not `assert_eq!`: see `sort_kv_by`.
+    assert!(keys.len() == vals.len(), "key and payload slices must have equal length");
     partition_by::<VK, Kv<VK, PM>, PivotLeft<O, true>, UniformRight<VK, O>>(
         (keys.as_mut_ptr(), vals.as_mut_ptr()),
         keys.len(),
@@ -194,7 +199,8 @@ where
     PM: GenericVector<Lanes = VK::Lanes>,
     PM::Element: IntegerElement,
 {
-    assert_eq!(keys.len(), vals.len());
+    // Not `assert_eq!`: see `sort_kv_by`.
+    assert!(keys.len() == vals.len(), "key and payload slices must have equal length");
     partition_by::<VK, Kv<VK, PM>, PivotLeft<O, false>, NoHarvest>(
         (keys.as_mut_ptr(), vals.as_mut_ptr()),
         keys.len(),
@@ -212,7 +218,8 @@ where
     PM: GenericVector<Lanes = VK::Lanes>,
     PM::Element: IntegerElement,
 {
-    assert_eq!(keys.len(), vals.len());
+    // Not `assert_eq!`: see `sort_kv_by`.
+    assert!(keys.len() == vals.len(), "key and payload slices must have equal length");
     partition_by::<VK, Kv<VK, PM>, PivotLeft<O, true>, NoHarvest>(
         (keys.as_mut_ptr(), vals.as_mut_ptr()),
         keys.len(),
@@ -252,6 +259,11 @@ where
 
     #[inline(always)]
     fn left_one(k: &V::Element, pivot: V) -> bool {
+        // A composite element's `PartialOrd` tie-breaks on more than the vector compares do.
+        if const { V::IS_COMPOSITE } {
+            return <Self as PartitionPredicate<V>>::left(V::splat(*k), pivot).all();
+        }
+
         let p = pivot.extractv(0);
         thermite::const_match! { (O::IS_ASCENDING, INCLUSIVE);
             (true, false) => *k < p,
@@ -274,8 +286,7 @@ impl<V: NumericVector> PartitionPredicate<V> for OrderedLeft {
 
     #[inline(always)]
     fn left_one(k: &V::Element, _pivot: V) -> bool {
-        // `partial_cmp` with itself is `None` exactly for unordered values.
-        k.partial_cmp(k).is_some()
+        crate::runs::is_ordered_key::<V>(*k)
     }
 }
 
@@ -443,7 +454,7 @@ pub(crate) trait Streams<VK: NumericVector>: Copy {
     /// full-vector stores whose tails are junk.
     ///
     /// # Safety
-    /// `n_l + LANES <= BUF` and `n_r + LANES <= BUF`.
+    /// `n_l` and `n_r` must be at most `(UNROLL + 1) * LANES`.
     unsafe fn append(self, left: VK::Mask, right: VK::Mask, bufs: &mut Self::Bufs, n_l: usize, n_r: usize);
 
     /// Copy the counted scratch prefixes back: left keys at element `at`,
@@ -470,14 +481,11 @@ pub(crate) trait Streams<VK: NumericVector>: Copy {
 /// The plain sort: the bundle is the key vector itself.
 impl<V: NumericVector> Streams<V> for V {
     type Ptr = *mut V::Element;
-    type Bufs = ([MaybeUninit<V::Element>; BUF], [MaybeUninit<V::Element>; BUF]);
+    type Bufs = (Scratch<V>, Scratch<V>);
 
     #[inline(always)]
     fn make_bufs() -> Self::Bufs {
-        (
-            [MaybeUninit::<V::Element>::uninit(); BUF],
-            [MaybeUninit::<V::Element>::uninit(); BUF],
-        )
+        (scratch(), scratch())
     }
 
     #[inline(always)]
@@ -521,8 +529,8 @@ impl<V: NumericVector> Streams<V> for V {
         let l = GenericVector::compress(self, left);
         let r = GenericVector::compress(self, right);
         unsafe {
-            l.store_unaligned(bufs.0.as_mut_ptr().add(n_l).cast::<V::Element>());
-            r.store_unaligned(bufs.1.as_mut_ptr().add(n_r).cast::<V::Element>());
+            l.store_unaligned(bufs.0.as_mut_ptr().cast::<V::Element>().add(n_l));
+            r.store_unaligned(bufs.1.as_mut_ptr().cast::<V::Element>().add(n_r));
         }
     }
 
@@ -570,22 +578,11 @@ where
     PM: GenericVector<Lanes = VK::Lanes>,
 {
     type Ptr = (*mut VK::Element, *mut PM::Element);
-    #[allow(clippy::type_complexity)]
-    type Bufs = (
-        [MaybeUninit<VK::Element>; BUF],
-        [MaybeUninit<VK::Element>; BUF],
-        [MaybeUninit<PM::Element>; BUF],
-        [MaybeUninit<PM::Element>; BUF],
-    );
+    type Bufs = (Scratch<VK>, Scratch<VK>, Scratch<PM>, Scratch<PM>);
 
     #[inline(always)]
     fn make_bufs() -> Self::Bufs {
-        (
-            [MaybeUninit::<VK::Element>::uninit(); BUF],
-            [MaybeUninit::<VK::Element>::uninit(); BUF],
-            [MaybeUninit::<PM::Element>::uninit(); BUF],
-            [MaybeUninit::<PM::Element>::uninit(); BUF],
-        )
+        (scratch(), scratch(), scratch(), scratch())
     }
 
     #[inline(always)]
@@ -648,10 +645,10 @@ where
         let vl: PM = pl.cast_into();
         let vr: PM = pr.cast_into();
         unsafe {
-            kl.store_unaligned(bufs.0.as_mut_ptr().add(n_l).cast::<VK::Element>());
-            kr.store_unaligned(bufs.1.as_mut_ptr().add(n_r).cast::<VK::Element>());
-            vl.store_unaligned(bufs.2.as_mut_ptr().add(n_l).cast::<PM::Element>());
-            vr.store_unaligned(bufs.3.as_mut_ptr().add(n_r).cast::<PM::Element>());
+            kl.store_unaligned(bufs.0.as_mut_ptr().cast::<VK::Element>().add(n_l));
+            kr.store_unaligned(bufs.1.as_mut_ptr().cast::<VK::Element>().add(n_r));
+            vl.store_unaligned(bufs.2.as_mut_ptr().cast::<PM::Element>().add(n_l));
+            vr.store_unaligned(bufs.3.as_mut_ptr().cast::<PM::Element>().add(n_r));
         }
     }
 
@@ -695,189 +692,100 @@ fn partition_by<VK: NumericVector, S: Streams<VK>, P: PartitionPredicate<VK>, H:
         return scalar_partition::<VK, S, P, H>(ptr, num, pivot);
     }
 
-    let mut h = H::new();
+    let mut k = Vectors::<VK, S, P, H> {
+        ptr,
+        pivot,
+        // Uninitialized on purpose: only the counted prefixes are ever written
+        // or read, and zeroed scratch here is unconditional `memset` calls at
+        // every entry. The recursion calls this once per ~80 keys, so per-call
+        // overhead is a fixed tax on the whole sort.
+        bufs: S::make_bufs(),
+        harvest: H::new(),
+        _p: core::marker::PhantomData,
+    };
 
-    debug_assert!(block + 2 * n <= BUF, "scratch too small for {n}-lane registers");
-
-    // Buffered keys that cannot be placed until both cursors are final.
-    //
-    // Uninitialized on purpose: only the counted prefixes are ever written
-    // or read, and zeroed scratch here is unconditional `memset` calls at
-    // every entry. The recursion calls this once per ~80 keys, so per-call
-    // overhead is a fixed tax on the whole sort.
-    let mut bufs = S::make_bufs();
-    let mut n_l = 0usize;
-    let mut n_r = 0usize;
-
-    let mut write_l = 0usize;
-    let mut remaining = num;
-
-    // --- ragged tail -------------------------------------------------------
-    // Lift `num % block` keys out so the main region is an exact multiple of a
-    // block, and so their slots become writable. Vectorized rather than a
-    // scalar walk: a per-key branch here is up to `block - 1` coin flips per
-    // call on random input, which is the same per-call tax as the memsets.
-    let main = (num / block) * block;
-    {
-        let mut i = main;
-        while i + n <= num {
-            // SAFETY: `[i, i + n)` is in bounds since `i + n <= num`; buffer
-            // slack per the scratch check (see `append`'s contract).
-            unsafe {
-                let s = S::load(ptr, i);
-                let left = P::left(s.key(), pivot);
-                h.feed(s.key(), left);
-                s.append(left, !left, &mut bufs, n_l, n_r);
-                n_l += left.count_set();
-                n_r += (!left).count_set();
-            }
-            i += n;
-        }
-        if i < num {
-            // The last `n` keys of the slice cover the remainder; the leading
-            // lanes belong to vectors already processed (or to the main
-            // region) and are masked out of both sides. In bounds because
-            // `num >= 2 * block >= n`, and this runs before anything stores.
-            unsafe {
-                let s = S::load(ptr, num - n);
-                let lead = n - (num - i);
-                let valid = VK::indexed().cmp_ge(VK::splat(<VK::Element as Element>::from_u8(lead as u8)));
-                let left = P::left(s.key(), pivot);
-                h.feed_partial(s.key(), left, valid);
-                let (m_l, m_r) = (left & valid, valid.bitandnot(left));
-                s.append(m_l, m_r, &mut bufs, n_l, n_r);
-                n_l += m_l.count_set();
-                n_r += m_r.count_set();
-            }
-        }
-    }
-
-    // --- prologue ----------------------------------------------------------
-    // Lift a block from each end into registers, opening the write hole.
-    let mut head = [S::zero(); UNROLL];
-    let mut tail = [S::zero(); UNROLL];
-    unsafe {
-        let mut i = 0;
-        while i < UNROLL {
-            head[i] = S::load(ptr, i * n);
-            tail[i] = S::load(ptr, main - block + i * n);
-            i += 1;
-        }
-    }
-
-    let mut read_l = block;
-    let mut read_r = main - block;
-
-    // --- main loop ---------------------------------------------------------
-    while read_l != read_r {
-        let capacity_l = read_l - write_l;
-
-        let mut blk = [S::zero(); UNROLL];
-        unsafe {
-            if capacity_l > block {
-                read_r -= block;
-                let mut i = 0;
-                while i < UNROLL {
-                    blk[i] = S::load(ptr, read_r + i * n);
-                    i += 1;
-                }
-            } else {
-                let mut i = 0;
-                while i < UNROLL {
-                    blk[i] = S::load(ptr, read_l + i * n);
-                    i += 1;
-                }
-                read_l += block;
-            }
-        }
-
-        let mut i = 0;
-        while i < UNROLL {
-            // SAFETY: slack is guaranteed here. See the reservation argument
-            // below the epilogue.
-            unsafe { place_stores::<VK, S, P, H>(blk[i], pivot, ptr, &mut write_l, &mut remaining, &mut h) };
-            i += 1;
-        }
-    }
-
-    // --- epilogue: drain the register-held blocks --------------------------
-    //
-    // Slack shrinks by one vector per store, so only the very last stores can
-    // run short of it. Reserving the final two for the buffered path keeps the
-    // branch out of the loop entirely: at the third-from-last store the gap is
-    // still `ragged + 3n >= 2n`, so every fast-path call is safe by
-    // construction rather than by a runtime test.
-    const RESERVED: usize = 2;
-
-    let mut i = 0;
-    while i < UNROLL {
-        // SAFETY: at least `RESERVED + 1` stores remain after this one.
-        unsafe { place_stores::<VK, S, P, H>(head[i], pivot, ptr, &mut write_l, &mut remaining, &mut h) };
-        i += 1;
-    }
-    let mut i = 0;
-    while i < UNROLL - RESERVED {
-        // SAFETY: as above.
-        unsafe { place_stores::<VK, S, P, H>(tail[i], pivot, ptr, &mut write_l, &mut remaining, &mut h) };
-        i += 1;
-    }
-    let mut i = UNROLL - RESERVED;
-    while i < UNROLL {
-        let left = P::left(tail[i].key(), pivot);
-        h.feed(tail[i].key(), left);
-        // SAFETY: buffer slack per the scratch check (see `append`'s contract).
-        unsafe { tail[i].append(left, !left, &mut bufs, n_l, n_r) };
-        n_l += left.count_set();
-        n_r += (!left).count_set();
-        i += 1;
-    }
-
-    // Everything not yet in the array is in the buffers, and the gap between the
-    // cursors is exactly their size.
-    debug_assert_eq!(remaining, n_l + n_r, "buffered keys must account for the gap");
-
-    // SAFETY: every slot below `n_l` / `n_r` was written exactly once, by the
-    // ragged tail or by the epilogue's `append`s, and
-    // `write_l + n_l + n_r == num`.
-    unsafe { S::drain(&bufs, n_l, n_r, ptr, write_l) };
-
-    (write_l + n_l, h.right_uniform())
+    // SAFETY: `num` keys behind `ptr`, a slice length, at least two blocks.
+    let split = unsafe { drive(&mut k, num, n) };
+    (split, k.harvest.right_uniform())
 }
 
-/// The hot path: one shuffle and two overlapping full-vector stores per
-/// stream.
-///
-/// No branch, on purpose. The caller guarantees at least two vectors of slack
-/// between the cursors, which is what makes both stores safe. Testing that
-/// here instead is far more expensive than the compare suggests: the other arm
-/// (a stack spill, a per-lane scalar copy loop and its bounds checks) inlines
-/// into the loop body at every unroll position, so a five-instruction fast
-/// path ends up sharing a loop with several hundred instructions it never
-/// executes.
-#[inline(always)]
-unsafe fn place_stores<VK: NumericVector, S: Streams<VK>, P: PartitionPredicate<VK>, H: Harvest<VK>>(
-    s: S,
-    pivot: VK,
+/// The SIMD side of one partition call; [`drive`] decides every offset.
+struct Vectors<VK: NumericVector, S: Streams<VK>, P, H> {
     ptr: S::Ptr,
-    write_l: &mut usize,
-    remaining: &mut usize,
-    h: &mut H,
-) {
-    let n = VK::LANES;
-    debug_assert!(*remaining >= 2 * n, "caller must guarantee two vectors of slack");
+    pivot: VK,
+    /// Keys that cannot be placed until both cursors are final.
+    bufs: S::Bufs,
+    harvest: H,
+    _p: core::marker::PhantomData<P>,
+}
 
-    let goes_left = P::left(s.key(), pivot);
-    h.feed(s.key(), goes_left);
-    let lr = s.compress(goes_left);
-    let num_left = goes_left.count_set();
-    *remaining -= n;
-    unsafe {
+impl<VK, S, P, H> Kernel for Vectors<VK, S, P, H>
+where
+    VK: NumericVector,
+    S: Streams<VK>,
+    P: PartitionPredicate<VK>,
+    H: Harvest<VK>,
+{
+    type Vector = S;
+
+    #[inline(always)]
+    fn zero() -> S {
+        S::zero()
+    }
+
+    #[inline(always)]
+    unsafe fn load(&self, at: usize) -> S {
+        // SAFETY: the caller's contract.
+        unsafe { S::load(self.ptr, at) }
+    }
+
+    #[inline(always)]
+    unsafe fn buffer(&mut self, s: S, n_l: usize, n_r: usize) -> (usize, usize) {
+        let left = P::left(s.key(), self.pivot);
+        self.harvest.feed(s.key(), left);
+        // SAFETY: the caller's contract.
+        unsafe { s.append(left, !left, &mut self.bufs, n_l, n_r) };
+        (left.count_set(), (!left).count_set())
+    }
+
+    #[inline(always)]
+    unsafe fn buffer_from(&mut self, s: S, skip: usize, n_l: usize, n_r: usize) -> (usize, usize) {
+        let valid = VK::indexed().cmp_ge(VK::splat(<VK::Element as Element>::from_u8(skip as u8)));
+        let left = P::left(s.key(), self.pivot);
+        self.harvest.feed_partial(s.key(), left, valid);
+        let (m_l, m_r) = (left & valid, valid.bitandnot(left));
+        // SAFETY: the caller's contract.
+        unsafe { s.append(m_l, m_r, &mut self.bufs, n_l, n_r) };
+        (m_l.count_set(), m_r.count_set())
+    }
+
+    /// The hot path: one shuffle and two overlapping full-vector stores per
+    /// stream.
+    ///
+    /// No branch, on purpose. [`drive`] guarantees at least two vectors of slack
+    /// between the cursors, which is what makes both stores safe. Testing that
+    /// here instead is far more expensive than the compare suggests: the other arm
+    /// (a stack spill, a per-lane scalar copy loop and its bounds checks) inlines
+    /// into the loop body at every unroll position, so a five-instruction fast
+    /// path ends up sharing a loop with several hundred instructions it never
+    /// executes.
+    #[inline(always)]
+    unsafe fn place(&mut self, s: S, a: usize, b: usize) -> usize {
+        let left = P::left(s.key(), self.pivot);
+        self.harvest.feed(s.key(), left);
         // Left keys land at the left cursor, and the tail of that store is
         // slack. The same bundle is placed again so its right keys land just
         // under the right cursor, with the head of that store as slack.
-        lr.store2(ptr, *write_l, *remaining + *write_l);
+        // SAFETY: the caller's contract.
+        unsafe { s.compress(left).store2(self.ptr, a, b) };
+        left.count_set()
     }
-    *write_l += num_left;
+
+    #[inline(always)]
+    unsafe fn drain(&mut self, n_l: usize, n_r: usize, at: usize) {
+        // SAFETY: the caller's contract; both prefixes were written by `append`.
+        unsafe { S::drain(&self.bufs, n_l, n_r, self.ptr, at) };
+    }
 }
 
 /// Scalar Hoare partition, for runs too short for the vector path.

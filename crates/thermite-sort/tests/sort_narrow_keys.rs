@@ -7,15 +7,10 @@
 //! primitive has a different lowering here than anywhere else in the suite.
 //! This file exists to cover that.
 //!
-//! # Why nothing here is wider than 16 lanes
+//! # 32 lanes
 //!
-//! `merge`'s block sort tops out at `LANES <= 16` (`merge::MAX_LANES`, and the
-//! `if const { V::LANES >= 16 }` ladder in `sort_block_*` has no wider stage),
-//! so an `i8`/`u8` register at its AVX2-native 32 lanes is outside the sort's
-//! contract: it compiles, and only a `debug_assert` stands between it and a
-//! silently unmerged block. 8-bit keys are therefore covered at 16 lanes, and
-//! the 32-lane grouped kernels stay covered by core's own `diff_compress`
-//! suite rather than from here.
+//! `merge`'s block sort tops out at `LANES <= 16` (`merge::MAX_LANES`), so a
+//! wider register takes the bitonic base case instead. `u8x32` covers it.
 //!
 //! Same contract as `sort_slice.rs`: multiset equality as well as ordering,
 //! because the partition's characteristic failure is duplicated and dropped
@@ -160,6 +155,14 @@ fn x86_v3_i8x16() {
 fn x86_v3_u8x16() {
     use thermite::backend::x86_v3::X86V3;
     run_u8::<thermite::simd::u8x16<X86V3>>("v3 u8x16");
+}
+
+/// Wider than the merge network, so the bitonic base case.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn x86_v3_u8x32() {
+    use thermite::backend::x86_v3::X86V3;
+    run_u8::<thermite::simd::u8x32<X86V3>>("v3 u8x32");
 }
 
 // --- x86-v4: the same narrow keys under opmask compaction ---

@@ -221,7 +221,11 @@ pub(crate) fn sorts_strictly_before<V: NumericVector, O: SortOrder>(a: &V::Eleme
 where
     V::Element: PartialOrd,
 {
-    if const { O::IS_ASCENDING } { a < b } else { a > b }
+    if const { O::IS_ASCENDING } {
+        crate::runs::key_lt::<V>(*a, *b)
+    } else {
+        crate::runs::key_lt::<V>(*b, *a)
+    }
 }
 
 /// Choose a pivot: the recursive pseudomedian used by ipnsort.
@@ -349,7 +353,7 @@ fn heapsort<V: NumericVector, O: SortOrder>(keys: &mut [V::Element])
 where
     V::Element: PartialOrd,
 {
-    let after = |x: &V::Element, y: &V::Element| if const { O::IS_ASCENDING } { x > y } else { x < y };
+    let after = |x: &V::Element, y: &V::Element| sorts_strictly_before::<V, O>(y, x);
 
     let n = keys.len();
     for start in (0..n / 2).rev() {

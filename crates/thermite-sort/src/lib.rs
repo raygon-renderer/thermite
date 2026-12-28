@@ -69,6 +69,7 @@ pub mod kv;
 pub mod kv_base;
 pub mod merge;
 pub mod partition;
+mod partition_drive;
 mod quicksort;
 pub mod runs;
 pub mod stats;
@@ -107,7 +108,9 @@ pub use thermite::sort::{Ascending, Descending, SortOrder};
 /// NaN keys are swept to the **back of the slice** (for both sort orders, bit
 /// patterns preserved, in unspecified relative order), and the remaining
 /// keys are sorted in `O` order in front of them. The output is always a
-/// permutation of the input, on every code path.
+/// permutation of the input, on every code path, except for the sign of zeros:
+/// `-0.0` and `+0.0` compare equal, and where the hardware `min`/`max` do not order
+/// them (x86 without `strict_ieee754`) a zero may come back with the other sign.
 ///
 /// This has to happen before the recursion: no padding sentinel can sort past
 /// NaN, and `min`/`max` NaN semantics legitimately differ between backends.
@@ -126,7 +129,7 @@ where
         if const { <V::Element as thermite::element::Element>::HAS_UNORDERED } {
             let mut w = 0;
             for i in 0..keys.len() {
-                if keys[i].partial_cmp(&keys[i]).is_some() {
+                if runs::is_ordered_key::<V>(keys[i]) {
                     keys.swap(i, w);
                     w += 1;
                 }
@@ -136,7 +139,19 @@ where
         // The NaN-free prefix compares totally, so the `unwrap_or` is never
         // reached; it is there because `PartialOrd` cannot say so.
         let keys = &mut keys[..ordered];
-        if const { O::IS_ASCENDING } {
+        if const { V::IS_COMPOSITE } {
+            // A composite element's `PartialOrd` also reads its derivatives, whose NaNs are
+            // still here. Order by what the vector compares use.
+            keys.sort_unstable_by(|a, b| {
+                if quicksort::sorts_strictly_before::<V, O>(a, b) {
+                    core::cmp::Ordering::Less
+                } else if quicksort::sorts_strictly_before::<V, O>(b, a) {
+                    core::cmp::Ordering::Greater
+                } else {
+                    core::cmp::Ordering::Equal
+                }
+            });
+        } else if const { O::IS_ASCENDING } {
             keys.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
         } else {
             keys.sort_unstable_by(|a, b| b.partial_cmp(a).unwrap_or(core::cmp::Ordering::Equal));

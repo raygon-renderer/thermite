@@ -71,7 +71,9 @@ where
     PM: GenericVector<Lanes = VK::Lanes>,
     PM::Element: IntegerElement,
 {
-    assert_eq!(keys.len(), vals.len(), "key and payload slices must have equal length");
+    // A plain message: `assert_eq!`'s formatting can keep a dispatched body from inlining
+    // into its trampoline, which would compile it at the baseline ISA.
+    assert!(keys.len() == vals.len(), "key and payload slices must have equal length");
 
     if const { vector_sort_loses(VK::ISA) } {
         heapsort_kv::<VK, _, O>(keys, vals);

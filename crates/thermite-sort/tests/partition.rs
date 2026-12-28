@@ -103,6 +103,31 @@ fn x86_v1_i32x4() {
     run_for::<thermite::backend::x86_v1::i32x4>("v1 i32x4");
 }
 
+/// 64 lanes: the longest ragged tail plus the final two vectors, all on one side,
+/// is the most the stack scratch ever holds.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn x86_v3_u8x64() {
+    use thermite::{backend::x86_v3::X86V3, register::array::ArrayRegister, simd::Simd};
+    type V = Vector<ArrayRegister<<X86V3 as Simd>::u8x16, 4>>;
+    let mut s = 0x243F6A8885A308D3u64;
+
+    for len in [511, 512, 513, 575, 640, 767, 768, 1023, 4095] {
+        let data: Vec<u8> = (0..len).map(|_| (xorshift(&mut s) % 200) as u8).collect();
+        for pivot in [0u8, 100, 255] {
+            let mut keys = data.clone();
+            let split = partition::<V, Ascending>(&mut keys, V::splat(pivot));
+            assert!(keys[..split].iter().all(|&k| k < pivot), "len {len} pivot {pivot}: left side");
+            assert!(keys[split..].iter().all(|&k| k >= pivot), "len {len} pivot {pivot}: right side");
+
+            let mut want = data.clone();
+            want.sort();
+            keys.sort();
+            assert_eq!(keys, want, "len {len} pivot {pivot}: keys lost or duplicated");
+        }
+    }
+}
+
 /// AVX-512: the partition's compaction is `vpcompressd` under an opmask rather
 /// than a permute-table lookup, at all three EVEX widths.
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "avx512-tier1"))]

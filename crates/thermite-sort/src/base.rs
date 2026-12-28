@@ -74,7 +74,7 @@ pub fn base_case<V: MergeVector, O: SortOrder>(keys: &mut [V::Element]) {
     let n = V::LANES;
     let len = keys.len();
     debug_assert!(len <= max_len::<V>(), "base case overflow: {len} > {}", max_len::<V>());
-    debug_assert!(n <= MAX_LANES, "tail scratch too small for {n}-lane registers");
+    const { assert!(V::LANES <= MAX_LANES, "tail scratch too small for these registers") };
 
     if len < 2 {
         return;
@@ -157,7 +157,8 @@ pub fn base_case<V: MergeVector, O: SortOrder>(keys: &mut [V::Element]) {
 // `crate::merge` is the fast one and covers registers up to 16 lanes; anything
 // wider keeps the bitonic tree below. The test is on an associated const, so
 // the arm a given `V` cannot reach folds away at monomorphization and only one
-// network is ever emitted per instantiation.
+// network is ever emitted per instantiation. Consts in the dead arm are still
+// evaluated, hence the `_unchecked` forms: the public ones assert the width.
 // ---------------------------------------------------------------------------
 
 macro_rules! block_dispatch {
@@ -176,19 +177,19 @@ macro_rules! block_dispatch {
 
 block_dispatch!(
     /// Sort `2 * LANES` keys held in 2 vectors into one row-major run.
-    block_2, 2, sort_block_2, bitonic_block_2
+    block_2, 2, sort_block_2_unchecked, bitonic_block_2
 );
 block_dispatch!(
     /// Sort `4 * LANES` keys held in 4 vectors into one row-major run.
-    block_4, 4, sort_block_4, bitonic_block_4
+    block_4, 4, sort_block_4_unchecked, bitonic_block_4
 );
 block_dispatch!(
     /// Sort `8 * LANES` keys held in 8 vectors into one row-major run.
-    block_8, 8, sort_block_8, bitonic_block_8
+    block_8, 8, sort_block_8_unchecked, bitonic_block_8
 );
 block_dispatch!(
     /// Sort `16 * LANES` keys held in 16 vectors into one row-major run.
-    block_16, 16, sort_block_16, bitonic_block_16
+    block_16, 16, sort_block_16_unchecked, bitonic_block_16
 );
 
 // ---------------------------------------------------------------------------
@@ -205,8 +206,7 @@ macro_rules! ce {
     ($c:ident, $o:ty: $(($i:tt, $j:tt))+) => {$(
         {
             let (x, y) = ($c[$i], $c[$j]);
-            $c[$i] = <$o>::vector_first(x, y);
-            $c[$j] = <$o>::vector_last(x, y);
+            ($c[$i], $c[$j]) = crate::columns::compare_exchange::<_, $o>(x, y);
         }
     )+};
 }
